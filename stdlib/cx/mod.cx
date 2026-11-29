@@ -37,8 +37,9 @@ pub mod str;
 /| Overflow-free monotonic `Instant`, `Duration`, and Unix-epoch `SystemTime` clocks (`cx.time`).
 pub mod time;
 
-pub use col.{Map, Set, Vec};
 pub use core.{async, atomic, ffi, runtime, simd, sys};
+
+pub use col.{Map, Set, Vec};
 pub use str.String;
 
 // ---------------------------------------- TYPES ----------------------------------------

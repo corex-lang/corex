@@ -119,15 +119,14 @@ Author `.github/workflows/{ci,release}.yml` here (right before the Stage `L4` or
 
 Before publishing `v0.0.1` or announcing CoreX publicly, collapse the development/agent commit log into a spotless initial release history while preserving intentional project files.
 
-### Step 1: Pre-Squash File Retention & Stage-0 Archive Checkpoint
+### Step 1: Pre-Squash Research Removal, Spec-Citation Scrub & Stage-0 Archive Checkpoint
 
-Decide explicitly at the `v0.0.1` release boundary how internal engineering documents should be arranged, and preserve a local/private archive of the pre-squash bootstrap history:
+Before creating the `v0.0.1` orphan commit, archive the pre-squash development history offline, delete internal research/planning scaffolding, and scrub internal specification tags from user-facing docstrings, comments, and agent rules:
 
--   **Archive Pre-Squash History Locally (Off Public Remote):** Save an offline Git bundle (`../corex-pre-v0.0.1-archive.bundle`, supplementing the `Phase 12.7` `../corex-stage0-zig-archive.bundle`) on local/private storage before force-pushing `clean-main` so the entire Stage-0 Zig bootstrap history remains privately inspectable forever without appearing in public GitHub commit graphs.
--   **Keep in `corex-lang/corex`:** Self-hosted source code (`compiler/`, `stdlib/`, `core/`, `tests/`, `bench/`), zero-Zig C99 offline bootstrap seed (`bootstrap.c` and `stage1/`), `README.md`, `CHANGELOG.md`, `LICENSE*`, `.markdownlint.json`, and `.agents/` (rules and skills intentionally retained).
--   **Decide at `v0.0.1` Gate (`PLAN.md`, `docs/LAUNCH.md`, `docs/COMPARISONS.md`, `docs/research/DR-01.md`–`DR-25.md`):**
-    -   *Option A (Keep in `docs/`):* Systems programmers on Hacker News and Lobste.rs strongly respect deep architectural RFCs (`DR-01`–`DR-25`); keeping them in `docs/research/` proves serious compiler engineering rigor.
-    -   *Option B (Move to `corex-lang/rfcs`):* Move completed design/planning docs into a dedicated `corex-lang/rfcs` repository if you want the main `corex` tree focused exclusively on code and user docs.
+-   **Archive Pre-Squash History Locally (Off Public Remote):** Save an offline Git bundle (`../corex-pre-v0.0.1-archive.bundle`, supplementing the `Phase 12.7` `../corex-stage0-zig-archive.bundle`) on local/private storage before force-pushing `clean-main` so the entire Stage-0 Zig bootstrap and `DR-01`–`DR-25` / `STD-01`–`STD-07` design history remains privately inspectable forever without appearing in public GitHub commit graphs.
+-   **Remove Internal Scaffolding Documents:** Delete `docs/research/` (`DR-01.md`–`DR-25.md`, `STD-01.md`–`STD-07.md`, and `PROMPTS.md`), `PLAN.md`, `docs/LAUNCH.md`, `.agents/SYNTAX_WISHLIST.md`, and `.agents/ISSUE_TRACKER.md` from the working tree (preserving `docs/COMPARISONS.md` and production user documentation).
+-   **Scrub Internal Spec & Section Citations (`DR-XX`, `STD-XX`, `§`):** Sweep `core/`, `stdlib/cx/`, `compiler/`, `tests/`, `bench/`, `AGENTS.md`, `.agents/ORCHESTRATION.md`, `.agents/skills/`, and `../vscode-ext-corex` to replace all internal research/tracker citations (`DR-XX`, `STD-XX`, `RDG-XX`, `ADR-XX`, `SE-XX`, `SW-XXX`, `ISS-XXX`, `Prune-XX`, and `§X.Y` section references) in `/#` & `/|` docstrings, `//` comments, and guidelines with self-contained technical descriptions, then re-run `corex doc --format=json` so hover tooltips and `cx-api-docs.json` contain zero internal scaffolding references.
+-   **Keep in `corex-lang/corex`:** Self-hosted source code (`compiler/`, `stdlib/`, `core/`, `tests/`, `bench/`), zero-Zig C99 offline bootstrap seed (`bootstrap.c` and `stage1/`), `docs/COMPARISONS.md`, `README.md`, `CHANGELOG.md`, `LICENSE*`, `.markdownlint.json`, and cleaned `.agents/` rules and skills.
 
 ### Step 2: Clean Orphan-Branch Squash Procedure
 

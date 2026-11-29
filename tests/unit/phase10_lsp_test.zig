@@ -865,10 +865,11 @@ test "test_lsp_semantic_tokens_delta_hover_and_dr17_contracts" {
     try std.testing.expect(
         std.mem.indexOf(u8, clamp_hover, "pub fn clamp_sample(sample: i32, ceiling: i32) -> i32") != null,
     );
-    try std.testing.expect(std.mem.indexOf(u8, clamp_hover, "✓ `@no_alloc`") != null);
-    try std.testing.expect(std.mem.indexOf(u8, clamp_hover, "✓ `@no_panic`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, clamp_hover, "✓") == null);
+    try std.testing.expect(std.mem.indexOf(u8, clamp_hover, "⚠") == null);
     try std.testing.expect(std.mem.indexOf(u8, clamp_hover, "(verified)") == null);
-    try std.testing.expect(std.mem.indexOf(u8, clamp_hover, "**caps:** none (pure)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, clamp_hover, "**caps:**") == null);
+    try std.testing.expect(std.mem.indexOf(u8, clamp_hover, "**stack:**") != null);
     try std.testing.expect(std.mem.indexOf(u8, clamp_hover, "(budget: 256 B)") != null);
     try std.testing.expect(
         std.mem.indexOf(u8, clamp_hover, "Clamps telemetry sample within real-time bounds.") != null,
@@ -2911,7 +2912,8 @@ test "test_lsp_dr25_manifest_config_w0xxx_slug_codelens_expect_hover_and_live_re
     const slug_hover_frame = findFrameByIdFragment(outcome.frames, "\"id\":3").?;
     try std.testing.expect(std.mem.indexOf(u8, slug_hover_frame, "`W0402`") != null);
     try std.testing.expect(std.mem.indexOf(u8, slug_hover_frame, "`unused-binding`") != null);
-    try std.testing.expect(std.mem.indexOf(u8, slug_hover_frame, "var(--vscode-descriptionForeground)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, slug_hover_frame, "<sub>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, slug_hover_frame, "autofix (`--fix-unsafe`)</sub>") != null);
     try std.testing.expect(
         std.mem.indexOf(u8, findFrameByIdFragment(outcome.frames, "\"id\":4").?, "▸ Run test") != null,
     );
@@ -4285,8 +4287,8 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
     const h_over_uninit = findFrameByIdFragment(out_2.frames, "\"id\":20").?;
     try std.testing.expect(std.mem.indexOf(u8, h_over_uninit, "fn over_uninit") != null);
     try std.testing.expect(std.mem.indexOf(u8, h_over_uninit, "memset") != null);
-    try std.testing.expect(std.mem.indexOf(u8, h_over_uninit, "@no_alloc") != null);
-    try std.testing.expect(std.mem.indexOf(u8, h_over_uninit, "**caps:**") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_over_uninit, "✓") == null);
+    try std.testing.expect(std.mem.indexOf(u8, h_over_uninit, "**stack:**") != null);
 
     const h_buf_writer = findFrameByIdFragment(out_2.frames, "\"id\":21").?;
     try std.testing.expect(std.mem.indexOf(u8, h_buf_writer, "@linear pub struct BufWriter") != null);
@@ -4305,7 +4307,7 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
     const h_instant_now = findFrameByIdFragment(out_2.frames, "\"id\":24").?;
     try std.testing.expect(std.mem.indexOf(u8, h_instant_now, "fn now() -> Instant") != null);
     try std.testing.expect(std.mem.indexOf(u8, h_instant_now, "monotonic clock") != null);
-    try std.testing.expect(std.mem.indexOf(u8, h_instant_now, "@no_alloc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_instant_now, "✓") == null);
     try std.testing.expect(std.mem.indexOf(u8, h_instant_now, "clock") != null);
 
     const h_env_get_var = findFrameByIdFragment(out_2.frames, "\"id\":25").?;
@@ -4316,7 +4318,7 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
     const h_cmd_new = findFrameByIdFragment(out_2.frames, "\"id\":26").?;
     try std.testing.expect(std.mem.indexOf(u8, h_cmd_new, "fn new") != null);
     try std.testing.expect(std.mem.indexOf(u8, h_cmd_new, "InvalidScriptExtension") != null);
-    try std.testing.expect(std.mem.indexOf(u8, h_cmd_new, "**caps:**") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_cmd_new, "**stack:**") != null);
 
     // Assert `definition` jumps from `src/app.cx` directly into all 6 `stdlib/cx/{io,path,fs,time,env,process}.cx` URIs:
     for (std02_uris, 0..) |expected_uri, d_i| {
@@ -4767,10 +4769,1265 @@ test "test_lsp_iss007_to_iss009_module_namespaces_literal_prefixes_and_lint_slug
     const slug_hover = findFrameByIdFragment(out_2.frames, "\"id\":6").?;
     try std.testing.expect(std.mem.indexOf(u8, slug_hover, "`W0406`") != null);
     try std.testing.expect(std.mem.indexOf(u8, slug_hover, "`unused-pkg-visibility`") != null);
-    try std.testing.expect(std.mem.indexOf(u8, slug_hover, "color:var(--vscode-descriptionForeground);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, slug_hover, "<sub>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, slug_hover, "autofix (`--fix`)</sub>") != null);
     try std.testing.expect(std.mem.indexOf(u8, slug_hover, "```corex") == null);
 
     const code_hover = findFrameByIdFragment(out_2.frames, "\"id\":7").?;
     try std.testing.expect(std.mem.indexOf(u8, code_hover, "`W0203`") != null);
     try std.testing.expect(std.mem.indexOf(u8, code_hover, "`single-char-ident`") != null);
+}
+
+test "test_lsp_live_lockfile_upgrade_and_dep_prune_via_watched_files" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const base_dir = try createTempWorkspaceDir(allocator, io, "lsp_lock_upgrade");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, base_dir) catch {};
+        allocator.free(base_dir);
+    }
+
+    const corex_home = try std.fmt.allocPrint(allocator, "{s}/corex_home", .{base_dir});
+    defer allocator.free(corex_home);
+    const ws_dir = try std.fmt.allocPrint(allocator, "{s}/app_ws", .{base_dir});
+    defer allocator.free(ws_dir);
+
+    // Seed immutable `.cxtree` packages `net-util@1.0.0` and `net-util@1.1.0` in `PkgCache`:
+    var cache = try corex.pkg_cache.PkgCache.init(
+        allocator,
+        corex_home,
+        corex.pkg_cache.DEFAULT_MAX_LRU_ENTRIES,
+        corex.pkg_cache.DEFAULT_MAX_LRU_BYTES,
+    );
+    defer cache.deinit();
+    try cache.ensureLayoutDirs(io);
+
+    const publishTreeHelper = struct {
+        /// Publishes a single-file `src/root.cx` `.cxtree` package and returns its hex digest.
+        fn run(
+            alloc: std.mem.Allocator,
+            io_ctx: std.Io,
+            pkg_c: *corex.pkg_cache.PkgCache,
+            root_src: []const u8,
+        ) ![64]u8 {
+            var blob_b3: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(root_src, &blob_b3, .{});
+            try pkg_c.publishBlob(io_ctx, root_src, blob_b3, null, corex.Span.init(.none, 0, 0));
+            const entries = [_]corex.pkg_cache.CxTreeInputEntry{
+                .{
+                    .rel_path = "src/root.cx",
+                    .file_mode = 0x01,
+                    .file_size = root_src.len,
+                    .file_blake3 = blob_b3,
+                },
+            };
+            const built = try corex.pkg_cache.buildCxTreeBytes(
+                alloc,
+                "net-util",
+                &entries,
+                null,
+                corex.Span.init(.none, 0, 0),
+            );
+            defer alloc.free(built.bytes);
+            try pkg_c.publishCxTree(
+                io_ctx,
+                built.bytes,
+                built.tree_blake3,
+                null,
+                corex.Span.init(.none, 0, 0),
+            );
+            return std.fmt.bytesToHex(built.tree_blake3, .lower);
+        }
+    }.run;
+
+    const tree_1_0_hex = try publishTreeHelper(
+        allocator,
+        io,
+        &cache,
+        "pub fn v1_only() -> i32 {\n    1_i32\n}\n",
+    );
+    const tree_1_1_hex = try publishTreeHelper(
+        allocator,
+        io,
+        &cache,
+        "pub fn v1_only() -> i32 {\n    1_i32\n}\npub fn v2_added() -> i32 {\n    42_i32\n}\n",
+    );
+
+    const app_toml_with_dep =
+        "[package]\nname = \"lock-app\"\nversion = \"0.1.0\"\n" ++
+        "[dependencies]\nnet-util = \"^1.0.0\"\n";
+    const main_cx_src =
+        "use net_util;\n" ++
+        "pub fn run_check() -> i32 {\n" ++
+        "    net_util.v2_added()\n" ++
+        "}\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "corex.toml", app_toml_with_dep);
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/main.cx", main_cx_src);
+
+    const toml_path = try std.fmt.allocPrint(allocator, "{s}/corex.toml", .{ws_dir});
+    defer allocator.free(toml_path);
+    const lock_path = try std.fmt.allocPrint(allocator, "{s}/corex.lock", .{ws_dir});
+    defer allocator.free(lock_path);
+    const main_path = try std.fmt.allocPrint(allocator, "{s}/src/main.cx", .{ws_dir});
+    defer allocator.free(main_path);
+
+    var manifest_b3_hex: [64]u8 = undefined;
+    {
+        var interner = try corex.StringInterner.init(allocator);
+        defer interner.deinit();
+        var vfs = corex.VfsSourceMap.init(allocator, &interner);
+        defer vfs.deinit(io);
+        var sink = corex.DiagnosticSink.init(allocator);
+        defer sink.deinit();
+        const cfg_env = corex.symbol_resolver.CfgEnv.fromTargetSpec(corex.codegen_abi.TargetSpec.host(), true);
+        const tfid = try vfs.resolveOrCreatePath(io, toml_path, .root);
+        var bundle = try corex.pkg_manifest.loadWorkspaceManifestBundle(
+            io,
+            allocator,
+            &interner,
+            toml_path,
+            tfid,
+            &cfg_env,
+            &sink,
+        );
+        defer bundle.deinit();
+        manifest_b3_hex = std.fmt.bytesToHex(bundle.root_manifest_blake3, .lower);
+    }
+
+    const zero_hex: [64]u8 = @splat('0');
+    const lock_v1_0 = try std.fmt.allocPrint(
+        allocator,
+        "version = 1\nroot_manifest_blake3 = \"b3:{s}\"\n\n" ++
+            "[[package]]\nname = \"net-util\"\nversion = \"1.0.0\"\n" ++
+            "source = \"registry+https://index.corex-lang.org/\"\n" ++
+            "checksum = \"b3:{s}\"\ntree_hash = \"b3:{s}\"\n" ++
+            "max_caps = []\ncxi_blake3 = \"b3:{s}\"\nfeatures = []\ndependencies = []\n",
+        .{ &manifest_b3_hex, &tree_1_0_hex, &tree_1_0_hex, &zero_hex },
+    );
+    defer allocator.free(lock_v1_0);
+    try writeWorkspaceFile(allocator, io, ws_dir, "corex.lock", lock_v1_0);
+
+    const toml_uri = try resolvePathToFileUri(allocator, io, toml_path);
+    defer allocator.free(toml_uri);
+    const lock_uri = try resolvePathToFileUri(allocator, io, lock_path);
+    defer allocator.free(lock_uri);
+    const main_uri = try resolvePathToFileUri(allocator, io, main_path);
+    defer allocator.free(main_uri);
+    const ws_uri = toml_uri[0 .. toml_uri.len - "/corex.toml".len];
+
+    var env_map = std.process.Environ.Map.init(allocator);
+    defer env_map.deinit();
+    try env_map.put("COREX_HOME", corex_home);
+
+    var session = try lsp_server.LspSession.init(allocator, io, &env_map, null, .{});
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    // [1] Initial `net-util@1.0.0` lacks `v2_added` -> open `src/main.cx` reports `E0403`:
+    var turn_1: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn_1.deinit(allocator);
+    {
+        var init_buf = std.Io.Writer.Allocating.init(allocator);
+        defer init_buf.deinit();
+        try init_buf.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":");
+        try writeEscapedJsonString(&init_buf.writer, ws_uri);
+        try init_buf.writer.writeAll(
+            ",\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}," ++
+                "\"textDocument\":{\"diagnostic\":{}}}}}",
+        );
+        try appendLspFrame(allocator, &turn_1, init_buf.written());
+    }
+    try appendDidOpenFrame(allocator, &turn_1, main_uri, 1, main_cx_src);
+    const diag_req_1 = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/diagnostic\"," ++
+            "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(diag_req_1);
+    try appendLspFrame(allocator, &turn_1, diag_req_1);
+
+    var out_1 = try executeSessionTranscript(allocator, &session, turn_1.items);
+    defer out_1.deinit(allocator);
+    const diag_1 = findFrameByIdFragment(out_1.frames, "\"id\":2").?;
+    try std.testing.expect(std.mem.indexOf(u8, diag_1, "E0403") != null);
+
+    // [2] Upgrade ONLY `corex.lock` to `net-util@1.1.0` (`corex.toml` BLAKE3 unchanged!) and notify `didChangeWatchedFiles`:
+    const lock_v1_1 = try std.fmt.allocPrint(
+        allocator,
+        "version = 1\nroot_manifest_blake3 = \"b3:{s}\"\n\n" ++
+            "[[package]]\nname = \"net-util\"\nversion = \"1.1.0\"\n" ++
+            "source = \"registry+https://index.corex-lang.org/\"\n" ++
+            "checksum = \"b3:{s}\"\ntree_hash = \"b3:{s}\"\n" ++
+            "max_caps = []\ncxi_blake3 = \"b3:{s}\"\nfeatures = []\ndependencies = []\n",
+        .{ &manifest_b3_hex, &tree_1_1_hex, &tree_1_1_hex, &zero_hex },
+    );
+    defer allocator.free(lock_v1_1);
+    try writeWorkspaceFile(allocator, io, ws_dir, "corex.lock", lock_v1_1);
+
+    var turn_2: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn_2.deinit(allocator);
+    const watch_lock_ev = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWatchedFiles\"," ++
+            "\"params\":{{\"changes\":[{{\"uri\":\"{s}\",\"type\":2}}]}}}}",
+        .{lock_uri},
+    );
+    defer allocator.free(watch_lock_ev);
+    const diag_req_2 = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/diagnostic\"," ++
+            "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(diag_req_2);
+    const hover_req_2 = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/hover\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":2,\"character\":15}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(hover_req_2);
+    try appendLspFrame(allocator, &turn_2, watch_lock_ev);
+    try appendLspFrame(allocator, &turn_2, diag_req_2);
+    try appendLspFrame(allocator, &turn_2, hover_req_2);
+
+    var out_2 = try executeSessionTranscript(allocator, &session, turn_2.items);
+    defer out_2.deinit(allocator);
+    const diag_2 = findFrameByIdFragment(out_2.frames, "\"id\":3").?;
+    try std.testing.expect(std.mem.indexOf(u8, diag_2, "\"items\":[]") != null);
+    const hover_2 = findFrameByIdFragment(out_2.frames, "\"id\":4").?;
+    try std.testing.expect(std.mem.indexOf(u8, hover_2, "v2_added") != null);
+
+    // [3] Remove `net-util` from `corex.toml` (`corex remove`) -> stale binding is pruned and `E0403` returns live:
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "corex.toml",
+        "[package]\nname = \"lock-app\"\nversion = \"0.1.0\"\n",
+    );
+    std.Io.Dir.cwd().deleteFile(io, lock_path) catch {};
+
+    var turn_3: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn_3.deinit(allocator);
+    const watch_remove_ev = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWatchedFiles\",\"params\":{{\"changes\":[" ++
+            "{{\"uri\":\"{s}\",\"type\":2}},{{\"uri\":\"{s}\",\"type\":3}}]}}}}",
+        .{ toml_uri, lock_uri },
+    );
+    defer allocator.free(watch_remove_ev);
+    const diag_req_3 = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/diagnostic\"," ++
+            "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(diag_req_3);
+    try appendLspFrame(allocator, &turn_3, watch_remove_ev);
+    try appendLspFrame(allocator, &turn_3, diag_req_3);
+    try appendLspFrame(allocator, &turn_3, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &turn_3, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var out_3 = try executeSessionTranscript(allocator, &session, turn_3.items);
+    defer out_3.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), out_3.exit_code);
+    const diag_3 = findFrameByIdFragment(out_3.frames, "\"id\":5").?;
+    try std.testing.expect(std.mem.indexOf(u8, diag_3, "E0403") != null);
+}
+
+test "test_lsp_early_cutoff_unused_span_generic_hovers_cfg_sig_and_self_tokens" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ws_dir = try createTempWorkspaceDir(allocator, io, "dogfood_regressions");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        allocator.free(ws_dir);
+    }
+
+    const src_v1 =
+        "const XYZ = \"\n" ++
+        "    Hello, world!\n" ++
+        "    \";\n\n" ++
+        "pub enum TestErr {\n" ++
+        "    Bad,\n" ++
+        "}\n\n" ++
+        "pub struct BoxedVal {\n" ++
+        "    pub val: i32,\n" ++
+        "}\n\n" ++
+        "impl BoxedVal {\n" ++
+        "    pub fn take(own self) -> i32 {\n" ++
+        "        self.val\n" ++
+        "    }\n" ++
+        "}\n\n" ++
+        "pub fn create[P: str | i32](path: P, /) -> P {\n" ++
+        "    path\n" ++
+        "}\n\n" ++
+        "@cfg(target.os == \"wasi\")\n" ++
+        "fn os_unlink_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> unit!TestErr {\n" ++
+        "    .Ok(())\n" ++
+        "}\n\n" ++
+        "pub fn main() -> unit {}\n";
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "corex.toml",
+        "[package]\nname = \"dogfood-regressions\"\nversion = \"0.1.0\"\n",
+    );
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/main.cx", src_v1);
+
+    const toml_path = try std.fmt.allocPrint(allocator, "{s}/corex.toml", .{ws_dir});
+    defer allocator.free(toml_path);
+    const main_path = try std.fmt.allocPrint(allocator, "{s}/src/main.cx", .{ws_dir});
+    defer allocator.free(main_path);
+    const toml_uri = try resolvePathToFileUri(allocator, io, toml_path);
+    defer allocator.free(toml_uri);
+    const main_uri = try resolvePathToFileUri(allocator, io, main_path);
+    defer allocator.free(main_uri);
+    const root_uri = toml_uri[0 .. toml_uri.len - "/corex.toml".len];
+
+    var session = try lsp_server.LspSession.init(allocator, io, null, null, .{});
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    var turn_1: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn_1.deinit(allocator);
+    {
+        var init_buf = std.Io.Writer.Allocating.init(allocator);
+        defer init_buf.deinit();
+        try init_buf.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":");
+        try writeEscapedJsonString(&init_buf.writer, root_uri);
+        try init_buf.writer.writeAll(",\"capabilities\":{\"textDocument\":{\"diagnostic\":{}}}}}");
+        try appendLspFrame(allocator, &turn_1, init_buf.written());
+    }
+    try appendLspFrame(
+        allocator,
+        &turn_1,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}",
+    );
+    try appendDidOpenFrame(allocator, &turn_1, main_uri, 1, src_v1);
+    const diag_req_1 = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/diagnostic\"," ++
+            "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(diag_req_1);
+    try appendLspFrame(allocator, &turn_1, diag_req_1);
+
+    var out_1 = try executeSessionTranscript(allocator, &session, turn_1.items);
+    defer out_1.deinit(allocator);
+    const diag_1 = findFrameByIdFragment(out_1.frames, "\"id\":2").?;
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            diag_1,
+            "\"range\":{\"start\":{\"line\":0,\"character\":6},\"end\":{\"line\":0,\"character\":9}}",
+        ) != null,
+    );
+
+    // [1] Insert `\n\n` at `(0, 0)` (pressing Enter twice above `const XYZ`) -> `W0402` stays on `XYZ` (`2:6..2:9`):
+    var turn_2: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn_2.deinit(allocator);
+    const enter_twice_msg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\",\"version\":2}},\"contentChanges\":[{{" ++
+            "\"range\":{{\"start\":{{\"line\":0,\"character\":0}}," ++
+            "\"end\":{{\"line\":0,\"character\":0}}}},\"text\":\"\\n\\n\"}}]}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(enter_twice_msg);
+    const diag_req_2 = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/diagnostic\"," ++
+            "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(diag_req_2);
+
+    // Hover `create` (line 20, col 8), left `P` (line 20, col 14), right `P` in `(path: P, /)` (line 20, col 34),
+    // and `@cfg`-inactive `os_unlink_beneath` (line 25, col 5):
+    const hover_create = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/hover\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":20,\"character\":8}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(hover_create);
+    const hover_left_p = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/hover\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":20,\"character\":14}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(hover_left_p);
+    const hover_right_p = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/hover\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":20,\"character\":34}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(hover_right_p);
+    const def_right_p = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/definition\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":20,\"character\":34}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(def_right_p);
+    const hover_cfg_fn = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/hover\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":25,\"character\":5}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(hover_cfg_fn);
+    const sem_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/semanticTokens/full\"," ++
+            "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(sem_req);
+
+    try appendLspFrame(allocator, &turn_2, enter_twice_msg);
+    try appendLspFrame(allocator, &turn_2, diag_req_2);
+    try appendLspFrame(allocator, &turn_2, hover_create);
+    try appendLspFrame(allocator, &turn_2, hover_left_p);
+    try appendLspFrame(allocator, &turn_2, hover_right_p);
+    try appendLspFrame(allocator, &turn_2, def_right_p);
+    try appendLspFrame(allocator, &turn_2, hover_cfg_fn);
+    try appendLspFrame(allocator, &turn_2, sem_req);
+    try appendLspFrame(allocator, &turn_2, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &turn_2, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var out_2 = try executeSessionTranscript(allocator, &session, turn_2.items);
+    defer out_2.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), out_2.exit_code);
+
+    const diag_2 = findFrameByIdFragment(out_2.frames, "\"id\":3").?;
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            diag_2,
+            "\"range\":{\"start\":{\"line\":2,\"character\":6},\"end\":{\"line\":2,\"character\":9}}",
+        ) != null,
+    );
+
+    // [2] Verify generic signature & `type P: str | i32` hover + go-to-definition on right `P`:
+    const h_create = findFrameByIdFragment(out_2.frames, "\"id\":4").?;
+    try std.testing.expect(
+        std.mem.indexOf(u8, h_create, "pub fn create[P: str | i32](path: P, /) -> P") != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, h_create, "✓") == null);
+    try std.testing.expect(std.mem.indexOf(u8, h_create, "---\\n\\n<sub>**stack:** 0 B own") != null);
+
+    const h_left_p = findFrameByIdFragment(out_2.frames, "\"id\":5").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_left_p, "type P: str | i32") != null);
+
+    const h_right_p = findFrameByIdFragment(out_2.frames, "\"id\":6").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_right_p, "type P: str | i32") != null);
+
+    const d_right_p = findFrameByIdFragment(out_2.frames, "\"id\":7").?;
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            d_right_p,
+            "\"range\":{\"start\":{\"line\":20,\"character\":14},\"end\":{\"line\":20,\"character\":15}}",
+        ) != null,
+    );
+
+    // [3] Verify `@cfg`-inactive function hover omits `<error>` via CST fallback:
+    const h_cfg = findFrameByIdFragment(out_2.frames, "\"id\":8").?;
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            h_cfg,
+            "fn os_unlink_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> unit!TestErr",
+        ) != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, h_cfg, "<error>") == null);
+
+    // [4] Verify `self` in `(own self)` (line 15) and `self.val` (line 16) carries `SEM_TOK_PARAMETER` (`6`) + `SEM_MOD_DEFAULT_LIB` (`1 << 9`):
+    const sem_frame = findFrameByIdFragment(out_2.frames, "\"id\":9").?;
+    const sem_data = try extractJsonU32Array(allocator, sem_frame, "\"data\":[");
+    defer allocator.free(sem_data);
+    var cur_line: u32 = 0;
+    var cur_col: u32 = 0;
+    var self_default_lib_hits: usize = 0;
+    var i: usize = 0;
+    while (i + 5 <= sem_data.len) : (i += 5) {
+        if (sem_data[i] > 0) {
+            cur_line += sem_data[i];
+            cur_col = sem_data[i + 1];
+        } else {
+            cur_col += sem_data[i + 1];
+        }
+        if ((cur_line == 15 or cur_line == 16) and sem_data[i + 2] == 4 and sem_data[i + 3] == 6) {
+            try std.testing.expect((sem_data[i + 4] & (@as(u32, 1) << 9)) != 0);
+            self_default_lib_hits += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), self_default_lib_hits);
+}
+
+test "test_lsp_multiline_wide_hover_sig_disjoint_fmt_hunks_and_viewport_sem_range" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ws_dir = try createTempWorkspaceDir(allocator, io, "wide_sig_and_surgical_fmt");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        allocator.free(ws_dir);
+    }
+
+    const messy_src =
+        "pub fn top_dirty(a:i32,b:i32)->i32 {\n" ++
+        "    return a + b;\n" ++
+        "}\n\n" ++
+        "pub fn keep_clean_one() -> i32 {\n" ++
+        "    return 10;\n" ++
+        "}\n\n" ++
+        "pub fn keep_clean_two() -> i32 {\n" ++
+        "    return 20;\n" ++
+        "}\n\n" ++
+        "fn try_reactor_fs_submit(\n" ++
+        "    kind: u8,\n" ++
+        "    flags: u8,\n" ++
+        "    fd_or_handle: i32,\n" ++
+        "    offset_or_ns: u64,\n" ++
+        "    buf_ptr: *mut u8,\n" ++
+        "    buf_len: usize,\n" ++
+        "    slot_index: u32,\n" ++
+        "    /,\n" ++
+        ") -> i64? {\n" ++
+        "    _ = kind;\n" ++
+        "    _ = flags;\n" ++
+        "    _ = fd_or_handle;\n" ++
+        "    _ = offset_or_ns;\n" ++
+        "    _ = buf_ptr;\n" ++
+        "    _ = buf_len;\n" ++
+        "    _ = slot_index;\n" ++
+        "    return null;\n" ++
+        "}\n\n" ++
+        "pub fn bottom_dirty(c:i32,d:i32)->i32 {\n" ++
+        "    return c + d;\n" ++
+        "}\n\n" ++
+        "pub fn main() {}\n";
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "corex.toml",
+        "[package]\nname = \"wide-sig-surgical-fmt\"\nversion = \"0.1.0\"\n",
+    );
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/main.cx", messy_src);
+
+    const toml_path = try std.fmt.allocPrint(allocator, "{s}/corex.toml", .{ws_dir});
+    defer allocator.free(toml_path);
+    const main_path = try std.fmt.allocPrint(allocator, "{s}/src/main.cx", .{ws_dir});
+    defer allocator.free(main_path);
+    const toml_uri = try resolvePathToFileUri(allocator, io, toml_path);
+    defer allocator.free(toml_uri);
+    const main_uri = try resolvePathToFileUri(allocator, io, main_path);
+    defer allocator.free(main_uri);
+    const root_uri = toml_uri[0 .. toml_uri.len - "/corex.toml".len];
+
+    var session = try lsp_server.LspSession.init(allocator, io, null, null, .{});
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    var inbound: std.ArrayListUnmanaged(u8) = .empty;
+    defer inbound.deinit(allocator);
+    {
+        var init_buf = std.Io.Writer.Allocating.init(allocator);
+        defer init_buf.deinit();
+        try init_buf.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":");
+        try writeEscapedJsonString(&init_buf.writer, root_uri);
+        try init_buf.writer.writeAll(",\"capabilities\":{}}}");
+        try appendLspFrame(allocator, &inbound, init_buf.written());
+    }
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try appendDidOpenFrame(allocator, &inbound, main_uri, 1, messy_src);
+
+    // [1] Hover on `try_reactor_fs_submit` (line 12, col 5) wraps wide `> 80`-col signature across lines:
+    const hover_wide = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":12,\"character\":5}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(hover_wide);
+
+    // [2] `textDocument/formatting` emits 2 surgical hunks (`top_dirty` and `bottom_dirty`), never touching `keep_clean_*`:
+    const fmt_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/formatting\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"options\":{{\"tabSize\":4,\"insertSpaces\":true}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(fmt_req);
+
+    // [3] `textDocument/semanticTokens/range` for lines 4..6 (`keep_clean_one`) returns non-empty viewport tokens:
+    const sem_range_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/semanticTokens/range\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"range\":{{\"start\":{{\"line\":4,\"character\":0}}," ++
+            "\"end\":{{\"line\":6,\"character\":1}}}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(sem_range_req);
+
+    try appendLspFrame(allocator, &inbound, hover_wide);
+    try appendLspFrame(allocator, &inbound, fmt_req);
+    try appendLspFrame(allocator, &inbound, sem_range_req);
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var out = try executeSessionTranscript(allocator, &session, inbound.items);
+    defer out.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), out.exit_code);
+
+    const h_wide = findFrameByIdFragment(out.frames, "\"id\":2").?;
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            h_wide,
+            "fn try_reactor_fs_submit(\\n    kind: u8,\\n    flags: u8,\\n    fd_or_handle: i32," ++
+                "\\n    offset_or_ns: u64,\\n    buf_ptr: *mut u8,\\n    buf_len: usize," ++
+                "\\n    slot_index: u32,\\n    /,\\n) -> i64?",
+        ) != null,
+    );
+
+    const fmt_frame = findFrameByIdFragment(out.frames, "\"id\":3").?;
+    try std.testing.expect(std.mem.indexOf(u8, fmt_frame, "pub fn top_dirty(a: i32, b: i32) -> i32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fmt_frame, "pub fn bottom_dirty(c: i32, d: i32) -> i32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fmt_frame, "keep_clean_one") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fmt_frame, "try_reactor_fs_submit") == null);
+
+    const sem_range_frame = findFrameByIdFragment(out.frames, "\"id\":4").?;
+    const range_data = try extractJsonU32Array(allocator, sem_range_frame, "\"data\":[");
+    defer allocator.free(range_data);
+    try std.testing.expect(range_data.len >= 20);
+}
+
+test "phase10_lsp: post-impl test body hover/tokens, test keyword, and @cfg predicate hover/tokens" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ws_dir = try createTempWorkspaceDir(allocator, io, "post_impl_test_and_cfg_lsp");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        allocator.free(ws_dir);
+    }
+
+    const src_cx =
+        "pub struct CapBox {\n" ++
+        "    pub count: u32,\n" ++
+        "}\n\n" ++
+        "impl CapBox {\n" ++
+        "    pub fn new() -> CapBox {\n" ++
+        "        return CapBox { count: 0_u32 };\n" ++
+        "    }\n\n" ++
+        "    pub fn step(&mut self, tag: str, /) -> u32!i32 {\n" ++
+        "        _ = tag;\n" ++
+        "        self.count += 1_u32;\n" ++
+        "        return .Ok(self.count);\n" ++
+        "    }\n\n" ++
+        "    pub fn as_box(&self) -> &CapBox {\n" ++
+        "        return self;\n" ++
+        "    }\n\n" ++
+        "    pub fn join_val(&self, bonus: u32, /) -> u32 {\n" ++
+        "        return self.count + bonus;\n" ++
+        "    }\n\n" ++
+        "    pub fn close(&mut self) {\n" ++
+        "        self.count = 0_u32;\n" ++
+        "    }\n" ++
+        "}\n\n" ++
+        "@cfg(target.os == \"windows\" or target.os == \"linux\" or target.os == \"macos\")\n" ++
+        "test \"post-impl chained method and f-string resolution\" {\n" ++
+        "    var cap_dir = CapBox.new();\n" ++
+        "    _ = cap_dir.step(\"nested/item.txt\") catch |ue| {\n" ++
+        "        cap_dir.close();\n" ++
+        "        let msg = f\"step failed: {ue}\";\n" ++
+        "        _ = msg;\n" ++
+        "        0_u32\n" ++
+        "    };\n" ++
+        "    let total = cap_dir.as_box().join_val(4_u32);\n" ++
+        "    _ = total;\n" ++
+        "    cap_dir.close();\n" ++
+        "}\n\n" ++
+        "pub fn main() {}\n";
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "corex.toml",
+        "[package]\nname = \"post-impl-test-cfg\"\nversion = \"0.1.0\"\n",
+    );
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/main.cx", src_cx);
+
+    const toml_path = try std.fmt.allocPrint(allocator, "{s}/corex.toml", .{ws_dir});
+    defer allocator.free(toml_path);
+    const main_path = try std.fmt.allocPrint(allocator, "{s}/src/main.cx", .{ws_dir});
+    defer allocator.free(main_path);
+    const toml_uri = try resolvePathToFileUri(allocator, io, toml_path);
+    defer allocator.free(toml_uri);
+    const main_uri = try resolvePathToFileUri(allocator, io, main_path);
+    defer allocator.free(main_uri);
+    const root_uri = toml_uri[0 .. toml_uri.len - "/corex.toml".len];
+
+    var session = try lsp_server.LspSession.init(allocator, io, null, null, .{});
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    var inbound: std.ArrayListUnmanaged(u8) = .empty;
+    defer inbound.deinit(allocator);
+    {
+        var init_buf = std.Io.Writer.Allocating.init(allocator);
+        defer init_buf.deinit();
+        try init_buf.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":");
+        try writeEscapedJsonString(&init_buf.writer, root_uri);
+        try init_buf.writer.writeAll(
+            ",\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}}}}",
+        );
+        try appendLspFrame(allocator, &inbound, init_buf.written());
+    }
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try appendDidOpenFrame(allocator, &inbound, main_uri, 1, src_cx);
+
+    // Line 28: `@cfg(target.os == "windows" or target.os == "linux" or target.os == "macos")`
+    // Line 29: `test "post-impl chained method and f-string resolution" {`
+    // Line 31: `    _ = cap_dir.step("nested/item.txt") catch |ue| {`
+    // Line 33: `        let msg = f"step failed: {ue}";`
+    // Line 37: `    let total = cap_dir.as_box().join_val(4_u32);`
+    const hover_cfg_target = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":28,\"character\":7}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(hover_cfg_target);
+    const hover_cfg_os = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":28,\"character\":13}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(hover_cfg_os);
+    const hover_step = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/hover\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":31,\"character\":17}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(hover_step);
+    const hover_ue_hole = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/hover\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":33,\"character\":34}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(hover_ue_hole);
+    const hover_join_val = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/hover\",\"params\":{{" ++
+            "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":37,\"character\":35}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(hover_join_val);
+    const sem_full_req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/semanticTokens/full\"," ++
+            "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+        .{main_uri},
+    );
+    defer allocator.free(sem_full_req);
+
+    try appendLspFrame(allocator, &inbound, hover_cfg_target);
+    try appendLspFrame(allocator, &inbound, hover_cfg_os);
+    try appendLspFrame(allocator, &inbound, hover_step);
+    try appendLspFrame(allocator, &inbound, hover_ue_hole);
+    try appendLspFrame(allocator, &inbound, hover_join_val);
+    try appendLspFrame(allocator, &inbound, sem_full_req);
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var out = try executeSessionTranscript(allocator, &session, inbound.items);
+    defer out.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), out.exit_code);
+
+    // [1] `@cfg(target.os …)` hover cards resolve `mod target` and `target.os: str` with active values:
+    const h_target = findFrameByIdFragment(out.frames, "\"id\":2").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_target, "mod target") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_target, "**active:**") != null);
+
+    const h_os = findFrameByIdFragment(out.frames, "\"id\":3").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_os, "target.os: str") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_os, "**active:**") != null);
+
+    // [2] Post-`impl` `test "…"` body hovers resolve chained methods (`step`, `join_val`) and `{ue}` hole:
+    const h_step = findFrameByIdFragment(out.frames, "\"id\":4").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_step, "pub fn step(&mut self, tag: str, /) -> u32!i32") != null);
+
+    const h_ue = findFrameByIdFragment(out.frames, "\"id\":5").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_ue, "ue: i32") != null);
+
+    const h_join = findFrameByIdFragment(out.frames, "\"id\":6").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_join, "pub fn join_val(&self, bonus: u32, /) -> u32") != null);
+
+    // [3] Verify semantic token types for `target` (`0` namespace), `os` (`8` property), `test` (`13` keyword),
+    // `.step` / `.as_box` / `.join_val` (`11` method), and `{ue}` inside `f"…"` (`18` `{`, `7` `ue`, `18` `}`):
+    const sem_frame = findFrameByIdFragment(out.frames, "\"id\":7").?;
+    const sem_data = try extractJsonU32Array(allocator, sem_frame, "\"data\":[");
+    defer allocator.free(sem_data);
+
+    var cur_line: u32 = 0;
+    var cur_col: u32 = 0;
+    var saw_cfg_target_ns = false;
+    var saw_cfg_os_prop = false;
+    var saw_test_kw = false;
+    var saw_step_method = false;
+    var saw_join_method = false;
+    var saw_ue_var_in_fstr = false;
+
+    var i: usize = 0;
+    while (i + 4 < sem_data.len) : (i += 5) {
+        const d_line = sem_data[i];
+        const d_start = sem_data[i + 1];
+        const tok_len = sem_data[i + 2];
+        const tok_type = sem_data[i + 3];
+        if (d_line > 0) {
+            cur_line += d_line;
+            cur_col = d_start;
+        } else {
+            cur_col += d_start;
+        }
+        if (cur_line == 28 and cur_col == 5 and tok_len == 6 and tok_type == 0) saw_cfg_target_ns = true;
+        if (cur_line == 28 and cur_col == 12 and tok_len == 2 and tok_type == 8) saw_cfg_os_prop = true;
+        if (cur_line == 29 and cur_col == 0 and tok_len == 4 and tok_type == 13) saw_test_kw = true;
+        if (cur_line == 31 and cur_col == 16 and tok_len == 4 and tok_type == 11) saw_step_method = true;
+        if (cur_line == 37 and cur_col == 33 and tok_len == 8 and tok_type == 11) saw_join_method = true;
+        if (cur_line == 33 and cur_col == 34 and tok_len == 2 and tok_type == 7) saw_ue_var_in_fstr = true;
+    }
+
+    try std.testing.expect(saw_cfg_target_ns);
+    try std.testing.expect(saw_cfg_os_prop);
+    try std.testing.expect(saw_test_kw);
+    try std.testing.expect(saw_step_method);
+    try std.testing.expect(saw_join_method);
+    try std.testing.expect(saw_ue_var_in_fstr);
+}
+
+test "LSP hover renders \\u and \\x character escapes and retired ✗ attributes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const base_dir = try createTempWorkspaceDir(allocator, io, "lsp_escape_hover");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, base_dir) catch {};
+        allocator.free(base_dir);
+    }
+
+    const main_src =
+        \\@align(16)
+        \\pub struct AlignedBox {
+        \\    pub val: u32,
+        \\}
+        \\
+        \\pub fn sample_escapes(n: u32, /) -> str {
+        \\    let plain = "greek \u{03BB} sp \u{2004} esc \x1B plain \n";
+        \\    let msg = f"arrow \u{2192} {n}";
+        \\    _ = msg;
+        \\    plain
+        \\}
+        \\
+    ;
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        base_dir,
+        "corex.toml",
+        "[package]\nname = \"esc_hover\"\nversion = \"0.1.0\"\n",
+    );
+    try writeWorkspaceFile(allocator, io, base_dir, "src/main.cx", main_src);
+
+    const toml_path = try std.fmt.allocPrint(allocator, "{s}/corex.toml", .{base_dir});
+    defer allocator.free(toml_path);
+    const main_path = try std.fmt.allocPrint(allocator, "{s}/src/main.cx", .{base_dir});
+    defer allocator.free(main_path);
+    const toml_uri = try resolvePathToFileUri(allocator, io, toml_path);
+    defer allocator.free(toml_uri);
+    const main_uri = try resolvePathToFileUri(allocator, io, main_path);
+    defer allocator.free(main_uri);
+    const root_uri = toml_uri[0 .. toml_uri.len - "/corex.toml".len];
+
+    var session = try lsp_server.LspSession.init(allocator, io, null, null, .{});
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    var inbound: std.ArrayListUnmanaged(u8) = .empty;
+    defer inbound.deinit(allocator);
+    {
+        var init_buf = std.Io.Writer.Allocating.init(allocator);
+        defer init_buf.deinit();
+        try init_buf.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":");
+        try writeEscapedJsonString(&init_buf.writer, root_uri);
+        try init_buf.writer.writeAll(
+            ",\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}}}}",
+        );
+        try appendLspFrame(allocator, &inbound, init_buf.written());
+    }
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try appendDidOpenFrame(allocator, &inbound, main_uri, 1, main_src);
+
+    const queries = [_]struct { id: u32, line: u32, col: u32 }{
+        .{ .id = 2, .line = 0, .col = 2 }, // `@align` retired attribute
+        .{ .id = 3, .line = 6, .col = 25 }, // `\u{03BB}`
+        .{ .id = 4, .line = 6, .col = 38 }, // `\u{2004}`
+        .{ .id = 5, .line = 6, .col = 50 }, // `\x1B`
+        .{ .id = 6, .line = 6, .col = 60 }, // `\n` skipped -> null hover
+        .{ .id = 7, .line = 7, .col = 25 }, // `\u{2192}` inside `f"…"`
+    };
+    for (queries) |q| {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ q.id, main_uri, q.line, q.col },
+        );
+        defer allocator.free(req);
+        try appendLspFrame(allocator, &inbound, req);
+    }
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var out = try executeSessionTranscript(allocator, &session, inbound.items);
+    defer out.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), out.exit_code);
+
+    const align_hover = findFrameByIdFragment(out.frames, "\"id\":2").?;
+    try std.testing.expect(std.mem.indexOf(u8, align_hover, "✗ Retired standalone `@align") != null);
+
+    const lambda_hover = findFrameByIdFragment(out.frames, "\"id\":3").?;
+    try std.testing.expect(std.mem.indexOf(u8, lambda_hover, "**sans:**") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lambda_hover, "GREEK SMALL LETTER LAMDA") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lambda_hover, "`CE BB`") != null);
+
+    const space_hover = findFrameByIdFragment(out.frames, "\"id\":4").?;
+    try std.testing.expect(std.mem.indexOf(u8, space_hover, "<code>|\u{2004}|</code>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, space_hover, "THREE-PER-EM SPACE") != null);
+
+    const esc_hover = findFrameByIdFragment(out.frames, "\"id\":5").?;
+    try std.testing.expect(std.mem.indexOf(u8, esc_hover, "`␛`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, esc_hover, "ESCAPE") != null);
+
+    const nl_hover = findFrameByIdFragment(out.frames, "\"id\":6").?;
+    try std.testing.expect(std.mem.indexOf(u8, nl_hover, "\"result\":null") != null);
+
+    const fmt_arrow_hover = findFrameByIdFragment(out.frames, "\"id\":7").?;
+    try std.testing.expect(std.mem.indexOf(u8, fmt_arrow_hover, "RIGHTWARDS ARROW") != null);
+}
+
+test "test_lsp_std_core_test_diagnostics_catch_binder_hover_and_numeric_unit_tokens" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base_dir);
+
+    try writeWorkspaceFile(allocator, io, base_dir, "core/root.cx", "/# Minimal Core Root\n");
+    try writeWorkspaceFile(allocator, io, base_dir, "stdlib/cx/mod.cx", "/# Minimal Stdlib Root\npub mod probe;\n");
+
+    const broken_std_src =
+        \\/# Stdlib Probe Module
+        \\
+        \\/| Error returned by `ProbeWatcher.new`.
+        \\@derive(Copy, Debug)
+        \\pub enum ProbeErr {
+        \\    /| Operation denied.
+        \\    Denied
+        \\}
+        \\
+        \\/| Handle returned by `ProbeWatcher.new`.
+        \\pub struct ProbeWatcher {
+        \\    /| Descriptor value.
+        \\    pub fd: i32
+        \\}
+        \\
+        \\impl ProbeWatcher {
+        \\    /| Creates a watcher or returns `ProbeErr`.
+        \\    pub fn new() -> ProbeWatcher!ProbeErr {
+        \\        .Ok(ProbeWatcher { fd: 7_i32 })
+        \\    }
+        \\}
+        \\
+        \\test "stdlib test diagnostics, catch binder hover, and numeric unit tokens" {
+        \\    some_var = 1;
+        \\    let bad_fmt = f"{unknown_var} {2xx}";
+        \\    _ = bad_fmt;
+        \\    let watcher = ProbeWatcher.new() catch |we| {
+        \\        let msg = f"failed: {we:?}";
+        \\        _ = msg;
+        \\        return;
+        \\    };
+        \\    _ = watcher;
+        \\    let mapper = |item_val: i32| -> i32 { return item_val + 1_i32; };
+        \\    _ = mapper(3_i32);
+        \\    let items = [10_i32, 20_i32];
+        \\    for elem, idx_pos in items {
+        \\        _ = elem;
+        \\        _ = idx_pos;
+        \\    }
+        \\    let byte_zero = 0_u8;
+        \\    let big_len = 20_000_usize;
+        \\    let ratio = 1.5_f64;
+        \\    let mask = 0xFF_u32;
+        \\    let hex_digits = 0x10_f32;
+        \\    _ = byte_zero;
+        \\    _ = big_len;
+        \\    _ = ratio;
+        \\    _ = mask;
+        \\    _ = hex_digits;
+        \\}
+        \\
+    ;
+    try writeWorkspaceFile(allocator, io, base_dir, "stdlib/cx/probe.cx", broken_std_src);
+
+    const core_root_path = try std.fmt.allocPrint(allocator, "{s}/core/root.cx", .{base_dir});
+    defer allocator.free(core_root_path);
+    const probe_path = try std.fmt.allocPrint(allocator, "{s}/stdlib/cx/probe.cx", .{base_dir});
+    defer allocator.free(probe_path);
+    const core_root_uri = try resolvePathToFileUri(allocator, io, core_root_path);
+    defer allocator.free(core_root_uri);
+    const probe_uri = try resolvePathToFileUri(allocator, io, probe_path);
+    defer allocator.free(probe_uri);
+    const root_uri = core_root_uri[0 .. core_root_uri.len - "/core/root.cx".len];
+
+    var session = try lsp_server.LspSession.init(allocator, io, null, null, .{ .is_internal_core = true });
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    var inbound: std.ArrayListUnmanaged(u8) = .empty;
+    defer inbound.deinit(allocator);
+    {
+        var init_buf = std.Io.Writer.Allocating.init(allocator);
+        defer init_buf.deinit();
+        try init_buf.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":");
+        try writeEscapedJsonString(&init_buf.writer, root_uri);
+        try init_buf.writer.writeAll(
+            ",\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}}}}",
+        );
+        try appendLspFrame(allocator, &inbound, init_buf.written());
+    }
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try appendDidOpenFrame(allocator, &inbound, probe_uri, 1, broken_std_src);
+
+    // [1] Pull diagnostics on broken `.std_core` `test` body (`E0403` + `E0103` `malformed numeric literal`):
+    {
+        const diag_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/diagnostic\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{probe_uri},
+        );
+        defer allocator.free(diag_req);
+        try appendLspFrame(allocator, &inbound, diag_req);
+    }
+
+    // [2] Hover on `catch |we|` (`line 26, col 45`), `{we:?}` (`line 27, col 29`), closure `|item_val|` (`line 32, col 19`),
+    // and `for elem, idx_pos` (`line 35, col 15`):
+    const hover_reqs = [_]struct { id: u32, line: u32, col: u32 }{
+        .{ .id = 3, .line = 26, .col = 45 },
+        .{ .id = 4, .line = 27, .col = 29 },
+        .{ .id = 5, .line = 32, .col = 19 },
+        .{ .id = 6, .line = 35, .col = 15 },
+    };
+    for (hover_reqs) |hr| {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ hr.id, probe_uri, hr.line, hr.col },
+        );
+        defer allocator.free(req);
+        try appendLspFrame(allocator, &inbound, req);
+    }
+
+    // [3] Go-to-definition from `{we:?}` -> `catch |we|`, and rename on `|we|` -> `watch_err`:
+    {
+        const def_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/definition\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":27,\"character\":29}}}}}}",
+            .{probe_uri},
+        );
+        defer allocator.free(def_req);
+        try appendLspFrame(allocator, &inbound, def_req);
+
+        const ren_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/rename\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":26,\"character\":45}}," ++
+                "\"newName\":\"watch_err\"}}}}",
+            .{probe_uri},
+        );
+        defer allocator.free(ren_req);
+        try appendLspFrame(allocator, &inbound, ren_req);
+    }
+
+    // [4] Semantic tokens on `0_u8`, `20_000_usize`, `1.5_f64`, `0xFF_u32`, `0x10_f32`, and `{2xx}`:
+    {
+        const sem_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/semanticTokens/full\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{probe_uri},
+        );
+        defer allocator.free(sem_req);
+        try appendLspFrame(allocator, &inbound, sem_req);
+    }
+
+    // [5] Incremental `didChange` restoring clean `.std_core` `test` body -> `0` diagnostics:
+    const clean_std_src =
+        \\/# Stdlib Probe Module
+        \\
+        \\/| Error returned by `ProbeWatcher.new`.
+        \\@derive(Copy, Debug)
+        \\pub enum ProbeErr {
+        \\    /| Operation denied.
+        \\    Denied
+        \\}
+        \\
+        \\/| Handle returned by `ProbeWatcher.new`.
+        \\pub struct ProbeWatcher {
+        \\    /| Descriptor value.
+        \\    pub fd: i32
+        \\}
+        \\
+        \\impl ProbeWatcher {
+        \\    /| Creates a watcher or returns `ProbeErr`.
+        \\    pub fn new() -> ProbeWatcher!ProbeErr {
+        \\        .Ok(ProbeWatcher { fd: 7_i32 })
+        \\    }
+        \\}
+        \\
+        \\test "stdlib test diagnostics, catch binder hover, and numeric unit tokens" {
+        \\    let watcher = ProbeWatcher.new() catch |we| {
+        \\        let msg = f"failed: {we:?}";
+        \\        _ = msg;
+        \\        return;
+        \\    };
+        \\    _ = watcher;
+        \\    let byte_zero = 0_u8;
+        \\    _ = byte_zero;
+        \\}
+        \\
+    ;
+    {
+        var chg_buf = std.Io.Writer.Allocating.init(allocator);
+        defer chg_buf.deinit();
+        try chg_buf.writer.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":");
+        try writeEscapedJsonString(&chg_buf.writer, probe_uri);
+        try chg_buf.writer.writeAll(",\"version\":2},\"contentChanges\":[{\"text\":");
+        try writeEscapedJsonString(&chg_buf.writer, clean_std_src);
+        try chg_buf.writer.writeAll("}]}}");
+        try appendLspFrame(allocator, &inbound, chg_buf.written());
+
+        const diag_clean_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/diagnostic\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{probe_uri},
+        );
+        defer allocator.free(diag_clean_req);
+        try appendLspFrame(allocator, &inbound, diag_clean_req);
+    }
+
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var out = try executeSessionTranscript(allocator, &session, inbound.items);
+    defer out.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), out.exit_code);
+
+    const diag_frame = findFrameByIdFragment(out.frames, "\"id\":2").?;
+    try std.testing.expect(std.mem.indexOf(u8, diag_frame, "\"code\":\"E0403\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag_frame, "\"code\":\"E0103\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag_frame, "malformed numeric literal") != null);
+
+    const catch_binder_hover = findFrameByIdFragment(out.frames, "\"id\":3").?;
+    try std.testing.expect(std.mem.indexOf(u8, catch_binder_hover, "let we: ProbeErr") != null);
+
+    const fmt_use_hover = findFrameByIdFragment(out.frames, "\"id\":4").?;
+    try std.testing.expect(std.mem.indexOf(u8, fmt_use_hover, "let we: ProbeErr") != null);
+
+    const closure_param_hover = findFrameByIdFragment(out.frames, "\"id\":5").?;
+    try std.testing.expect(std.mem.indexOf(u8, closure_param_hover, "item_val: i32") != null);
+
+    const for_idx_hover = findFrameByIdFragment(out.frames, "\"id\":6").?;
+    try std.testing.expect(std.mem.indexOf(u8, for_idx_hover, "let idx_pos: usize") != null);
+
+    const def_frame = findFrameByIdFragment(out.frames, "\"id\":7").?;
+    try std.testing.expect(
+        std.mem.indexOf(u8, def_frame, "\"start\":{\"line\":26,\"character\":44},\"end\":{\"line\":26,\"character\":46}") != null,
+    );
+
+    const ren_frame = findFrameByIdFragment(out.frames, "\"id\":8").?;
+    try std.testing.expect(std.mem.indexOf(u8, ren_frame, "\"line\":26,\"character\":44") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ren_frame, "\"line\":27,\"character\":29") != null);
+
+    const sem_frame = findFrameByIdFragment(out.frames, "\"id\":9").?;
+    const sem_data = try extractJsonU32Array(allocator, sem_frame, "\"data\":[");
+    defer allocator.free(sem_data);
+
+    var cur_line: u32 = 0;
+    var cur_col: u32 = 0;
+    var found_2xx_num = false;
+    var found_0_u8 = false;
+    var found_20_000_usize = false;
+    var found_1_5_f64 = false;
+    var found_0xff_u32 = false;
+    var found_0x10_f32 = false;
+
+    var i: usize = 0;
+    while (i + 4 < sem_data.len) : (i += 5) {
+        const d_line = sem_data[i];
+        const d_start = sem_data[i + 1];
+        const tok_len = sem_data[i + 2];
+        const tok_type = sem_data[i + 3];
+        if (d_line > 0) {
+            cur_line += d_line;
+            cur_col = d_start;
+        } else {
+            cur_col += d_start;
+        }
+        if (tok_type == 17) {
+            if (cur_line == 24 and cur_col == 35 and tok_len == 3) found_2xx_num = true;
+            if (cur_line == 39 and cur_col == 20 and tok_len == 4) found_0_u8 = true;
+            if (cur_line == 40 and cur_col == 18 and tok_len == 12) found_20_000_usize = true;
+            if (cur_line == 41 and cur_col == 16 and tok_len == 7) found_1_5_f64 = true;
+            if (cur_line == 42 and cur_col == 15 and tok_len == 8) found_0xff_u32 = true;
+            if (cur_line == 43 and cur_col == 21 and tok_len == 8) found_0x10_f32 = true;
+        }
+    }
+    try std.testing.expect(found_2xx_num);
+    try std.testing.expect(found_0_u8);
+    try std.testing.expect(found_20_000_usize);
+    try std.testing.expect(found_1_5_f64);
+    try std.testing.expect(found_0xff_u32);
+    try std.testing.expect(found_0x10_f32);
+
+    const clean_diag_frame = findFrameByIdFragment(out.frames, "\"id\":10").?;
+    try std.testing.expect(std.mem.indexOf(u8, clean_diag_frame, "\"items\":[]") != null);
 }

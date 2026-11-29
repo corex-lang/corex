@@ -32,6 +32,8 @@ pub const upgrade_rules = @import("upgrade_rules.zig");
 pub const upgrade_engine = @import("upgrade_engine.zig");
 /// Compact `UTS #39` / `UTS #55` confusable, `UAX #31` identifier, and Trojan control tables (`DR-25`).
 pub const unicode_confusables = @import("unicode_confusables.zig");
+/// Cooked `\u{…}` and `\x…` literal escape hover inspector for `corex lsp`.
+pub const unicode_escape_hover = @import("unicode_escape_hover.zig");
 /// Four-scope `RuleMask64` / laminar AST suppression matcher and `W0002`–`W0004` filter (`DR-25`).
 pub const lint_filter = @import("lint_filter.zig");
 /// Unified `W0202` idiom linter, `corex check --fix`, and `DR-17` `--caps` / `--explain-caps` auditor.

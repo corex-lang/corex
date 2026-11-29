@@ -48,7 +48,7 @@ Start every source file (`/#` in `.cx`, `//!` in Stage 0 `.zig`) – except pure
     -   Comments written on their own line to describe the upcoming block of code must end with a colon `:` on the final line (e.g., `// Validate token span and advance cursor:`).
     -   Keep standalone comments to 1 line whenever `< 150` characters (maximum 2 lines when wrapping is required). Preceding lines may end with `.` or `;`; replace mid-sentence prose colons with `;` (preserving colons inside backticks).
     -   **Exceptions:** Comments inside empty `{}` blocks (end with `.`) and `// corex fmt: off` / `on` or `// corex check:` directives.
-4.  **End-of-Line Comments:** Comments placed on the same line after code must end with a period `.` (e.g., `return fallback_id; // Use sentinel ID on recovery.`), unless a 1–2 word label (`// Fast path`).
+4.  **End-of-Line Comments:** Comments placed on the same line after code are separated from the code by two spaces (`  //`) without cross-line column alignment and must end with a period `.` (e.g., `return fallback_id;  // Use sentinel ID on recovery.`), unless a 1–2 word label (`  // Fast path`).
 5.  **Numbered Step Comments (CRITICAL):** When documenting sequential steps inside a function or pass, always format step numbers with square brackets like `[1]`, `[2]`, `[3]` (e.g., `// [1] Intern identifier bytes:`, `// [2] Emit HIR binding:`), never `1.`, `2.`.
 6.  **Prose & Typography:** Follow `AGENTS.md` Section 7 for ellipsis (`…`), en dash (`–`), `e.g.,`, and the ban on em dashes (`—`) and colored emojis.
 

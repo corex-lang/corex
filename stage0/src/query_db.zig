@@ -871,6 +871,10 @@ const FileSigSyncState = struct {
     sym_end: u32 = 0,
     /// `ParsedCstArtifact.ast_fingerprint` matching `fn_param_specs` and `file_side_tables`.
     ast_fingerprint: Fingerprint128 = .ZERO,
+    /// `SourceInput.content_fingerprint` matching live symbol `decl_span`s and CST handles.
+    content_fingerprint: Fingerprint128 = .ZERO,
+    /// `SourceInput.content_fingerprint` at which `sig_diagnostics[file_id]` was emitted.
+    sig_diag_content_fingerprint: Fingerprint128 = .ZERO,
     /// Ordered signature AST side-table entries outside `.block`/`.fn_expr_body` subtrees.
     sig_ast_entries: []SavedSigAstEntry = &.{},
 
@@ -4697,6 +4701,8 @@ pub const CompilerDb = struct {
     is_internal_core: bool = false,
     /// Active test/benchmark inclusion flag (`true` in `corex test` / `corex bench`, `false` in production builds).
     is_including_tests: bool = true,
+    /// Whether this database backs a live `corex lsp` session (retaining `.std_core` `test`/`bench` items).
+    is_lsp_session: bool = false,
     /// Monotonic counter bumped when a file's `Durability.high` stdlib privilege toggles in `setInput`.
     stdlib_privilege_epoch: u64 = 0,
     /// Optional workspace root directory path for VFS-sandboxed `@embed_bytes` (`DR-05` §3.3).
@@ -6232,6 +6238,21 @@ pub const CompilerDb = struct {
         }
     }
 
+    /// Evicts cached Pass-1 module scopes for `target_pkg_id` so `use` imports re-bind against updated dependencies.
+    fn invalidatePackagePass1States(self: *CompilerDb, target_pkg_id: PackageId) !void {
+        var stale_fids: std.ArrayListUnmanaged(u32) = .empty;
+        defer stale_fids.deinit(self.allocator);
+        var p1_it = self.file_pass1_states.keyIterator();
+        while (p1_it.next()) |fid_raw_ptr| {
+            if (self.symbol_table.getFilePackageId(FileId.fromInt(fid_raw_ptr.*)) == target_pkg_id) {
+                try stale_fids.append(self.allocator, fid_raw_ptr.*);
+            }
+        }
+        for (stale_fids.items) |fid_raw| {
+            _ = self.file_pass1_states.remove(fid_raw);
+        }
+    }
+
     /// Binds a per-package dependency edge `(caller_pkg_id, alias_sym) -> target_root_file_id`.
     pub fn bindPackageDepFile(
         self: *CompilerDb,
@@ -6247,6 +6268,30 @@ pub const CompilerDb = struct {
         const prev_opt = self.package_dep_files.get(dep_key);
         try self.package_dep_files.put(self.allocator, dep_key, target_root_file_id);
         if (prev_opt != target_root_file_id) {
+            try self.invalidatePackagePass1States(caller_pkg_id);
+            self.bumpConfigInput(CONFIG_KEY_TARGET_LAYOUT);
+        }
+    }
+
+    /// Prunes `(caller_pkg, alias_sym)` dependency edges absent from `active_keys`, bumping layout revision on removal.
+    pub fn retainPackageDepBindings(
+        self: *CompilerDb,
+        active_keys: *const std.AutoHashMapUnmanaged(symbol_resolver.PkgDepKey, void),
+    ) !void {
+        var stale_keys: std.ArrayListUnmanaged(symbol_resolver.PkgDepKey) = .empty;
+        defer stale_keys.deinit(self.allocator);
+        var key_it = self.package_dep_files.keyIterator();
+        while (key_it.next()) |key_ptr| {
+            if (!active_keys.contains(key_ptr.*)) {
+                try stale_keys.append(self.allocator, key_ptr.*);
+            }
+        }
+        if (stale_keys.items.len > 0) {
+            for (stale_keys.items) |stale_k| {
+                _ = self.package_dep_files.remove(stale_k);
+                _ = self.symbol_table.package_dep_scopes.remove(stale_k);
+                try self.invalidatePackagePass1States(stale_k.caller_pkg);
+            }
             self.bumpConfigInput(CONFIG_KEY_TARGET_LAYOUT);
         }
     }
@@ -6315,7 +6360,12 @@ pub const CompilerDb = struct {
         if (!(try self.readIncludeTests())) return false;
         const pkg_id = self.symbol_table.getFilePackageId(file_id);
         if (pkg_id == .root) return true;
-        if (pkg_id == .std_core and !self.is_package_graph_mounted) return true;
+        if (pkg_id == .std_core) {
+            if (self.is_lsp_session) return true;
+            if (self.is_package_graph_mounted) return false;
+            return self.explicit_lint_target_files.count() == 0 or
+                self.explicit_lint_target_files.contains(file_id.asInt());
+        }
         return false;
     }
 
@@ -6334,7 +6384,8 @@ pub const CompilerDb = struct {
         is_file_including_tests: bool,
     ) type_system.CfgEnv {
         const pkg_id = self.symbol_table.getFilePackageId(file_id);
-        const is_tests_allowed = (pkg_id == .root) or (pkg_id == .std_core and !self.is_package_graph_mounted);
+        const is_tests_allowed = (pkg_id == .root) or
+            (pkg_id == .std_core and (!self.is_package_graph_mounted or self.is_lsp_session));
         var cfg_env = type_system.CfgEnv.fromTargetSpec(
             self.target_spec,
             is_tests_allowed and is_file_including_tests,
@@ -7521,6 +7572,101 @@ pub const CompilerDb = struct {
         return null;
     }
 
+    /// Resolves the live declaration `Span` of a signature/module symbol against pre-loaded `(src, parsed, tree)` without triggering queries.
+    fn resolveSigSymbolDeclSpanWithTree(
+        self: *const CompilerDb,
+        decl_fid: FileId,
+        src: []const u8,
+        parsed: *const ParsedCstArtifact,
+        tree: *const ItemTree,
+        sym: symbol_resolver.SymbolRecord,
+    ) Span {
+        if (sym.name_text.len == 0) return sym.decl_span;
+
+        // [1] Top-level `ItemTree` entry header lookup (`!sym.def_id.isNone()`):
+        if (!sym.def_id.isNone() and sym.def_id.fileId() == decl_fid) {
+            if (tree.getEntry(sym.def_id)) |entry| {
+                if (findHeaderIdentSpanInCst(
+                    src,
+                    decl_fid,
+                    &parsed.token_buffer,
+                    &parsed.cst_arena,
+                    entry.cst_node,
+                    sym.name_text,
+                    false,
+                )) |live_span| {
+                    return live_span;
+                }
+            }
+        }
+
+        // [2] Enclosing `owner_def_id` lookup (nominal fields/variants/methods and signature params):
+        var owner_def: DefId = if (!sym.owner_def_id.isNone() and sym.owner_def_id.fileId() == decl_fid)
+            sym.owner_def_id
+        else
+            .NONE;
+        if (owner_def.isNone() and !sym.scope_id.isNone()) {
+            var cur_scope = sym.scope_id;
+            var depth: u32 = 0;
+            while (!cur_scope.isNone() and cur_scope.asInt() < self.symbol_table.scope_arena.scopes.len and
+                depth < 64) : (depth += 1)
+            {
+                const scope_rec = self.symbol_table.scope_arena.getScope(cur_scope);
+                if (!scope_rec.owner_def_id.isNone() and scope_rec.owner_def_id.fileId() == decl_fid) {
+                    owner_def = scope_rec.owner_def_id;
+                    break;
+                }
+                cur_scope = scope_rec.parent;
+            }
+        }
+
+        if (!owner_def.isNone()) {
+            if (tree.getEntry(owner_def)) |owner_entry| {
+                if (findMemberIdentSpanInOwnerCst(
+                    src,
+                    decl_fid,
+                    &parsed.token_buffer,
+                    &parsed.cst_arena,
+                    owner_entry.cst_node,
+                    sym.kind,
+                    sym.name_text,
+                    sym.decl_span.start_byte,
+                )) |member_span| {
+                    return member_span;
+                }
+            }
+        }
+
+        // [3] Module-level `use` alias or inline `mod` fallback across `ItemTree` entries:
+        var best_fallback: ?Span = null;
+        var best_dist: u32 = std.math.maxInt(u32);
+        for (tree.entries) |entry| {
+            const is_scan_needed = (sym.kind == .use_alias_sym and (entry.kind == .use_decl or entry.kind == .mod_decl)) or
+                entry.kind == .mod_decl or entry.kind == .impl_decl;
+            if (!is_scan_needed) continue;
+            if (findMemberIdentSpanInOwnerCst(
+                src,
+                decl_fid,
+                &parsed.token_buffer,
+                &parsed.cst_arena,
+                entry.cst_node,
+                sym.kind,
+                sym.name_text,
+                sym.decl_span.start_byte,
+            )) |cand_span| {
+                const dist = if (cand_span.start_byte >= sym.decl_span.start_byte)
+                    cand_span.start_byte - sym.decl_span.start_byte
+                else
+                    sym.decl_span.start_byte - cand_span.start_byte;
+                if (dist < best_dist) {
+                    best_dist = dist;
+                    best_fallback = cand_span;
+                }
+            }
+        }
+        return best_fallback orelse sym.decl_span;
+    }
+
     /// Resolves the live declaration `Span` of `sym_idx`, surviving earlier byte-offset edits preserved by Early Cutoff.
     pub fn resolveLiveSymbolDeclSpan(self: *CompilerDb, sym_idx: SymbolIndex) QueryError!Span {
         if (sym_idx.isNone() or sym_idx.asInt() >= self.symbol_table.countSymbols()) return Span.ZERO;
@@ -7563,48 +7709,42 @@ pub const CompilerDb = struct {
         }
 
         if (sym.name_text.len == 0) return sym.decl_span;
-        const tree = try self.extractItemTree(decl_fid);
 
-        // [2] Top-level `ItemTree` entry header lookup (`!sym.def_id.isNone()`):
-        if (!sym.def_id.isNone() and sym.def_id.fileId() == decl_fid) {
-            if (tree.getEntry(sym.def_id)) |entry| {
-                if (findHeaderIdentSpanInCst(
-                    src,
-                    decl_fid,
-                    &parsed.token_buffer,
-                    &parsed.cst_arena,
-                    entry.cst_node,
-                    sym.name_text,
-                    false,
-                )) |live_span| {
-                    return live_span;
+        if (sym.kind == .local_let_sym or sym.kind == .local_var_sym or
+            (sym.kind == .param_sym and !sym.scope_id.isNone()))
+        {
+            var owner_def: DefId = if (!sym.owner_def_id.isNone() and sym.owner_def_id.fileId() == decl_fid)
+                sym.owner_def_id
+            else
+                .NONE;
+            if (owner_def.isNone() and !sym.scope_id.isNone()) {
+                var cur_scope = sym.scope_id;
+                var depth: u32 = 0;
+                while (!cur_scope.isNone() and cur_scope.asInt() < self.symbol_table.scope_arena.scopes.len and
+                    depth < 64) : (depth += 1)
+                {
+                    const scope_rec = self.symbol_table.scope_arena.getScope(cur_scope);
+                    if (!scope_rec.owner_def_id.isNone() and scope_rec.owner_def_id.fileId() == decl_fid) {
+                        owner_def = scope_rec.owner_def_id;
+                        break;
+                    }
+                    cur_scope = scope_rec.parent;
                 }
             }
-        }
-
-        // [3] Enclosing `owner_def_id` lookup (nominal fields/variants/methods, params, and body locals):
-        var owner_def: DefId = if (!sym.owner_def_id.isNone() and sym.owner_def_id.fileId() == decl_fid)
-            sym.owner_def_id
-        else
-            .NONE;
-        if (owner_def.isNone() and !sym.scope_id.isNone()) {
-            var cur_scope = sym.scope_id;
-            var depth: u32 = 0;
-            while (!cur_scope.isNone() and cur_scope.asInt() < self.symbol_table.scope_arena.scopes.len and
-                depth < 64) : (depth += 1)
-            {
-                const scope_rec = self.symbol_table.scope_arena.getScope(cur_scope);
-                if (!scope_rec.owner_def_id.isNone() and scope_rec.owner_def_id.fileId() == decl_fid) {
-                    owner_def = scope_rec.owner_def_id;
-                    break;
-                }
-                cur_scope = scope_rec.parent;
-            }
-        }
-
-        if (!owner_def.isNone()) {
-            if (sym.kind == .local_let_sym or sym.kind == .local_var_sym) {
+            if (!owner_def.isNone()) {
                 if (try self.getDefSideTables(owner_def)) |st| {
+                    for (st.binder_tokens) |bt| {
+                        if (bt.sym_idx != sym_idx) continue;
+                        if (st.resolveBinderToken(&parsed.ast_arena, tok_count, bt)) |bt_tok| {
+                            if (std.mem.eql(
+                                u8,
+                                symbol_resolver.extractTokenSlice(src, &parsed.token_buffer, bt_tok),
+                                sym.name_text,
+                            )) {
+                                return parsed.token_buffer.getTokenSpan(decl_fid, bt_tok);
+                            }
+                        }
+                    }
                     for (st.node_symbols, 0..) |recorded_sym, rel_idx| {
                         if (recorded_sym != sym_idx) continue;
                         const live_ast = NodeIndex.fromInt(st.ast_start + @as(u32, @intCast(rel_idx)));
@@ -7636,50 +7776,10 @@ pub const CompilerDb = struct {
                     }
                 }
             }
-            if (tree.getEntry(owner_def)) |owner_entry| {
-                if (findMemberIdentSpanInOwnerCst(
-                    src,
-                    decl_fid,
-                    &parsed.token_buffer,
-                    &parsed.cst_arena,
-                    owner_entry.cst_node,
-                    sym.kind,
-                    sym.name_text,
-                    sym.decl_span.start_byte,
-                )) |member_span| {
-                    return member_span;
-                }
-            }
         }
 
-        // [4] Module-level `use` alias or inline `mod` fallback across `ItemTree` entries:
-        var best_fallback: ?Span = null;
-        var best_dist: u32 = std.math.maxInt(u32);
-        for (tree.entries) |entry| {
-            const is_scan_needed = (sym.kind == .use_alias_sym and (entry.kind == .use_decl or entry.kind == .mod_decl)) or
-                entry.kind == .mod_decl or entry.kind == .impl_decl;
-            if (!is_scan_needed) continue;
-            if (findMemberIdentSpanInOwnerCst(
-                src,
-                decl_fid,
-                &parsed.token_buffer,
-                &parsed.cst_arena,
-                entry.cst_node,
-                sym.kind,
-                sym.name_text,
-                sym.decl_span.start_byte,
-            )) |cand_span| {
-                const dist = if (cand_span.start_byte >= sym.decl_span.start_byte)
-                    cand_span.start_byte - sym.decl_span.start_byte
-                else
-                    sym.decl_span.start_byte - cand_span.start_byte;
-                if (dist < best_dist) {
-                    best_dist = dist;
-                    best_fallback = cand_span;
-                }
-            }
-        }
-        return best_fallback orelse sym.decl_span;
+        const tree = try self.extractItemTree(decl_fid);
+        return self.resolveSigSymbolDeclSpanWithTree(decl_fid, src, parsed, tree, sym);
     }
 
     /// Resolves the type-directed `not` vs `~` `SuggestedFix` for a retired `!expr` (`E0220`) at `bang_span`.
@@ -11452,6 +11552,8 @@ pub const CompilerDb = struct {
                     .sym_start = sym_start,
                     .sym_end = post_sig_sym_end,
                     .ast_fingerprint = post_parsed_ptr.ast_fingerprint,
+                    .content_fingerprint = post_input_ptr.content_fingerprint,
+                    .sig_diag_content_fingerprint = post_input_ptr.content_fingerprint,
                     .sig_ast_entries = saved_sig_entries,
                 })) |prev_sync| {
                     var old_sync = prev_sync.value;
@@ -11680,8 +11782,13 @@ pub const CompilerDb = struct {
     fn ensureFreshSignatureAstAndSideTables(self: *CompilerDb, file_id: FileId) QueryError!void {
         const sync_ptr = self.file_sig_sync_states.getPtr(file_id.asInt()) orelse return;
         const parsed_ptr = self.parsed_artifacts.getPtr(file_id.asInt()) orelse return;
-        if (Fingerprint128.eql(sync_ptr.ast_fingerprint, parsed_ptr.ast_fingerprint)) return;
         const input_ptr = self.source_inputs.getPtr(file_id.asInt()) orelse return;
+        const is_same_ast = Fingerprint128.eql(sync_ptr.ast_fingerprint, parsed_ptr.ast_fingerprint);
+        if (is_same_ast and
+            Fingerprint128.eql(sync_ptr.content_fingerprint, input_ptr.content_fingerprint))
+        {
+            return;
+        }
         const is_including_tests = try self.isIncludingTestsForFile(file_id);
 
         // [1] Refresh top-level `ItemTree` symbol handles, `decl_span`s, and nominal/impl member CSTs:
@@ -11816,6 +11923,35 @@ pub const CompilerDb = struct {
             }
         }
 
+        // Synchronize live `decl_span`s for signature/module symbols declared in `file_id` without re-entering queries:
+        if (self.item_trees.getPtr(file_id.asInt())) |tree_ptr| {
+            var live_sym_raw: u32 = sync_ptr.sym_start;
+            while (live_sym_raw < clamped_end) : (live_sym_raw += 1) {
+                const live_sym_idx = SymbolIndex.fromInt(live_sym_raw);
+                const live_sym = self.symbol_table.getSymbol(live_sym_idx).*;
+                if (live_sym.flags.is_builtin or live_sym.flags.is_imported) continue;
+                if (live_sym.kind == .local_let_sym or live_sym.kind == .local_var_sym) continue;
+                if (live_sym.decl_span.file_id != file_id) continue;
+                const resolved_sp = self.resolveSigSymbolDeclSpanWithTree(
+                    file_id,
+                    input_ptr.owned_text,
+                    parsed_ptr,
+                    tree_ptr,
+                    live_sym,
+                );
+                if (resolved_sp.file_id == file_id and resolved_sp.end_byte >= resolved_sp.start_byte) {
+                    self.symbol_table.getSymbolMut(live_sym_idx).decl_span = resolved_sp;
+                }
+            }
+        }
+
+        if (is_same_ast) {
+            if (self.file_sig_sync_states.getPtr(file_id.asInt())) |done_sync| {
+                done_sync.content_fingerprint = input_ptr.content_fingerprint;
+            }
+            return;
+        }
+
         // [3] Rebase `file_side_tables` onto `[0 .. parsed_ptr.ast_arena.countNodes())` using `sig_ast_entries`:
         if (self.file_side_tables.getPtr(file_id.asInt())) |file_st_ptr| {
             const live_ast_count = parsed_ptr.ast_arena.countNodes();
@@ -11911,7 +12047,10 @@ pub const CompilerDb = struct {
                 old_st.deinit();
             }
         }
-        sync_ptr.ast_fingerprint = parsed_ptr.ast_fingerprint;
+        if (self.file_sig_sync_states.getPtr(file_id.asInt())) |done_sync| {
+            done_sync.ast_fingerprint = parsed_ptr.ast_fingerprint;
+            done_sync.content_fingerprint = input_ptr.content_fingerprint;
+        }
     }
 
     /// Finds the enclosing `.struct_field`, `.enum_variant`, or `.fn_item` CST node inside `owner_cst` covering `ident_byte`.
@@ -12162,7 +12301,9 @@ pub const CompilerDb = struct {
                 if (def_sig.kind == .extern_static or def_sig.kind == .ffi_extern_block) {
                     // Prototype-only foreign static/block declarations carry no body block.
                 } else if (!def_sig.symbol_index.isNone() and
-                    (def_sig.kind == .fn_decl or def_sig.kind == .const_decl) and
+                    (def_sig.kind == .fn_decl or def_sig.kind == .const_decl or
+                        def_sig.kind == .test_decl or def_sig.kind == .bench_decl or
+                        def_sig.kind == .subscript_decl) and
                     !body_window.item_ast_node.isNone() and
                     body_window.item_ast_node.asInt() < parsed_ptr.ast_arena.countNodes())
                 {
@@ -16177,7 +16318,24 @@ pub const CompilerDb = struct {
         _ = try self.suppressionTable(file_id);
         const eff_rules = try self.effectiveFileRules(file_id);
         try self.ensureEnclosingRootSignatures(file_id);
-        const tree_view = try self.extractItemTree(file_id);
+        var tree_view = try self.extractItemTree(file_id);
+        try self.ensureFreshSignatureAstAndSideTables(file_id);
+        if (self.sig_diagnostics.getPtr(file_id.asInt())) |existing_sig_sink| {
+            if (existing_sig_sink.asSlice().len > 0) {
+                const src_fp = if (self.source_inputs.getPtr(file_id.asInt())) |inp|
+                    inp.content_fingerprint
+                else
+                    Fingerprint128.ZERO;
+                const synced_sig_fp = if (self.file_sig_sync_states.get(file_id.asInt())) |st|
+                    st.sig_diag_content_fingerprint
+                else
+                    Fingerprint128.ZERO;
+                if (!Fingerprint128.eql(src_fp, synced_sig_fp)) {
+                    _ = try self.computeResolveSignatures(file_id);
+                    tree_view = try self.extractItemTree(file_id);
+                }
+            }
+        }
         try self.unwindIfCanceled();
 
         const DefCheckSnap = struct {

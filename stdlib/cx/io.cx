@@ -4544,8 +4544,11 @@ test "OutBuf, IoSlice, and IoSliceMut zero-memset and advance invariants" {
     var slices_view: &mut [IoSlice] = &mut slices_arr;
     IoSlice.advance_slices(&mut slices_view, 4_usize);
     assert(slices_view.len() == 1_usize);
-    if slices_view.get(0) is .Some(first_slice) {
-        assert(first_slice.as_slice() == "ef".as_bytes());
+    let rem_slices: &[IoSlice] = &slices_view.*;
+    var slice_idx = 0_usize;
+    while slice_idx < rem_slices.len() {
+        assert(rem_slices[slice_idx].as_slice() == "ef".as_bytes());
+        slice_idx += 1_usize;
     }
 
     var mut_a: [u8; 3] = [b'1', b'2', b'3'];
@@ -4554,8 +4557,11 @@ test "OutBuf, IoSlice, and IoSliceMut zero-memset and advance invariants" {
     var mut_view: &mut [IoSliceMut] = &mut mut_arr;
     IoSliceMut.advance_mut_slices(&mut mut_view, 5_usize);
     assert(mut_view.len() == 1_usize);
-    if mut_view.get(0) is .Some(first_mut) {
-        assert(first_mut.as_slice() == "67".as_bytes());
+    let rem_mut: &[IoSliceMut] = &mut_view.*;
+    var mut_idx = 0_usize;
+    while mut_idx < rem_mut.len() {
+        assert(rem_mut[mut_idx].as_slice() == "67".as_bytes());
+        mut_idx += 1_usize;
     }
 }
 
@@ -4702,10 +4708,12 @@ test "LimitReader, ByteReader/SliceWriter seek, repeat, and copy_stream" {
     assert(copied == 12_u64);
     assert(sw.written() == "ZZZZZZZZZZZZ".as_bytes());
 
-    var seeker: Seek = sw.as_seeker();
-    seeker.rewind() catch unreachable;
-    sw_writer.print("ABCD") catch unreachable;
-    let end_pos: u64 = seeker.seek(.End(-2_i64)) catch unreachable;
+    var seeker1: Seek = sw.as_seeker();
+    seeker1.rewind() catch unreachable;
+    var sw_overwrite: Writer = sw.as_writer();
+    sw_overwrite.print("ABCD") catch unreachable;
+    var seeker2: Seek = sw.as_seeker();
+    let end_pos: u64 = seeker2.seek(.End(-2_i64)) catch unreachable;
     assert(end_pos == 30_u64);
     let written_view: &[u8] = sw.written();
     if written_view.len() >= 12_usize {

@@ -289,10 +289,19 @@ pub const DocArena = struct {
 
     /// Emits an unconditional `.blank_line` instruction (`\n\n`) and poisons all open groups.
     pub fn emitBlankLine(self: *DocArena) !void {
+        try self.emitBlankLines(1);
+    }
+
+    /// Emits `count` consecutive blank lines (`0` -> `.hard_line`, `1..=2` -> `.blank_line`) and poisons open groups.
+    pub fn emitBlankLines(self: *DocArena, count: u8) !void {
+        if (count == 0) {
+            try self.emitHardLine();
+            return;
+        }
         self.poisonOpenGroups();
         try self.instructions.append(self.allocator, .{
             .op = .blank_line,
-            .mode_or_delta = 0,
+            .mode_or_delta = @min(count, 2),
             .flat_width = INF_WIDTH,
             .payload = 0,
         });
@@ -641,8 +650,8 @@ pub const DocRenderer = struct {
                     self.out.items[self.out.items.len - 1] != ' ' and
                     self.out.items[self.out.items.len - 1] != '\n')
                 {
-                    try self.out.append(self.allocator, ' ');
-                    self.current_col += 1;
+                    try self.out.appendSlice(self.allocator, "  ");
+                    self.current_col += 2;
                 }
                 try self.out.appendSlice(self.allocator, suffix);
                 self.current_col += @intCast(suffix.len);
@@ -651,8 +660,8 @@ pub const DocRenderer = struct {
         }
     }
 
-    /// Flushes all queued `line_suffix` comments and emits a line break (or blank line).
-    pub fn flushNewline(self: *DocRenderer, is_blank_line: bool) !void {
+    /// Flushes all queued `line_suffix` comments and emits a line break (`0`) or `1..=2` blank lines.
+    pub fn flushNewlines(self: *DocRenderer, blank_lines: u8) !void {
         // [1] Flush queued `line_suffix` comments before emitting `\n`:
         try self.flushQueuedLineSuffixesInline();
 
@@ -665,9 +674,11 @@ pub const DocRenderer = struct {
             return;
         }
 
-        // [3] Clamp consecutive newlines so at most 1 blank line (`\n\n`) can ever be emitted:
-        if (is_blank_line) {
-            while (self.consecutive_newlines < 2) {
+        // [3] Clamp consecutive newlines (`<= 2` blank lines at root `indent_spaces == 0`, `<= 1` inside bodies):
+        if (blank_lines > 0) {
+            const max_blanks: u8 = if (self.indent_spaces == 0) 2 else 1;
+            const target_newlines: u8 = 1 + @min(blank_lines, max_blanks);
+            while (self.consecutive_newlines < target_newlines) {
                 try self.out.append(self.allocator, '\n');
                 self.consecutive_newlines += 1;
             }
@@ -680,6 +691,11 @@ pub const DocRenderer = struct {
         self.current_line_indent = 0;
         self.is_at_line_start = true;
         self.pending_indent_spaces = self.indent_spaces;
+    }
+
+    /// Flushes all queued `line_suffix` comments and emits a line break (`false`) or single blank line (`true`).
+    pub fn flushNewline(self: *DocRenderer, is_blank_line: bool) !void {
+        try self.flushNewlines(if (is_blank_line) 1 else 0);
     }
 
     /// Executes all instructions in `arena` in $O(N)$ time and returns the owned formatted slice.
@@ -732,7 +748,7 @@ pub const DocRenderer = struct {
                             self.current_line_indent = 0;
                             self.is_at_line_start = true;
                             self.pending_indent_spaces = self.indent_spaces;
-                            if (self.consecutive_newlines < 2) self.consecutive_newlines += 1;
+                            if (self.consecutive_newlines < 3) self.consecutive_newlines += 1;
                         } else {
                             self.current_col += 1;
                             self.is_at_line_start = false;
@@ -745,21 +761,21 @@ pub const DocRenderer = struct {
                 },
                 .line => {
                     if (self.isCurrentGroupBroken()) {
-                        try self.flushNewline(false);
+                        try self.flushNewlines(0);
                     } else if (!self.is_at_line_start) {
                         try self.writeTextSlice(" ");
                     }
                 },
                 .soft_line => {
                     if (self.isCurrentGroupBroken()) {
-                        try self.flushNewline(false);
+                        try self.flushNewlines(0);
                     }
                 },
                 .hard_line => {
-                    try self.flushNewline(false);
+                    try self.flushNewlines(0);
                 },
                 .blank_line => {
-                    try self.flushNewline(true);
+                    try self.flushNewlines(@max(@as(u8, 1), inst.mode_or_delta));
                 },
                 .indent => {
                     self.indent_spaces += inst.mode_or_delta;
@@ -934,6 +950,8 @@ const TokenTriviaMeta = struct {
     has_leading_newline: bool = false,
     /// Whether at least 2 consecutive newlines (a blank line) occurred before this token or its comments.
     has_leading_blank_line: bool = false,
+    /// Clamped count (`0..=2`) of consecutive blank lines preceding this token or its comments.
+    leading_blank_lines: u2 = 0,
     /// Whether `leading_start .. leading_end` contains any comment or shebang piece.
     has_leading_comments: bool = false,
     /// Whether `leading_start .. leading_end` contains a `///` or `//!` doc comment.
@@ -979,6 +997,30 @@ const UseSpecEntry = struct {
             return lhs.is_self;
         }
         return std.mem.order(u8, lhs.sort_key, rhs.sort_key) == .lt;
+    }
+};
+
+/// Sortable entry for 3-tier `use` statement auto-grouping (`DR-14` §1.4).
+const SortableUseEntry = struct {
+    /// CST node index of the `.use_item` declaration.
+    node_idx: CstNodeIndex,
+    /// Canonical import tier (`0` = `core`/`cx`, `1` = external/`"…"`, `2` = `pkg`/`super`/`self`/local `mod`).
+    tier: u8,
+    /// Owned whitespace-normalized, brace-sorted `use_tree` sort key.
+    sort_key: []u8,
+    /// Owned normalized leading `@attribute` tie-breaker key.
+    attr_key: []u8,
+    /// Original 0-based position in the contiguous `use` run for stable tie-breaking.
+    orig_order: usize,
+
+    /// Orders `use` items by `(tier ASC, sort_key ASC, attr_key ASC, orig_order ASC)`.
+    pub fn lessThan(_: void, lhs: SortableUseEntry, rhs: SortableUseEntry) bool {
+        if (lhs.tier != rhs.tier) return lhs.tier < rhs.tier;
+        const path_cmp = std.mem.order(u8, lhs.sort_key, rhs.sort_key);
+        if (path_cmp != .eq) return path_cmp == .lt;
+        const attr_cmp = std.mem.order(u8, lhs.attr_key, rhs.attr_key);
+        if (attr_cmp != .eq) return attr_cmp == .lt;
+        return lhs.orig_order < rhs.orig_order;
     }
 };
 
@@ -1855,10 +1897,12 @@ fn buildTokenTriviaMeta(
                 consecutive_newlines += 1;
                 if (!has_seen_comment and consecutive_newlines >= 2) {
                     meta.has_leading_blank_line = true;
+                    meta.leading_blank_lines = if (consecutive_newlines >= 3) 2 else @max(meta.leading_blank_lines, 1);
                 }
             } else if (isCommentOrShebangTrivia(kind)) {
                 if (!has_seen_comment and consecutive_newlines >= 2) {
                     meta.has_leading_blank_line = true;
+                    meta.leading_blank_lines = if (consecutive_newlines >= 3) 2 else @max(meta.leading_blank_lines, 1);
                 }
                 has_seen_comment = true;
                 meta.has_leading_comments = true;
@@ -1870,6 +1914,7 @@ fn buildTokenTriviaMeta(
         }
         if (!has_seen_comment and consecutive_newlines >= 2) {
             meta.has_leading_blank_line = true;
+            meta.leading_blank_lines = if (consecutive_newlines >= 3) 2 else @max(meta.leading_blank_lines, 1);
         }
         if (consecutive_newlines >= 1) {
             meta.has_leading_newline = true;
@@ -2120,6 +2165,8 @@ const CstFormatter = struct {
     range_target: ?SiblingRangeTarget = null,
     /// Active recursion depth when formatting inner `{Expr}` holes of `.fmt_string_lit` tokens.
     in_fmt_hole_depth: u8 = 0,
+    /// Nesting depth inside braced `{ … }` containers (`0` strictly at file root `.file_end`).
+    container_depth: u32 = 0,
     /// `true` when formatting a chained fat-arrow `if` directly inside `fn … = if …;`.
     is_direct_fn_expr_body_if: bool = false,
     /// Whether `--fix` mode (casing normalization and missing `;` synthesis) is enabled.
@@ -2327,6 +2374,13 @@ const CstFormatter = struct {
         const first_tok = self.findFirstTokenInSubtree(node_idx);
         if (first_tok.isNone()) return false;
         return self.token_meta[first_tok.asInt()].has_leading_blank_line;
+    }
+
+    /// Returns the clamped count (`0..=2`) of consecutive user blank lines preceding `node_idx`.
+    fn getNodeLeadingBlankLines(self: *const CstFormatter, node_idx: CstNodeIndex) u8 {
+        const first_tok = self.findFirstTokenInSubtree(node_idx);
+        if (first_tok.isNone()) return 0;
+        return self.token_meta[first_tok.asInt()].leading_blank_lines;
     }
 
     /// Returns whether `node_idx` has an outer `///` or `//!` doc comment attached to its first token.
@@ -2766,7 +2820,9 @@ const CstFormatter = struct {
 
             if (has_emitted_any_comment) {
                 if (should_force_blank_after_mod_doc or (is_blank_line_allowed and newline_count >= 2)) {
-                    try self.doc_arena.emitBlankLine();
+                    try self.doc_arena.emitBlankLines(
+                        if (self.container_depth == 0 and is_blank_line_allowed and newline_count >= 3) 2 else 1,
+                    );
                 } else {
                     try self.doc_arena.emitHardLine();
                 }
@@ -2774,7 +2830,9 @@ const CstFormatter = struct {
                 !self.hasTrailingNewlineInstruction())
             {
                 if (is_blank_line_allowed and newline_count >= 2) {
-                    try self.doc_arena.emitBlankLine();
+                    try self.doc_arena.emitBlankLines(
+                        if (self.container_depth == 0 and newline_count >= 3) 2 else 1,
+                    );
                 } else {
                     try self.doc_arena.emitHardLine();
                 }
@@ -2795,7 +2853,9 @@ const CstFormatter = struct {
             if (should_blank_after_top_mod_doc or
                 (is_blank_line_allowed and newline_count >= 2 and tok_rec.kind != .eof))
             {
-                try self.doc_arena.emitBlankLine();
+                const allow_two = self.container_depth == 0 and
+                    is_blank_line_allowed and newline_count >= 3 and tok_rec.kind != .eof;
+                try self.doc_arena.emitBlankLines(if (allow_two) 2 else 1);
             } else {
                 try self.doc_arena.emitHardLine();
             }
@@ -2868,7 +2928,9 @@ const CstFormatter = struct {
             if (has_lead) {
                 if (self.doc_arena.instructions.items.len > 0 and !self.hasTrailingNewlineInstruction()) {
                     if (is_blank_line_allowed and meta.has_leading_blank_line) {
-                        try self.doc_arena.emitBlankLine();
+                        try self.doc_arena.emitBlankLines(
+                            if (self.container_depth == 0 and meta.leading_blank_lines >= 2) 2 else 1,
+                        );
                     } else {
                         try self.doc_arena.emitHardLine();
                     }
@@ -2884,7 +2946,9 @@ const CstFormatter = struct {
                     !self.hasTrailingNewlineInstruction())
                 {
                     if (is_blank_line_allowed and meta.has_leading_blank_line) {
-                        try self.doc_arena.emitBlankLine();
+                        try self.doc_arena.emitBlankLines(
+                            if (self.container_depth == 0 and meta.leading_blank_lines >= 2) 2 else 1,
+                        );
                     } else {
                         try self.doc_arena.emitHardLine();
                     }
@@ -3293,11 +3357,14 @@ const CstFormatter = struct {
                 }
                 if (meta.leading_start >= meta.leading_end) {
                     meta.is_leading_consumed = true;
+                    meta.has_leading_blank_line = false;
+                    meta.leading_blank_lines = 0;
                     meta.has_leading_comments = false;
                     meta.has_doc_comment = false;
                 } else if (has_advanced_lead) {
                     meta.has_split_newline = false;
                     meta.has_leading_blank_line = false;
+                    meta.leading_blank_lines = 0;
                     meta.has_leading_newline = false;
                     meta.has_leading_comments = false;
                     meta.has_doc_comment = false;
@@ -3310,10 +3377,18 @@ const CstFormatter = struct {
                             consecutive_newlines += 1;
                             if (!has_seen_comment and consecutive_newlines >= 2) {
                                 meta.has_leading_blank_line = true;
+                                meta.leading_blank_lines = if (consecutive_newlines >= 3)
+                                    2
+                                else
+                                    @max(meta.leading_blank_lines, 1);
                             }
                         } else if (isCommentOrShebangTrivia(kind)) {
                             if (!has_seen_comment and consecutive_newlines >= 2) {
                                 meta.has_leading_blank_line = true;
+                                meta.leading_blank_lines = if (consecutive_newlines >= 3)
+                                    2
+                                else
+                                    @max(meta.leading_blank_lines, 1);
                             }
                             has_seen_comment = true;
                             meta.has_leading_comments = true;
@@ -3325,6 +3400,10 @@ const CstFormatter = struct {
                     }
                     if (!has_seen_comment and consecutive_newlines >= 2) {
                         meta.has_leading_blank_line = true;
+                        meta.leading_blank_lines = if (consecutive_newlines >= 3)
+                            2
+                        else
+                            @max(meta.leading_blank_lines, 1);
                     }
                     if (consecutive_newlines >= 1) {
                         meta.has_leading_newline = true;
@@ -3841,7 +3920,7 @@ const CstFormatter = struct {
         defer children.deinit(self.allocator);
         try self.collectDirectChildren(root_id, &children);
 
-        try self.formatItemSequence(children.items, true);
+        try self.formatItemSequence(children.items, true, true);
 
         // Emit any remaining unemitted `// corex fmt: off` ranges at the end of the file:
         for (self.suppressed_ranges.items) |*supp| {
@@ -3874,7 +3953,7 @@ const CstFormatter = struct {
                 }
                 if (last_op != .hard_line and last_op != .blank_line and last_op != .line_suffix) {
                     if (eof_tok_idx > 0 and self.token_meta[eof_tok_idx - 1].has_leading_blank_line) {
-                        try self.doc_arena.emitBlankLine();
+                        try self.doc_arena.emitBlankLines(self.token_meta[eof_tok_idx - 1].leading_blank_lines);
                     } else {
                         try self.doc_arena.emitHardLine();
                     }
@@ -3884,12 +3963,436 @@ const CstFormatter = struct {
         }
     }
 
-    /// Formats a sequence of top-level or member items according to `DR-03` Section 7 spacing rules.
+    /// Collects the declared names of all `.mod_item` siblings in `items` into `out_mod_names`.
+    fn collectSiblingModNames(
+        self: *const CstFormatter,
+        items: []const CstNodeIndex,
+        out_mod_names: *std.StringHashMapUnmanaged(void),
+    ) !void {
+        for (items) |item_id| {
+            const item = self.cst_arena.getNode(item_id);
+            if (item.kind != .mod_item) continue;
+            const end_idx: usize = item_id.asInt() + item.subtree_size;
+            var cursor: usize = item_id.asInt() + 1;
+            var seen_mod_kw = false;
+            while (cursor < end_idx) {
+                const child = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cursor)));
+                if (child.subtree_size == 1 and !self.shouldSkipLeaf(child)) {
+                    const tok_kind = self.token_buffer.getToken(child.token).kind;
+                    if (child.kind == .mod_introducer or tok_kind == .kw_mod) {
+                        seen_mod_kw = true;
+                    } else if (seen_mod_kw) {
+                        if (tok_kind != .semi and tok_kind != .lbrace) {
+                            const mod_name = self.resolveIdentifierFixText(child.token, tok_kind);
+                            if (mod_name.len > 0) {
+                                try out_mod_names.put(self.allocator, mod_name, {});
+                            }
+                        }
+                        break;
+                    }
+                }
+                cursor += @max(@as(usize, 1), child.subtree_size);
+            }
+        }
+    }
+
+    /// Returns `true` when `node_idx` contains parse errors or synthesized/lexer-error tokens.
+    fn hasSubtreeErrorOrSynthTokens(self: *const CstFormatter, node_idx: CstNodeIndex) bool {
+        const root = self.cst_arena.getNode(node_idx);
+        if (root.flags.has_error) return true;
+        const end_idx: usize = node_idx.asInt() + root.subtree_size;
+        var cursor: usize = node_idx.asInt();
+        while (cursor < end_idx) : (cursor += 1) {
+            const cur = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cursor)));
+            if (cur.flags.has_error or cur.flags.is_missing_or_injected) return true;
+            if (cur.subtree_size == 1 and !cur.token.isNone()) {
+                const rec = self.token_buffer.getToken(cur.token);
+                if (rec.flags.has_lexer_error or rec.flags.is_synthesized or rec.kind == .invalid_token) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Returns `true` when any unemitted `// corex fmt: off` range begins at or before `node_idx`'s end.
+    fn hasUnemittedSuppressionUpToNode(self: *const CstFormatter, node_idx: CstNodeIndex) bool {
+        if (self.suppressed_ranges.items.len == 0) return false;
+        const node_end = self.getNodeTrailingEndByte(node_idx);
+        for (self.suppressed_ranges.items) |supp| {
+            if (!supp.is_emitted and supp.off_start <= node_end) return true;
+        }
+        return false;
+    }
+
+    /// Finds the trivia end index right after a detached banner or top-of-file `#!`/`/#` header on `tok_id`.
+    fn findDetachedLeadingTriviaSplit(self: *const CstFormatter, tok_id: TokenIndex) ?u32 {
+        if (tok_id.isNone() or tok_id.asInt() >= self.token_meta.len) return null;
+        const meta = self.token_meta[tok_id.asInt()];
+        if (meta.is_leading_consumed or !meta.has_leading_comments) return null;
+
+        const all_trivia = self.trivia_slice;
+        var has_seen_comment = false;
+        var newline_run: u32 = if (meta.has_split_newline) 1 else 0;
+        var last_detached_split: ?u32 = null;
+        var in_top_mod_header = tok_id.asInt() == 0;
+        var top_mod_header_with_nl_end: ?u32 = null;
+        var seen_top_mod_doc = false;
+
+        var idx: u32 = meta.leading_start;
+        while (idx < meta.leading_end) : (idx += 1) {
+            const piece = all_trivia[idx];
+            if (isNewlineTrivia(piece.kind)) {
+                newline_run += 1;
+                if (has_seen_comment and newline_run >= 2) {
+                    last_detached_split = idx + 1;
+                }
+                if (in_top_mod_header and seen_top_mod_doc) {
+                    top_mod_header_with_nl_end = idx + 1;
+                }
+                continue;
+            }
+            if (!isCommentOrShebangTrivia(piece.kind)) continue;
+
+            if (in_top_mod_header) {
+                const start: usize = piece.byte_offset;
+                const end: usize = @min(self.source.len, start + piece.byte_len);
+                const trimmed = if (start < end) std.mem.trimEnd(u8, self.source[start..end], " \t\r\n") else "";
+                if (piece.kind == .shebang and !has_seen_comment) {
+                    seen_top_mod_doc = true;
+                } else if (piece.kind == .module_doc_comment and isModuleDocCommentText(trimmed) and
+                    (!seen_top_mod_doc or newline_run < 2))
+                {
+                    seen_top_mod_doc = true;
+                } else {
+                    in_top_mod_header = false;
+                }
+            }
+            has_seen_comment = true;
+            newline_run = 0;
+        }
+
+        if (last_detached_split) |split_idx| return split_idx;
+        return top_mod_header_with_nl_end;
+    }
+
+    /// Flushes `tok_id`'s leading trivia prefix `[leading_start .. split_end)` and updates `meta` for the remainder.
+    fn flushLeadingTriviaPrefix(self: *CstFormatter, tok_id: TokenIndex, split_end: u32) !void {
+        if (tok_id.isNone() or tok_id.asInt() >= self.token_meta.len) return;
+        const orig_end = self.token_meta[tok_id.asInt()].leading_end;
+        if (split_end > orig_end) return;
+
+        self.token_meta[tok_id.asInt()].leading_end = split_end;
+        try self.emitLeadingTrivia(tok_id, true);
+
+        var meta = &self.token_meta[tok_id.asInt()];
+        meta.leading_start = split_end;
+        meta.leading_end = orig_end;
+        meta.has_split_newline = false;
+        meta.has_leading_blank_line = false;
+        meta.leading_blank_lines = 0;
+        meta.has_leading_newline = false;
+        meta.has_leading_comments = false;
+        meta.has_doc_comment = false;
+        if (split_end >= orig_end) {
+            meta.is_leading_consumed = true;
+            return;
+        }
+        meta.is_leading_consumed = false;
+        var scan_idx: u32 = split_end;
+        while (scan_idx < orig_end) : (scan_idx += 1) {
+            const kind = self.trivia_slice[scan_idx].kind;
+            if (isNewlineTrivia(kind)) {
+                meta.has_leading_newline = true;
+            } else if (isCommentOrShebangTrivia(kind)) {
+                meta.has_leading_comments = true;
+                if (kind == .doc_comment or kind == .module_doc_comment) {
+                    meta.has_doc_comment = true;
+                }
+            }
+        }
+    }
+
+    /// Appends the normalized visibility modifier of `use_id` (`""`, `"pub"`, `"pub(pkg)"`, `"pub(super)"`) to `out`.
+    fn appendUseVisibilityKey(
+        self: *const CstFormatter,
+        use_id: CstNodeIndex,
+        out: *std.ArrayList(u8),
+    ) !void {
+        const node = self.cst_arena.getNode(use_id);
+        const end_idx: usize = use_id.asInt() + node.subtree_size;
+        var cursor: usize = use_id.asInt() + 1;
+        while (cursor < end_idx) {
+            const child_id = CstNodeIndex.fromInt(@intCast(cursor));
+            const child = self.cst_arena.getNode(child_id);
+            if (child.kind == .attribute) {
+                cursor += @max(@as(usize, 1), child.subtree_size);
+                continue;
+            }
+            if (child.kind == .visibility_modifier) {
+                const vis_end: usize = child_id.asInt() + child.subtree_size;
+                var vis_cur: usize = if (child.subtree_size == 1) child_id.asInt() else child_id.asInt() + 1;
+                while (vis_cur < vis_end) : (vis_cur += 1) {
+                    const leaf = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(vis_cur)));
+                    if (leaf.subtree_size == 1 and !self.shouldSkipLeaf(leaf)) {
+                        try out.appendSlice(self.allocator, self.getTokenLexeme(leaf.token));
+                    }
+                }
+                return;
+            }
+            if (child.subtree_size == 1 and !self.shouldSkipLeaf(child)) {
+                if (self.token_buffer.getToken(child.token).kind == .kw_pub) {
+                    try out.appendSlice(self.allocator, "pub");
+                }
+                return;
+            }
+            break;
+        }
+    }
+
+    /// Appends the canonical brace-sorted `use_tree` sort key for `tree_id` into `out`.
+    fn appendCanonicalUseTreeKey(
+        self: *const CstFormatter,
+        tree_id: CstNodeIndex,
+        out: *std.ArrayList(u8),
+    ) !void {
+        var children: std.ArrayList(CstNodeIndex) = .empty;
+        defer children.deinit(self.allocator);
+        try self.collectDirectChildren(tree_id, &children);
+
+        var lbrace_pos: ?usize = null;
+        var rbrace_pos: ?usize = null;
+        for (children.items, 0..) |child_id, idx| {
+            const child = self.cst_arena.getNode(child_id);
+            if (child.subtree_size == 1 and !child.token.isNone()) {
+                const tok_kind = self.token_buffer.getToken(child.token).kind;
+                if (tok_kind == .lbrace and lbrace_pos == null) {
+                    lbrace_pos = idx;
+                } else if (tok_kind == .rbrace) {
+                    rbrace_pos = idx;
+                }
+            }
+        }
+
+        if (lbrace_pos == null or rbrace_pos == null or rbrace_pos.? <= lbrace_pos.?) {
+            for (children.items) |child_id| {
+                const child = self.cst_arena.getNode(child_id);
+                if (child.subtree_size == 1 and !child.token.isNone()) {
+                    const tok_kind = self.token_buffer.getToken(child.token).kind;
+                    if (tok_kind == .kw_as) {
+                        try out.appendSlice(self.allocator, " as ");
+                    } else {
+                        try out.appendSlice(self.allocator, self.resolveIdentifierFixText(child.token, tok_kind));
+                    }
+                } else if (child.kind == .use_tree) {
+                    try self.appendCanonicalUseTreeKey(child_id, out);
+                }
+            }
+            return;
+        }
+
+        const lb_idx = lbrace_pos.?;
+        const rb_idx = rbrace_pos.?;
+        for (children.items[0..lb_idx]) |child_id| {
+            const child = self.cst_arena.getNode(child_id);
+            if (child.subtree_size == 1 and !child.token.isNone()) {
+                const tok_kind = self.token_buffer.getToken(child.token).kind;
+                try out.appendSlice(self.allocator, self.resolveIdentifierFixText(child.token, tok_kind));
+            } else if (child.kind == .use_tree) {
+                try self.appendCanonicalUseTreeKey(child_id, out);
+            }
+        }
+        try out.append(self.allocator, '{');
+
+        const open_brace_tok = self.cst_arena.getNode(children.items[lb_idx]).token;
+        const close_brace_tok = self.cst_arena.getNode(children.items[rb_idx]).token;
+        const has_inner_comments = if (!open_brace_tok.isNone() and !close_brace_tok.isNone())
+            self.hasUnconsumedCommentsInTokenRange(open_brace_tok.asInt(), close_brace_tok.asInt(), true, true)
+        else
+            false;
+
+        var specs: std.ArrayList(UseSpecEntry) = .empty;
+        var owned_keys: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned_keys.items) |key_slice| self.allocator.free(key_slice);
+            owned_keys.deinit(self.allocator);
+            specs.deinit(self.allocator);
+        }
+
+        for (children.items[lb_idx + 1 .. rb_idx]) |child_id| {
+            if (self.cst_arena.getNode(child_id).kind != .use_tree) continue;
+            var sub_buf: std.ArrayList(u8) = .empty;
+            errdefer sub_buf.deinit(self.allocator);
+            try self.appendCanonicalUseTreeKey(child_id, &sub_buf);
+            const sub_key = try sub_buf.toOwnedSlice(self.allocator);
+            try owned_keys.append(self.allocator, sub_key);
+            const is_self = std.mem.eql(u8, sub_key, "self") or std.mem.startsWith(u8, sub_key, "self ");
+            try specs.append(self.allocator, .{
+                .node_idx = child_id,
+                .sort_key = sub_key,
+                .is_self = is_self,
+            });
+        }
+
+        if (!has_inner_comments and specs.items.len > 1) {
+            std.mem.sort(UseSpecEntry, specs.items, {}, UseSpecEntry.lessThan);
+        }
+        for (specs.items, 0..) |spec, spec_i| {
+            if (spec_i > 0) try out.appendSlice(self.allocator, ", ");
+            try out.appendSlice(self.allocator, spec.sort_key);
+        }
+        try out.append(self.allocator, '}');
+    }
+
+    /// Classifies `use_id` into a `SortableUseEntry`, or returns `null` when non-sortable.
+    fn buildSortableUseEntry(
+        self: *const CstFormatter,
+        use_id: CstNodeIndex,
+        orig_order: usize,
+        local_mod_names: *const std.StringHashMapUnmanaged(void),
+    ) !?SortableUseEntry {
+        if (self.hasSubtreeErrorOrSynthTokens(use_id) or
+            self.hasUnemittedSuppressionUpToNode(use_id) or
+            !self.hasDirectTokenKind(use_id, .semi))
+        {
+            return null;
+        }
+
+        var children: std.ArrayList(CstNodeIndex) = .empty;
+        defer children.deinit(self.allocator);
+        try self.collectDirectChildren(use_id, &children);
+
+        var tree_id_opt: ?CstNodeIndex = null;
+        var attr_buf: std.ArrayList(u8) = .empty;
+        errdefer attr_buf.deinit(self.allocator);
+        for (children.items) |child_id| {
+            const child = self.cst_arena.getNode(child_id);
+            if (child.kind == .attribute) {
+                const a_first = self.findFirstTokenInSubtree(child_id);
+                const a_last = self.findLastTokenInSubtree(child_id);
+                if (!a_first.isNone() and !a_last.isNone()) {
+                    var tok_i = a_first.asInt();
+                    while (tok_i <= a_last.asInt()) : (tok_i += 1) {
+                        const tok_id = TokenIndex.fromInt(tok_i);
+                        const rec = self.token_buffer.getToken(tok_id);
+                        if (!rec.flags.is_synthesized) {
+                            try attr_buf.appendSlice(self.allocator, self.resolveIdentifierFixText(tok_id, rec.kind));
+                        }
+                    }
+                }
+            } else if (child.kind == .use_tree and tree_id_opt == null) {
+                tree_id_opt = child_id;
+            }
+        }
+        const tree_id = tree_id_opt orelse {
+            attr_buf.deinit(self.allocator);
+            return null;
+        };
+
+        const first_tree_tok = self.findFirstTokenInSubtree(tree_id);
+        if (first_tree_tok.isNone()) {
+            attr_buf.deinit(self.allocator);
+            return null;
+        }
+        const root_kind = self.token_buffer.getToken(first_tree_tok).kind;
+        const tier: u8 = if (root_kind == .string_lit or root_kind == .byte_string_lit)
+            1
+        else blk_tier: {
+            const root_seg = self.resolveIdentifierFixText(first_tree_tok, root_kind);
+            if (std.mem.eql(u8, root_seg, "core") or std.mem.eql(u8, root_seg, "cx")) {
+                break :blk_tier 0;
+            }
+            if (std.mem.eql(u8, root_seg, "pkg") or
+                std.mem.eql(u8, root_seg, "super") or
+                std.mem.eql(u8, root_seg, "self") or
+                local_mod_names.contains(root_seg))
+            {
+                break :blk_tier 2;
+            }
+            break :blk_tier 1;
+        };
+
+        var sort_buf: std.ArrayList(u8) = .empty;
+        errdefer sort_buf.deinit(self.allocator);
+        try self.appendCanonicalUseTreeKey(tree_id, &sort_buf);
+
+        return .{
+            .node_idx = use_id,
+            .tier = tier,
+            .sort_key = try sort_buf.toOwnedSlice(self.allocator),
+            .attr_key = try attr_buf.toOwnedSlice(self.allocator),
+            .orig_order = orig_order,
+        };
+    }
+
+    /// Returns `true` when `(prev_id, child_id)` may group with `0` blank lines (including `/|` docstrings).
+    fn isCompactGroupableItemPair(
+        self: *const CstFormatter,
+        prev_id: CstNodeIndex,
+        child_id: CstNodeIndex,
+        is_module_scope: bool,
+    ) bool {
+        if (self.isNodeMultilineInSource(prev_id) or self.isNodeMultilineInSource(child_id)) {
+            return false;
+        }
+        const prev_kind = self.cst_arena.getNode(prev_id).kind;
+        const curr_kind = self.cst_arena.getNode(child_id).kind;
+        if ((prev_kind == .const_item and curr_kind == .const_item) or
+            (prev_kind == .type_alias_item and curr_kind == .type_alias_item) or
+            (prev_kind == .extern_static_item and curr_kind == .extern_static_item))
+        {
+            return true;
+        }
+        if (prev_kind == .mod_item and curr_kind == .mod_item and
+            !self.hasDirectTokenKind(prev_id, .lbrace) and
+            !self.hasDirectTokenKind(child_id, .lbrace))
+        {
+            return true;
+        }
+        if (!is_module_scope and
+            self.isCompactTraitSignatureItem(prev_id) and
+            self.isCompactTraitSignatureItem(child_id))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    /// Emits the canonical inter-item separator (`0..=2` at root, `0..=1` inside `{ … }`) before `child_id`.
+    fn emitInterItemSeparator(
+        self: *CstFormatter,
+        prev_id: CstNodeIndex,
+        child_id: CstNodeIndex,
+        is_module_scope: bool,
+        is_root_scope: bool,
+    ) !void {
+        const max_blanks: u8 = if (is_root_scope) 2 else 1;
+        const user_blanks: u8 = @min(self.getNodeLeadingBlankLines(child_id), max_blanks);
+        if (self.isCompactGroupableItemPair(prev_id, child_id, is_module_scope)) {
+            try self.doc_arena.emitBlankLines(user_blanks);
+        } else {
+            try self.doc_arena.emitBlankLines(@max(@as(u8, 1), user_blanks));
+        }
+    }
+
+    /// Formats a sequence of top-level or member items (`DR-14` §1.4 blank-line & 3-tier `use` sorting rules).
     fn formatItemSequence(
         self: *CstFormatter,
         items: []const CstNodeIndex,
         is_module_scope: bool,
+        is_root_scope: bool,
     ) anyerror!void {
+        if (!is_root_scope) self.container_depth += 1;
+        defer if (!is_root_scope) {
+            self.container_depth -= 1;
+        };
+
+        var local_mod_names: std.StringHashMapUnmanaged(void) = .empty;
+        defer local_mod_names.deinit(self.allocator);
+        if (self.range_target == null) {
+            try self.collectSiblingModNames(items, &local_mod_names);
+        }
+
         var prev_item_idx: ?CstNodeIndex = null;
         var i: usize = 0;
         while (i < items.len) {
@@ -3916,29 +4419,76 @@ const CstFormatter = struct {
                 }
             }
 
-            if (prev_item_idx) |prev_id| {
-                const prev_kind = self.cst_arena.getNode(prev_id).kind;
-                const curr_kind = child.kind;
-                const has_blank_or_doc = self.hasNodeLeadingBlankLine(child_id) or
-                    self.hasNodeDocComment(child_id);
+            // Auto-group & sort contiguous same-visibility `.use_item` runs into 3 tiers (`DR-14` §1.4):
+            if (child.kind == .use_item and self.range_target == null and
+                !self.hasUnemittedSuppressionUpToNode(child_id))
+            {
+                var first_vis: std.ArrayList(u8) = .empty;
+                defer first_vis.deinit(self.allocator);
+                try self.appendUseVisibilityKey(child_id, &first_vis);
 
-                if (prev_kind == .use_item and curr_kind == .use_item and !has_blank_or_doc) {
-                    try self.doc_arena.emitHardLine();
-                } else if (((prev_kind == .const_item and curr_kind == .const_item) or
-                    (prev_kind == .type_alias_item and curr_kind == .type_alias_item)) and
-                    !has_blank_or_doc and !self.isNodeMultilineInSource(prev_id) and
-                    !self.isNodeMultilineInSource(child_id))
-                {
-                    try self.doc_arena.emitHardLine();
-                } else if (!is_module_scope and !has_blank_or_doc and
-                    self.isCompactTraitSignatureItem(prev_id) and
-                    self.isCompactTraitSignatureItem(child_id) and
-                    !self.isNodeMultilineInSource(prev_id))
-                {
-                    try self.doc_arena.emitHardLine();
-                } else {
-                    try self.doc_arena.emitBlankLine();
+                var entries: std.ArrayList(SortableUseEntry) = .empty;
+                defer {
+                    for (entries.items) |entry| {
+                        self.allocator.free(entry.sort_key);
+                        self.allocator.free(entry.attr_key);
+                    }
+                    entries.deinit(self.allocator);
                 }
+
+                if (try self.buildSortableUseEntry(child_id, 0, &local_mod_names)) |first_entry| {
+                    try entries.append(self.allocator, first_entry);
+                    var run_end: usize = i + 1;
+                    var cand_vis: std.ArrayList(u8) = .empty;
+                    defer cand_vis.deinit(self.allocator);
+
+                    while (run_end < items.len) {
+                        const cand_id = items[run_end];
+                        const cand_node = self.cst_arena.getNode(cand_id);
+                        if (cand_node.kind != .use_item) break;
+                        const cand_first_tok = self.findFirstTokenInSubtree(cand_id);
+                        if (self.findDetachedLeadingTriviaSplit(cand_first_tok) != null) break;
+                        cand_vis.clearRetainingCapacity();
+                        try self.appendUseVisibilityKey(cand_id, &cand_vis);
+                        if (!std.mem.eql(u8, first_vis.items, cand_vis.items)) break;
+                        const next_entry = (try self.buildSortableUseEntry(
+                            cand_id,
+                            entries.items.len,
+                            &local_mod_names,
+                        )) orelse break;
+                        try entries.append(self.allocator, next_entry);
+                        run_end += 1;
+                    }
+
+                    if (entries.items.len >= 2) {
+                        if (prev_item_idx) |prev_id| {
+                            try self.emitInterItemSeparator(prev_id, child_id, is_module_scope, is_root_scope);
+                        }
+                        const lead_tok = self.findFirstTokenInSubtree(child_id);
+                        if (self.findDetachedLeadingTriviaSplit(lead_tok)) |split_end| {
+                            try self.flushLeadingTriviaPrefix(lead_tok, split_end);
+                        }
+
+                        std.mem.sort(SortableUseEntry, entries.items, {}, SortableUseEntry.lessThan);
+                        for (entries.items, 0..) |entry, entry_i| {
+                            if (entry_i > 0) {
+                                if (entry.tier != entries.items[entry_i - 1].tier) {
+                                    try self.doc_arena.emitBlankLine();
+                                } else {
+                                    try self.doc_arena.emitHardLine();
+                                }
+                            }
+                            try self.formatNode(entry.node_idx);
+                        }
+                        prev_item_idx = entries.items[entries.items.len - 1].node_idx;
+                        i = run_end;
+                        continue;
+                    }
+                }
+            }
+
+            if (prev_item_idx) |prev_id| {
+                try self.emitInterItemSeparator(prev_id, child_id, is_module_scope, is_root_scope);
             }
 
             if (try self.tryEmitSuppressedSiblingSpan(items, &i)) {
@@ -4816,7 +5366,7 @@ const CstFormatter = struct {
         try self.emitTokenWithTrivia(open_brace_tok, "{", false);
         try self.doc_arena.beginIndent(INDENT_SPACES);
         try self.doc_arena.emitHardLine();
-        try self.formatItemSequence(body_items, true);
+        try self.formatItemSequence(body_items, true, false);
         try self.emitLeadingTriviaBeforeCloseBrace(close_brace_tok);
         try self.doc_arena.endIndent(INDENT_SPACES);
         try self.doc_arena.emitHardLine();
@@ -4913,6 +5463,8 @@ const CstFormatter = struct {
         if (members.items.len == 0) {
             try self.formatEmptyContainer(open_brace_tok, close_brace_tok, "{", "}");
         } else {
+            self.container_depth += 1;
+            defer self.container_depth -= 1;
             try self.emitTokenWithTrivia(open_brace_tok, "{", false);
             try self.doc_arena.beginIndent(INDENT_SPACES);
             try self.doc_arena.emitHardLine();
@@ -5188,7 +5740,7 @@ const CstFormatter = struct {
         try self.emitTokenWithTrivia(open_brace_tok, "{", false);
         try self.doc_arena.beginIndent(INDENT_SPACES);
         try self.doc_arena.emitHardLine();
-        try self.formatItemSequence(body_items, false);
+        try self.formatItemSequence(body_items, false, false);
         try self.emitLeadingTriviaBeforeCloseBrace(close_brace_tok);
         try self.doc_arena.endIndent(INDENT_SPACES);
         try self.doc_arena.emitHardLine();
@@ -5324,7 +5876,7 @@ const CstFormatter = struct {
         try self.emitTokenWithTrivia(open_brace_tok, "{", false);
         try self.doc_arena.beginIndent(INDENT_SPACES);
         try self.doc_arena.emitHardLine();
-        try self.formatItemSequence(body_items, false);
+        try self.formatItemSequence(body_items, false, false);
         try self.emitLeadingTriviaBeforeCloseBrace(close_brace_tok);
         try self.doc_arena.endIndent(INDENT_SPACES);
         try self.doc_arena.emitHardLine();
@@ -6177,6 +6729,8 @@ const CstFormatter = struct {
             return;
         }
 
+        self.container_depth += 1;
+        defer self.container_depth -= 1;
         try self.emitTokenWithTrivia(open_brace_tok, "{", false);
         try self.doc_arena.beginIndent(INDENT_SPACES);
         try self.doc_arena.emitHardLine();
@@ -10279,7 +10833,7 @@ test "test_doc_renderer_flushes_line_suffix_comments_and_clamps_blank_lines" {
     defer std.testing.allocator.free(out);
 
     try std.testing.expectEqualStrings(
-        "let a = 1; // first comment\n\nlet b = 2;\n",
+        "let a = 1;  // first comment\n\nlet b = 2;\n",
         out,
     );
 }
@@ -10402,7 +10956,7 @@ test "test_format_preserves_100_percent_comments_and_is_idempotent" {
     const expected =
         "// Module header comment\n" ++
         "struct Point {\n" ++
-        "    x: i32, // trailing on x\n" ++
+        "    x: i32,  // trailing on x\n" ++
         "    // leading on y\n" ++
         "    y: i32,\n" ++
         "}\n\n" ++
@@ -10540,7 +11094,7 @@ test "test_format_red_team_comments_and_idempotency" {
     var pass1 = try formatSource(std.testing.allocator, src, FileId.fromInt(0));
     defer pass1.deinit(std.testing.allocator);
 
-    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "Read, // comment on Read") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "Read,  // comment on Read") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "// comment before close brace") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "// comment on empty stmt") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "// comment after eq\n    42;") != null);
@@ -10810,7 +11364,7 @@ test "test_format_extern_blocks_extern_static_and_comments_idempotency" {
         "// Leading extern block comment\n" ++
         "pub extern \"C\" {\n" ++
         "    // Foreign allocator signature\n" ++
-        "    pub fn CreateFileW(path: *u16, access: u32) -> *mut opaque; // inline comment\n" ++
+        "    pub fn CreateFileW(path: *u16, access: u32) -> *mut opaque;  // inline comment\n" ++
         "    fn EVP_DigestInit_ex(ctx: *mut opaque) -> i32;\n" ++
         "    pub(pkg) static mut _errno: i32;\n" ++
         "    const INVALID_HANDLE: usize = 0;\n" ++
@@ -11001,7 +11555,7 @@ test "test_format_byte_range_nested_statement_trailing_comment_and_idempotency" 
     const expected_after_range_fmt =
         unformatted_prefix ++
         fn_header ++
-        "    let shifted_val = input_val + 42; // inline comment\n" ++
+        "    let shifted_val = input_val + 42;  // inline comment\n" ++
         fn_footer ++
         unformatted_suffix;
     try std.testing.expectEqualStrings(expected_after_range_fmt, patched.items);
@@ -11026,7 +11580,7 @@ test "test_format_byte_range_nested_statement_trailing_comment_and_idempotency" 
     defer line_idx_2.deinit(std.testing.allocator);
 
     const new_stmt_start: u32 = @intCast(unformatted_prefix.len + fn_header.len);
-    const new_stmt_end: u32 = new_stmt_start + @as(u32, @intCast("    let shifted_val = input_val + 42; // inline comment".len));
+    const new_stmt_end: u32 = new_stmt_start + @as(u32, @intCast("    let shifted_val = input_val + 42;  // inline comment".len));
     const edit_2 = try formatByteRange(
         std.testing.allocator,
         patched.items,

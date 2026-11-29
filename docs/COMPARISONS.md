@@ -217,14 +217,14 @@ pub fn commit_tx(tx: own TxHandle) {
 
 pub fn process_frame(buf: &[u8], out_crc: &out u32) -> u32!IoError {
     let tx = TxHandle { id: 1 };
-    defer commit_tx(own tx); // Removing this line is a compile-time `E0304` error!
+    defer commit_tx(own tx);  // Removing this line is a compile-time `E0304` error!
 
     if buf.is_empty() {
         out_crc.* = 0;
         return .Err(IoError { code: 1 });
     }
-    let tail = buf[$-1]; // Statically proven `< buf.len()`; zero runtime bounds check!
-    out_crc.* = tail as u32; // Omitting `&out` initialization on any path triggers `E0422`!
+    let tail = buf[$-1];  // Statically proven `< buf.len()`; zero runtime bounds check!
+    out_crc.* = tail as u32;  // Omitting `&out` initialization on any path triggers `E0422`!
     .Ok(out_crc.*)
 }
 ```
@@ -241,7 +241,7 @@ pub enum ConfigError {
 
 pub fn load_endpoint(raw_env: str?, /, *, default_port: u16 = 8080) -> u16!ConfigError {
     let text = raw_env orelse return .Ok(default_port);
-    let port = parse_u16(text)?; // `ParseError` lifts automatically via `@derive(From)`!
+    let port = parse_u16(text)?;  // `ParseError` lifts automatically via `@derive(From)`!
     if port == 0 {
         return .Err(.InvalidPort(port));
     }

@@ -21,6 +21,7 @@ const type_system = @import("type_system.zig");
 const mir_sast = @import("mir_sast.zig");
 const fmt_engine = @import("fmt_engine.zig");
 const lint_filter = @import("lint_filter.zig");
+const unicode_escape_hover = @import("unicode_escape_hover.zig");
 const query_db = @import("query_db.zig");
 const codegen_abi = @import("codegen_abi.zig");
 const pkg_manifest = @import("pkg_manifest.zig");
@@ -112,6 +113,30 @@ const TraceMode = enum(u8) {
     messages = 1,
     /// Detailed payload tracing (`"verbose"`).
     verbose = 2,
+};
+
+/// Semantic category for built-in `@cfg(…)` predicate identifiers (`SE-18`).
+const CfgKeyKind = enum(u8) {
+    /// Built-in `@cfg` namespace qualifier (`core`, `target`, `cfg`).
+    namespace,
+    /// Target descriptor property (`os`, `arch`, `abi`, `endian`, `ptr_width`).
+    target_prop,
+    /// Build-mode boolean property (`debug`, `test`, `test_mode`, `sim_mode`, `fuzz_mode`).
+    mode_prop,
+    /// Package feature selector (`cfg.feature.<name>` or `cfg.feature("…")`).
+    feature_selector,
+    /// Target predicate call (`target.cpu_has("…")`).
+    predicate_fn,
+};
+
+/// Documentation and semantic classification metadata for one `@cfg(…)` identifier.
+const CfgKeySpec = struct {
+    /// Semantic token and hover role of this `@cfg` key.
+    kind: CfgKeyKind,
+    /// Canonical pseudo-signature displayed in `textDocument/hover`.
+    signature: []const u8,
+    /// Concise CommonMark description displayed in `textDocument/hover`.
+    summary: []const u8,
 };
 
 /// Canonical LSP 3.17 method tags dispatched in $O(1)$ via `LSP_METHOD_MAP`.
@@ -814,6 +839,10 @@ pub const LspSession = struct {
     last_manifest_blake3: [32]u8 = @splat(0),
     /// `true` once `last_manifest_blake3` has been recorded from a workspace manifest mount.
     has_manifest_blake3: bool = false,
+    /// Last mounted `corex.lock` BLAKE3 digest so lockfile-only dependency upgrades re-mount `.cxtree` graphs.
+    last_lock_blake3: [32]u8 = @splat(0),
+    /// `true` when `corex.lock` existed on disk during the most recent workspace graph mount.
+    has_lock_blake3: bool = false,
     /// Cached workspace manifest directory path last probed by `checkStrayToolConfigDotfiles`.
     cached_stray_dotfile_dir: ?[]u8 = null,
     /// Cached result of `checkStrayToolConfigDotfiles` (`false` avoids 16 NTFS stats on live reload).
@@ -846,6 +875,7 @@ pub const LspSession = struct {
         if (options.is_internal_core) {
             try db.setInternalCore(true);
         }
+        db.is_lsp_session = true;
         db.setIncludeTests(true);
         db.setEmbedIo(io);
         db.setTargetSpec(codegen_abi.TargetSpec.host());
@@ -1214,6 +1244,145 @@ const LSP_METHOD_MAP = std.StaticStringMap(LspMethod).initComptime(.{
     .{ "workspace/symbol", .workspace_symbol },
 });
 
+/// Contextual `test` / `bench` item introducer token tag in `tok_special`.
+const SPECIAL_TOK_CTX_KEYWORD: u8 = 1;
+/// `@cfg(…)` namespace qualifier (`core`, `target`, `cfg`) token tag in `tok_special`.
+const SPECIAL_TOK_CFG_NAMESPACE: u8 = 2;
+/// `@cfg(…)` property (`os`, `arch`, `abi`, `endian`, `ptr_width`, `debug`, `test`, …) token tag.
+const SPECIAL_TOK_CFG_PROP: u8 = 3;
+/// `@cfg(…)` predicate function (`cpu_has`, `feature("…")`) token tag in `tok_special`.
+const SPECIAL_TOK_CFG_FN: u8 = 4;
+/// `@cfg(cfg.feature.<name>)` feature identifier token tag in `tok_special`.
+const SPECIAL_TOK_CFG_FEAT_MEMBER: u8 = 5;
+/// `@attr(key: value)` named argument key token tag in `tok_special`.
+const SPECIAL_TOK_ATTR_PROP: u8 = 6;
+
+/// $O(1)$ lookup table of built-in `@cfg(…)` namespaces, target properties, and build-mode predicates (`SE-18`).
+const CFG_KEY_SPEC_MAP = std.StaticStringMap(CfgKeySpec).initComptime(.{
+    .{
+        "abi",
+        CfgKeySpec{
+            .kind = .target_prop,
+            .signature = "target.abi: str",
+            .summary = "Active target C ABI flavor (`\"gnu\"`, `\"msvc\"`, `\"musl\"`, `\"apple\"`, `\"wasi\"`, or `\"none\"`).",
+        },
+    },
+    .{
+        "arch",
+        CfgKeySpec{
+            .kind = .target_prop,
+            .signature = "target.arch: str",
+            .summary = "Active target CPU architecture (`\"x86_64\"`, `\"aarch64\"`, `\"wasm32\"`, or `\"riscv64\"`).",
+        },
+    },
+    .{
+        "cfg",
+        CfgKeySpec{
+            .kind = .namespace,
+            .signature = "mod cfg",
+            .summary = "Compile-time build configuration and package feature namespace inside `@cfg(…)` predicates.",
+        },
+    },
+    .{
+        "core",
+        CfgKeySpec{
+            .kind = .namespace,
+            .signature = "mod core",
+            .summary = "Built-in root namespace qualifier inside `@cfg(…)` predicates.",
+        },
+    },
+    .{
+        "cpu_has",
+        CfgKeySpec{
+            .kind = .predicate_fn,
+            .signature = "fn target.cpu_has(feature: str) -> bool",
+            .summary = "Returns `true` when CPU target feature `feature` (e.g., `\"avx2\"`, `\"neon\"`) is enabled.",
+        },
+    },
+    .{
+        "debug",
+        CfgKeySpec{
+            .kind = .mode_prop,
+            .signature = "cfg.debug: bool",
+            .summary = "Evaluates to `true` in debug and `--dev` builds, and `false` in `--release` builds.",
+        },
+    },
+    .{
+        "endian",
+        CfgKeySpec{
+            .kind = .target_prop,
+            .signature = "target.endian: str",
+            .summary = "Active target byte endianness (`\"little\"` or `\"big\"`).",
+        },
+    },
+    .{
+        "feature",
+        CfgKeySpec{
+            .kind = .feature_selector,
+            .signature = "cfg.feature.<name>: bool",
+            .summary = "Evaluates to `true` when declared `corex.toml` feature `<name>` is enabled " ++
+                "(`cfg.feature.<name>` or `cfg.feature(\"<name>\")`).",
+        },
+    },
+    .{
+        "fuzz_mode",
+        CfgKeySpec{
+            .kind = .mode_prop,
+            .signature = "cfg.fuzz_mode: bool",
+            .summary = "Evaluates to `true` when compiling under `--fuzz` coverage-guided fuzzing instrumentation.",
+        },
+    },
+    .{
+        "os",
+        CfgKeySpec{
+            .kind = .target_prop,
+            .signature = "target.os: str",
+            .summary = "Active target operating system (`\"linux\"`, `\"macos\"`, `\"windows\"`, `\"wasi\"`, or `\"freestanding\"`).",
+        },
+    },
+    .{
+        "ptr_width",
+        CfgKeySpec{
+            .kind = .target_prop,
+            .signature = "target.ptr_width: u16",
+            .summary = "Active target pointer bit width (`64` or `32`).",
+        },
+    },
+    .{
+        "sim_mode",
+        CfgKeySpec{
+            .kind = .mode_prop,
+            .signature = "cfg.sim_mode: bool",
+            .summary = "Evaluates to `true` when compiling under `--sim` deterministic simulation mode.",
+        },
+    },
+    .{
+        "target",
+        CfgKeySpec{
+            .kind = .namespace,
+            .signature = "mod target",
+            .summary = "Compile-time target platform descriptor namespace (`os`, `arch`, `abi`, " ++
+                "`endian`, `ptr_width`, `cpu_has`) inside `@cfg(…)` predicates.",
+        },
+    },
+    .{
+        "test",
+        CfgKeySpec{
+            .kind = .mode_prop,
+            .signature = "cfg.test: bool",
+            .summary = "Evaluates to `true` when compiling `test` and `bench` blocks (`corex test` / `corex bench`).",
+        },
+    },
+    .{
+        "test_mode",
+        CfgKeySpec{
+            .kind = .mode_prop,
+            .signature = "cfg.test_mode: bool",
+            .summary = "Evaluates to `true` when compiling `test` and `bench` blocks (`corex test` / `corex bench`).",
+        },
+    },
+});
+
 /// $O(1)$ set of hub module basenames whose `mod child;` files reside directly in `parent_dir`.
 const HUB_MODULE_BASENAME_SET = std.StaticStringMap(void).initComptime(.{
     .{ "lib.cx", {} },
@@ -1265,7 +1434,7 @@ const BUILTIN_ATTR_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         "align",
         HoverDocSpec{
             .signature = "@repr(align: bytes)",
-            .summary = "Retired standalone `@align(N)`; migrate to `@repr(align: N)` (`E0239`, `ADR-24C`).",
+            .summary = "✗ Retired standalone `@align(N)`; migrate to `@repr(align: N)` (`E0239`, `ADR-24C`).",
         },
     },
     .{
@@ -1321,7 +1490,7 @@ const BUILTIN_ATTR_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         "cache_aligned",
         HoverDocSpec{
             .signature = "@repr(align: .CacheLine)",
-            .summary = "Retired standalone `@cache_aligned`; migrate to `@repr(align: .CacheLine)` (`E0239`, `ADR-24C`).",
+            .summary = "✗ Retired standalone `@cache_aligned`; migrate to `@repr(align: .CacheLine)` (`E0239`, `ADR-24C`).",
         },
     },
     .{
@@ -1461,14 +1630,14 @@ const BUILTIN_ATTR_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         "link_name",
         HoverDocSpec{
             .signature = "@link(name: \"symbol\")",
-            .summary = "Retired standalone `@link_name(\"…\")`; migrate to `@link(name: \"…\")` (`E0239`, `ADR-24C`).",
+            .summary = "✗ Retired standalone `@link_name(\"…\")`; migrate to `@link(name: \"…\")` (`E0239`, `ADR-24C`).",
         },
     },
     .{
         "link_section",
         HoverDocSpec{
             .signature = "@link(section: \".section\")",
-            .summary = "Retired standalone `@link_section(\"…\")`; migrate to `@link(section: \"…\")` (`E0239`, `ADR-24C`).",
+            .summary = "✗ Retired standalone `@link_section(\"…\")`; migrate to `@link(section: \"…\")` (`E0239`, `ADR-24C`).",
         },
     },
     .{
@@ -1587,7 +1756,7 @@ const BUILTIN_ATTR_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         "packed",
         HoverDocSpec{
             .signature = "@repr(packed: 1 | 2 | 4 | 8 | 16)",
-            .summary = "Retired standalone `@packed`; migrate to `@repr(packed: true)` or `@repr(packed: k)` (`E0239`, `ADR-24C`).",
+            .summary = "✗ Retired standalone `@packed`; migrate to `@repr(packed: true)` or `@repr(packed: k)` (`E0239`, `ADR-24C`).",
         },
     },
     .{
@@ -1601,7 +1770,7 @@ const BUILTIN_ATTR_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         "repr_c",
         HoverDocSpec{
             .signature = "@repr(C)",
-            .summary = "Retired standalone `@repr_c`; migrate to `@repr(C)` (`E0239`, `ADR-24C`).",
+            .summary = "✗ Retired standalone `@repr_c`; migrate to `@repr(C)` (`E0239`, `ADR-24C`).",
         },
     },
     .{
@@ -1685,7 +1854,7 @@ const BUILTIN_ATTR_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         "zero_pad",
         HoverDocSpec{
             .signature = "@repr(zero_pad: true)",
-            .summary = "Retired standalone `@zero_pad`; migrate to `@repr(zero_pad: true)` (`E0239`, `ADR-24C`).",
+            .summary = "✗ Retired standalone `@zero_pad`; migrate to `@repr(zero_pad: true)` (`E0239`, `ADR-24C`).",
         },
     },
 });
@@ -3680,6 +3849,8 @@ fn mountWorkspaceGraphLazy(session: *LspSession) !void {
                     .limited(pkg_manifest.MAX_TOML_BYTES),
                 )) |lock_bytes| {
                     defer session.allocator.free(lock_bytes);
+                    std.crypto.hash.Blake3.hash(lock_bytes, &session.last_lock_blake3, .{});
+                    session.has_lock_blake3 = true;
                     if (session.vfs.setEditorOverlay(session.io, lock_path, lock_bytes, .root, false)) |lock_fid| {
                         existing_lock = pkg_manifest.parseLockfile(
                             session.allocator,
@@ -3691,7 +3862,10 @@ fn mountWorkspaceGraphLazy(session: *LspSession) !void {
                             &scratch_sink,
                         ) catch null;
                     } else |_| {}
-                } else |_| {}
+                } else |_| {
+                    session.last_lock_blake3 = @splat(0);
+                    session.has_lock_blake3 = false;
+                }
 
                 const corex_home = try resolveCorexHomeDir(session.allocator, session.environ_map);
                 defer session.allocator.free(corex_home);
@@ -3728,6 +3902,8 @@ fn mountWorkspaceGraphLazy(session: *LspSession) !void {
 
                     var pkg_root_fids: std.AutoHashMapUnmanaged(PackageId, FileId) = .empty;
                     defer pkg_root_fids.deinit(session.allocator);
+                    var active_dep_keys: std.AutoHashMapUnmanaged(symbol_resolver.PkgDepKey, void) = .empty;
+                    defer active_dep_keys.deinit(session.allocator);
 
                     for (resolved.packages) |pkg_node| {
                         const ver_str = try pkg_node.version.formatAlloc(session.allocator, &session.db.interner);
@@ -3837,11 +4013,12 @@ fn mountWorkspaceGraphLazy(session: *LspSession) !void {
                             try pkg_root_fids.put(session.allocator, pkg_node.pkg_id, node_root_fid);
                             try session.db.registerPackageRootFile(pkg_node.pkg_id, node_root_fid);
                             if (pkg_node.pkg_id == .root and pkg_node.default_snake_name.len > 0) {
-                                try session.db.bindPackageDepFile(
-                                    .root,
-                                    try session.db.interner.intern(pkg_node.default_snake_name),
-                                    node_root_fid,
-                                );
+                                const self_alias_sym = try session.db.interner.intern(pkg_node.default_snake_name);
+                                try session.db.bindPackageDepFile(.root, self_alias_sym, node_root_fid);
+                                try active_dep_keys.put(session.allocator, .{
+                                    .caller_pkg = .root,
+                                    .alias_sym = self_alias_sym,
+                                }, {});
                             }
                             try session.db.setPackageCfgFeatures(
                                 pkg_node.pkg_id,
@@ -3912,14 +4089,20 @@ fn mountWorkspaceGraphLazy(session: *LspSession) !void {
                     for (resolved.packages) |pkg_node| {
                         for (pkg_node.dependencies) |dep_bind| {
                             if (pkg_root_fids.get(dep_bind.target_pkg_id)) |target_fid| {
+                                const dep_alias_sym = try session.db.interner.intern(dep_bind.alias_text);
                                 try session.db.bindPackageDepFile(
                                     pkg_node.pkg_id,
-                                    try session.db.interner.intern(dep_bind.alias_text),
+                                    dep_alias_sym,
                                     target_fid,
                                 );
+                                try active_dep_keys.put(session.allocator, .{
+                                    .caller_pkg = pkg_node.pkg_id,
+                                    .alias_sym = dep_alias_sym,
+                                }, {});
                             }
                         }
                     }
+                    try session.db.retainPackageDepBindings(&active_dep_keys);
                 }
             } else |_| {}
         } else |_| {}
@@ -4045,6 +4228,32 @@ fn isCorexTomlPath(norm_path: []const u8) bool {
     return std.mem.eql(u8, std.fs.path.basename(norm_path), "corex.toml");
 }
 
+/// Computes the unkeyed BLAKE3 digest of `<dirname(toml_path)>/corex.lock` if present on disk.
+fn probeWorkspaceLockfileBlake3(
+    session: *const LspSession,
+    toml_path: []const u8,
+) struct { has_lock: bool, digest: [32]u8 } {
+    const toml_dir = std.fs.path.dirname(toml_path) orelse (session.workspace_root_dir orelse ".");
+    const lock_path = std.fmt.allocPrint(
+        session.allocator,
+        "{s}/corex.lock",
+        .{std.mem.trimEnd(u8, toml_dir, "/")},
+    ) catch return .{ .has_lock = false, .digest = @splat(0) };
+    defer session.allocator.free(lock_path);
+
+    const lock_bytes = std.Io.Dir.cwd().readFileAlloc(
+        session.io,
+        lock_path,
+        session.allocator,
+        .limited(pkg_manifest.MAX_TOML_BYTES),
+    ) catch return .{ .has_lock = false, .digest = @splat(0) };
+    defer session.allocator.free(lock_bytes);
+
+    var out_digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(lock_bytes, &out_digest, .{});
+    return .{ .has_lock = true, .digest = out_digest };
+}
+
 /// Reloads `[lint]` / `[fmt]` / `[lsp]` from `toml_path` without tearing down `CompilerDb` when `BLAKE3` is unchanged.
 fn reloadManifestToolingLive(
     session: *LspSession,
@@ -4097,8 +4306,12 @@ fn reloadManifestToolingLive(
             var bundle = loaded_b;
             defer bundle.deinit();
             if (!toml_sink.hasErrors()) {
+                const lock_probe = probeWorkspaceLockfileBlake3(session, toml_path);
+                const is_lock_unchanged = (lock_probe.has_lock == session.has_lock_blake3) and
+                    (!lock_probe.has_lock or std.mem.eql(u8, &lock_probe.digest, &session.last_lock_blake3));
                 if (session.has_manifest_blake3 and
-                    std.mem.eql(u8, &bundle.root_manifest_blake3, &session.last_manifest_blake3))
+                    std.mem.eql(u8, &bundle.root_manifest_blake3, &session.last_manifest_blake3) and
+                    is_lock_unchanged)
                 {
                     session.lsp_config = bundle.root_manifest.lsp;
                     try session.db.setPackageLintSemanticSettings(.root, bundle.root_manifest.lint.settings, null);
@@ -4514,19 +4727,27 @@ fn handleDidSaveNotification(
         return;
     }
 
+    var did_sync_text = false;
     if (params.getStringField("text")) |saved_text| {
         const cur_src = getLiveDocumentSource(session, fid) orelse "";
         if (!std.mem.eql(u8, cur_src, saved_text) and saved_text.len <= vfs_sourcemap.MAX_OPEN_OVERLAY_BYTES) {
             _ = session.vfs.setEditorOverlay(session.io, overlay_path, saved_text, pkg_id, true) catch return;
             _ = try session.db.setInput(fid, saved_text, .low);
+            did_sync_text = true;
         }
     }
 
+    const prev_mounted_len = session.mounted_files.items.len;
     var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer visited.deinit(session.allocator);
     try mountExternalSubmodulesShallow(session, fid, overlay_path, .low, pkg_id, &visited, 0);
 
-    try queuePushDiagnostics(session, fid);
+    if (did_sync_text or
+        session.mounted_files.items.len != prev_mounted_len or
+        !session.db.projected_file_diagnostics.contains(fid.asInt()))
+    {
+        try queuePushDiagnostics(session, fid);
+    }
 }
 
 /// Handles `textDocument/didClose`: reverts overlay to disk (`Durability.medium`) or clears virtual squiggles.
@@ -4604,7 +4825,8 @@ fn handleDidChangeWatchedFilesNotification(
     const changes_val = params.getField("changes") orelse return;
     if (changes_val != .array_val) return;
 
-    var has_manifest_change = false;
+    var has_toml_change = false;
+    var has_lock_change = false;
     if (session.cached_stray_dotfile_dir) |dot_dir| {
         session.allocator.free(dot_dir);
         session.cached_stray_dotfile_dir = null;
@@ -4617,8 +4839,12 @@ fn handleDidChangeWatchedFilesNotification(
         const norm_path = try decodeFileUriToNormalizedPath(arena_alloc, raw_uri);
         const base_name = std.fs.path.basename(norm_path);
 
-        if (std.mem.eql(u8, base_name, "corex.toml") or std.mem.eql(u8, base_name, "corex.lock")) {
-            has_manifest_change = true;
+        if (std.mem.eql(u8, base_name, "corex.toml")) {
+            has_toml_change = true;
+            continue;
+        }
+        if (std.mem.eql(u8, base_name, "corex.lock")) {
+            has_lock_change = true;
             continue;
         }
         if (!std.mem.endsWith(u8, norm_path, ".cx")) continue;
@@ -4671,25 +4897,27 @@ fn handleDidChangeWatchedFilesNotification(
         }
     }
 
-    if (has_manifest_change) {
+    if (has_toml_change or has_lock_change) {
         if (session.manifest_path) |m_path| {
             const m_fid = session.vfs.resolveOrCreatePath(session.io, m_path, .root) catch .none;
             if (!m_fid.isNone()) {
-                if (std.Io.Dir.cwd().readFileAlloc(
-                    session.io,
-                    m_path,
-                    arena_alloc,
-                    .limited(pkg_manifest.MAX_TOML_BYTES),
-                )) |disk_toml| {
-                    _ = session.vfs.setEditorOverlay(
+                if (has_toml_change and !session.isFileOpen(m_fid)) {
+                    if (std.Io.Dir.cwd().readFileAlloc(
                         session.io,
                         m_path,
-                        disk_toml,
-                        .root,
-                        session.isFileOpen(m_fid),
-                    ) catch {};
-                    _ = session.vfs.getLineIndex(m_fid) catch {};
-                } else |_| {}
+                        arena_alloc,
+                        .limited(pkg_manifest.MAX_TOML_BYTES),
+                    )) |disk_toml| {
+                        _ = session.vfs.setEditorOverlay(
+                            session.io,
+                            m_path,
+                            disk_toml,
+                            .root,
+                            false,
+                        ) catch {};
+                        _ = session.vfs.getLineIndex(m_fid) catch {};
+                    } else |_| {}
+                }
                 try reloadManifestToolingLive(session, m_fid, m_path, null);
                 return;
             }
@@ -5103,6 +5331,7 @@ fn classifySymbolSemanticStyle(
         .type_alias_sym, .distinct_type_sym, .refined_type_sym => SEM_TOK_TYPE,
         .type_param_sym => SEM_TOK_TYPE_PARAM,
         .param_sym => blk: {
+            if (std.mem.eql(u8, sym.name_text, "self")) mods |= SEM_MOD_DEFAULT_LIB;
             if (sym.flags.is_mut) mods |= SEM_MOD_MUTABLE;
             break :blk SEM_TOK_PARAMETER;
         },
@@ -5363,6 +5592,10 @@ fn appendFmtSegmentSemanticSpans(
     }
     if (body_start >= seg_end) return;
     if (sorted_holes.len == 0 or depth >= 16) {
+        const body_slice = src[body_start..@min(@as(usize, seg_end), src.len)];
+        if (sorted_holes.len == 0 and depth == 0 and std.mem.indexOfScalar(u8, body_slice, '\n') == null) {
+            return;
+        }
         try appendSplitSemanticSpan(
             arena_alloc,
             src,
@@ -5519,13 +5752,14 @@ fn appendFmtSegmentSemanticSpans(
                         .{ .tok_type = SEM_TOK_NAMESPACE, .mod_bits = SEM_MOD_DEFAULT_LIB }
                     else
                         .{ .tok_type = SEM_TOK_VARIABLE, .mod_bits = 0 },
-                    .kw_self_val => .{ .tok_type = SEM_TOK_PARAMETER, .mod_bits = 0 },
+                    .kw_self_val => .{ .tok_type = SEM_TOK_PARAMETER, .mod_bits = SEM_MOD_DEFAULT_LIB },
                     .kw_self_type => .{ .tok_type = SEM_TOK_TYPE, .mod_bits = 0 },
                     .kw_own => .{ .tok_type = SEM_TOK_MODIFIER, .mod_bits = SEM_MOD_CONSUMED_MOVE },
                     .kw_mut, .kw_var => .{ .tok_type = SEM_TOK_MODIFIER, .mod_bits = SEM_MOD_MUTABLE },
                     .kw_async, .kw_await => .{ .tok_type = SEM_TOK_KEYWORD, .mod_bits = SEM_MOD_ASYNC },
                     .kw_unsafe, .kw_extern => .{ .tok_type = SEM_TOK_KEYWORD, .mod_bits = SEM_MOD_UNSAFE },
                     .kw_true, .kw_false, .char_lit, .byte_lit => null,
+                    .pipe, .pipepipe => .{ .tok_type = SEM_TOK_OPERATOR, .mod_bits = 0 },
                     .string_lit, .byte_string_lit, .fmt_string_lit => .{ .tok_type = SEM_TOK_STRING, .mod_bits = 0 },
                     .int_lit, .float_lit => .{ .tok_type = SEM_TOK_NUMBER, .mod_bits = 0 },
                     else => if (@backingInt(htok.kind) <= @backingInt(TokenKind.kw_not))
@@ -5800,11 +6034,35 @@ fn populateUseTreeSemanticTokens(
 }
 
 /// Populates module and target semantic tokens across `.mod_item`, `.use_tree`, and qualified `mod.sub.Item` chains.
+/// Byte offset window `[start_byte, end_byte]` used to restrict viewport `semanticTokens/range` scans.
+const SemanticByteWindow = struct {
+    start_byte: u32,
+    end_byte: u32,
+};
+
+/// Binary-searches `token_buffer` for the first token whose end byte reaches or exceeds `target_byte`.
+fn lowerBoundTokenEndingAtOrAfter(token_buffer: *const TokenBuffer, target_byte: u32) usize {
+    const tok_count = token_buffer.countTokens();
+    var low: usize = 0;
+    var high: usize = tok_count;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        const rec = token_buffer.getToken(TokenIndex.fromInt(@intCast(mid)));
+        if (rec.byte_offset +| rec.byte_len < target_byte) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    return low;
+}
+
 fn populateModuleUseAndPathSemanticTokens(
     session: *LspSession,
     file_id: FileId,
     src: []const u8,
     parsed_art: *const query_db.ParsedCstArtifact,
+    win_opt: ?SemanticByteWindow,
     tok_symbols: []SymbolIndex,
     tok_is_decl: []bool,
     tok_ns_tier: []u8,
@@ -5881,10 +6139,16 @@ fn populateModuleUseAndPathSemanticTokens(
 
     // [2] Linear O(N) dotted module-prefix chain walk (`sys.windows.Win32FindDataW`, `cx.str.from_utf8`):
     var chain_scope: ScopeId = .none;
-    var tok_i: usize = 0;
+    var tok_i: usize = if (win_opt) |wb|
+        lowerBoundTokenEndingAtOrAfter(&parsed_art.token_buffer, wb.start_byte) -| 16
+    else
+        0;
     while (tok_i < tok_count) : (tok_i += 1) {
         const tok_id = TokenIndex.fromInt(@intCast(tok_i));
         const tok_rec = parsed_art.token_buffer.getToken(tok_id);
+        if (win_opt) |wb| {
+            if (tok_rec.byte_offset > wb.end_byte +| 64) break;
+        }
         if (tok_rec.flags.is_synthesized) continue;
 
         if (tok_rec.kind == .dot) continue;
@@ -5973,7 +6237,32 @@ fn populateModuleUseAndPathSemanticTokens(
     }
 }
 
-/// Emits cohesive `SEM_TOK_ENUM_MEMBER` (`SEM_MOD_ATTRIBUTE`) spans across `@expect(…)` / `@allow(…)` rule selectors.
+/// Returns `true` when token `tok_i` is immediately followed by `(…)` or `[TypeArgs](…)`.
+fn isFollowedByCallParen(token_buffer: *const TokenBuffer, tok_i: usize) bool {
+    const tok_count = token_buffer.countTokens();
+    if (tok_i + 1 >= tok_count) return false;
+    const next_kind = token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_i + 1))).kind;
+    if (next_kind == .lparen) return true;
+    if (next_kind != .lbracket) return false;
+    var bracket_depth: u32 = 1;
+    const scan_limit = @min(tok_count, tok_i + 34);
+    var cur = tok_i + 2;
+    while (cur < scan_limit) : (cur += 1) {
+        const cur_kind = token_buffer.getToken(TokenIndex.fromInt(@intCast(cur))).kind;
+        if (cur_kind == .lbracket) {
+            bracket_depth += 1;
+        } else if (cur_kind == .rbracket) {
+            bracket_depth -= 1;
+            if (bracket_depth == 0) {
+                return cur + 1 < tok_count and
+                    token_buffer.getToken(TokenIndex.fromInt(@intCast(cur + 1))).kind == .lparen;
+            }
+        }
+    }
+    return false;
+}
+
+/// Classifies `test`/`bench` item introducers, `@cfg(…)` tokens, `@attr(key: val)` keys, and lint rule selectors.
 fn appendLintAttrSelectorSemanticSpans(
     arena_alloc: std.mem.Allocator,
     src: []const u8,
@@ -5982,6 +6271,7 @@ fn appendLintAttrSelectorSemanticSpans(
     parsed_art: *const query_db.ParsedCstArtifact,
     range_opt: ?LspRange,
     tok_skip: []bool,
+    tok_special: []u8,
     out_tokens: *std.ArrayListUnmanaged(RawSemanticToken),
 ) !void {
     const cst_total = parsed_art.cst_arena.countNodes();
@@ -5990,6 +6280,30 @@ fn appendLintAttrSelectorSemanticSpans(
     while (idx < cst_total) {
         const node_id = CstNodeIndex.fromInt(@intCast(idx));
         const node_rec = parsed_art.cst_arena.getNode(node_id);
+        if (node_rec.kind == .test_item or node_rec.kind == .bench_item) {
+            const sub_end = @min(cst_total, idx + @max(@as(usize, node_rec.subtree_size), 1));
+            var cur = idx + 1;
+            while (cur < sub_end) {
+                const child = parsed_art.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+                if (child.kind == .attribute) {
+                    cur += @max(@as(usize, child.subtree_size), 1);
+                    continue;
+                }
+                if (child.subtree_size <= 1 and !child.token.isNone() and child.token.asInt() < tok_count) {
+                    const t_rec = parsed_art.token_buffer.getToken(child.token);
+                    if (!t_rec.flags.is_synthesized and isIdentifierOrKeywordToken(t_rec.kind)) {
+                        const kw_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, child.token);
+                        if (std.mem.eql(u8, kw_lex, "test") or std.mem.eql(u8, kw_lex, "bench")) {
+                            tok_special[child.token.asInt()] = SPECIAL_TOK_CTX_KEYWORD;
+                        }
+                        break;
+                    }
+                }
+                cur += 1;
+            }
+            idx += 1;
+            continue;
+        }
         if (node_rec.kind != .attribute) {
             idx += 1;
             continue;
@@ -6023,65 +6337,134 @@ fn appendLintAttrSelectorSemanticSpans(
             }
         }
 
-        if ((std.mem.eql(u8, attr_name, "expect") or std.mem.eql(u8, attr_name, "allow")) and
-            !lparen_tok.isNone())
-        {
+        if (!lparen_tok.isNone()) {
             const start_tok_raw: usize = lparen_tok.asInt() + 1;
             const end_tok_raw: usize = if (!rparen_tok.isNone()) rparen_tok.asInt() else tok_count;
-            var t_cur: usize = start_tok_raw;
-            while (t_cur < end_tok_raw) {
-                const t_id = TokenIndex.fromInt(@intCast(t_cur));
-                const t_rec = parsed_art.token_buffer.getToken(t_id);
-                if (t_rec.flags.is_synthesized or t_rec.kind == .comma) {
+            if (std.mem.eql(u8, attr_name, "expect") or std.mem.eql(u8, attr_name, "allow")) {
+                var t_cur: usize = start_tok_raw;
+                while (t_cur < end_tok_raw) {
+                    const t_id = TokenIndex.fromInt(@intCast(t_cur));
+                    const t_rec = parsed_art.token_buffer.getToken(t_id);
+                    if (t_rec.flags.is_synthesized or t_rec.kind == .comma) {
+                        t_cur += 1;
+                        continue;
+                    }
+                    // Style and skip `<kw_arg>: <expr>` (such as `reason: "…"`):
+                    if (t_cur + 1 < end_tok_raw and
+                        parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur + 1))).kind == .colon)
+                    {
+                        if (isIdentifierOrKeywordToken(t_rec.kind)) {
+                            tok_special[t_cur] = SPECIAL_TOK_ATTR_PROP;
+                        }
+                        t_cur += 2;
+                        while (t_cur < end_tok_raw and
+                            parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur))).kind != .comma) : (t_cur += 1)
+                        {}
+                        continue;
+                    }
+                    if (isIdentifierOrKeywordToken(t_rec.kind)) {
+                        const sel_start = t_rec.byte_offset;
+                        var sel_end = t_rec.byte_offset +| t_rec.byte_len;
+                        tok_skip[t_cur] = true;
+                        t_cur += 1;
+                        while (t_cur + 1 < end_tok_raw) {
+                            const dash_rec = parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur)));
+                            const word_rec = parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur + 1)));
+                            if (dash_rec.kind == .minus and
+                                dash_rec.byte_offset == sel_end and
+                                isIdentifierOrKeywordToken(word_rec.kind) and
+                                word_rec.byte_offset == dash_rec.byte_offset +| dash_rec.byte_len)
+                            {
+                                tok_skip[t_cur] = true;
+                                tok_skip[t_cur + 1] = true;
+                                sel_end = word_rec.byte_offset +| word_rec.byte_len;
+                                t_cur += 2;
+                            } else {
+                                break;
+                            }
+                        }
+                        try appendSplitSemanticSpan(
+                            arena_alloc,
+                            src,
+                            line_idx,
+                            encoding,
+                            sel_start,
+                            sel_end,
+                            SEM_TOK_ENUM_MEMBER,
+                            SEM_MOD_ATTRIBUTE,
+                            range_opt,
+                            out_tokens,
+                        );
+                        continue;
+                    }
                     t_cur += 1;
-                    continue;
                 }
-                // Stop or skip `<kw_arg>: <expr>` (such as `reason: "…"`):
-                if (t_cur + 1 < end_tok_raw and
-                    parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur + 1))).kind == .colon)
-                {
-                    t_cur += 2;
-                    while (t_cur < end_tok_raw and
-                        parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur))).kind != .comma) : (t_cur += 1)
-                    {}
-                    continue;
-                }
-                if (isIdentifierOrKeywordToken(t_rec.kind)) {
-                    const sel_start = t_rec.byte_offset;
-                    var sel_end = t_rec.byte_offset +| t_rec.byte_len;
-                    tok_skip[t_cur] = true;
-                    t_cur += 1;
-                    while (t_cur + 1 < end_tok_raw) {
-                        const dash_rec = parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur)));
-                        const word_rec = parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur + 1)));
-                        if (dash_rec.kind == .minus and
-                            dash_rec.byte_offset == sel_end and
-                            isIdentifierOrKeywordToken(word_rec.kind) and
-                            word_rec.byte_offset == dash_rec.byte_offset +| dash_rec.byte_len)
-                        {
-                            tok_skip[t_cur] = true;
-                            tok_skip[t_cur + 1] = true;
-                            sel_end = word_rec.byte_offset +| word_rec.byte_len;
-                            t_cur += 2;
-                        } else {
-                            break;
+            } else if (std.mem.eql(u8, attr_name, "cfg")) {
+                var t_cur: usize = start_tok_raw;
+                while (t_cur < end_tok_raw) : (t_cur += 1) {
+                    const t_id = TokenIndex.fromInt(@intCast(t_cur));
+                    const t_rec = parsed_art.token_buffer.getToken(t_id);
+                    if (t_rec.flags.is_synthesized or !isIdentifierOrKeywordToken(t_rec.kind)) continue;
+                    if (t_rec.kind == .kw_and or t_rec.kind == .kw_or or t_rec.kind == .kw_not or
+                        t_rec.kind == .kw_is or t_rec.kind == .kw_true or t_rec.kind == .kw_false)
+                    {
+                        continue;
+                    }
+                    if (t_cur >= start_tok_raw + 2 and
+                        parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur - 1))).kind == .dot and
+                        std.mem.eql(
+                            u8,
+                            symbol_resolver.extractTokenSlice(
+                                src,
+                                &parsed_art.token_buffer,
+                                TokenIndex.fromInt(@intCast(t_cur - 2)),
+                            ),
+                            "feature",
+                        ))
+                    {
+                        tok_special[t_cur] = SPECIAL_TOK_CFG_FEAT_MEMBER;
+                        continue;
+                    }
+                    const cfg_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, t_id);
+                    if (CFG_KEY_SPEC_MAP.get(cfg_lex)) |cfg_spec| {
+                        const next_kind: ?TokenKind = if (t_cur + 1 < end_tok_raw)
+                            parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur + 1))).kind
+                        else
+                            null;
+                        switch (cfg_spec.kind) {
+                            .namespace => {
+                                if (next_kind == .dot) tok_special[t_cur] = SPECIAL_TOK_CFG_NAMESPACE;
+                            },
+                            .predicate_fn => tok_special[t_cur] = SPECIAL_TOK_CFG_FN,
+                            .feature_selector => {
+                                tok_special[t_cur] = if (next_kind == .lparen)
+                                    SPECIAL_TOK_CFG_FN
+                                else
+                                    SPECIAL_TOK_CFG_PROP;
+                            },
+                            .target_prop, .mode_prop => tok_special[t_cur] = SPECIAL_TOK_CFG_PROP,
                         }
                     }
-                    try appendSplitSemanticSpan(
-                        arena_alloc,
-                        src,
-                        line_idx,
-                        encoding,
-                        sel_start,
-                        sel_end,
-                        SEM_TOK_ENUM_MEMBER,
-                        SEM_MOD_ATTRIBUTE,
-                        range_opt,
-                        out_tokens,
-                    );
-                    continue;
                 }
-                t_cur += 1;
+            } else {
+                var inner_depth: u32 = 0;
+                var t_cur: usize = start_tok_raw;
+                while (t_cur < end_tok_raw) : (t_cur += 1) {
+                    const t_rec = parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur)));
+                    if (t_rec.flags.is_synthesized) continue;
+                    if (t_rec.kind == .lparen or t_rec.kind == .lbracket or t_rec.kind == .lbrace) {
+                        inner_depth += 1;
+                    } else if (t_rec.kind == .rparen or t_rec.kind == .rbracket or t_rec.kind == .rbrace) {
+                        inner_depth -|= 1;
+                    } else if (inner_depth == 0 and isIdentifierOrKeywordToken(t_rec.kind) and
+                        t_cur + 1 < end_tok_raw and
+                        parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur + 1))).kind == .colon and
+                        (t_cur == start_tok_raw or
+                            parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur - 1))).kind == .comma))
+                    {
+                        tok_special[t_cur] = SPECIAL_TOK_ATTR_PROP;
+                    }
+                }
             }
         }
         idx = sub_end;
@@ -6106,6 +6489,17 @@ fn computeSemanticTokensData(
     var parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse return &.{};
 
     const tok_count = parsed_art.token_buffer.countTokens();
+    const win_opt: ?SemanticByteWindow = if (range_opt) |rng| .{
+        .start_byte = @intCast(@min(line_idx.resolveByteOffset(src, rng.start.line, 0, .utf8), src.len)),
+        .end_byte = @intCast(@min(
+            if (rng.end.line +| 1 < line_idx.countLines())
+                line_idx.resolveByteOffset(src, rng.end.line +| 1, 0, .utf8)
+            else
+                src.len,
+            src.len,
+        )),
+    } else null;
+
     var tok_symbols = try arena_alloc.alloc(SymbolIndex, tok_count);
     @memset(tok_symbols, .none);
     var tok_extra_mods = try arena_alloc.alloc(u32, tok_count);
@@ -6118,6 +6512,8 @@ fn computeSemanticTokensData(
     @memset(tok_ns_tier, 0);
     const tok_skip = try arena_alloc.alloc(bool, tok_count);
     @memset(tok_skip, false);
+    const tok_special = try arena_alloc.alloc(u8, tok_count);
+    @memset(tok_special, 0);
     var fmt_interps_by_tok: std.AutoHashMapUnmanaged(u32, []const type_system.InterpHoleSpec) = .empty;
 
     // Map AST nodes and MVS move/mutation sites from per-`DefId` `BodySemanticSideTables`:
@@ -6126,6 +6522,16 @@ fn computeSemanticTokensData(
         switch (entry.kind) {
             .mod_decl, .use_decl, .ffi_extern_block => continue,
             else => {},
+        }
+        if (win_opt) |wb| {
+            if (computeCstSubtreeByteSpan(
+                file_id,
+                &parsed_art.token_buffer,
+                &parsed_art.cst_arena,
+                entry.cst_node,
+            )) |entry_sp| {
+                if (entry_sp.end_byte < wb.start_byte or entry_sp.start_byte > wb.end_byte) continue;
+            }
         }
         const side_tables = (try session.db.getDefSideTables(entry.def_id)) orelse continue;
         parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse return &.{};
@@ -6206,6 +6612,13 @@ fn computeSemanticTokensData(
                 }
             }
         }
+        for (side_tables.binder_tokens) |bt| {
+            if (bt.sym_idx.isNone() or bt.sym_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
+            if (side_tables.resolveBinderToken(&parsed_art.ast_arena, tok_count, bt)) |bt_tok| {
+                tok_symbols[bt_tok.asInt()] = bt.sym_idx;
+                tok_is_decl[bt_tok.asInt()] = true;
+            }
+        }
     }
 
     // Map live Pass-1 declaration spans in `file_id`:
@@ -6241,6 +6654,7 @@ fn computeSemanticTokensData(
         file_id,
         src,
         parsed_art,
+        win_opt,
         tok_symbols,
         tok_is_decl,
         tok_ns_tier,
@@ -6255,11 +6669,17 @@ fn computeSemanticTokensData(
         parsed_art,
         range_opt,
         tok_skip,
+        tok_special,
         &raw_tokens,
     );
-    var is_prev_at = false;
 
-    var tok_i: usize = 0;
+    var tok_i: usize = if (win_opt) |wb|
+        lowerBoundTokenEndingAtOrAfter(&parsed_art.token_buffer, wb.start_byte) -| 2
+    else
+        0;
+    var is_prev_at = tok_i > 0 and
+        parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_i - 1))).kind == .at;
+
     while (tok_i < tok_count) : (tok_i += 1) {
         const tok_id = TokenIndex.fromInt(@intCast(tok_i));
         const tok_rec = parsed_art.token_buffer.getToken(tok_id);
@@ -6280,6 +6700,10 @@ fn computeSemanticTokensData(
                     &raw_tokens,
                 );
             }
+        }
+
+        if (win_opt) |wb| {
+            if (tok_rec.byte_offset > wb.end_byte and tok_rec.kind != .eof) break;
         }
 
         if (tok_rec.flags.is_synthesized or tok_rec.byte_len == 0 or tok_rec.kind == .eof) continue;
@@ -6386,6 +6810,32 @@ fn computeSemanticTokensData(
         }
         is_prev_at = false;
 
+        if (tok_special[tok_i] != 0 and tok_special[tok_i] != SPECIAL_TOK_ATTR_PROP) {
+            const spec_cls: struct { tok_type: u32, mod_bits: u32 } = switch (tok_special[tok_i]) {
+                SPECIAL_TOK_CTX_KEYWORD => .{ .tok_type = SEM_TOK_KEYWORD, .mod_bits = 0 },
+                SPECIAL_TOK_CFG_NAMESPACE => .{ .tok_type = SEM_TOK_NAMESPACE, .mod_bits = SEM_MOD_DEFAULT_LIB },
+                SPECIAL_TOK_CFG_PROP => .{
+                    .tok_type = SEM_TOK_PROPERTY,
+                    .mod_bits = SEM_MOD_READONLY | SEM_MOD_DEFAULT_LIB,
+                },
+                SPECIAL_TOK_CFG_FN => .{ .tok_type = SEM_TOK_FUNCTION, .mod_bits = SEM_MOD_DEFAULT_LIB },
+                else => .{ .tok_type = SEM_TOK_ENUM_MEMBER, .mod_bits = SEM_MOD_ATTRIBUTE },
+            };
+            try appendSplitSemanticSpan(
+                arena_alloc,
+                src,
+                line_idx,
+                session.position_encoding,
+                tok_start,
+                tok_end,
+                spec_cls.tok_type,
+                spec_cls.mod_bits | tok_extra_mods[tok_i],
+                range_opt,
+                &raw_tokens,
+            );
+            continue;
+        }
+
         if (!tok_symbols[tok_i].isNone()) {
             const sym_style = classifySymbolSemanticStyle(session, tok_symbols[tok_i], tok_is_decl[tok_i]);
             try appendSplitSemanticSpan(
@@ -6397,6 +6847,22 @@ fn computeSemanticTokensData(
                 tok_end,
                 sym_style.tok_type,
                 sym_style.mod_bits | tok_extra_mods[tok_i],
+                range_opt,
+                &raw_tokens,
+            );
+            continue;
+        }
+
+        if (tok_special[tok_i] == SPECIAL_TOK_ATTR_PROP) {
+            try appendSplitSemanticSpan(
+                arena_alloc,
+                src,
+                line_idx,
+                session.position_encoding,
+                tok_start,
+                tok_end,
+                SEM_TOK_PROPERTY,
+                tok_extra_mods[tok_i],
                 range_opt,
                 &raw_tokens,
             );
@@ -6438,8 +6904,11 @@ fn computeSemanticTokensData(
             continue;
         }
 
-        const is_contextual_or_qual_variant = tok_rec.kind == .type_ident and tok_i > 0 and
-            parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_i - 1))).kind == .dot and
+        const prev_tok_kind: ?TokenKind = if (tok_i > 0)
+            parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_i - 1))).kind
+        else
+            null;
+        const is_contextual_or_qual_variant = tok_rec.kind == .type_ident and prev_tok_kind == .dot and
             (tok_i == 1 or
                 parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_i - 2))).kind != .ident);
 
@@ -6459,11 +6928,21 @@ fn computeSemanticTokensData(
                 .tok_type = SEM_TOK_VARIABLE,
                 .mod_bits = SEM_MOD_READONLY | SEM_MOD_STATIC | tok_extra_mods[tok_i],
             },
-            .ident => if (BUILTIN_ROOT_NAMESPACE_SET.has(lexeme))
+            .ident => if (prev_tok_kind == .dot)
+                .{
+                    .tok_type = if (isFollowedByCallParen(&parsed_art.token_buffer, tok_i))
+                        SEM_TOK_METHOD
+                    else
+                        SEM_TOK_PROPERTY,
+                    .mod_bits = tok_extra_mods[tok_i],
+                }
+            else if (prev_tok_kind != .kw_fn and isFollowedByCallParen(&parsed_art.token_buffer, tok_i))
+                .{ .tok_type = SEM_TOK_FUNCTION, .mod_bits = tok_extra_mods[tok_i] }
+            else if (BUILTIN_ROOT_NAMESPACE_SET.has(lexeme))
                 .{ .tok_type = SEM_TOK_NAMESPACE, .mod_bits = SEM_MOD_DEFAULT_LIB }
             else
                 .{ .tok_type = SEM_TOK_VARIABLE, .mod_bits = tok_extra_mods[tok_i] },
-            .kw_self_val => .{ .tok_type = SEM_TOK_PARAMETER, .mod_bits = tok_extra_mods[tok_i] },
+            .kw_self_val => .{ .tok_type = SEM_TOK_PARAMETER, .mod_bits = SEM_MOD_DEFAULT_LIB | tok_extra_mods[tok_i] },
             .kw_self_type => .{ .tok_type = SEM_TOK_TYPE, .mod_bits = 0 },
             .kw_own => .{ .tok_type = SEM_TOK_MODIFIER, .mod_bits = SEM_MOD_CONSUMED_MOVE },
             .kw_mut, .kw_var => .{ .tok_type = SEM_TOK_MODIFIER, .mod_bits = SEM_MOD_MUTABLE },
@@ -6471,6 +6950,7 @@ fn computeSemanticTokensData(
             .kw_async, .kw_await => .{ .tok_type = SEM_TOK_KEYWORD, .mod_bits = SEM_MOD_ASYNC },
             .kw_unsafe, .kw_extern => .{ .tok_type = SEM_TOK_KEYWORD, .mod_bits = SEM_MOD_UNSAFE },
             .kw_true, .kw_false, .string_lit, .char_lit, .byte_lit, .byte_string_lit => null,
+            .pipe, .pipepipe => .{ .tok_type = SEM_TOK_OPERATOR, .mod_bits = 0 },
             .int_lit, .float_lit => .{ .tok_type = SEM_TOK_NUMBER, .mod_bits = 0 },
             else => if (@backingInt(tok_rec.kind) <= @backingInt(TokenKind.kw_not))
                 .{ .tok_type = SEM_TOK_KEYWORD, .mod_bits = 0 }
@@ -7129,6 +7609,20 @@ fn resolveCursorTarget(
                         }
                     }
 
+                    const body_tok_count = parsed_art.token_buffer.countTokens();
+                    for (side_tables.binder_tokens) |bt| {
+                        if (bt.sym_idx.isNone() or
+                            bt.sym_idx.asInt() >= session.db.symbol_table.countSymbols())
+                        {
+                            continue;
+                        }
+                        if (side_tables.resolveBinderToken(&parsed_art.ast_arena, body_tok_count, bt) == tok_idx) {
+                            result.symbol_index = bt.sym_idx;
+                            result.type_id = session.db.symbol_table.getSymbol(bt.sym_idx).type_id;
+                            return result;
+                        }
+                    }
+
                     const explicit_field = tryResolveExplicitFieldTokenInDef(
                         session,
                         file_id,
@@ -7188,6 +7682,26 @@ fn resolveCursorTarget(
                             result.type_id = session.db.symbol_table.getSymbol(nom_sym_idx).type_id;
                             return result;
                         }
+                    }
+                }
+                // Match references to enclosing `.type_param_sym` / `.const_param_sym` in `(path: P, /) -> P`:
+                const pre_tok_kind: TokenKind = if (tok_idx.asInt() > 0)
+                    parsed_art.token_buffer.getToken(TokenIndex.fromInt(tok_idx.asInt() - 1)).kind
+                else
+                    .eof;
+                if (pre_tok_kind != .dot and isUserIdentifierToken(tok_rec.kind)) {
+                    const enc_gen_sym = resolveEnclosingGenericParamRef(
+                        session,
+                        file_id,
+                        parsed_art,
+                        enc_entry.*,
+                        result.token_span,
+                        tok_lex,
+                    );
+                    if (!enc_gen_sym.isNone()) {
+                        result.symbol_index = enc_gen_sym;
+                        result.type_id = session.db.symbol_table.getSymbol(enc_gen_sym).type_id;
+                        return result;
                     }
                 }
             }
@@ -7658,42 +8172,418 @@ fn extractDeclarationDocComments(
     return joinDocLines(arena_alloc, doc_lines.items);
 }
 
+/// Resolves a `.type_param_sym` or `.const_param_sym` named `tok_lex` inside the innermost item/method at `tok_span`.
+fn resolveEnclosingGenericParamRef(
+    session: *LspSession,
+    file_id: FileId,
+    parsed_art: *const query_db.ParsedCstArtifact,
+    enc_entry: query_db.ItemTreeEntry,
+    tok_span: Span,
+    tok_lex: []const u8,
+) SymbolIndex {
+    if (session.db.getFileLiveSymbolBounds(file_id)) |bounds| {
+        var sym_raw = bounds.sym_start;
+        while (sym_raw < bounds.sym_end and sym_raw < session.db.symbol_table.countSymbols()) : (sym_raw += 1) {
+            const cand_idx = SymbolIndex.fromInt(sym_raw);
+            const cand_sym = session.db.symbol_table.getSymbol(cand_idx).*;
+            if (cand_sym.owner_def_id != enc_entry.def_id or cand_sym.target_scope.isNone()) continue;
+            if (cand_sym.cst_node.isNone() or cand_sym.cst_node.asInt() >= parsed_art.cst_arena.countNodes()) {
+                continue;
+            }
+            const sub_span = computeCstSubtreeByteSpan(
+                file_id,
+                &parsed_art.token_buffer,
+                &parsed_art.cst_arena,
+                cand_sym.cst_node,
+            ) orelse continue;
+            if (tok_span.start_byte < sub_span.start_byte or tok_span.end_byte > sub_span.end_byte) continue;
+            for (session.db.symbol_table.getScopeMembers(cand_sym.target_scope)) |mem_idx| {
+                const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
+                if ((mem_sym.kind == .type_param_sym or mem_sym.kind == .const_param_sym) and
+                    std.mem.eql(u8, mem_sym.name_text, tok_lex))
+                {
+                    return mem_idx;
+                }
+            }
+        }
+    }
+    if (session.db.symbol_table.def_to_symbol.get(enc_entry.def_id.asInt())) |entry_sym_idx| {
+        const entry_sym = session.db.symbol_table.getSymbol(entry_sym_idx).*;
+        if (!entry_sym.target_scope.isNone()) {
+            for (session.db.symbol_table.getScopeMembers(entry_sym.target_scope)) |mem_idx| {
+                const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
+                if ((mem_sym.kind == .type_param_sym or mem_sym.kind == .const_param_sym) and
+                    std.mem.eql(u8, mem_sym.name_text, tok_lex))
+                {
+                    return mem_idx;
+                }
+            }
+        }
+    }
+    return .none;
+}
+
+/// Emits non-synthesized leaf tokens inside CST `[cst_start .. cst_end)` collapsing multiline trivia into single spaces.
+fn writeCstTokenRangeCompact(
+    src: []const u8,
+    token_buffer: *const TokenBuffer,
+    cst_arena: *const LosslessCstArena,
+    cst_start: usize,
+    cst_end: usize,
+    writer: *std.Io.Writer,
+) !bool {
+    const limit = @min(cst_end, cst_arena.countNodes());
+    const tok_count = token_buffer.countTokens();
+    var first_tok: TokenIndex = .none;
+    var last_tok: TokenIndex = .none;
+    var cur = cst_start;
+    while (cur < limit) : (cur += 1) {
+        const sub = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+        const is_leaf = sub.subtree_size <= 1 and !sub.flags.is_bracketed;
+        if (!is_leaf or sub.flags.is_missing_or_injected or sub.token.isNone() or sub.token.asInt() >= tok_count) {
+            continue;
+        }
+        if (first_tok.isNone()) first_tok = sub.token;
+        last_tok = sub.token;
+    }
+    if (first_tok.isNone() or last_tok.isNone()) return false;
+
+    var prev_end: u32 = 0;
+    var prev_kind: TokenKind = .eof;
+    var has_prev = false;
+    var tok_raw = first_tok.asInt();
+    while (tok_raw <= last_tok.asInt() and tok_raw < tok_count) : (tok_raw += 1) {
+        const tok_id = TokenIndex.fromInt(tok_raw);
+        const rec = token_buffer.getToken(tok_id);
+        if (rec.flags.is_synthesized or rec.byte_len == 0) continue;
+        // Skip trailing comma immediately preceding closing `]` or `)`:
+        if (rec.kind == .comma and tok_raw + 1 <= last_tok.asInt()) {
+            const nxt = token_buffer.getToken(TokenIndex.fromInt(tok_raw + 1));
+            if (nxt.kind == .rbracket or nxt.kind == .rparen) continue;
+        }
+        const lex = symbol_resolver.extractTokenSlice(src, token_buffer, tok_id);
+        if (lex.len == 0) continue;
+        if (has_prev and rec.byte_offset > prev_end) {
+            const is_tight_open = prev_kind == .lparen or prev_kind == .lbracket;
+            const is_tight_close = rec.kind == .rparen or rec.kind == .rbracket or
+                rec.kind == .comma or rec.kind == .colon or rec.kind == .semi;
+            if (!is_tight_open and !is_tight_close) {
+                try writer.writeByte(' ');
+            }
+        }
+        try writer.writeAll(lex);
+        prev_end = rec.byte_offset +| rec.byte_len;
+        prev_kind = rec.kind;
+        has_prev = true;
+    }
+    return has_prev;
+}
+
+/// Resolves the live CST declaration node for `sym` inside `sym.decl_span.file_id` when loaded.
+fn resolveSymbolLiveDeclCst(
+    session: *LspSession,
+    sym: SymbolRecord,
+) ?struct { src: []const u8, parsed: *const query_db.ParsedCstArtifact, cst_node: CstNodeIndex } {
+    const fid = sym.decl_span.file_id;
+    if (fid.isNone() or !session.db.source_inputs.contains(fid.asInt())) return null;
+    const src = session.db.getSourceText(fid) catch return null;
+    _ = session.db.parseCst(fid) catch return null;
+    const parsed = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse return null;
+    if (!sym.cst_node.isNone() and sym.cst_node.asInt() < parsed.cst_arena.countNodes()) {
+        return .{ .src = src, .parsed = parsed, .cst_node = sym.cst_node };
+    }
+    if (!sym.def_id.isNone() and sym.def_id.fileId() == fid) {
+        if (session.db.extractItemTree(fid) catch null) |tree| {
+            if (tree.getEntry(sym.def_id)) |entry| {
+                if (!entry.cst_node.isNone() and entry.cst_node.asInt() < parsed.cst_arena.countNodes()) {
+                    return .{ .src = src, .parsed = parsed, .cst_node = entry.cst_node };
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// Formats `[P: str | Path, const N: usize = 8]` generic parameters for `sym_idx` into `writer`.
+fn writeFormattedGenericParams(
+    session: *LspSession,
+    sym_idx: SymbolIndex,
+    sym: SymbolRecord,
+    writer: *std.Io.Writer,
+) !void {
+    const gen_specs = session.db.symbol_table.getGenericParamSpecs(sym_idx);
+    if (gen_specs.len == 0) return;
+
+    const CstRange = struct { start: usize, end: usize };
+    var tp_csts: [32]CstRange = undefined;
+    var tp_cst_count: usize = 0;
+    const decl_cst_opt = resolveSymbolLiveDeclCst(session, sym);
+    if (decl_cst_opt) |dc| {
+        const start_idx: usize = dc.cst_node.asInt();
+        const end_idx = @min(
+            start_idx + @max(@as(usize, dc.parsed.cst_arena.getNode(dc.cst_node).subtree_size), 1),
+            dc.parsed.cst_arena.countNodes(),
+        );
+        var cur = start_idx + 1;
+        while (cur < end_idx and tp_cst_count < tp_csts.len) {
+            const node = dc.parsed.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+            if (node.kind == .param_list or node.kind == .where_clause or
+                node.kind == .block or node.kind == .fn_expr_body or node.kind == .subscript_arm)
+            {
+                break;
+            }
+            if ((node.kind == .attribute or node.kind == .visibility_modifier) and node.subtree_size > 1) {
+                cur += @max(@as(usize, node.subtree_size), 1);
+                continue;
+            }
+            if (node.kind == .type_param) {
+                const tp_end = @min(cur + @max(@as(usize, node.subtree_size), 1), end_idx);
+                tp_csts[tp_cst_count] = .{ .start = cur + 1, .end = tp_end };
+                tp_cst_count += 1;
+                cur = tp_end;
+                continue;
+            }
+            cur += 1;
+        }
+    }
+
+    var type_buf: [512]u8 = undefined;
+    try writer.writeByte('[');
+    for (gen_specs, 0..) |gspec, i| {
+        if (i > 0) try writer.writeAll(", ");
+        if (decl_cst_opt != null and i < tp_cst_count) {
+            const dc = decl_cst_opt.?;
+            if (try writeCstTokenRangeCompact(
+                dc.src,
+                &dc.parsed.token_buffer,
+                &dc.parsed.cst_arena,
+                tp_csts[i].start,
+                tp_csts[i].end,
+                writer,
+            )) {
+                continue;
+            }
+        }
+        if (gspec.is_const) try writer.writeAll("const ");
+        try writer.writeAll(gspec.name_text);
+        if (!sym.target_scope.isNone() and (gspec.is_const or gspec.has_explicit_bound)) {
+            for (session.db.symbol_table.getScopeMembers(sym.target_scope)) |mem_idx| {
+                const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
+                if (mem_sym.name != gspec.name) continue;
+                const bound_ty: TypeId = if (gspec.is_const)
+                    mem_sym.type_id
+                else if (!mem_sym.type_id.isPrimitiveOrSentinel() and
+                    session.db.type_pool.getTag(mem_sym.type_id) == .type_param)
+                    TypeId.fromInt(session.db.type_pool.getNode(mem_sym.type_id).lhs)
+                else
+                    .err_ty;
+                if (!bound_ty.isError()) {
+                    const bound_str = session.db.type_pool.formatTypeDisplay(
+                        bound_ty,
+                        &session.db.symbol_table,
+                        &session.db.interner,
+                        &type_buf,
+                    );
+                    try writer.print(": {s}", .{bound_str});
+                }
+                break;
+            }
+        }
+        if (gspec.has_default and !gspec.default_type_id.isError()) {
+            const def_str = session.db.type_pool.formatTypeDisplay(
+                gspec.default_type_id,
+                &session.db.symbol_table,
+                &session.db.interner,
+                &type_buf,
+            );
+            try writer.print(" = {s}", .{def_str});
+        }
+    }
+    try writer.writeByte(']');
+}
+
+/// Formats `type P: str | Path` hover header for a `.type_param_sym` symbol into `writer`.
+fn writeFormattedTypeParamHover(
+    session: *LspSession,
+    sym: SymbolRecord,
+    writer: *std.Io.Writer,
+) !void {
+    const fid = sym.decl_span.file_id;
+    if (!fid.isNone() and session.db.source_inputs.contains(fid.asInt())) {
+        if (session.db.getSourceText(fid)) |src| {
+            _ = session.db.parseCst(fid) catch {};
+            if (session.db.parsed_artifacts.getPtr(fid.asInt())) |parsed| {
+                const live_sp = session.db.resolveLiveSymbolDeclSpan(
+                    findSymbolIndexByRecord(session, sym),
+                ) catch sym.decl_span;
+                const cst_total = parsed.cst_arena.countNodes();
+                var cur: usize = 0;
+                while (cur < cst_total) : (cur += 1) {
+                    const node = parsed.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+                    if (node.kind != .type_param) continue;
+                    const tp_end = @min(cur + @max(@as(usize, node.subtree_size), 1), cst_total);
+                    if (computeCstSubtreeByteSpan(
+                        fid,
+                        &parsed.token_buffer,
+                        &parsed.cst_arena,
+                        CstNodeIndex.fromInt(@intCast(cur)),
+                    )) |tp_sp| {
+                        if (live_sp.start_byte >= tp_sp.start_byte and live_sp.end_byte <= tp_sp.end_byte) {
+                            try writer.writeAll("type ");
+                            if (try writeCstTokenRangeCompact(
+                                src,
+                                &parsed.token_buffer,
+                                &parsed.cst_arena,
+                                cur + 1,
+                                tp_end,
+                                writer,
+                            )) {
+                                return;
+                            }
+                        }
+                    }
+                    cur = tp_end - 1;
+                }
+            }
+        } else |_| {}
+    }
+
+    var type_buf: [512]u8 = undefined;
+    try writer.print("type {s}", .{sym.name_text});
+    if (!sym.type_id.isPrimitiveOrSentinel() and session.db.type_pool.getTag(sym.type_id) == .type_param) {
+        const bound_ty = TypeId.fromInt(session.db.type_pool.getNode(sym.type_id).lhs);
+        if (!bound_ty.isError() and bound_ty != .group_copy) {
+            const bound_str = session.db.type_pool.formatTypeDisplay(
+                bound_ty,
+                &session.db.symbol_table,
+                &session.db.interner,
+                &type_buf,
+            );
+            try writer.print(": {s}", .{bound_str});
+        }
+    }
+}
+
+/// Finds `SymbolIndex` matching `sym`'s `(decl_span, name)` inside `sym.decl_span.file_id`.
+fn findSymbolIndexByRecord(session: *const LspSession, sym: SymbolRecord) SymbolIndex {
+    if (session.db.getFileLiveSymbolBounds(sym.decl_span.file_id)) |bounds| {
+        var idx = bounds.sym_start;
+        while (idx < bounds.sym_end and idx < session.db.symbol_table.countSymbols()) : (idx += 1) {
+            const cand_idx = SymbolIndex.fromInt(idx);
+            const cand = session.db.symbol_table.getSymbol(cand_idx).*;
+            if (cand.kind == sym.kind and cand.name == sym.name and
+                cand.decl_span.start_byte == sym.decl_span.start_byte)
+            {
+                return cand_idx;
+            }
+        }
+    }
+    return .none;
+}
+
+/// Maximum single-line column width for hover function signatures before multi-line wrapping (`80`).
+const MAX_FLAT_HOVER_SIG_COLS: usize = 80;
+
 /// Formats a function or method signature string (with generics and `/` / `*` parameter zones) into `writer`.
 fn writeFormattedFnSignature(
     session: *LspSession,
     sym_idx: SymbolIndex,
     sym: SymbolRecord,
     is_stripping_self_receiver: bool,
+    allow_multiline: bool,
+    prefix_cols: usize,
     writer: *std.Io.Writer,
     param_labels_out: ?*std.ArrayListUnmanaged([]const u8),
     arena_alloc: std.mem.Allocator,
 ) !void {
+    var head_buf = std.Io.Writer.Allocating.init(arena_alloc);
+    const head_writer = &head_buf.writer;
     if (!is_stripping_self_receiver and sym.visibility != .private) {
-        try writer.print("{s} ", .{sym.visibility.asKeywordSlice()});
+        try head_writer.print("{s} ", .{sym.visibility.asKeywordSlice()});
     }
-    if (sym.flags.is_comptime) try writer.writeAll("comptime ");
+    if (sym.flags.is_comptime) try head_writer.writeAll("comptime ");
     const sig_view_opt = if (!sym.type_id.isPrimitiveOrSentinel())
         session.db.type_pool.getFnSignatureView(sym.type_id)
     else
         null;
-    if (sig_view_opt) |sig_v| {
-        if (sig_v.is_async) try writer.writeAll("async ");
-    }
-    if (sym.flags.is_extern) try writer.writeAll("extern ");
-    try writer.print("fn {s}", .{sym.name_text});
-
-    const gen_specs = session.db.symbol_table.getGenericParamSpecs(sym_idx);
-    if (gen_specs.len > 0) {
-        try writer.writeByte('[');
-        for (gen_specs, 0..) |gspec, i| {
-            if (i > 0) try writer.writeAll(", ");
-            if (gspec.is_const) try writer.writeAll("const ");
-            try writer.writeAll(gspec.name_text);
+    const decl_cst_opt = resolveSymbolLiveDeclCst(session, sym);
+    var cst_param_ranges: [64]struct { start: usize, end: usize } = undefined;
+    var cst_param_count: usize = 0;
+    var cst_ret_range: ?struct { start: usize, end: usize } = null;
+    var cst_is_async = false;
+    if (decl_cst_opt) |dc| {
+        const start_idx: usize = dc.cst_node.asInt();
+        const end_idx = @min(
+            start_idx + @max(@as(usize, dc.parsed.cst_arena.getNode(dc.cst_node).subtree_size), 1),
+            dc.parsed.cst_arena.countNodes(),
+        );
+        var after_params = false;
+        var arrow_cst: ?usize = null;
+        var ret_end_cst: usize = end_idx;
+        var cur = start_idx + 1;
+        while (cur < end_idx) {
+            const node = dc.parsed.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+            if (node.kind == .where_clause or node.kind == .block or
+                node.kind == .fn_expr_body or node.kind == .subscript_arm)
+            {
+                ret_end_cst = cur;
+                break;
+            }
+            if ((node.kind == .attribute or node.kind == .visibility_modifier or node.kind == .type_param) and
+                node.subtree_size > 1)
+            {
+                cur += @max(@as(usize, node.subtree_size), 1);
+                continue;
+            }
+            if (node.kind == .param_list) {
+                const pl_end = @min(cur + @max(@as(usize, node.subtree_size), 1), end_idx);
+                var pl_cur = cur + 1;
+                while (pl_cur < pl_end and cst_param_count < cst_param_ranges.len) {
+                    const p_node = dc.parsed.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(pl_cur)));
+                    if (p_node.kind == .fn_param) {
+                        const fp_end = @min(pl_cur + @max(@as(usize, p_node.subtree_size), 1), pl_end);
+                        cst_param_ranges[cst_param_count] = .{ .start = pl_cur + 1, .end = fp_end };
+                        cst_param_count += 1;
+                        pl_cur = fp_end;
+                        continue;
+                    }
+                    pl_cur += 1;
+                }
+                after_params = true;
+                cur = pl_end;
+                continue;
+            }
+            const is_leaf = node.subtree_size <= 1 and !node.flags.is_bracketed;
+            if (is_leaf and !node.flags.is_missing_or_injected and !node.token.isNone() and
+                node.token.asInt() < dc.parsed.token_buffer.countTokens())
+            {
+                const tk = dc.parsed.token_buffer.getToken(node.token).kind;
+                if (!after_params and tk == .kw_async) {
+                    cst_is_async = true;
+                } else if (after_params and tk == .arrow and arrow_cst == null) {
+                    arrow_cst = cur + 1;
+                } else if (after_params and tk == .semi and arrow_cst != null) {
+                    ret_end_cst = cur;
+                    break;
+                }
+            }
+            cur += 1;
         }
-        try writer.writeByte(']');
+        if (arrow_cst) |a_start| {
+            if (a_start < ret_end_cst) cst_ret_range = .{ .start = a_start, .end = ret_end_cst };
+        }
     }
 
-    try writer.writeByte('(');
+    if (sig_view_opt) |sig_v| {
+        if (sig_v.is_async) try head_writer.writeAll("async ");
+    } else if (cst_is_async) {
+        try head_writer.writeAll("async ");
+    }
+    if (sym.flags.is_extern) try head_writer.writeAll("extern ");
+    try head_writer.print("fn {s}", .{sym.name_text});
+
+    try writeFormattedGenericParams(session, sym_idx, sym, head_writer);
+
     const param_specs = session.db.symbol_table.getFnParamSpecs(sym_idx);
     const arity: usize = if (sig_view_opt) |sv| sv.paramCount() else param_specs.len;
     const start_param: usize = if (is_stripping_self_receiver and param_specs.len > 0 and
@@ -7702,9 +8592,9 @@ fn writeFormattedFnSignature(
     else
         0;
 
+    var display_items: std.ArrayListUnmanaged([]const u8) = .empty;
     var has_emitted_slash = false;
     var has_emitted_star = false;
-    var written_items: usize = 0;
     var type_buf: [512]u8 = undefined;
 
     var p_idx: usize = start_param;
@@ -7714,19 +8604,14 @@ fn writeFormattedFnSignature(
             p_idx > 0 and p_idx - 1 < param_specs.len and
             param_specs[p_idx - 1].is_positional_only and !p_spec.is_positional_only)
         {
-            if (written_items > 0) try writer.writeAll(", ");
-            try writer.writeByte('/');
-            written_items += 1;
+            try display_items.append(arena_alloc, "/");
             has_emitted_slash = true;
         }
         if (!has_emitted_star and p_spec.is_keyword_only) {
-            if (written_items > 0) try writer.writeAll(", ");
-            try writer.writeByte('*');
-            written_items += 1;
+            try display_items.append(arena_alloc, "*");
             has_emitted_star = true;
         }
 
-        if (written_items > 0) try writer.writeAll(", ");
         var one_param_buf = std.Io.Writer.Allocating.init(arena_alloc);
         const param_writer = &one_param_buf.writer;
 
@@ -7743,7 +8628,17 @@ fn writeFormattedFnSignature(
                 .err_ty;
 
             if (std.mem.eql(u8, p_spec.name_text, "self")) {
-                switch (p_mode) {
+                if (sig_view_opt == null and decl_cst_opt != null and p_idx < cst_param_count) {
+                    const dc = decl_cst_opt.?;
+                    _ = try writeCstTokenRangeCompact(
+                        dc.src,
+                        &dc.parsed.token_buffer,
+                        &dc.parsed.cst_arena,
+                        cst_param_ranges[p_idx].start,
+                        cst_param_ranges[p_idx].end,
+                        param_writer,
+                    );
+                } else switch (p_mode) {
                     .sink_mode => try param_writer.writeAll("own self"),
                     .set_mode => try param_writer.writeAll("&out self"),
                     .inout_mode => try param_writer.writeAll("&mut self"),
@@ -7779,8 +8674,58 @@ fn writeFormattedFnSignature(
                     },
                     .let_mode => {},
                 }
-                const formatted_pty = session.db.type_pool.formatType(p_ty, &session.db.symbol_table, &type_buf);
-                try param_writer.writeAll(formatted_pty);
+                var wrote_cst_fallback = false;
+                if (p_ty.isError() and decl_cst_opt != null and p_idx < cst_param_count) {
+                    const dc = decl_cst_opt.?;
+                    const pr = cst_param_ranges[p_idx];
+                    var colon_after: ?usize = null;
+                    var eq_at: usize = pr.end;
+                    var b_depth: u32 = 0;
+                    var p_depth: u32 = 0;
+                    var scan_c = pr.start;
+                    while (scan_c < pr.end) : (scan_c += 1) {
+                        const sub = dc.parsed.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(scan_c)));
+                        if (sub.kind == .attribute and sub.subtree_size > 1) {
+                            scan_c += @as(usize, sub.subtree_size) - 1;
+                            continue;
+                        }
+                        const is_leaf = sub.subtree_size <= 1 and !sub.flags.is_bracketed;
+                        if (!is_leaf or sub.flags.is_missing_or_injected or sub.token.isNone() or
+                            sub.token.asInt() >= dc.parsed.token_buffer.countTokens()) continue;
+                        const tk = dc.parsed.token_buffer.getToken(sub.token).kind;
+                        if (tk == .lbracket) b_depth += 1 else if (tk == .rbracket) b_depth -|= 1;
+                        if (tk == .lparen) p_depth += 1 else if (tk == .rparen) p_depth -|= 1;
+                        if (b_depth == 0 and p_depth == 0) {
+                            if (tk == .colon and colon_after == null) {
+                                colon_after = scan_c + 1;
+                            } else if (tk == .eq and colon_after != null) {
+                                eq_at = scan_c;
+                                break;
+                            }
+                        }
+                    }
+                    if (colon_after) |c_start| {
+                        if (c_start < eq_at) {
+                            wrote_cst_fallback = try writeCstTokenRangeCompact(
+                                dc.src,
+                                &dc.parsed.token_buffer,
+                                &dc.parsed.cst_arena,
+                                c_start,
+                                eq_at,
+                                param_writer,
+                            );
+                        }
+                    }
+                }
+                if (!wrote_cst_fallback) {
+                    const formatted_pty = session.db.type_pool.formatTypeDisplay(
+                        p_ty,
+                        &session.db.symbol_table,
+                        &session.db.interner,
+                        &type_buf,
+                    );
+                    try param_writer.writeAll(formatted_pty);
+                }
                 if (p_spec.has_default) {
                     try param_writer.writeAll(" = …");
                 }
@@ -7788,29 +8733,76 @@ fn writeFormattedFnSignature(
         }
 
         const param_str = one_param_buf.written();
-        try writer.writeAll(param_str);
+        try display_items.append(arena_alloc, param_str);
         if (param_labels_out) |out_labels| {
             try out_labels.append(arena_alloc, param_str);
         }
-        written_items += 1;
     }
     if (!has_emitted_slash and param_specs.len > start_param and
         param_specs[param_specs.len - 1].is_positional_only)
     {
-        if (written_items > 0) try writer.writeAll(", ");
-        try writer.writeByte('/');
+        try display_items.append(arena_alloc, "/");
     }
-    try writer.writeByte(')');
 
+    var ret_suffix_buf = std.Io.Writer.Allocating.init(arena_alloc);
+    var resolved_ret = false;
     if (sig_view_opt) |sv| {
-        if (sv.ret_ty != .unit_ty and !sv.ret_ty.isError()) {
-            const formatted_ret = session.db.type_pool.formatType(sv.ret_ty, &session.db.symbol_table, &type_buf);
-            try writer.print(" -> {s}", .{formatted_ret});
+        if (!sv.ret_ty.isError()) {
+            resolved_ret = true;
+            if (sv.ret_ty != .unit_ty) {
+                const formatted_ret = session.db.type_pool.formatTypeDisplay(
+                    sv.ret_ty,
+                    &session.db.symbol_table,
+                    &session.db.interner,
+                    &type_buf,
+                );
+                try ret_suffix_buf.writer.print(" -> {s}", .{formatted_ret});
+            }
         }
+    }
+    if (!resolved_ret and decl_cst_opt != null and cst_ret_range != null) {
+        const dc = decl_cst_opt.?;
+        const rr = cst_ret_range.?;
+        var ret_alloc = std.Io.Writer.Allocating.init(arena_alloc);
+        if (try writeCstTokenRangeCompact(
+            dc.src,
+            &dc.parsed.token_buffer,
+            &dc.parsed.cst_arena,
+            rr.start,
+            rr.end,
+            &ret_alloc.writer,
+        )) {
+            const ret_str = ret_alloc.written();
+            if (ret_str.len > 0 and !std.mem.eql(u8, ret_str, "unit")) {
+                try ret_suffix_buf.writer.print(" -> {s}", .{ret_str});
+            }
+        }
+    }
+
+    const head_str = head_buf.written();
+    const ret_suffix = ret_suffix_buf.written();
+    var flat_len: usize = prefix_cols + head_str.len + 2 + ret_suffix.len;
+    for (display_items.items, 0..) |disp_item, d_idx| {
+        flat_len += disp_item.len + (if (d_idx > 0) @as(usize, 2) else 0);
+    }
+
+    if (allow_multiline and display_items.items.len > 0 and flat_len > MAX_FLAT_HOVER_SIG_COLS) {
+        try writer.print("{s}(\n", .{head_str});
+        for (display_items.items) |disp_item| {
+            try writer.print("    {s},\n", .{disp_item});
+        }
+        try writer.print("){s}", .{ret_suffix});
+    } else {
+        try writer.print("{s}(", .{head_str});
+        for (display_items.items, 0..) |disp_item, d_idx| {
+            if (d_idx > 0) try writer.writeAll(", ");
+            try writer.writeAll(disp_item);
+        }
+        try writer.print("){s}", .{ret_suffix});
     }
 }
 
-/// Appends the compact CommonMark `DR-17` §4.4 contract, capability, stack, and non-trivial provenance footer.
+/// Appends the single-line CommonMark `DR-17` §4.4 contract, capability, stack, and provenance footer.
 fn appendFnHoverContractBullets(
     session: *LspSession,
     sym_idx: SymbolIndex,
@@ -7828,54 +8820,61 @@ fn appendFnHoverContractBullets(
     const inferred_eff = summary.inferredEffects();
     const eff_bits = inferred_eff.asBits();
 
-    // [1] Format compact contract & capability badge line:
-    const alloc_status: []const u8 = if (sym.contract_flags.is_no_alloc or !inferred_eff.alloc)
-        "✓ `@no_alloc`"
-    else
-        "⚠ allocates";
+    // [1] Format single-line hazard warnings (silence = verified) and non-redundant OS/authority capabilities:
+    const warns_alloc = !sym.contract_flags.is_no_alloc and inferred_eff.alloc;
+    const warns_panic = !sym.contract_flags.is_no_panic and inferred_eff.may_panic;
+    const warns_block = !sym.contract_flags.is_no_block and
+        inferred_eff.hasAnyBits(EffectCapabilityMask.BLOCKING_BITS);
+    const non_hazard_cap_bits: u16 = eff_bits & ~(EffectCapabilityMask.ALLOC_BIT |
+        EffectCapabilityMask.MAY_PANIC_BIT | (@as(u16, 1) << 10));
 
-    const panic_status: []const u8 = if (sym.contract_flags.is_no_panic or !inferred_eff.may_panic)
-        "✓ `@no_panic`"
-    else
-        "⚠ may panic";
+    try md_writer.writeAll("\n\n---\n\n<sub>");
+    var has_prior_group = false;
+    if (warns_alloc or warns_panic or warns_block) {
+        var warn_count: usize = 0;
+        if (warns_alloc) {
+            try md_writer.writeAll("⚠ allocates");
+            warn_count += 1;
+        }
+        if (warns_panic) {
+            if (warn_count > 0) try md_writer.writeAll(" ");
+            try md_writer.writeAll("⚠ may panic");
+            warn_count += 1;
+        }
+        if (warns_block) {
+            if (warn_count > 0) try md_writer.writeAll(" ");
+            try md_writer.writeAll("⚠ may block");
+        }
+        has_prior_group = true;
+    }
 
-    const block_status: []const u8 = if (sym.contract_flags.is_no_block or
-        !inferred_eff.hasAnyBits(EffectCapabilityMask.BLOCKING_BITS))
-        "✓ `@no_block`"
-    else
-        "⚠ may block";
-
-    try md_writer.print(
-        "\n\n---\n\n{s} · {s} · {s} · ",
-        .{ alloc_status, panic_status, block_status },
-    );
-
-    if (eff_bits == 0) {
-        try md_writer.writeAll("**caps:** none (pure)");
-    } else {
+    if (non_hazard_cap_bits != 0) {
+        if (has_prior_group) try md_writer.writeAll(" • ");
         try md_writer.writeAll("**caps:** `[");
         var cap_written: usize = 0;
         for (CAPABILITY_DISPLAY_TABLE) |cap_entry| {
-            if ((eff_bits & cap_entry.bit) != 0) {
+            if ((non_hazard_cap_bits & cap_entry.bit) != 0) {
                 if (cap_written > 0) try md_writer.writeAll(", ");
                 try md_writer.writeAll(cap_entry.label);
                 cap_written += 1;
             }
         }
         try md_writer.writeAll("]`");
+        has_prior_group = true;
     }
 
-    // [2] Format compact stack & non-trivial provenance line:
+    // [2] Append inline stack & non-trivial provenance groups on the same footer line:
+    if (has_prior_group) try md_writer.writeAll(" • ");
     if (summary.max_subtree_bytes == FnRegionSummary.STACK_UNBOUNDED or
         summary.contractsScratch().is_scc_recursive)
     {
         try md_writer.print(
-            "\n\n**stack:** `{d} B` own · unbounded (recursive)",
+            "**stack:** {d} B own · unbounded (recursive)",
             .{summary.own_frame_bytes},
         );
     } else {
         try md_writer.print(
-            "\n\n**stack:** `{d} B` own · `{d} B` max",
+            "**stack:** {d} B own · {d} B max",
             .{ summary.own_frame_bytes, summary.max_subtree_bytes },
         );
         if (sym.contract_flags.has_max_stack) {
@@ -7885,7 +8884,7 @@ fn appendFnHoverContractBullets(
 
     if (summary.ret_provenance_mask != 0 or summary.consumed_param_mask != 0) {
         if (summary.ret_provenance_mask != 0) {
-            try md_writer.writeAll(" · **borrows:** param");
+            try md_writer.writeAll(" • **borrows:** param");
             var bit_i: u6 = 0;
             while (true) : (bit_i += 1) {
                 if ((summary.ret_provenance_mask & (@as(u64, 1) << bit_i)) != 0) {
@@ -7895,7 +8894,7 @@ fn appendFnHoverContractBullets(
             }
         }
         if (summary.consumed_param_mask != 0) {
-            try md_writer.writeAll(" · **consumes:** param");
+            try md_writer.writeAll(" • **consumes:** param");
             var bit_j: u6 = 0;
             while (bit_j < 32) : (bit_j += 1) {
                 if ((summary.consumed_param_mask & (@as(u32, 1) << @intCast(bit_j))) != 0) {
@@ -7904,6 +8903,7 @@ fn appendFnHoverContractBullets(
             }
         }
     }
+    try md_writer.writeAll("</sub>");
 }
 
 /// Formats a hover response JSON-RPC frame for `(hover_span, markdown_text)` and flushes `out_writer`.
@@ -7973,13 +8973,34 @@ fn handleHoverRequest(
             switch (cur_rec.kind) {
                 .int_lit,
                 .float_lit,
+                .kw_true,
+                .kw_false,
+                => return writeNullResultFrame(session, out_writer, rpc_id),
                 .string_lit,
                 .char_lit,
                 .byte_lit,
                 .byte_string_lit,
-                .kw_true,
-                .kw_false,
-                => return writeNullResultFrame(session, out_writer, rpc_id),
+                => {
+                    if (try unicode_escape_hover.tryBuildLiteralEscapeHover(
+                        arena_alloc,
+                        fid,
+                        live_src,
+                        cur_rec.kind,
+                        cur_rec.byte_offset,
+                        cur_rec.byte_offset +| cur_rec.byte_len,
+                        cursor_byte,
+                    )) |esc_hover| {
+                        return writeMarkdownHoverFrame(
+                            session,
+                            fid,
+                            esc_hover.span,
+                            esc_hover.markdown,
+                            out_writer,
+                            rpc_id,
+                        );
+                    }
+                    return writeNullResultFrame(session, out_writer, rpc_id);
+                },
                 .amp, .kw_mut, .kw_own => {
                     var scan_i: usize = raw_tok.asInt();
                     var start_i: usize = scan_i;
@@ -8009,6 +9030,7 @@ fn handleHoverRequest(
                     _ = try session.db.resolveSignatures(fid);
                     const item_tree = try session.db.extractItemTree(fid);
                     const fmt_span = parsed_cst.token_buffer.getTokenSpan(fid, raw_tok);
+                    var hit_enclosing_def = false;
                     for (item_tree.entries) |entry| {
                         if (entry.kind == .mod_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) {
                             continue;
@@ -8023,14 +9045,36 @@ fn handleHoverRequest(
                         if (fmt_span.start_byte < entry_span.start_byte or fmt_span.start_byte > entry_span.end_byte) {
                             continue;
                         }
+                        hit_enclosing_def = true;
                         if (try session.db.getDefSideTables(entry.def_id)) |side_tables| {
                             const refreshed_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse break;
+                            const clamped_cursor: u32 = @intCast(@min(cursor_byte, std.math.maxInt(u32)));
                             const hole_hit = findInterpHoleTokenAtByte(
                                 side_tables,
                                 refreshed_art,
                                 raw_tok,
-                                @intCast(@min(cursor_byte, std.math.maxInt(u32))),
-                            ) orelse return writeNullResultFrame(session, out_writer, rpc_id);
+                                clamped_cursor,
+                            ) orelse {
+                                if (try unicode_escape_hover.tryBuildLiteralEscapeHover(
+                                    arena_alloc,
+                                    fid,
+                                    live_src,
+                                    .fmt_string_lit,
+                                    fmt_span.start_byte,
+                                    fmt_span.end_byte,
+                                    clamped_cursor,
+                                )) |esc_hover| {
+                                    return writeMarkdownHoverFrame(
+                                        session,
+                                        fid,
+                                        esc_hover.span,
+                                        esc_hover.markdown,
+                                        out_writer,
+                                        rpc_id,
+                                    );
+                                }
+                                return writeNullResultFrame(session, out_writer, rpc_id);
+                            };
                             const htok = hole_hit.token_info;
                             const htok_start = hole_hit.fmt_tok_base +| htok.rel_byte;
                             const htok_end = htok_start +| @as(u32, htok.byte_len);
@@ -8040,13 +9084,35 @@ fn handleHoverRequest(
                             switch (htok.kind) {
                                 .int_lit,
                                 .float_lit,
+                                .kw_true,
+                                .kw_false,
+                                => return writeNullResultFrame(session, out_writer, rpc_id),
                                 .string_lit,
                                 .char_lit,
                                 .byte_lit,
                                 .byte_string_lit,
-                                .kw_true,
-                                .kw_false,
-                                => return writeNullResultFrame(session, out_writer, rpc_id),
+                                .fmt_string_lit,
+                                => {
+                                    if (try unicode_escape_hover.tryBuildLiteralEscapeHover(
+                                        arena_alloc,
+                                        fid,
+                                        live_src,
+                                        htok.kind,
+                                        htok_start,
+                                        htok_end,
+                                        clamped_cursor,
+                                    )) |esc_hover| {
+                                        return writeMarkdownHoverFrame(
+                                            session,
+                                            fid,
+                                            esc_hover.span,
+                                            esc_hover.markdown,
+                                            out_writer,
+                                            rpc_id,
+                                        );
+                                    }
+                                    return writeNullResultFrame(session, out_writer, rpc_id);
+                                },
                                 .prim_type => {
                                     if (htok.symbol_index.isNone()) {
                                         if (BUILTIN_PRIM_HOVER_MAP.get(htok_lex)) |prim_spec| {
@@ -8114,6 +9180,27 @@ fn handleHoverRequest(
                         }
                         break;
                     }
+                    if (!hit_enclosing_def) {
+                        if (try unicode_escape_hover.tryBuildLiteralEscapeHover(
+                            arena_alloc,
+                            fid,
+                            live_src,
+                            .fmt_string_lit,
+                            fmt_span.start_byte,
+                            fmt_span.end_byte,
+                            @intCast(@min(cursor_byte, std.math.maxInt(u32))),
+                        )) |esc_hover| {
+                            return writeMarkdownHoverFrame(
+                                session,
+                                fid,
+                                esc_hover.span,
+                                esc_hover.markdown,
+                                out_writer,
+                                rpc_id,
+                            );
+                        }
+                        return writeNullResultFrame(session, out_writer, rpc_id);
+                    }
                 },
                 else => {},
             }
@@ -8167,6 +9254,25 @@ fn handleHoverRequest(
                     fid,
                     lint_hover.span,
                     lint_hover.markdown,
+                    out_writer,
+                    rpc_id,
+                );
+            }
+
+            if (try tryBuildCfgPredicateHover(
+                session,
+                arena_alloc,
+                fid,
+                live_src,
+                &parsed_cst.token_buffer,
+                &parsed_cst.cst_arena,
+                cursor_byte,
+            )) |cfg_hover| {
+                return writeMarkdownHoverFrame(
+                    session,
+                    fid,
+                    cfg_hover.span,
+                    cfg_hover.markdown,
                     out_writer,
                     rpc_id,
                 );
@@ -8397,7 +9503,7 @@ fn handleHoverRequest(
         try mw.writeAll("```corex\n");
         switch (sym.kind) {
             .fn_sym => {
-                try writeFormattedFnSignature(session, sym_idx, sym, false, mw, null, arena_alloc);
+                try writeFormattedFnSignature(session, sym_idx, sym, false, true, 0, mw, null, arena_alloc);
             },
             .overload_group_sym => {
                 if (sym.target_symbol.asInt() < session.db.symbol_table.overload_sets.items.len) {
@@ -8406,7 +9512,7 @@ fn handleHoverRequest(
                         if (i > 0) try mw.writeByte('\n');
                         const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
                         try mw.writeAll("@overload ");
-                        try writeFormattedFnSignature(session, mem_idx, mem_sym, false, mw, null, arena_alloc);
+                        try writeFormattedFnSignature(session, mem_idx, mem_sym, false, true, 10, mw, null, arena_alloc);
                     }
                 } else {
                     try mw.print("@overload fn {s}(…)", .{sym.name_text});
@@ -8446,22 +9552,42 @@ fn handleHoverRequest(
             },
             .const_sym, .const_param_sym => {
                 const eff_ty = if (!target.type_id.isError()) target.type_id else sym.type_id;
-                const ty_str = session.db.type_pool.formatType(eff_ty, &session.db.symbol_table, &type_buf);
+                const ty_str = session.db.type_pool.formatTypeDisplay(
+                    eff_ty,
+                    &session.db.symbol_table,
+                    &session.db.interner,
+                    &type_buf,
+                );
                 try mw.print("const {s}: {s}", .{ sym.name_text, ty_str });
             },
             .local_let_sym => {
                 const eff_ty = if (!target.type_id.isError()) target.type_id else sym.type_id;
-                const ty_str = session.db.type_pool.formatType(eff_ty, &session.db.symbol_table, &type_buf);
+                const ty_str = session.db.type_pool.formatTypeDisplay(
+                    eff_ty,
+                    &session.db.symbol_table,
+                    &session.db.interner,
+                    &type_buf,
+                );
                 try mw.print("let {s}: {s}", .{ sym.name_text, ty_str });
             },
             .local_var_sym => {
                 const eff_ty = if (!target.type_id.isError()) target.type_id else sym.type_id;
-                const ty_str = session.db.type_pool.formatType(eff_ty, &session.db.symbol_table, &type_buf);
+                const ty_str = session.db.type_pool.formatTypeDisplay(
+                    eff_ty,
+                    &session.db.symbol_table,
+                    &session.db.interner,
+                    &type_buf,
+                );
                 try mw.print("{s} {s}: {s}", .{ if (sym.flags.is_mut) "var" else "let", sym.name_text, ty_str });
             },
             .param_sym => {
                 const eff_ty = if (!target.type_id.isError()) target.type_id else sym.type_id;
-                const ty_str = session.db.type_pool.formatType(eff_ty, &session.db.symbol_table, &type_buf);
+                const ty_str = session.db.type_pool.formatTypeDisplay(
+                    eff_ty,
+                    &session.db.symbol_table,
+                    &session.db.interner,
+                    &type_buf,
+                );
                 if (sym.flags.is_mut) {
                     try mw.print("var {s}: {s}", .{ sym.name_text, ty_str });
                 } else {
@@ -8470,7 +9596,12 @@ fn handleHoverRequest(
             },
             .field_sym => {
                 const eff_ty = if (!target.type_id.isError()) target.type_id else sym.type_id;
-                const ty_str = session.db.type_pool.formatType(eff_ty, &session.db.symbol_table, &type_buf);
+                const ty_str = session.db.type_pool.formatTypeDisplay(
+                    eff_ty,
+                    &session.db.symbol_table,
+                    &session.db.interner,
+                    &type_buf,
+                );
                 if (sym.visibility != .private) try mw.print("{s} ", .{sym.visibility.asKeywordSlice()});
                 try mw.print("{s}: {s}", .{ sym.name_text, ty_str });
             },
@@ -8506,7 +9637,7 @@ fn handleHoverRequest(
                 try mw.print("mod {s}", .{sym.name_text});
             },
             .type_param_sym => {
-                try mw.print("type {s}", .{sym.name_text});
+                try writeFormattedTypeParamHover(session, sym, mw);
             },
             .extern_static_sym => {
                 const ty_str = session.db.type_pool.formatType(sym.type_id, &session.db.symbol_table, &type_buf);
@@ -8685,7 +9816,7 @@ fn tryBuildLintSelectorHover(
                 const md_text = try std.fmt.allocPrint(
                     arena_alloc,
                     "`{s}`\xe2\x80\x84\xc2\xb7\xe2\x80\x84`{s}`\xe2\x80\x84\xc2\xb7\xe2\x80\x84" ++
-                        "<sub><span style=\"color:var(--vscode-descriptionForeground);\">{s} \xc2\xb7 {s}</span></sub>" ++
+                        "<sub>{s} \xc2\xb7 {s}</sub>" ++
                         "\n\n---\n\n**{s}**\n\n{s}",
                     .{
                         meta.diag_code.asCodeStr(),
@@ -8703,6 +9834,182 @@ fn tryBuildLintSelectorHover(
             },
             else => return null,
         }
+    }
+    return null;
+}
+
+/// Resolves `@cfg(…)` target/mode/feature identifiers at `cursor_byte` into typed Markdown hover cards.
+fn tryBuildCfgPredicateHover(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    fid: FileId,
+    source: []const u8,
+    token_buffer: *const TokenBuffer,
+    cst_arena: *const LosslessCstArena,
+    cursor_byte: u32,
+) !?struct { span: Span, markdown: []const u8 } {
+    if (cursor_byte >= source.len) return null;
+    const total_nodes = cst_arena.countNodes();
+    const tok_count = token_buffer.countTokens();
+    var idx: usize = 0;
+    while (idx < total_nodes) {
+        const node_id = CstNodeIndex.fromInt(@intCast(idx));
+        const node_rec = cst_arena.getNode(node_id);
+        if (node_rec.kind != .attribute) {
+            idx += 1;
+            continue;
+        }
+        const attr_span = computeCstSubtreeByteSpan(fid, token_buffer, cst_arena, node_id) orelse {
+            idx += @max(@as(usize, 1), node_rec.subtree_size);
+            continue;
+        };
+        if (cursor_byte < attr_span.start_byte or cursor_byte > attr_span.end_byte) {
+            idx += @max(@as(usize, 1), node_rec.subtree_size);
+            continue;
+        }
+
+        const end_idx = @min(total_nodes, idx + @max(@as(usize, 1), node_rec.subtree_size));
+        var attr_name: []const u8 = "";
+        var lparen_tok: TokenIndex = .none;
+        var rparen_tok: TokenIndex = .none;
+        var paren_depth: u32 = 0;
+        var cur = idx + 1;
+        while (cur < end_idx) : (cur += 1) {
+            const leaf = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+            if (leaf.subtree_size > 1 or leaf.token.isNone() or leaf.token.asInt() >= tok_count) continue;
+            const t_rec = token_buffer.getToken(leaf.token);
+            if (t_rec.flags.is_synthesized) continue;
+            if (t_rec.kind == .at and attr_name.len == 0) continue;
+            if (attr_name.len == 0 and isIdentifierOrKeywordToken(t_rec.kind)) {
+                attr_name = symbol_resolver.extractTokenSlice(source, token_buffer, leaf.token);
+                continue;
+            }
+            if (t_rec.kind == .lparen) {
+                if (paren_depth == 0) lparen_tok = leaf.token;
+                paren_depth += 1;
+            } else if (t_rec.kind == .rparen and paren_depth > 0) {
+                paren_depth -= 1;
+                if (paren_depth == 0) {
+                    rparen_tok = leaf.token;
+                    break;
+                }
+            }
+        }
+        if (!std.mem.eql(u8, attr_name, "cfg") or lparen_tok.isNone()) return null;
+
+        const lparen_rec = token_buffer.getToken(lparen_tok);
+        if (cursor_byte <= lparen_rec.byte_offset) return null;
+        if (!rparen_tok.isNone() and cursor_byte > token_buffer.getToken(rparen_tok).byte_offset) return null;
+
+        const start_tok_raw: usize = lparen_tok.asInt() + 1;
+        const end_tok_raw: usize = if (!rparen_tok.isNone()) rparen_tok.asInt() else tok_count;
+        var hit_tok: ?usize = null;
+        var t_cur: usize = start_tok_raw;
+        while (t_cur < end_tok_raw) : (t_cur += 1) {
+            const t_rec = token_buffer.getToken(TokenIndex.fromInt(@intCast(t_cur)));
+            if (t_rec.flags.is_synthesized or !isIdentifierOrKeywordToken(t_rec.kind)) continue;
+            const tok_lo = t_rec.byte_offset;
+            const tok_hi = t_rec.byte_offset +| t_rec.byte_len;
+            if (cursor_byte >= tok_lo and cursor_byte < tok_hi) {
+                hit_tok = t_cur;
+                break;
+            }
+            if (cursor_byte == tok_hi) {
+                hit_tok = t_cur;
+            }
+        }
+        const tok_raw = hit_tok orelse return null;
+        const tok_id = TokenIndex.fromInt(@intCast(tok_raw));
+        const tok_rec = token_buffer.getToken(tok_id);
+        if (tok_rec.kind == .kw_and or tok_rec.kind == .kw_or or tok_rec.kind == .kw_not or
+            tok_rec.kind == .kw_is or tok_rec.kind == .kw_true or tok_rec.kind == .kw_false)
+        {
+            return null;
+        }
+
+        const is_incl_tests = session.db.isIncludingTestsForFile(fid) catch true;
+        const cfg_env = session.db.resolveCfgEnvForFile(fid, is_incl_tests);
+        const lex = symbol_resolver.extractTokenSlice(source, token_buffer, tok_id);
+        const tok_span = token_buffer.getTokenSpan(fid, tok_id);
+
+        if (tok_raw >= start_tok_raw + 2 and
+            token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_raw - 1))).kind == .dot and
+            std.mem.eql(
+                u8,
+                symbol_resolver.extractTokenSlice(source, token_buffer, TokenIndex.fromInt(@intCast(tok_raw - 2))),
+                "feature",
+            ))
+        {
+            const is_feat_enabled = if (cfg_env.enabled_feature_set) |set|
+                set.contains(lex)
+            else blk: {
+                for (cfg_env.enabled_features) |feat_name| {
+                    if (std.mem.eql(u8, feat_name, lex)) break :blk true;
+                }
+                break :blk false;
+            };
+            const md_feat = try std.fmt.allocPrint(
+                arena_alloc,
+                "```corex\ncfg.feature.{s}: bool\n```\n\n" ++
+                    "Declared `corex.toml` package feature flag `{s}` evaluated inside `@cfg(…)`.\n\n---\n\n" ++
+                    "<sub>**active:** `{s}`</sub>",
+                .{ lex, lex, if (is_feat_enabled) "true" else "false" },
+            );
+            return .{ .span = tok_span, .markdown = md_feat };
+        }
+
+        const cfg_spec = CFG_KEY_SPEC_MAP.get(lex) orelse return null;
+        const next_kind: ?TokenKind = if (tok_raw + 1 < end_tok_raw)
+            token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_raw + 1))).kind
+        else
+            null;
+        if (cfg_spec.kind == .namespace and next_kind != .dot) return null;
+
+        const sig_str: []const u8 = if (cfg_spec.kind == .feature_selector and next_kind == .lparen)
+            "fn cfg.feature(name: str) -> bool"
+        else
+            cfg_spec.signature;
+
+        const active_val: ?[]const u8 = if (std.mem.eql(u8, lex, "os"))
+            try std.fmt.allocPrint(arena_alloc, "\"{s}\"", .{@tagName(cfg_env.os)})
+        else if (std.mem.eql(u8, lex, "arch"))
+            try std.fmt.allocPrint(arena_alloc, "\"{s}\"", .{@tagName(cfg_env.arch)})
+        else if (std.mem.eql(u8, lex, "abi"))
+            try std.fmt.allocPrint(arena_alloc, "\"{s}\"", .{@tagName(cfg_env.abi)})
+        else if (std.mem.eql(u8, lex, "endian"))
+            try std.fmt.allocPrint(arena_alloc, "\"{s}\"", .{@tagName(cfg_env.endian)})
+        else if (std.mem.eql(u8, lex, "ptr_width"))
+            try std.fmt.allocPrint(arena_alloc, "{d}", .{cfg_env.ptr_width})
+        else if (std.mem.eql(u8, lex, "debug"))
+            (if (cfg_env.is_debug) "true" else "false")
+        else if (std.mem.eql(u8, lex, "test") or std.mem.eql(u8, lex, "test_mode"))
+            (if (cfg_env.is_test_mode) "true" else "false")
+        else if (std.mem.eql(u8, lex, "sim_mode"))
+            (if (cfg_env.is_sim_mode) "true" else "false")
+        else if (std.mem.eql(u8, lex, "fuzz_mode"))
+            (if (cfg_env.is_fuzz_mode) "true" else "false")
+        else if (std.mem.eql(u8, lex, "target"))
+            try std.fmt.allocPrint(
+                arena_alloc,
+                "{s}-{s}-{s} ({d}-bit)",
+                .{ @tagName(cfg_env.arch), @tagName(cfg_env.os), @tagName(cfg_env.abi), cfg_env.ptr_width },
+            )
+        else
+            null;
+
+        const md_text = if (active_val) |act_str|
+            try std.fmt.allocPrint(
+                arena_alloc,
+                "```corex\n{s}\n```\n\n{s}\n\n---\n\n<sub>**active:** `{s}`</sub>",
+                .{ sig_str, cfg_spec.summary, act_str },
+            )
+        else
+            try std.fmt.allocPrint(
+                arena_alloc,
+                "```corex\n{s}\n```\n\n{s}",
+                .{ sig_str, cfg_spec.summary },
+            );
+        return .{ .span = tok_span, .markdown = md_text };
     }
     return null;
 }
@@ -11759,6 +13066,8 @@ fn handleSignatureHelpRequest(
             fn_idx,
             fn_sym,
             is_method_syntax,
+            false,
+            0,
             &sig_label_buf.writer,
             &param_labels,
             arena_alloc,
@@ -12460,6 +13769,163 @@ fn handleCodeLensRequest(
     try flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
 }
 
+/// Half-open `[start, end)` byte span of a single line (including its trailing `\n`) for formatting hunk diffing.
+const FmtLineSpan = struct {
+    start: u32,
+    end: u32,
+};
+
+/// Splits `text` into contiguous `[start, end)` line byte spans in $O(N)$ time.
+fn collectFmtLineSpans(arena_alloc: std.mem.Allocator, text: []const u8) ![]FmtLineSpan {
+    var lines: std.ArrayListUnmanaged(FmtLineSpan) = .empty;
+    var line_start: usize = 0;
+    var idx: usize = 0;
+    while (idx < text.len) : (idx += 1) {
+        if (text[idx] == '\n') {
+            try lines.append(arena_alloc, .{ .start = @intCast(line_start), .end = @intCast(idx + 1) });
+            line_start = idx + 1;
+        }
+    }
+    if (line_start < text.len) {
+        try lines.append(arena_alloc, .{ .start = @intCast(line_start), .end = @intCast(text.len) });
+    }
+    return lines.items;
+}
+
+/// Emits up to `64` disjoint minimal line-level `TextEdit` JSON items transforming `src` into `formatted`.
+fn writeMinimalFormattingEditsJson(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    fid: FileId,
+    src: []const u8,
+    formatted: []const u8,
+    body_writer: *std.Io.Writer,
+) !void {
+    const old_lines = try collectFmtLineSpans(arena_alloc, src);
+    const new_lines = try collectFmtLineSpans(arena_alloc, formatted);
+
+    var old_i: usize = 0;
+    var new_i: usize = 0;
+    while (old_i < old_lines.len and new_i < new_lines.len and
+        std.mem.eql(
+            u8,
+            src[old_lines[old_i].start..old_lines[old_i].end],
+            formatted[new_lines[new_i].start..new_lines[new_i].end],
+        ))
+    {
+        old_i += 1;
+        new_i += 1;
+    }
+
+    var old_end: usize = old_lines.len;
+    var new_end: usize = new_lines.len;
+    while (old_end > old_i and new_end > new_i and
+        std.mem.eql(
+            u8,
+            src[old_lines[old_end - 1].start..old_lines[old_end - 1].end],
+            formatted[new_lines[new_end - 1].start..new_lines[new_end - 1].end],
+        ))
+    {
+        old_end -= 1;
+        new_end -= 1;
+    }
+
+    var emitted_count: usize = 0;
+    var hunk_o = old_i;
+    var hunk_n = new_i;
+    var cur_o = old_i;
+    var cur_n = new_i;
+
+    while (emitted_count < 63 and cur_o < old_end and cur_n < new_end) {
+        if ((cur_o > hunk_o or cur_n > hunk_n) and
+            cur_o + 1 < old_end and cur_n + 1 < new_end and
+            std.mem.eql(
+                u8,
+                src[old_lines[cur_o].start..old_lines[cur_o].end],
+                formatted[new_lines[cur_n].start..new_lines[cur_n].end],
+            ) and
+            std.mem.eql(
+                u8,
+                src[old_lines[cur_o + 1].start..old_lines[cur_o + 1].end],
+                formatted[new_lines[cur_n + 1].start..new_lines[cur_n + 1].end],
+            ))
+        {
+            const o_start: u32 = if (hunk_o < old_lines.len) old_lines[hunk_o].start else @intCast(src.len);
+            const o_end_b: u32 = if (cur_o > hunk_o) old_lines[cur_o - 1].end else o_start;
+            const n_start: usize = if (hunk_n < new_lines.len) new_lines[hunk_n].start else formatted.len;
+            const n_end_b: usize = if (cur_n > hunk_n) new_lines[cur_n - 1].end else n_start;
+
+            if (emitted_count > 0) try body_writer.writeByte(',');
+            const hunk_range = spanToLspRange(session, fid, Span.init(fid, o_start, o_end_b));
+            try body_writer.writeAll("{\"range\":");
+            try writeLspRangeJson(body_writer, hunk_range);
+            try body_writer.writeAll(",\"newText\":");
+            try writeJsonString(body_writer, formatted[n_start..n_end_b]);
+            try body_writer.writeByte('}');
+            emitted_count += 1;
+
+            while (cur_o < old_end and cur_n < new_end and
+                std.mem.eql(
+                    u8,
+                    src[old_lines[cur_o].start..old_lines[cur_o].end],
+                    formatted[new_lines[cur_n].start..new_lines[cur_n].end],
+                ))
+            {
+                cur_o += 1;
+                cur_n += 1;
+            }
+            hunk_o = cur_o;
+            hunk_n = cur_n;
+            continue;
+        }
+
+        var matched_anchor = false;
+        var dist: usize = 1;
+        while (dist <= 24 and !matched_anchor) : (dist += 1) {
+            var d_o: usize = 0;
+            while (d_o <= dist) : (d_o += 1) {
+                const d_n = dist - d_o;
+                if (cur_o + d_o + 1 < old_end and cur_n + d_n + 1 < new_end and
+                    std.mem.eql(
+                        u8,
+                        src[old_lines[cur_o + d_o].start..old_lines[cur_o + d_o].end],
+                        formatted[new_lines[cur_n + d_n].start..new_lines[cur_n + d_n].end],
+                    ) and
+                    std.mem.eql(
+                        u8,
+                        src[old_lines[cur_o + d_o + 1].start..old_lines[cur_o + d_o + 1].end],
+                        formatted[new_lines[cur_n + d_n + 1].start..new_lines[cur_n + d_n + 1].end],
+                    ))
+                {
+                    cur_o += d_o;
+                    cur_n += d_n;
+                    matched_anchor = true;
+                    break;
+                }
+            }
+        }
+        if (!matched_anchor) {
+            cur_o += 1;
+            cur_n += 1;
+        }
+    }
+
+    if (hunk_o < old_end or hunk_n < new_end) {
+        const o_start: u32 = if (hunk_o < old_lines.len) old_lines[hunk_o].start else @intCast(src.len);
+        const o_end_b: u32 = if (old_end > hunk_o) old_lines[old_end - 1].end else o_start;
+        const n_start: usize = if (hunk_n < new_lines.len) new_lines[hunk_n].start else formatted.len;
+        const n_end_b: usize = if (new_end > hunk_n) new_lines[new_end - 1].end else n_start;
+
+        if (emitted_count > 0) try body_writer.writeByte(',');
+        const final_range = spanToLspRange(session, fid, Span.init(fid, o_start, o_end_b));
+        try body_writer.writeAll("{\"range\":");
+        try writeLspRangeJson(body_writer, final_range);
+        try body_writer.writeAll(",\"newText\":");
+        try writeJsonString(body_writer, formatted[n_start..n_end_b]);
+        try body_writer.writeByte('}');
+    }
+}
+
 /// Handles `textDocument/formatting` and `textDocument/rangeFormatting` via `fmt_engine` (`0` disk writes).
 fn handleFormattingRequest(
     session: *LspSession,
@@ -12527,12 +13993,14 @@ fn handleFormattingRequest(
         );
         defer fmt_res.deinit(arena_alloc);
         if (fmt_res.is_changed and !std.mem.eql(u8, src, fmt_res.formatted_text)) {
-            const full_range = spanToLspRange(session, fid, Span.init(fid, 0, @intCast(src.len)));
-            try body_writer.writeAll("{\"range\":");
-            try writeLspRangeJson(body_writer, full_range);
-            try body_writer.writeAll(",\"newText\":");
-            try writeJsonString(body_writer, fmt_res.formatted_text);
-            try body_writer.writeByte('}');
+            try writeMinimalFormattingEditsJson(
+                session,
+                arena_alloc,
+                fid,
+                src,
+                fmt_res.formatted_text,
+                body_writer,
+            );
         }
     }
 
@@ -14319,8 +15787,9 @@ test "test_lsp_hover_dr17_bullets_doc_trivia_and_dot_completion" {
     const hover_resp = frames[1];
     try std.testing.expect(std.mem.indexOf(u8, hover_resp, "fn sum_point") != null);
     try std.testing.expect(std.mem.indexOf(u8, hover_resp, "Computes doubled coordinate sum.") != null);
-    try std.testing.expect(std.mem.indexOf(u8, hover_resp, "`@no_alloc`") != null);
-    try std.testing.expect(std.mem.indexOf(u8, hover_resp, "**caps:** none (pure)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hover_resp, "✓") == null);
+    try std.testing.expect(std.mem.indexOf(u8, hover_resp, "⚠") == null);
+    try std.testing.expect(std.mem.indexOf(u8, hover_resp, "**caps:**") == null);
     try std.testing.expect(std.mem.indexOf(u8, hover_resp, "**stack:**") != null);
     try std.testing.expect(
         std.mem.indexOf(u8, hover_resp, "Computes doubled coordinate sum.").? <

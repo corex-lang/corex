@@ -146,7 +146,7 @@ test "test_fmt_doc_renderer_line_suffix_flushing_and_zero_blank_line_whitespace"
     // Verify `line_suffix` flushed before `\n\n` and zero trailing spaces exist on the blank line:
     try std.testing.expectEqualStrings(
         "fn sample() {\n" ++
-            "    let first = 1; // comment one\n" ++
+            "    let first = 1;  // comment one\n" ++
             "\n" ++
             "    let second = 2;\n" ++
             "}\n",
@@ -197,7 +197,7 @@ test "test_fmt_top_level_item_spacing_use_sorting_and_comment_preserving_use_tre
     // [3] Braced `use` tree with attached comments preserves comments without losing trivia:
     const commented_use_src =
         "use cx.io.{\n" ++
-        "    Write, // keep write comment\n" ++
+        "    Write,  // keep write comment\n" ++
         "    Read,\n" ++
         "};\n";
     try expectCanonicalFormat(commented_use_src, commented_use_src, .{});
@@ -630,7 +630,7 @@ test "test_fmt_struct_payload_variant_cond_parens_and_columnar_grid_idempotency"
     try std.testing.expectEqualStrings(grid_pass1.formatted_text, grid_pass2.formatted_text);
 
     // [3] Expression-bodied functions with trailing comments and `.invalid_token` handling:
-    const expr_body_comment_src = "fn answer() -> i32 = 42; // trailing answer comment\n";
+    const expr_body_comment_src = "fn answer() -> i32 = 42;  // trailing answer comment\n";
     try expectCanonicalFormat(expr_body_comment_src, expr_body_comment_src, .{});
 
     var invalid_tok_res = try fmt_engine.formatSourceWithOptions(
@@ -971,4 +971,97 @@ test "test_fmt_multiline_string_spaces_only_blank_lines_dedent_and_line_budget_g
         false,
         false,
     ));
+}
+
+test "test_fmt_root_two_blank_lines_compact_doc_groups_and_three_tier_use_sorting" {
+    // [1] Module-root `/#` header stays pinned at top while `use` items sort into 3 tiers (`core`/`cx`, external/`"…"`,
+    // and `pkg`/`super`/`self`/local `mod`) with 1 blank line between tiers and 0 within tiers:
+    const raw_src =
+        "/# Blank-Line & Import-Sorting Showcase\n" ++
+        "/#\n" ++
+        "/# Verifies 3-tier `use` auto-grouping, `0..=2` compact `const`/`type` groups, and `{ … }` clamping.\n" ++
+        "\n" ++
+        "pub mod wire;\n" ++
+        "pub mod codec;\n" ++
+        "\n\n\n\n" ++
+        "use pkg.config.Settings;\n" ++
+        "use serde_json.{Value, Deserializer};\n" ++
+        "use cx.str.String;\n" ++
+        "use wire.Frame;\n" ++
+        "use core.mem;\n" ++
+        "use \"https://pkg.corex.dev/lz4@1.0\" as lz4;\n" ++
+        "use super.shared;\n" ++
+        "use cx.col.{Vec, Map};\n" ++
+        "\n\n\n" ++
+        "/| Minimum frame size.\n" ++
+        "pub const MIN_FRAME: usize = 16;\n" ++
+        "/| Maximum frame size (0 blank lines preserved despite `/|` docstring).\n" ++
+        "pub const MAX_FRAME: usize = 4096;\n" ++
+        "\n\n" ++
+        "/| Timeout constant separated by 2 root blank lines.\n" ++
+        "pub const DEFAULT_TIMEOUT_MS: u64 = 500;\n" ++
+        "\n\n\n\n" ++
+        "pub struct Packet {\n" ++
+        "    pub id: u32,\n" ++
+        "\n\n\n" ++
+        "    pub len: u32,\n" ++
+        "}\n" ++
+        "\n\n" ++
+        "pub fn compute_limit(pkt: &Packet) -> usize {\n" ++
+        "    let base = pkt.len as usize;\n" ++
+        "\n\n\n" ++
+        "    return base + MIN_FRAME;\n" ++
+        "}\n";
+
+    const expected_src =
+        "/# Blank-Line & Import-Sorting Showcase\n" ++
+        "/#\n" ++
+        "/# Verifies 3-tier `use` auto-grouping, `0..=2` compact `const`/`type` groups, and `{ … }` clamping.\n" ++
+        "\n" ++
+        "pub mod wire;\n" ++
+        "pub mod codec;\n" ++
+        "\n\n" ++
+        "use core.mem;\n" ++
+        "use cx.col.{Map, Vec};\n" ++
+        "use cx.str.String;\n" ++
+        "\n" ++
+        "use \"https://pkg.corex.dev/lz4@1.0\" as lz4;\n" ++
+        "use serde_json.{Deserializer, Value};\n" ++
+        "\n" ++
+        "use pkg.config.Settings;\n" ++
+        "use super.shared;\n" ++
+        "use wire.Frame;\n" ++
+        "\n\n" ++
+        "/| Minimum frame size.\n" ++
+        "pub const MIN_FRAME: usize = 16;\n" ++
+        "/| Maximum frame size (0 blank lines preserved despite `/|` docstring).\n" ++
+        "pub const MAX_FRAME: usize = 4096;\n" ++
+        "\n\n" ++
+        "/| Timeout constant separated by 2 root blank lines.\n" ++
+        "pub const DEFAULT_TIMEOUT_MS: u64 = 500;\n" ++
+        "\n\n" ++
+        "pub struct Packet {\n" ++
+        "    pub id: u32,\n" ++
+        "\n" ++
+        "    pub len: u32,\n" ++
+        "}\n" ++
+        "\n\n" ++
+        "pub fn compute_limit(pkt: &Packet) -> usize {\n" ++
+        "    let base = pkt.len as usize;\n" ++
+        "\n" ++
+        "    return base + MIN_FRAME;\n" ++
+        "}\n";
+
+    try expectCanonicalFormat(raw_src, expected_src, .{});
+
+    // [2] Verify `/#` module docstring at `TokenIndex(0)` stays at the top when `items[0]` sorts into Tier 2:
+    const tok0_src =
+        "/# Top Header Before Direct Use\n" ++
+        "use pkg.zeta;\n" ++
+        "use core.alpha;\n";
+    const tok0_expected =
+        "/# Top Header Before Direct Use\n\n" ++
+        "use core.alpha;\n\n" ++
+        "use pkg.zeta;\n";
+    try expectCanonicalFormat(tok0_src, tok0_expected, .{});
 }

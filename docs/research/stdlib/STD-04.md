@@ -838,6 +838,7 @@ pub mod json {
     use super.{Deserialize, Serialize};
     use cx.io.{BufReader, IoError, Reader, Writer};
     use cx.mem.Arena;
+    use cx.str.String;
 
     pub const MAX_JSON_DEPTH: u32           = 64;
     pub const DEFAULT_MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
@@ -959,8 +960,18 @@ pub mod json {
         limits: JsonLimits = JsonLimits { .. },
     ) -> T!JsonError;
 
+    pub fn from_str[T: Deserialize](
+        arena: &mut Arena,
+        source: str,
+        /,
+        *,
+        limits: JsonLimits = JsonLimits { .. },
+    ) -> T!JsonError;
+
     pub fn to_writer[T: Serialize, W: Writer](out: &mut W, val: &T, /) -> unit!IoError;
     pub fn to_slice[T: Serialize](arena: &mut Arena, val: &T, /) -> &[u8]!IoError;
+    pub fn to_str[T: Serialize](arena: &mut Arena, val: &T, /) -> str;
+    pub fn to_string[T: Serialize](val: &T, /) -> String;
 
     /// Zero-copy `corex lsp` JSON-RPC 2.0 `Content-Length` frame reader & writer.
     pub fn read_lsp_frame[R: Reader](
@@ -993,6 +1004,7 @@ pub mod toml {
     use cx.col.Vec;
     use cx.io.{IoError, Writer};
     use cx.mem.Arena;
+    use cx.str.String;
 
     pub const MAX_TOML_DEPTH: u16           = 64;
     pub const DEFAULT_MAX_TOML_BYTES: usize = 16 * 1024 * 1024;
@@ -1099,6 +1111,7 @@ pub mod toml {
     /// Deterministic TOML serializer via MirVm reflection (powers canonical `corex.lock` generation).
     pub fn to_writer[T, W: Writer](out: &mut W, val: &T, /) -> unit!IoError;
     pub fn to_slice[T](arena: &mut Arena, val: &T, /) -> str!IoError;
+    pub fn to_string[T](val: &T, /) -> String;
 
     /// Surgical comment- and formatting-preserving manifest editor emitting disjoint `ByteTextEdit`s.
     pub struct TomlEditor {

@@ -2331,7 +2331,7 @@ fn collectItemSliceInScopeWithOrdinal(
     const file_pkg_id = sym_table.getFilePackageId(file_id);
     const is_external_pkg = file_pkg_id.asInt() >= 2;
     const is_stdlib_privileged = sym_table.isCoreAllowedForFile(file_id);
-    const is_file_including_tests = sym_table.is_including_tests and (file_pkg_id == .root);
+    const is_file_including_tests = sym_table.is_including_tests and !is_external_pkg;
     var forward_impls: std.ArrayListUnmanaged(ForwardImplRebind) = .empty;
     defer forward_impls.deinit(sym_table.allocator);
     for (item_slice) |raw_node_idx| {
@@ -14082,6 +14082,8 @@ fn emitUnusedPrivateItemsInModuleScope(
         } else if (!sym.cst_node.isNone()) {
             const item_sp = computeCstSubtreeTokenSpan(file_id, token_buffer, cst_arena, sym.cst_node);
             if (item_sp.end_byte > item_sp.start_byte and
+                item_sp.start_byte <= sym.decl_span.start_byte and
+                sym.decl_span.end_byte <= item_sp.end_byte and
                 !hasCommentInSourceRange(source, item_sp.start_byte, item_sp.end_byte))
             {
                 const rem = computeFullLineItemRemovalBounds(source, item_sp.start_byte, item_sp.end_byte);

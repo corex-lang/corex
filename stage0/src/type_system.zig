@@ -1280,6 +1280,16 @@ pub const FixInlineNodeRewrite = struct {
     replacement_id: SymbolId,
 };
 
+/// Maps a CST-only binder token (`catch |err|`, closure `|p|`, or `for item, idx`) relative to `owner_ast.main_token`.
+pub const BinderTokenBinding = struct {
+    /// Window-relative AST node offset (`owner_ast.asInt() - ast_start`) whose `main_token` anchors `rel_tok_offset`.
+    rel_ast_node: u32,
+    /// Signed `TokenIndex` delta (`binder_tok - owner_ast.main_token`), invariant under trivia and outer edits.
+    rel_tok_offset: i32,
+    /// Resolved local or closure-parameter `SymbolIndex` bound by this token.
+    sym_idx: SymbolIndex,
+};
+
 /// Stores resolved types, symbols, generic instantiations, `?` conversions, and `@attribute_schema`
 /// instances strictly within `[ast_start .. ast_end)` using window-relative keys (`node_id - ast_start`)
 /// so sibling-body edits that shift `ast_start` preserve Early Cutoff via $O(1)$ `rebaseWindow`.
@@ -1296,6 +1306,8 @@ pub const BodySemanticSideTables = struct {
     node_types: []TypeId,
     /// Dense resolved `SymbolIndex` per AST node in `[ast_start .. ast_end)` (`.none` when unmapped).
     node_symbols: []SymbolIndex,
+    /// CST-only binder token mappings (`catch |err|`, closure `|p|`, `for item, idx`) inside `[ast_start .. ast_end)`.
+    binder_tokens: []BinderTokenBinding = &.{},
     /// Concrete generic / Type-Group `[TypeId…]` arguments keyed by relative AST offset (`node_id - ast_start`).
     call_instantiations: std.AutoHashMapUnmanaged(u32, []TypeId) = .empty,
     /// `@from` `FromError` conversion function `DefId`s keyed by relative `.try_expr` AST offset.
@@ -1333,6 +1345,7 @@ pub const BodySemanticSideTables = struct {
     pub fn deinit(self: *BodySemanticSideTables) void {
         if (self.node_types.len > 0) self.allocator.free(self.node_types);
         if (self.node_symbols.len > 0) self.allocator.free(self.node_symbols);
+        if (self.binder_tokens.len > 0) self.allocator.free(self.binder_tokens);
         var inst_iter = self.call_instantiations.valueIterator();
         while (inst_iter.next()) |slice_ptr| {
             if (slice_ptr.*.len > 0) self.allocator.free(slice_ptr.*);
@@ -1439,7 +1452,26 @@ pub const BodySemanticSideTables = struct {
         while (match_cont_iter.next()) |entry| {
             try out_ptr.labeled_match_continues.put(allocator, entry.key_ptr.*, entry.value_ptr.*);
         }
+        if (self.binder_tokens.len > 0) {
+            out_ptr.binder_tokens = try allocator.dupe(BinderTokenBinding, self.binder_tokens);
+        }
         return out_ptr;
+    }
+
+    /// Resolves `bt` back to its live `TokenIndex` via `owner_ast.main_token + bt.rel_tok_offset`.
+    pub fn resolveBinderToken(
+        self: *const BodySemanticSideTables,
+        ast_arena: *const AstArena,
+        tok_count: usize,
+        bt: BinderTokenBinding,
+    ) ?TokenIndex {
+        const owner_raw = self.ast_start +| bt.rel_ast_node;
+        if (owner_raw >= self.ast_end or owner_raw >= ast_arena.countNodes()) return null;
+        const anchor_tok = ast_arena.getNode(NodeIndex.fromInt(owner_raw)).main_token;
+        if (anchor_tok.isNone() or anchor_tok.asInt() >= tok_count) return null;
+        const target_i64 = @as(i64, anchor_tok.asInt()) + @as(i64, bt.rel_tok_offset);
+        if (target_i64 < 0 or target_i64 >= @as(i64, @intCast(tok_count))) return null;
+        return TokenIndex.fromInt(@intCast(target_i64));
     }
 
     /// Rebases `[ast_start .. ast_end)` and AST-indexed side-table targets when preceding sibling bodies shift AST indices.
@@ -6344,6 +6376,19 @@ pub const InternPool = struct {
         return writer.buf[0..writer.pos];
     }
 
+    /// Formats `ty` for IDE/signature display, preserving explicit generic type parameter names (`P`, `T`).
+    pub fn formatTypeDisplay(
+        self: *const InternPool,
+        ty: TypeId,
+        sym_table: *const SymbolTable,
+        interner: *const StringInterner,
+        buf: []u8,
+    ) []const u8 {
+        var writer = SliceBufWriter{ .buf = buf };
+        self.writeTypeToWriterOpts(ty, sym_table, interner, &writer, 0, true);
+        return writer.buf[0..writer.pos];
+    }
+
     /// Recursively writes the human-readable CoreX name of `ty` to `writer` (bounded by `MAX_TYPE_DEPTH`).
     fn writeTypeToWriter(
         self: *const InternPool,
@@ -6351,6 +6396,19 @@ pub const InternPool = struct {
         sym_table: *const SymbolTable,
         writer: *SliceBufWriter,
         depth: u32,
+    ) void {
+        self.writeTypeToWriterOpts(ty, sym_table, null, writer, depth, false);
+    }
+
+    /// Recursively writes `ty` to `writer`, optionally preserving `.type_param` identifier names.
+    fn writeTypeToWriterOpts(
+        self: *const InternPool,
+        ty: TypeId,
+        sym_table: *const SymbolTable,
+        interner: ?*const StringInterner,
+        writer: *SliceBufWriter,
+        depth: u32,
+        preserve_tp: bool,
     ) void {
         if (writer.pos >= writer.buf.len) return;
         if (depth >= MAX_TYPE_DEPTH) return writer.writeAll("<type>");
@@ -6368,12 +6426,12 @@ pub const InternPool = struct {
             .primitive => {
                 if (node.rhs == TypeId.task_group_base_ty.toU32()) {
                     writer.writeAll("TaskGroup[");
-                    self.writeTypeToWriter(TypeId.fromInt(node.lhs), sym_table, writer, depth + 1);
+                    self.writeTypeToWriterOpts(TypeId.fromInt(node.lhs), sym_table, interner, writer, depth + 1, preserve_tp);
                     return writer.writeAll("]");
                 }
                 if (node.rhs == TypeId.task_handle_base_ty.toU32()) {
                     writer.writeAll("TaskHandle[");
-                    self.writeTypeToWriter(TypeId.fromInt(node.lhs), sym_table, writer, depth + 1);
+                    self.writeTypeToWriterOpts(TypeId.fromInt(node.lhs), sym_table, interner, writer, depth + 1, preserve_tp);
                     return writer.writeAll("]");
                 }
                 return writer.writeAll("<primitive>");
@@ -6389,7 +6447,7 @@ pub const InternPool = struct {
                         writer.writeAll("[");
                         for (gen_args, 0..) |raw_arg, i| {
                             if (i > 0) writer.writeAll(", ");
-                            self.writeTypeToWriter(TypeId.fromInt(raw_arg), sym_table, writer, depth + 1);
+                            self.writeTypeToWriterOpts(TypeId.fromInt(raw_arg), sym_table, interner, writer, depth + 1, preserve_tp);
                         }
                         writer.writeAll("]");
                     }
@@ -6404,25 +6462,25 @@ pub const InternPool = struct {
                             const prim_tid = TypeId.fromInt(prim_idx);
                             if (TypeGroupMask.containsPrimitive(group_view.prim_mask, prim_tid)) {
                                 if (count > 0) writer.writeAll(sep);
-                                self.writeTypeToWriter(prim_tid, sym_table, writer, depth + 1);
+                                self.writeTypeToWriterOpts(prim_tid, sym_table, interner, writer, depth + 1, preserve_tp);
                                 count += 1;
                             }
                             if (TypeGroupMask.containsPrimitive(group_view.tilde_prim_mask, prim_tid)) {
                                 if (count > 0) writer.writeAll(sep);
                                 writer.writeAll("~");
-                                self.writeTypeToWriter(prim_tid, sym_table, writer, depth + 1);
+                                self.writeTypeToWriterOpts(prim_tid, sym_table, interner, writer, depth + 1, preserve_tp);
                                 count += 1;
                             }
                         }
                         for (group_view.exact_members) |raw_mem| {
                             if (count > 0) writer.writeAll(sep);
-                            self.writeTypeToWriter(TypeId.fromInt(raw_mem), sym_table, writer, depth + 1);
+                            self.writeTypeToWriterOpts(TypeId.fromInt(raw_mem), sym_table, interner, writer, depth + 1, preserve_tp);
                             count += 1;
                         }
                         for (group_view.tilde_members) |raw_mem| {
                             if (count > 0) writer.writeAll(sep);
                             writer.writeAll("~");
-                            self.writeTypeToWriter(TypeId.fromInt(raw_mem), sym_table, writer, depth + 1);
+                            self.writeTypeToWriterOpts(TypeId.fromInt(raw_mem), sym_table, interner, writer, depth + 1, preserve_tp);
                             count += 1;
                         }
                         if (count > 0) return;
@@ -6436,7 +6494,7 @@ pub const InternPool = struct {
                 for (elems, 0..) |raw_elem, i| {
                     if (writer.pos >= writer.buf.len) return;
                     if (i > 0) writer.writeAll(", ");
-                    self.writeTypeToWriter(TypeId.fromInt(raw_elem), sym_table, writer, depth + 1);
+                    self.writeTypeToWriterOpts(TypeId.fromInt(raw_elem), sym_table, interner, writer, depth + 1, preserve_tp);
                 }
                 if (elems.len == 1) writer.writeAll(",");
                 return writer.writeAll(")");
@@ -6449,14 +6507,14 @@ pub const InternPool = struct {
                             return writer.print("{s} ({d}..={d})", .{ sym_name, bounds.min_val, bounds.max_val });
                         }
                     }
-                    self.writeTypeToWriter(bounds.base_ty, sym_table, writer, depth + 1);
+                    self.writeTypeToWriterOpts(bounds.base_ty, sym_table, interner, writer, depth + 1, preserve_tp);
                     return writer.print(" is {d}..={d}", .{ bounds.min_val, bounds.max_val });
                 }
                 return writer.writeAll("<refined>");
             },
             .tilde_approx => {
                 writer.writeAll("~");
-                return self.writeTypeToWriter(TypeId.fromInt(node.lhs), sym_table, writer, depth + 1);
+                return self.writeTypeToWriterOpts(TypeId.fromInt(node.lhs), sym_table, interner, writer, depth + 1, preserve_tp);
             },
             .optional_ty => {
                 const inner_ty = TypeId.fromInt(node.lhs);
@@ -6466,7 +6524,7 @@ pub const InternPool = struct {
                         inner_tag == .ref_ty or inner_tag == .mut_ref_ty or inner_tag == .raw_ptr_ty or
                         inner_tag == .refined_ty);
                 if (needs_parens) writer.writeAll("(");
-                self.writeTypeToWriter(inner_ty, sym_table, writer, depth + 1);
+                self.writeTypeToWriterOpts(inner_ty, sym_table, interner, writer, depth + 1, preserve_tp);
                 if (needs_parens) writer.writeAll(")");
                 return writer.writeAll("?");
             },
@@ -6480,32 +6538,32 @@ pub const InternPool = struct {
                 const is_err_paren = !err_ty_val.isPrimitiveOrSentinel() and
                     (err_tag == .result_ty or err_tag == .fn_ty or err_tag == .closure_ty or err_tag == .refined_ty);
                 if (is_ok_paren) writer.writeAll("(");
-                self.writeTypeToWriter(ok_ty, sym_table, writer, depth + 1);
+                self.writeTypeToWriterOpts(ok_ty, sym_table, interner, writer, depth + 1, preserve_tp);
                 if (is_ok_paren) writer.writeAll(")");
                 writer.writeAll("!");
                 if (is_err_paren) writer.writeAll("(");
-                self.writeTypeToWriter(err_ty_val, sym_table, writer, depth + 1);
+                self.writeTypeToWriterOpts(err_ty_val, sym_table, interner, writer, depth + 1, preserve_tp);
                 if (is_err_paren) writer.writeAll(")");
                 return;
             },
             .slice_ty => {
                 writer.writeAll("[");
-                self.writeTypeToWriter(TypeId.fromInt(node.lhs), sym_table, writer, depth + 1);
+                self.writeTypeToWriterOpts(TypeId.fromInt(node.lhs), sym_table, interner, writer, depth + 1, preserve_tp);
                 return writer.writeAll("]");
             },
             .soa_slice_ty => {
                 writer.writeAll("#soa [");
-                self.writeTypeToWriter(TypeId.fromInt(node.lhs), sym_table, writer, depth + 1);
+                self.writeTypeToWriterOpts(TypeId.fromInt(node.lhs), sym_table, interner, writer, depth + 1, preserve_tp);
                 return writer.writeAll("]");
             },
             .soa_vec_ty => {
                 writer.writeAll("#soa Vec[");
-                self.writeTypeToWriter(TypeId.fromInt(node.lhs), sym_table, writer, depth + 1);
+                self.writeTypeToWriterOpts(TypeId.fromInt(node.lhs), sym_table, interner, writer, depth + 1, preserve_tp);
                 return writer.writeAll("]");
             },
             .array_ty, .soa_array_ty => {
                 writer.writeAll(if (node.tag == .soa_array_ty) "#soa [" else "[");
-                self.writeTypeToWriter(TypeId.fromInt(node.lhs), sym_table, writer, depth + 1);
+                self.writeTypeToWriterOpts(TypeId.fromInt(node.lhs), sym_table, interner, writer, depth + 1, preserve_tp);
                 if ((node.rhs & SYMBOLIC_ARRAY_LEN_FLAG) != 0) {
                     const const_sym = SymbolId.fromInt(node.rhs & ~SYMBOLIC_ARRAY_LEN_FLAG);
                     for (sym_table.symbols.items) |cand_sym| {
@@ -6521,22 +6579,31 @@ pub const InternPool = struct {
             },
             .ref_ty => {
                 writer.writeAll("&");
-                return self.writeTypeToWriter(TypeId.fromInt(node.lhs), sym_table, writer, depth + 1);
+                return self.writeTypeToWriterOpts(TypeId.fromInt(node.lhs), sym_table, interner, writer, depth + 1, preserve_tp);
             },
             .mut_ref_ty => {
                 writer.writeAll(if (node.rhs == 2) "&out " else "&mut ");
-                return self.writeTypeToWriter(TypeId.fromInt(node.lhs), sym_table, writer, depth + 1);
+                return self.writeTypeToWriterOpts(TypeId.fromInt(node.lhs), sym_table, interner, writer, depth + 1, preserve_tp);
             },
             .raw_ptr_ty => {
                 writer.writeAll(if (node.rhs != 0) "*mut " else "*");
-                return self.writeTypeToWriter(TypeId.fromInt(node.lhs), sym_table, writer, depth + 1);
+                return self.writeTypeToWriterOpts(TypeId.fromInt(node.lhs), sym_table, interner, writer, depth + 1, preserve_tp);
             },
-            .bind_once_group_var, .type_param => {
-                return self.writeTypeToWriter(TypeId.fromInt(node.lhs), sym_table, writer, depth + 1);
+            .bind_once_group_var => {
+                return self.writeTypeToWriterOpts(TypeId.fromInt(node.lhs), sym_table, interner, writer, depth + 1, preserve_tp);
+            },
+            .type_param => {
+                if (preserve_tp) {
+                    if (interner) |int_ptr| {
+                        const tp_name = int_ptr.get(SymbolId.fromInt(node.rhs));
+                        if (tp_name.len > 0) return writer.writeAll(tp_name);
+                    }
+                }
+                return self.writeTypeToWriterOpts(TypeId.fromInt(node.lhs), sym_table, interner, writer, depth + 1, preserve_tp);
             },
             .bind_many_any_var => {
                 writer.writeAll("any ");
-                return self.writeTypeToWriter(TypeId.fromInt(node.lhs), sym_table, writer, depth + 1);
+                return self.writeTypeToWriterOpts(TypeId.fromInt(node.lhs), sym_table, interner, writer, depth + 1, preserve_tp);
             },
             .fn_ty, .closure_ty => {
                 const sig_view = self.getFnSignatureView(ty) orelse return writer.writeAll("<fn>");
@@ -6564,18 +6631,18 @@ pub const InternPool = struct {
                             if (!self.isOutRef(param_ty)) writer.writeAll("&out ");
                         },
                     }
-                    self.writeTypeToWriter(param_ty, sym_table, writer, depth + 1);
+                    self.writeTypeToWriterOpts(param_ty, sym_table, interner, writer, depth + 1, preserve_tp);
                 }
                 if (sig_view.is_variadic) {
                     if (sig_view.paramCount() > 0) writer.writeAll(", ");
                     writer.writeAll("...");
                 }
                 writer.writeAll(if (node.tag == .closure_ty) "| -> " else ") -> ");
-                return self.writeTypeToWriter(sig_view.ret_ty, sym_table, writer, depth + 1);
+                return self.writeTypeToWriterOpts(sig_view.ret_ty, sym_table, interner, writer, depth + 1, preserve_tp);
             },
             .future_ty => {
                 writer.writeAll("Future[");
-                self.writeTypeToWriter(TypeId.fromInt(node.lhs), sym_table, writer, depth + 1);
+                self.writeTypeToWriterOpts(TypeId.fromInt(node.lhs), sym_table, interner, writer, depth + 1, preserve_tp);
                 return writer.writeAll("]");
             },
             else => return writer.writeAll("<type>"),
@@ -10008,6 +10075,8 @@ pub const TypeChecker = struct {
     incomplete_dot_targets: std.AutoHashMapUnmanaged(u32, IncompleteDotTarget) = .empty,
     /// Verified `.machine_applicable` standalone `@fix_inline("…")` rewrites keyed by `NodeIndex.asInt()`.
     fix_inline_nodes: std.AutoHashMapUnmanaged(u32, FixInlineNodeRewrite) = .empty,
+    /// Recorded CST-only binder tokens (`raw_ast_node` before window rebasing) for LSP navigation and semantic tokens.
+    binder_tokens: std.ArrayListUnmanaged(BinderTokenBinding) = .empty,
     /// Precollected scoped `@allow(…)` lint suppression spans across `file_id`.
     allowed_spans: []symbol_resolver.AllowedSpanEntry = &.{},
     /// `true` when `cst_to_ast`, `node_extra_end`, and `allowed_spans` are owned by `self` (`false` when borrowed).
@@ -10160,7 +10229,7 @@ pub const TypeChecker = struct {
             .ast_arena = ast_arena,
             .diagnostic_sink = diagnostic_sink,
             .cfg_env = sym_table.resolveCfgEnvForFile(file_id),
-            .is_including_tests = sym_table.is_including_tests and (file_pkg_id == .root),
+            .is_including_tests = sym_table.is_including_tests and (file_pkg_id.asInt() < 2),
             .cst_to_ast = cst_map,
             .node_types = ty_table,
             .node_symbols = sym_node_table,
@@ -10224,7 +10293,7 @@ pub const TypeChecker = struct {
             .ast_arena = ast_arena,
             .diagnostic_sink = diagnostic_sink,
             .cfg_env = sym_table.resolveCfgEnvForFile(file_id),
-            .is_including_tests = sym_table.is_including_tests and (file_pkg_id == .root),
+            .is_including_tests = sym_table.is_including_tests and (file_pkg_id.asInt() < 2),
             .cst_to_ast = cached_cst_to_ast,
             .node_types = ty_table,
             .node_symbols = sym_node_table,
@@ -10272,6 +10341,7 @@ pub const TypeChecker = struct {
         self.resolved_bang_nodes.deinit(self.allocator);
         self.incomplete_dot_targets.deinit(self.allocator);
         self.fix_inline_nodes.deinit(self.allocator);
+        self.binder_tokens.deinit(self.allocator);
         self.emitted_deprecated_refs.deinit(self.allocator);
         self.non_discard_read_syms.deinit(self.allocator);
         self.pending_ident_discards.deinit(self.allocator);
@@ -10293,6 +10363,36 @@ pub const TypeChecker = struct {
     /// Returns the precollected scoped `@allow(…)` suppression spans across `file_id`.
     pub inline fn getAllowedSpans(self: *const TypeChecker) []const symbol_resolver.AllowedSpanEntry {
         return self.allowed_spans;
+    }
+
+    /// Returns the `DefId` of the enclosing function, method, `subscript`, `test`, or `bench` item being checked.
+    fn resolveActiveOwnerDefId(self: *const TypeChecker) DefId {
+        if (!self.current_checking_sym.isNone() and
+            self.current_checking_sym.asInt() < self.sym_table.countSymbols())
+        {
+            return self.sym_table.getSymbol(self.current_checking_sym).def_id;
+        }
+        return .NONE;
+    }
+
+    /// Records a CST-only binder token (`catch |err|`, closure `|p|`, or `for item, idx`) relative to `owner_ast`.
+    fn recordBinderTokenSymbol(
+        self: *TypeChecker,
+        owner_ast: NodeIndex,
+        binder_tok: TokenIndex,
+        sym_idx: SymbolIndex,
+    ) !void {
+        if (owner_ast.isNone() or owner_ast.asInt() >= self.ast_arena.countNodes()) return;
+        if (binder_tok.isNone() or binder_tok.asInt() >= self.token_buffer.countTokens() or sym_idx.isNone()) return;
+        const anchor_tok = self.ast_arena.getNode(owner_ast).main_token;
+        if (anchor_tok.isNone() or anchor_tok.asInt() >= self.token_buffer.countTokens()) return;
+        const delta_i64 = @as(i64, binder_tok.asInt()) - @as(i64, anchor_tok.asInt());
+        if (delta_i64 < std.math.minInt(i32) or delta_i64 > std.math.maxInt(i32)) return;
+        try self.binder_tokens.append(self.allocator, .{
+            .rel_ast_node = owner_ast.asInt(),
+            .rel_tok_offset = @intCast(delta_i64),
+            .sym_idx = sym_idx,
+        });
     }
 
     /// Computes the union of precollected `@allow(…)` lint masks enclosing `span`.
@@ -10816,6 +10916,21 @@ pub const TypeChecker = struct {
                     entry.value_ptr.*,
                 );
             }
+        }
+
+        if (self.binder_tokens.items.len > 0) {
+            var window_binders: std.ArrayListUnmanaged(BinderTokenBinding) = .empty;
+            errdefer window_binders.deinit(allocator);
+            for (self.binder_tokens.items) |bt| {
+                if (bt.rel_ast_node >= result.ast_start and bt.rel_ast_node < result.ast_end) {
+                    try window_binders.append(allocator, .{
+                        .rel_ast_node = bt.rel_ast_node - result.ast_start,
+                        .rel_tok_offset = bt.rel_tok_offset,
+                        .sym_idx = bt.sym_idx,
+                    });
+                }
+            }
+            result.binder_tokens = try window_binders.toOwnedSlice(allocator);
         }
 
         var bang_node_iter = self.resolved_bang_nodes.iterator();
@@ -24576,9 +24691,11 @@ pub const TypeChecker = struct {
                         .is_comptime = is_comptime_for or self.pure_comptime_depth > 0,
                     },
                     .scope_id = loop_scope,
+                    .owner_def_id = self.resolveActiveOwnerDefId(),
                     .decl_span = idx_decl_span,
                     .type_id = .usize_ty,
                 }, self.diagnostic_sink);
+                try self.recordBinderTokenSymbol(stmt_id, index_tok, idx_bound);
                 try self.recordShadowCandidateAfterDefine(idx_bound, prior_outer);
             }
         }
@@ -28742,11 +28859,13 @@ pub const TypeChecker = struct {
                         .visibility = .private,
                         .flags = .{ .is_used = true, .is_mut = param_is_mut[i] },
                         .scope_id = closure_scope,
+                        .owner_def_id = self.resolveActiveOwnerDefId(),
                         .cst_node = param_cst_nodes[i],
                         .decl_span = self.token_buffer.getTokenSpan(self.file_id, param_tok),
                         .type_id = param_types[i],
                         .member_ordinal = @intCast(i),
                     }, self.diagnostic_sink);
+                    try self.recordBinderTokenSymbol(expr_id, param_tok, defined_p_idx);
                     try self.recordShadowCandidateAfterDefine(defined_p_idx, prior_outer);
                 }
             }
@@ -32531,17 +32650,20 @@ pub const TypeChecker = struct {
                         );
                         if (cap_name.len > 0 and !std.mem.eql(u8, cap_name, "_")) {
                             const cap_sym = try self.interner.intern(cap_name);
-                            _ = try self.sym_table.defineSymbol(.{
+                            const cap_sym_idx = try self.sym_table.defineSymbol(.{
                                 .name = cap_sym,
                                 .name_text = self.interner.get(cap_sym),
-                                .kind = .local_var_sym,
+                                .kind = .local_let_sym,
                                 .namespace = .value_ns,
                                 .visibility = .private,
                                 .flags = .{},
                                 .scope_id = catch_scope,
+                                .owner_def_id = self.resolveActiveOwnerDefId(),
+                                .cst_node = catch_cst,
                                 .decl_span = self.token_buffer.getTokenSpan(self.file_id, sub.token),
                                 .type_id = err_payload_ty,
                             }, self.diagnostic_sink);
+                            try self.recordBinderTokenSymbol(expr_id, sub.token, cap_sym_idx);
                         }
                         break;
                     }

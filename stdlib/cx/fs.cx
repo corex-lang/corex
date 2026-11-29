@@ -12450,9 +12450,17 @@ test "FsError 8B niche layout, bit_field widths, FsDiagPathRing, and FromError u
 
     // Bidirectional `?` upcasting between `IoError` and `FsError`:
     let up1: unit!FsError = _test_upcast_io_to_fs(true);
-    assert(up1 is .Err(e1) and e1.kind() == .BrokenPipe);
+    if up1 is .Err(e1) {
+        assert(e1.kind() == .BrokenPipe);
+    } else {
+        assert(false);
+    }
     let up2: unit!IoError = _test_upcast_fs_to_io(true);
-    assert(up2 is .Err(e2) and e2.kind() == .NotFound);
+    if up2 is .Err(e2) {
+        assert(e2.kind() == .NotFound);
+    } else {
+        assert(false);
+    }
 
     // Scoped `FsDiagPathRing` in `context.diagnostics`:
     var ring = FsDiagPathRing {
@@ -12471,12 +12479,12 @@ test "FsError 8B niche layout, bit_field widths, FsDiagPathRing, and FromError u
             b"sandbox/secret.cx",
         );
         assert(tagged_err.failed_path() == .Some(Path.new("sandbox/secret.cx")));
-        var fmt_buf: [u8; 128] = [0_u8; 128];
+        var fmt_buf = [0_u8; 128];
         let rendered: str = cx.str.format_into(&mut fmt_buf, f"{tagged_err}") catch "";
         assert(rendered == "permission denied: 'sandbox/secret.cx'");
 
         // Non-`FsDiagPathRing` `8 B` diagnostic sink must reject on `magic_tag` without reading past `8 B`:
-        var foreign_tag: u64 = 0xDEAD_BEEF_CAFE_BABE_u64;
+        var foreign_tag = 0xDEAD_BEEF_CAFE_BABE_u64;
         let foreign_ptr: *mut u64 = &raw mut foreign_tag;
         let foreign_sink: DiagSink = unsafe {
             ((&raw foreign_ptr) as *DiagSink).read()
@@ -12505,13 +12513,8 @@ test "Reactor SIM_OP_FS_* interception in zero host syscalls" {
         submit_io: .Some(mock_fs_submit_cb),
         tail_slots: [0_usize; 4],
     };
-    let sim_reactor = Reactor {
-        vtable: (&raw vtable) as *cx.async.ReactorVTable,
-    };
-    let sim_ctx = ReactorCtx { state: (&raw mut sim_state) as *mut opaque };
-
-    with context.reactor = sim_reactor {
-        with context.reactor_ctx = sim_ctx {
+    with context.reactor = &raw vtable {
+        with context.reactor_ctx = (&raw mut sim_state) as *mut opaque {
             var sim_file: File = File.open("virtual/input.cx") catch {
                 panic("unexpected sim open error");
             };
@@ -12538,25 +12541,37 @@ test "Reactor SIM_OP_FS_* interception in zero host syscalls" {
                 panic("unexpected sim dir open error");
             };
             let count_before: u32 = sim_state.call_count;
-            assert(
-                sim_dir.open_file_beneath("../escape") is .Err(esc1)
-                    and esc1.kind() == .FilesystemLoop,
-            );
-            assert(
-                sim_dir.open_dir_beneath("sub/../escape") is .Err(esc2)
-                    and esc2.kind() == .FilesystemLoop,
-            );
-            assert(
-                sim_dir.create_dir_beneath("foo:ads") is .Err(ads1)
-                    and ads1.kind() == .InvalidFilename,
-            );
-            assert(
-                sim_dir.unlink_file_beneath("C:evil") is .Err(ads2)
-                    and ads2.kind() == .InvalidFilename,
-            );
-            assert(
-                sim_dir.metadata_beneath("../leak") is .Err(esc3) and esc3.kind() == .FilesystemLoop,
-            );
+            match sim_dir.open_file_beneath("../escape") {
+                .Err(esc1) => assert(esc1.kind() == .FilesystemLoop),
+                .Ok(bad_file) => {
+                    bad_file.close();
+                    sim_dir.close();
+                    panic("expected FilesystemLoop");
+                },
+            }
+            match sim_dir.open_dir_beneath("sub/../escape") {
+                .Err(esc2) => assert(esc2.kind() == .FilesystemLoop),
+                .Ok(bad_dir) => {
+                    bad_dir.close();
+                    sim_dir.close();
+                    panic("expected FilesystemLoop");
+                },
+            }
+            if sim_dir.create_dir_beneath("foo:ads") is .Err(ads1) {
+                assert(ads1.kind() == .InvalidFilename);
+            } else {
+                assert(false);
+            }
+            if sim_dir.unlink_file_beneath("C:evil") is .Err(ads2) {
+                assert(ads2.kind() == .InvalidFilename);
+            } else {
+                assert(false);
+            }
+            if sim_dir.metadata_beneath("../leak") is .Err(esc3) {
+                assert(esc3.kind() == .FilesystemLoop);
+            } else {
+                assert(false);
+            }
             assert(sim_state.call_count == count_before);
             sim_state.next_rc = 0_i64;
             sim_dir.close();
@@ -12564,7 +12579,13 @@ test "Reactor SIM_OP_FS_* interception in zero host syscalls" {
             // Simulated `SimFault` injection (`sim_rc = -13` -> `ErrDomain.SimFault`):
             sim_state.next_rc = -13_i64;
             let fault_res: File!FsError = File.open("virtual/denied.cx");
-            assert(fault_res is .Err(fe) and fe.domain() == .SimFault and fe.os_error() == .Some(13));
+            match fault_res {
+                .Err(fe) => assert(fe.domain() == .SimFault and fe.os_error() == .Some(13)),
+                .Ok(unexpected_file) => {
+                    unexpected_file.close();
+                    panic("expected SimFault");
+                },
+            }
         }
     }
 }
@@ -12620,10 +12641,14 @@ test "Host filesystem end-to-end: atomic replace over open reader, Dir beneath c
     let cap_dir: Dir = Dir.open(canon_root.as_path()) catch |de| {
         panic(f"Dir.open failed: {de}");
     };
-    assert(
-        cap_dir.open_file_beneath("../escape.txt") is .Err(esc_e)
-            and esc_e.kind() == .FilesystemLoop,
-    );
+    match cap_dir.open_file_beneath("../escape.txt") {
+        .Err(esc_e) => assert(esc_e.kind() == .FilesystemLoop),
+        .Ok(esc_file) => {
+            esc_file.close();
+            cap_dir.close();
+            panic("expected FilesystemLoop");
+        },
+    }
     cap_dir.create_dir_beneath("nested") catch |mke| {
         cap_dir.close();
         panic(f"create_dir_beneath failed: {mke}");
@@ -12691,7 +12716,7 @@ test "Host filesystem end-to-end: atomic replace over open reader, Dir beneath c
     assert(loaded_big.len() == 20_000_usize);
     assert(loaded_big is .Mapped(_));
     loaded_big.close();
-    arena.deinit();
+    arena.release();
 
     // [5] `materialize_file` (`ImmutableCas` & `ReflinkOrCopy`) + `FileLock` + `FsWatcher`:
     let cas_dst: PathBuf = canon_root.as_path().join("cas_clone.bin");
@@ -12703,7 +12728,7 @@ test "Host filesystem end-to-end: atomic replace over open reader, Dir beneath c
         panic(f"materialize_file failed: {me}");
     };
     assert(method == .Reflinked or method == .Hardlinked or method == .Copied);
-    assert((metadata(cas_dst.as_path()) catch panic("cas stat")).len() == 20_000_usize);
+    assert((metadata(cas_dst.as_path()) catch panic("cas stat")).len() == 20_000_u64);
 
     let lock_path: PathBuf = canon_root.as_path().join("build.lock");
     let guard1: FileLock = FileLock.acquire(lock_path.as_path(), mode: .Exclusive, nonblocking: true)
@@ -12715,7 +12740,14 @@ test "Host filesystem end-to-end: atomic replace over open reader, Dir beneath c
         mode: .Exclusive,
         nonblocking: true,
     );
-    assert(conflict_res is .Err(ce_lock) and ce_lock.kind() == .FileLockConflict);
+    match conflict_res {
+        .Err(ce_lock) => assert(ce_lock.kind() == .FileLockConflict),
+        .Ok(guard2) => {
+            guard2.unlock_and_close();
+            guard1.unlock_and_close();
+            panic("expected FileLockConflict");
+        },
+    }
     guard1.unlock_and_close();
 
     var watcher: FsWatcher = FsWatcher.new() catch |we| {
