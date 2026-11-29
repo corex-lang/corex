@@ -310,6 +310,31 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Real Call-Site Evidence:**
     -   `84` `ReactorVTable` cast/shadow sites across `stdlib/cx/{io,time,env,fs,process}.cx` plus stream vtable dispatch in `stdlib/cx/io.cx` and `stdlib/cx/fs.cx`.
 
+### `SW-014` – Fat-Arrow Single-Expression Function Bodies (`fn sig => expr;`) Replacing `= expr;`
+
+-   **Category:** `Syntax Refinement` (User-Proposed)
+-   **Problem & Friction:**
+    -   `DR-21` (`SE-07`) introduced Kotlin/Scala-style `= expr;` single-expression function bodies (`pub fn is_eq(self) -> bool = self == .Equal;`) prior to `DR-24` (`ADR-24D`), which established `=>` as CoreX's brace-free single-expression value introducer (`if cond => a else b`, matching `Pattern => expr` in `match`).
+    -   In real `stdlib/cx/` code, `= expr;` collides visually on predicate methods returning `==` or `!=` (`pub fn is_eq(self) -> bool = self == .Equal;`) and overloads `=` inside function headers that already use `=` for parameter/type defaults or mutating `unit` shorthands (`pub fn reset(&mut self, val: u32 = 0) = self.count = val;`).
+-   **Candidate CoreX Design(s):**
+    -   Replace `= expr;` on single-expression `fn` and `trait` method items with **`=> expr;`**, giving `=` (binding/assignment), `=>` (evaluates directly to a single expression without braces), and `{ … }` (statement block) one strict, non-overlapping role across the entire language:
+
+        ```cx
+        // Before (`=` collides with `==` / `!=` and parameter defaults):
+        pub fn is_eq(self) -> bool = self == .Equal;
+        pub fn is_ne(self) -> bool = self != .Equal;
+
+        // After (`=>` matches `match` arms and `if cond => a else b`):
+        pub fn is_eq(self) -> bool => self == .Equal;
+        pub fn is_ne(self) -> bool => self != .Equal;
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (reuses `TokenKind.fat_arrow` `=>`; `100%` `LL(1)` unambiguous after `(…)` / `-> ReturnType` / `where …`).
+    -   **Zero-Legacy Migration:** Parser recovery + `MachineApplicable` `SuggestedFix` on legacy `= expr;` function bodies, `corex fmt` normalization, `corex upgrade` AST rule, and `#declarations` TextMate synchronization in `../vscode-ext-corex/syntaxes/corex.tmLanguage.json`.
+-   **Real Call-Site Evidence:**
+    -   `211+` single-expression function and method definitions across `stdlib/cx/io.cx` (`46`), `stdlib/cx/fs.cx` (`38`, e.g., `10390-10483`), `core/atomic.cx` (`19`), `stdlib/cx/time.cx` (`19`, e.g., `780`), `stdlib/cx/math.cx` (`14`, e.g., `302-309`), `stdlib/cx/str.cx` (`14`), `stdlib/cx/env.cx` (`14`), `stdlib/cx/mem.cx` (`13`), `stdlib/cx/mod.cx` (`12`, e.g., `314-334`), `stdlib/cx/path.cx` (`10`), `stdlib/cx/col.cx` (`8`), `core/panic.cx` (`2`), and `stdlib/cx/process.cx` (`2`).
+
 ---
 
 ## 3. Decided & Rejected Ledger
