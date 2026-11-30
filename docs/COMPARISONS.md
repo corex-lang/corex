@@ -73,7 +73,7 @@ Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `st
 ### 3.5 Constrained Type Groups & Inline Union Bounds (`[Live]`)
 
 -   Instead of C++ template duck-typing walls or verbose Rust trait bounds (`fn scale<T: Copy + Add<Output = T> + Mul<Output = T>>(a: T, b: T) -> T`), CoreX provides 13 built-in $O(1)$ bitmask **Constrained Type Groups** (`Number`, `Integer`, `Signed`, `Unsigned`, `Float`, `Scalar`, `Bytes`, `Equatable`, `Comparable`, `Copy`, `FromBytes`, `IntoBytes`, `TrivialDrop`), user-defined type groups (`type WireScalar = u8 | u16 | u32 | u64;`), and PEP 695-style **inline union bounds** (`pub fn parse_header[Data: str | &[u8]](input: Data)`).
--   `distinct` nominal types (`pub type UserId = distinct u64;`) isolate units and IDs at zero runtime cost (`E0405`), `@secret` enforces constant-time discipline (`Phase 13.1`), and `is` range refinements (`pub type Port = u16 is 1..=65535;`) catch out-of-range constants and unverified casts (`E0406`).
+-   `distinct` nominal types (`pub type UserId = distinct u64;`) isolate units and IDs at zero runtime cost (`E0405`), `@secret` enforces volatile key zeroization and `Debug` redaction (`[Live]`, with constant-time taint discipline in `[0.x]`), and `is` range refinements (`pub type Port = u16 is 1..=65535;`) catch out-of-range constants and unverified casts (`E0406`).
 
 ### 3.6 Python-Grade Ergonomics With Zero Runtime Cost (`[Live]`)
 
@@ -98,7 +98,7 @@ CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swi
 
 -   **Zero-Heap-Per-Await State Machines (`E0317`):** `async fn` and `async` blocks lower into liveness-colored stackless frames with `FramePinned` interior-borrow stability (no `Pin<&mut Self>` boilerplate) and a static `<= 16 KiB` inline frame cap (`E0317`).
 -   **Lexical `@linear` `cx.async.task_group` Nurseries & `Fix-08B` Quarantine Reaping (`E0309`, `E0322`):** Spawned `TaskHandle[T]` values are `@linear` obligations (`E0304` if forgotten on normal exit, automatically canceled and reaped across `64 B` `InFlightOpSlot` + `CompletionReaper` barriers on `?` error or `with_timeout`), SAST proves concurrent borrow exclusivity, `Send`/`Sync`/`@thread_local` safety (`E0309`), and `@no_block` freedom from `cx.sync` `4 B` `AtomicU32` OS-futex locks (`E0322`), and `SimReactor` executes deterministic virtual-clock replay with zero OS syscalls.
--   **Zero-`libssl` Pure-`.cx` TLS 1.3, `Span16` HTTP/1.1 & `1.86 KiB` `BaoVerifier` (`STD-03`):** `cx.crypto`, `cx.net`, and `cx.http` deliver `Simd[u32, 4]`/`Simd[u32, 8]` `BLAKE3` (`48 B` `.rodata`), iterative `1,856 B` `.obao` `BaoVerifier`, strict FIPS 186-5 `Ed25519`, RFC 9162 `Merkle` proofs, `CompilerDb`-identical `Wyhash` v4.3 `Fingerprint128`, pure-`.cx` TLS 1.3 (`X25519` + `P-256` HRR, `ChaCha20-Poly1305` + `AES-128-GCM`, native OS root loader), and `Span16` HTTP/1.1 streaming `fetch_blake3_verified` / `fetch_bao_verified` across static Linux `musl`, macOS, and Windows.
+-   **Zero-`libssl` Pure-`.cx` TLS 1.3, `Span16` HTTP/1.1 & `<= 1,856 B` `BaoVerifier` (`STD-03`):** `cx.crypto`, `cx.net`, and `cx.http` deliver `Simd[u32, 4]`/`Simd[u32, 8]` (`@simd_shuffle` / `@simd_rotl` / `@simd_rotr`) `BLAKE3` (`48 B` `.rodata`), iterative `<= 1,856 B` (`1.77 KiB`) `.obao` `BaoVerifier`, strict FIPS 186-5 `Ed25519`, RFC 9162 `Merkle` proofs, `CompilerDb`-identical `Wyhash` v4.3 `Fingerprint128`, pure-`.cx` TLS 1.3 (`X25519` + `P-256` HRR, `ChaCha20-Poly1305` + `AES-128-GCM`, native OS root loader), and `Span16` HTTP/1.1 streaming `fetch_blake3_verified` / `fetch_bao_verified` across static Linux `musl`, macOS, and Windows.
 
 ### 3.9 Built-In `< 10 ms` Language Server, Capability Auditor & Zero-Legacy Migration Suite (`[Live]`)
 
@@ -119,7 +119,7 @@ CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swi
     -   **True `@linear` types** that statically guarantee explicit consumption on every path (`[Live]`).
     -   **`Pin`-free stackless `async`/`await` (`<= 16 KiB` inline frame budget `E0317`) and `@linear` `cx.async.task_group` nurseries (`E0309`)** without `'static` or `Arc<Mutex<T>>` ceremony (`[Live]`).
     -   **Named arguments, default parameters, `/` and `*` parameter zones**, and **generic type defaults** (`[Live]`).
-    -   **Built-in `@no_alloc` / `@no_panic` / `@max_stack(N)`** verification and **lockfile capability sandboxing** (`[Live]`).
+    -   **Built-in `@no_alloc` / `@no_panic` / `@no_block` / `@max_stack(N)`** verification and **lockfile capability sandboxing** (`[Live]`).
     -   **Zero-`libclang` C header import** (`[Live]`), **hermetic `MirVm` `comptime`** instead of heavy proc-macro crates (`[Live]`), and a **`< 1 MB` self-hosted toolchain** (`[v0.0.1]`).
 -   **Honest Scope Note:** Rust has a massive mature crates.io ecosystem today; CoreX bridges day-one library breadth via zero-ceremony C11/C23 FFI and direct Git URL / single-file `.cx` script package imports (`[Live]`).
 

@@ -3868,6 +3868,7 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\    uint32_t inbox_lock;
         \\    uint32_t wake_seq;
         \\    uint32_t root_sched_state;
+        \\    uint32_t active_wakers;
         \\    void *win_wake_ev;
         \\    _cx_timeout_state_t *timeout_head;
         \\    struct _cx_exec_state_s *prev_exec;
@@ -3887,6 +3888,7 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\    void *clos_ptr;
         \\    _cx_chunk_cb_fn_t cb_fn;
         \\    void *err_out;
+        \\    size_t err_sz;
         \\    uint8_t ctx_buf[_CX_CTX_BYTES];
         \\} _cx_chunk_job_t;
         \\static size_t _cx_coro_frame_size(uint32_t _b_idx);
@@ -3899,6 +3901,15 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\}
         \\static inline void _cx_spin_unlock(uint32_t *_lk) {
         \\    __atomic_store_n(_lk, 0u, __ATOMIC_RELEASE);
+        \\}
+        \\static inline void _cx_cpu_relax(void) {
+        \\#if defined(__x86_64__) || defined(__i386__)
+        \\    __asm__ __volatile__("pause" ::: "memory");
+        \\#elif defined(__aarch64__)
+        \\    __asm__ __volatile__("yield" ::: "memory");
+        \\#else
+        \\    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        \\#endif
         \\}
         \\
     );
@@ -4149,8 +4160,10 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\    }
         \\    _ex->inbox[_ex->inbox_len] = _item;
         \\    _ex->inbox_len += 1u;
+        \\    __atomic_fetch_add(&_ex->active_wakers, 1u, __ATOMIC_ACQ_REL);
         \\    _cx_spin_unlock(&_ex->inbox_lock);
         \\    _cx_os_futex_wake(&_ex->wake_seq, &_ex->win_wake_ev);
+        \\    __atomic_sub_fetch(&_ex->active_wakers, 1u, __ATOMIC_ACQ_REL);
         \\}
         \\static uint8_t _cx_exec_drain_inbox(_cx_exec_state_t *_ex) {
         \\    if (_ex == NULL) return 0u;
@@ -4353,6 +4366,12 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\        (void)_cx_coro_poll_dispatch(_b_idx, (uint8_t *)_h, NULL, 1u, NULL);
         \\        _cx_coro_is_canceling = _prev_c;
         \\        _cx_coro_free((uint8_t *)_h);
+        \\    } else if (_k == 3u && _h != NULL) {
+        \\        _cx_task_node_t *_tn = (_cx_task_node_t *)_h;
+        \\        _cx_spin_lock(&_tn->wlock);
+        \\        _tn->join_waiter = 0u;
+        \\        _tn->waiter_exec = NULL;
+        \\        _cx_spin_unlock(&_tn->wlock);
         \\    } else if (_k == 5u && _h != NULL) {
         \\        _cx_timeout_state_t *_ts = (_cx_timeout_state_t *)_h;
         \\        if (!_ts->is_done) {
@@ -4575,8 +4594,12 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\        __atomic_fetch_add(&_grp->active_worker_runs, 1u, __ATOMIC_ACQ_REL);
         \\        if (__atomic_load_n(&_grp->is_canceled, __ATOMIC_ACQUIRE) != 0u) {
         \\            __atomic_store_n(&_tn->sched_state, 0u, __ATOMIC_RELEASE);
-        \\            if (__atomic_sub_fetch(&_grp->active_worker_runs, 1u, __ATOMIC_ACQ_REL) == 0u && _grp->parent_exec != NULL) {
-        \\                _cx_os_futex_wake(&_grp->parent_exec->wake_seq, &_grp->parent_exec->win_wake_ev);
+        \\            _cx_exec_state_t *_pex = _grp->parent_exec;
+        \\            if (_pex != NULL) __atomic_fetch_add(&_pex->active_wakers, 1u, __ATOMIC_ACQ_REL);
+        \\            uint32_t _rem_aw = __atomic_sub_fetch(&_grp->active_worker_runs, 1u, __ATOMIC_ACQ_REL);
+        \\            if (_pex != NULL) {
+        \\                if (_rem_aw == 0u) _cx_os_futex_wake(&_pex->wake_seq, &_pex->win_wake_ev);
+        \\                __atomic_sub_fetch(&_pex->active_wakers, 1u, __ATOMIC_ACQ_REL);
         \\            }
         \\            return;
         \\        }
@@ -4623,8 +4646,12 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\        }
         \\    }
         \\    if (_is_worker && _grp != NULL) {
-        \\        if (__atomic_sub_fetch(&_grp->active_worker_runs, 1u, __ATOMIC_ACQ_REL) == 0u && _grp->parent_exec != NULL) {
-        \\            _cx_os_futex_wake(&_grp->parent_exec->wake_seq, &_grp->parent_exec->win_wake_ev);
+        \\        _cx_exec_state_t *_pex = _grp->parent_exec;
+        \\        if (_pex != NULL) __atomic_fetch_add(&_pex->active_wakers, 1u, __ATOMIC_ACQ_REL);
+        \\        uint32_t _rem_aw = __atomic_sub_fetch(&_grp->active_worker_runs, 1u, __ATOMIC_ACQ_REL);
+        \\        if (_pex != NULL) {
+        \\            if (_rem_aw == 0u) _cx_os_futex_wake(&_pex->wake_seq, &_pex->win_wake_ev);
+        \\            __atomic_sub_fetch(&_pex->active_wakers, 1u, __ATOMIC_ACQ_REL);
         \\        }
         \\    }
         \\}
@@ -4643,6 +4670,8 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\    uint8_t _sctx[_CX_CTX_BYTES];
         \\    memcpy(_sctx, _cx_tls_ctx, _CX_CTX_BYTES);
         \\    memcpy(_cx_tls_ctx, _job->ctx_buf, _CX_CTX_BYTES);
+        \\    uint64_t _err_stk[8];
+        \\    void *_err_tmp = (_job->err_sz > 64u) ? _cx_async_zalloc(_job->err_sz) : (void *)_err_stk;
         \\    for (;;) {
         \\        if (__atomic_load_n(&_job->has_err, __ATOMIC_ACQUIRE) != 0u) break;
         \\        if (_job->group != NULL && __atomic_load_n(&_job->group->is_canceled, __ATOMIC_ACQUIRE) != 0u) break;
@@ -4652,17 +4681,17 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\        size_t _rem = _job->total_len - _off;
         \\        size_t _clen = _rem < _job->chunk_sz ? _rem : _job->chunk_sz;
         \\        uint8_t *_cptr = _job->base_ptr + (_off * _job->elem_stride);
-        \\        uint64_t _err_tmp[8];
         \\        if (_job->cb_fn(_job->clos_ptr, _ci, _cptr, _clen, _err_tmp) != 0u) {
         \\            _cx_spin_lock(&_job->err_lock);
         \\            if (_job->has_err == 0u) {
-        \\                if (_job->err_out != NULL) memcpy(_job->err_out, _err_tmp, 64u);
+        \\                if (_job->err_out != NULL && _job->err_sz > 0u) memcpy(_job->err_out, _err_tmp, _job->err_sz);
         \\                __atomic_store_n(&_job->has_err, 1u, __ATOMIC_RELEASE);
         \\            }
         \\            _cx_spin_unlock(&_job->err_lock);
         \\            break;
         \\        }
         \\    }
+        \\    if (_job->err_sz > 64u) _cx_async_free(_err_tmp);
         \\    memcpy(_cx_tls_ctx, _sctx, _CX_CTX_BYTES);
         \\}
         \\static uint8_t _cx_pool_try_steal_one(void) {
@@ -4888,8 +4917,6 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\#if _CX_HAS_OS_THREADS
         \\    if (_CX_ORACLE_FIFO == 0u && _num_c >= 2u && _vt == NULL) {
         \\        _cx_ensure_worker_pool();
-        \\        uint64_t _err_buf[8];
-        \\        memset(_err_buf, 0, sizeof(_err_buf));
         \\        _cx_chunk_job_t _job;
         \\        memset(&_job, 0, sizeof(_job));
         \\        _job.group = _g;
@@ -4900,7 +4927,8 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\        _job.num_chunks = _num_c;
         \\        _job.clos_ptr = _clos_ptr;
         \\        _job.cb_fn = _cb_fn;
-        \\        _job.err_out = _err_buf;
+        \\        _job.err_out = _err_out;
+        \\        _job.err_sz = _err_sz;
         \\        memcpy(_job.ctx_buf, _cx_tls_ctx, _CX_CTX_BYTES);
         \\        _cx_chunk_job_t *_exp_null = NULL;
         \\        while (__atomic_compare_exchange_n(&_cx_pool_chunk_job, &_exp_null, &_job, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) == 0) {
@@ -4914,7 +4942,6 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\            while (__atomic_load_n(&_job.active_workers, __ATOMIC_ACQUIRE) != 0u) {}
         \\        }
         \\        if (_job.has_err != 0u) {
-        \\            if (_err_out != NULL && _err_sz > 0u) memcpy(_err_out, _err_buf, _err_sz < 64u ? _err_sz : 64u);
         \\            _cx_async_group_cancel_all(_g);
         \\            return 1u;
         \\        }
@@ -4927,14 +4954,13 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\        size_t _off = _ci * _eff_sz;
         \\        size_t _rem = _total_len - _off;
         \\        size_t _clen = _rem < _eff_sz ? _rem : _eff_sz;
-        \\        uint64_t _err_buf[8];
-        \\        if (_cb_fn(_clos_ptr, _ci, _base_ptr + (_off * _elem_stride), _clen, _err_buf) != 0u) {
-        \\            if (_err_out != NULL && _err_sz > 0u) memcpy(_err_out, _err_buf, _err_sz < 64u ? _err_sz : 64u);
+        \\        if (_cb_fn(_clos_ptr, _ci, _base_ptr + (_off * _elem_stride), _clen, _err_out) != 0u) {
         \\            _cx_async_group_cancel_all(_g);
         \\            return 1u;
         \\        }
         \\        _ci += 1u;
         \\    }
+        \\    (void)_err_sz;
         \\    return 0u;
         \\}
         \\static void _cx_async_group_exit(void *_grp_ptr, uint8_t _is_err_or_cancel) {
@@ -5103,6 +5129,9 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\                memcpy(_cx_tls_ctx, _root_ctx, _CX_CTX_BYTES);
         \\                _cx_active_poll_item = _spoll;
         \\                _cx_tls_exec = _exec_st.prev_exec;
+        \\                while (__atomic_load_n(&_exec_st.active_wakers, __ATOMIC_ACQUIRE) != 0u) {
+        \\                    _cx_cpu_relax();
+        \\                }
         \\                if (_exec_st.inbox != NULL) _cx_async_free(_exec_st.inbox);
         \\                _cx_os_futex_destroy(&_exec_st.win_wake_ev);
         \\                _cx_exec_q_len = _q_base;
@@ -12798,7 +12827,8 @@ fn emitStd01IntrinsicOpC(
         .simd_and, .simd_or, .simd_xor => {
             if (args.len < 2) return;
             const lay = try emitter.resolver.resolveType(inst.type_id);
-            const n: usize = @intCast(@min(lay.size_bytes, 64));
+            const n: usize = @intCast(@min(lay.size_bytes, 512));
+            const buf_cap: usize = @max(n, 1);
             const op_ch = switch (kind) {
                 .simd_and => "&",
                 .simd_or => "|",
@@ -12806,28 +12836,23 @@ fn emitStd01IntrinsicOpC(
             };
             const tmp_id = emitter.nextTempId();
             try emitter.print(
-                "    {{ uint8_t _sa_{d}[64], _sb_{d}[64], _so_{d}[64]; " ++
+                "    {{ uint8_t _sa_{d}[{d}], _sb_{d}[{d}], _so_{d}[{d}]; " ++
                     "memcpy(_sa_{d}, &_v_{d}, {d}u); memcpy(_sb_{d}, &_v_{d}, {d}u);\n" ++
                     "      size_t _si_{d} = 0u; while (_si_{d} < {d}u) {{ " ++
                     "_so_{d}[_si_{d}] = (uint8_t)(_sa_{d}[_si_{d}] {s} _sb_{d}[_si_{d}]); _si_{d} += 1u; }}\n" ++
                     "      memcpy(&_v_{d}, _so_{d}, {d}u); }}\n",
                 .{
-                    tmp_id, tmp_id, tmp_id,  tmp_id, args[0], n,      tmp_id, args[1], n,
-                    tmp_id, tmp_id, n,       tmp_id, tmp_id,  tmp_id, tmp_id, op_ch,   tmp_id,
-                    tmp_id, tmp_id, dst_raw, tmp_id, n,
+                    tmp_id, buf_cap, tmp_id, buf_cap, tmp_id, buf_cap, tmp_id, args[0], n,
+                    tmp_id, args[1], n,      tmp_id,  tmp_id, n,       tmp_id, tmp_id,  tmp_id,
+                    tmp_id, op_ch,   tmp_id, tmp_id,  tmp_id, dst_raw, tmp_id, n,
                 },
             );
         },
         .simd_eq, .simd_gt_s8, .simd_lt_s8 => {
             if (args.len < 2) return;
             const lay = try emitter.resolver.resolveType(inst.type_id);
-            const n: usize = @intCast(@min(lay.size_bytes, 64));
-            const cmp_expr = switch (kind) {
-                .simd_eq => "_sa[i] == _sb[i]",
-                .simd_gt_s8 => "(int8_t)_sa[i] > (int8_t)_sb[i]",
-                else => "(int8_t)_sa[i] < (int8_t)_sb[i]",
-            };
-            _ = cmp_expr;
+            const n: usize = @intCast(@min(lay.size_bytes, 512));
+            const buf_cap: usize = @max(n, 1);
             const rel_op = switch (kind) {
                 .simd_eq => "==",
                 .simd_gt_s8 => ">",
@@ -12836,31 +12861,34 @@ fn emitStd01IntrinsicOpC(
             const cast_s = if (kind == .simd_eq) "(uint8_t)" else "(int8_t)";
             const tmp_id = emitter.nextTempId();
             try emitter.print(
-                "    {{ uint8_t _sa_{d}[64], _sb_{d}[64], _so_{d}[64]; " ++
+                "    {{ uint8_t _sa_{d}[{d}], _sb_{d}[{d}], _so_{d}[{d}]; " ++
                     "memcpy(_sa_{d}, &_v_{d}, {d}u); memcpy(_sb_{d}, &_v_{d}, {d}u);\n" ++
                     "      size_t _si_{d} = 0u; while (_si_{d} < {d}u) {{ " ++
                     "_so_{d}[_si_{d}] = ({s}_sa_{d}[_si_{d}] {s} {s}_sb_{d}[_si_{d}]) ? 0xFFu : 0x00u; _si_{d} += 1u; }}\n" ++
                     "      memcpy(&_v_{d}, _so_{d}, {d}u); }}\n",
                 .{
-                    tmp_id, tmp_id, tmp_id, tmp_id, args[0], n,      tmp_id, args[1], n,
-                    tmp_id, tmp_id, n,      tmp_id, tmp_id,  cast_s, tmp_id, tmp_id,  rel_op,
-                    cast_s, tmp_id, tmp_id, tmp_id, dst_raw, tmp_id, n,
+                    tmp_id, buf_cap, tmp_id, buf_cap, tmp_id, buf_cap, tmp_id, args[0], n,
+                    tmp_id, args[1], n,      tmp_id,  tmp_id, n,       tmp_id, tmp_id,  cast_s,
+                    tmp_id, tmp_id,  rel_op, cast_s,  tmp_id, tmp_id,  tmp_id, dst_raw, tmp_id,
+                    n,
                 },
             );
         },
         .simd_swizzle => {
             if (args.len < 2) return;
+            const lay = try emitter.resolver.resolveType(inst.type_id);
+            const swiz_n: usize = @intCast(@min(lay.size_bytes, 16));
             const tmp_id = emitter.nextTempId();
             try emitter.print(
-                "    {{ uint8_t _st_{d}[16], _sx_{d}[16], _so_{d}[16]; " ++
-                    "memcpy(_st_{d}, &_v_{d}, 16u); memcpy(_sx_{d}, &_v_{d}, 16u);\n" ++
+                "    {{ uint8_t _st_{d}[16] = {{0}}, _sx_{d}[16] = {{0}}, _so_{d}[16] = {{0}}; " ++
+                    "memcpy(_st_{d}, &_v_{d}, {d}u); memcpy(_sx_{d}, &_v_{d}, {d}u);\n" ++
                     "      size_t _si_{d} = 0u; while (_si_{d} < 16u) {{ " ++
                     "_so_{d}[_si_{d}] = (_sx_{d}[_si_{d}] < 16u) ? _st_{d}[_sx_{d}[_si_{d}]] : 0u; _si_{d} += 1u; }}\n" ++
-                    "      memcpy(&_v_{d}, _so_{d}, 16u); }}\n",
+                    "      memset(&_v_{d}, 0, sizeof(_v_{d})); memcpy(&_v_{d}, _so_{d}, {d}u); }}\n",
                 .{
-                    tmp_id, tmp_id, tmp_id, tmp_id,  args[0], tmp_id, args[1],
-                    tmp_id, tmp_id, tmp_id, tmp_id,  tmp_id,  tmp_id, tmp_id,
-                    tmp_id, tmp_id, tmp_id, dst_raw, tmp_id,
+                    tmp_id, tmp_id, tmp_id, tmp_id,  args[0], swiz_n,  tmp_id, args[1],
+                    swiz_n, tmp_id, tmp_id, tmp_id,  tmp_id,  tmp_id,  tmp_id, tmp_id,
+                    tmp_id, tmp_id, tmp_id, dst_raw, dst_raw, dst_raw, tmp_id, swiz_n,
                 },
             );
         },
@@ -12899,10 +12927,11 @@ fn emitStd01IntrinsicOpC(
                                 "          {s} _sf_{d} = (_sl_{d} < 0) ? ({s})-1 : ({s})0;\n" ++
                                 "          _v_{d}._elems[_si_{d}] = (_sh_{d} >= {d}u) ? _sf_{d} : ({s})(_sl_{d} >> _sh_{d});\n",
                             .{
-                                s_lane_c, tmp_id, args[0],   tmp_id,
-                                s_lane_c, tmp_id, tmp_id,    s_lane_c, s_lane_c,
-                                dst_raw,  tmp_id, tmp_id,    lane_bits,
-                                tmp_id,   s_lane_c, tmp_id,  tmp_id,
+                                s_lane_c,  tmp_id,  args[0],  tmp_id,
+                                s_lane_c,  tmp_id,  tmp_id,   s_lane_c,
+                                s_lane_c,  dst_raw, tmp_id,   tmp_id,
+                                lane_bits, tmp_id,  s_lane_c, tmp_id,
+                                tmp_id,
                             },
                         );
                     } else {
@@ -12918,9 +12947,12 @@ fn emitStd01IntrinsicOpC(
                             "          {s} _rl_{d} = ({s})((_ul_{d} << _rt_{d}) | (_ul_{d} >> ({d}u - _rt_{d})));\n" ++
                             "          _v_{d}._elems[_si_{d}] = ({s})((_rt_{d} == 0u) ? _ul_{d} : _rl_{d});\n",
                         .{
-                            tmp_id,   tmp_id,   lane_bits - 1,
-                            u_lane_c, tmp_id,   u_lane_c, tmp_id, tmp_id, tmp_id, lane_bits, tmp_id,
-                            dst_raw,  tmp_id,   s_lane_c, tmp_id, tmp_id, tmp_id,
+                            tmp_id,    tmp_id,   lane_bits - 1,
+                            u_lane_c,  tmp_id,   u_lane_c,
+                            tmp_id,    tmp_id,   tmp_id,
+                            lane_bits, tmp_id,   dst_raw,
+                            tmp_id,    s_lane_c, tmp_id,
+                            tmp_id,    tmp_id,
                         },
                     );
                 },
@@ -12930,9 +12962,12 @@ fn emitStd01IntrinsicOpC(
                             "          {s} _rr_{d} = ({s})((_ul_{d} >> _rt_{d}) | (_ul_{d} << ({d}u - _rt_{d})));\n" ++
                             "          _v_{d}._elems[_si_{d}] = ({s})((_rt_{d} == 0u) ? _ul_{d} : _rr_{d});\n",
                         .{
-                            tmp_id,   tmp_id,   lane_bits - 1,
-                            u_lane_c, tmp_id,   u_lane_c, tmp_id, tmp_id, tmp_id, lane_bits, tmp_id,
-                            dst_raw,  tmp_id,   s_lane_c, tmp_id, tmp_id, tmp_id,
+                            tmp_id,    tmp_id,   lane_bits - 1,
+                            u_lane_c,  tmp_id,   u_lane_c,
+                            tmp_id,    tmp_id,   tmp_id,
+                            lane_bits, tmp_id,   dst_raw,
+                            tmp_id,    s_lane_c, tmp_id,
+                            tmp_id,    tmp_id,
                         },
                     );
                 },
@@ -12958,8 +12993,8 @@ fn emitStd01IntrinsicOpC(
                     "          _v_{d}._elems[_si_{d}] = _sv_{d}._elems[((size_t)_sm_{d}._elems[_si_{d}]) & {d}u];\n" ++
                     "          _si_{d} += 1u;\n      }} }}\n",
                 .{
-                    vec_c,   tmp_id, args[0], mask_c, tmp_id, args[1], tmp_id,
-                    tmp_id,  lane_count, dst_raw, tmp_id, tmp_id, tmp_id, tmp_id,
+                    vec_c,          tmp_id,     args[0], mask_c, tmp_id, args[1], tmp_id,
+                    tmp_id,         lane_count, dst_raw, tmp_id, tmp_id, tmp_id,  tmp_id,
                     lane_count - 1, tmp_id,
                 },
             );
@@ -12967,19 +13002,20 @@ fn emitStd01IntrinsicOpC(
         .simd_shl_u8, .simd_shr_u8 => {
             if (args.len < 2) return;
             const lay = try emitter.resolver.resolveType(inst.type_id);
-            const n: usize = @intCast(@min(lay.size_bytes, 64));
+            const n: usize = @intCast(@min(lay.size_bytes, 512));
+            const buf_cap: usize = @max(n, 1);
             const sh_op = if (kind == .simd_shl_u8) "<<" else ">>";
             const tmp_id = emitter.nextTempId();
             try emitter.print(
-                "    {{ uint8_t _sa_{d}[64], _so_{d}[64]; memcpy(_sa_{d}, &_v_{d}, {d}u);\n" ++
+                "    {{ uint8_t _sa_{d}[{d}], _so_{d}[{d}]; memcpy(_sa_{d}, &_v_{d}, {d}u);\n" ++
                     "      uint32_t _sh_{d} = (uint32_t)_v_{d};\n" ++
                     "      size_t _si_{d} = 0u; while (_si_{d} < {d}u) {{ " ++
                     "_so_{d}[_si_{d}] = (_sh_{d} >= 8u) ? 0u : (uint8_t)(_sa_{d}[_si_{d}] {s} _sh_{d}); _si_{d} += 1u; }}\n" ++
                     "      memcpy(&_v_{d}, _so_{d}, {d}u); }}\n",
                 .{
-                    tmp_id, tmp_id, tmp_id, args[0], n,       tmp_id, args[1],
-                    tmp_id, tmp_id, n,      tmp_id,  tmp_id,  tmp_id, tmp_id,
-                    tmp_id, sh_op,  tmp_id, tmp_id,  dst_raw, tmp_id, n,
+                    tmp_id,  buf_cap, tmp_id, buf_cap, tmp_id,  args[0], n,      tmp_id,
+                    args[1], tmp_id,  tmp_id, n,       tmp_id,  tmp_id,  tmp_id, tmp_id,
+                    tmp_id,  sh_op,   tmp_id, tmp_id,  dst_raw, tmp_id,  n,
                 },
             );
         },

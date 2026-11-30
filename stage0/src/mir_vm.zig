@@ -9777,8 +9777,8 @@ pub const MirVm = struct {
                     dst_ty,
                     self.options.target_layout,
                 );
-                const byte_len: usize = @intCast(@min(lay.byte_size, 64));
-                var buf: [64]u8 = @splat(0);
+                const byte_len: usize = @intCast(@min(lay.byte_size, 512));
+                var buf: [512]u8 = @splat(0);
                 try self.readScalarBytes(src_ptr, 0, buf[0..byte_len]);
                 const snap = try self.allocSnapshotForType(dst_ty, true);
                 try self.writeScalarBytes(snap, 0, buf[0..byte_len]);
@@ -9794,10 +9794,10 @@ pub const MirVm = struct {
                     dst_ty,
                     self.options.target_layout,
                 );
-                const byte_len: usize = @intCast(@min(lay.byte_size, 64));
-                var lhs_buf: [64]u8 = @splat(0);
-                var rhs_buf: [64]u8 = @splat(0);
-                var out_buf: [64]u8 = @splat(0);
+                const byte_len: usize = @intCast(@min(lay.byte_size, 512));
+                var lhs_buf: [512]u8 = @splat(0);
+                var rhs_buf: [512]u8 = @splat(0);
+                var out_buf: [512]u8 = @splat(0);
                 try self.readScalarBytes(self.call_stack.items[frame_idx].regs[args[0]].sym_ptr, 0, lhs_buf[0..byte_len]);
                 try self.readScalarBytes(self.call_stack.items[frame_idx].regs[args[1]].sym_ptr, 0, rhs_buf[0..byte_len]);
                 for (0..byte_len) |i| {
@@ -9821,10 +9821,10 @@ pub const MirVm = struct {
                     dst_ty,
                     self.options.target_layout,
                 );
-                const byte_len: usize = @intCast(@min(lay.byte_size, 64));
-                var lhs_buf: [64]u8 = @splat(0);
-                var rhs_buf: [64]u8 = @splat(0);
-                var out_buf: [64]u8 = @splat(0);
+                const byte_len: usize = @intCast(@min(lay.byte_size, 512));
+                var lhs_buf: [512]u8 = @splat(0);
+                var rhs_buf: [512]u8 = @splat(0);
+                var out_buf: [512]u8 = @splat(0);
                 try self.readScalarBytes(self.call_stack.items[frame_idx].regs[args[0]].sym_ptr, 0, lhs_buf[0..byte_len]);
                 try self.readScalarBytes(self.call_stack.items[frame_idx].regs[args[1]].sym_ptr, 0, rhs_buf[0..byte_len]);
                 for (0..byte_len) |i| {
@@ -9845,16 +9845,23 @@ pub const MirVm = struct {
             .simd_swizzle => {
                 if (args.len < 2) return .{ .sym_ptr = SymbolicPtr.NULL };
                 const dst_ty = self.pool.unwrapUnderlyingType(inst.type_id);
+                const lay = type_system.computeTypeLayoutWithPool(
+                    self.pool,
+                    self.sym_table,
+                    dst_ty,
+                    self.options.target_layout,
+                );
+                const swiz_len: usize = @intCast(@min(lay.byte_size, 16));
                 var tbl_buf: [16]u8 = @splat(0);
                 var idx_buf: [16]u8 = @splat(0);
                 var out_buf: [16]u8 = @splat(0);
-                try self.readScalarBytes(self.call_stack.items[frame_idx].regs[args[0]].sym_ptr, 0, &tbl_buf);
-                try self.readScalarBytes(self.call_stack.items[frame_idx].regs[args[1]].sym_ptr, 0, &idx_buf);
+                try self.readScalarBytes(self.call_stack.items[frame_idx].regs[args[0]].sym_ptr, 0, tbl_buf[0..swiz_len]);
+                try self.readScalarBytes(self.call_stack.items[frame_idx].regs[args[1]].sym_ptr, 0, idx_buf[0..swiz_len]);
                 for (0..16) |i| {
                     out_buf[i] = if (idx_buf[i] < 16) tbl_buf[idx_buf[i]] else 0;
                 }
                 const snap = try self.allocSnapshotForType(dst_ty, true);
-                try self.writeScalarBytes(snap, 0, &out_buf);
+                try self.writeScalarBytes(snap, 0, out_buf[0..swiz_len]);
                 self.sealSnapshot(snap);
                 return .{ .sym_ptr = snap };
             },
@@ -9869,7 +9876,7 @@ pub const MirVm = struct {
                     return .{ .sym_ptr = SymbolicPtr.NULL };
                 const lane_bits: u32 = lane_info.bits;
                 const lane_bytes: usize = lane_bits / 8;
-                const total_bytes: usize = @min(lane_count * lane_bytes, 64);
+                const total_bytes: usize = @min(lane_count * lane_bytes, 512);
                 const lane_mask: u64 = if (lane_bits >= 64)
                     std.math.maxInt(u64)
                 else
@@ -9879,8 +9886,8 @@ pub const MirVm = struct {
                     body.getInst(MirValueId.fromInt(args[1])).type_id,
                 );
                 const bits_u32: u32 = @truncate(@as(u128, @bitCast(bits_raw)));
-                var src_buf: [64]u8 = @splat(0);
-                var out_buf: [64]u8 = @splat(0);
+                var src_buf: [512]u8 = @splat(0);
+                var out_buf: [512]u8 = @splat(0);
                 try self.readScalarBytes(self.call_stack.items[frame_idx].regs[args[0]].sym_ptr, 0, src_buf[0..total_bytes]);
                 for (0..lane_count) |i| {
                     const base_off = i * lane_bytes;
@@ -9980,13 +9987,13 @@ pub const MirVm = struct {
                     dst_ty,
                     self.options.target_layout,
                 );
-                const byte_len: usize = @intCast(@min(lay.byte_size, 64));
+                const byte_len: usize = @intCast(@min(lay.byte_size, 512));
                 const shift_amt = try self.readIntBitsFromSlot(
                     self.call_stack.items[frame_idx].regs[args[1]],
                     body.getInst(MirValueId.fromInt(args[1])).type_id,
                 );
-                var src_buf: [64]u8 = @splat(0);
-                var out_buf: [64]u8 = @splat(0);
+                var src_buf: [512]u8 = @splat(0);
+                var out_buf: [512]u8 = @splat(0);
                 try self.readScalarBytes(self.call_stack.items[frame_idx].regs[args[0]].sym_ptr, 0, src_buf[0..byte_len]);
                 if (shift_amt < 8) {
                     const sh3: u3 = @intCast(shift_amt);

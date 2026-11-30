@@ -278,8 +278,10 @@ const MappedViewRecord = struct {
 
 /// Pending asynchronous `ReadDirectoryChangesW` operation bridged between host Win32 and `MirVm`.
 const WinPendingWatch = struct {
-    /// Directory `MirVm` handle offset (`HANDLE_SLOT_BASE + idx`).
+    /// Directory `MirVm` handle offset (`HANDLE_SLOT_BASE + idx`, or `0` once closed while awaiting IOCP CQE).
     dir_token: u32,
+    /// `true` when the directory handle was bound to an IOCP port.
+    is_bound_to_iocp: bool = false,
     /// Destination `notify_buf_out` inside `MirVm`.
     vm_notify_buf: SymbolicPtr,
     /// `OVERLAPPED*` address inside `MirVm`.
@@ -292,10 +294,12 @@ const WinPendingWatch = struct {
 
 /// Pending overlapped Winsock2 operation (`WSARecv`, `WSASend`, `ConnectEx`, `AcceptEx`) bridged to `MirVm`.
 const WinPendingSockIo = struct {
-    /// Socket `MirVm` handle offset (`HANDLE_SLOT_BASE + idx`).
+    /// Socket `MirVm` handle offset (`HANDLE_SLOT_BASE + idx`, or `0` once closed while awaiting IOCP CQE).
     sock_token: u32,
     /// `true` when completed kernel bytes must be copied from `host_buf` into `vm_buf`.
     is_recv: bool,
+    /// `true` when the socket handle was bound to an IOCP port via `CreateIoCompletionPort`.
+    is_bound_to_iocp: bool = false,
     /// Destination/source buffer pointer inside `MirVm` (`NULL` when `buf_len == 0`).
     vm_buf: SymbolicPtr,
     /// Active payload capacity of `host_buf`.
@@ -446,16 +450,16 @@ pub const VmHostSysState = struct {
             for (self.win_watches.items) |watch_rec| {
                 if (resolveRawWinHandleOpt(self, watch_rec.dir_token, .os_handle)) |dir_h| {
                     _ = win32.CancelIoEx(@ptrFromInt(dir_h), @ptrCast(watch_rec.host_overlapped));
+                    var drain_xfer: u32 = 0;
+                    _ = win32.GetOverlappedResult(@ptrFromInt(dir_h), @ptrCast(watch_rec.host_overlapped), &drain_xfer, 1);
                 }
-                allocator.free(watch_rec.host_buf);
-                allocator.destroy(watch_rec.host_overlapped);
             }
             for (self.win_sock_ios.items) |sock_rec| {
                 if (resolveRawWinHandleOpt(self, sock_rec.sock_token, .socket_handle)) |sock_bits| {
                     _ = win32.CancelIoEx(@ptrFromInt(sock_bits), @ptrCast(sock_rec.host_overlapped));
+                    var drain_xfer: u32 = 0;
+                    _ = win32.GetOverlappedResult(@ptrFromInt(sock_bits), @ptrCast(sock_rec.host_overlapped), &drain_xfer, 1);
                 }
-                allocator.free(sock_rec.host_buf);
-                allocator.destroy(sock_rec.host_overlapped);
             }
             for (self.win_cert_contexts.items) |cert_rec| {
                 if (cert_rec.host_ctx_bits != 0) {
@@ -471,8 +475,8 @@ pub const VmHostSysState = struct {
             }
             for (self.win_handles.items) |slot| {
                 switch (slot.kind) {
-                    .free, .module_handle => {},
-                    .os_handle, .iocp_handle => _ = win32.CloseHandle(@ptrFromInt(slot.raw_bits)),
+                    .free, .module_handle, .iocp_handle => {},
+                    .os_handle => _ = win32.CloseHandle(@ptrFromInt(slot.raw_bits)),
                     .find_handle => _ = win32.FindClose(@ptrFromInt(slot.raw_bits)),
                     .reg_key => _ = advapi32.RegCloseKey(@ptrFromInt(slot.raw_bits)),
                     .socket_handle => {
@@ -486,6 +490,39 @@ pub const VmHostSysState = struct {
                         }
                     },
                 }
+            }
+            for (self.win_handles.items) |slot| {
+                if (slot.kind == .iocp_handle) {
+                    var drain_entries: [16][4]usize = @splat(.{ 0, 0, 0, 0 });
+                    var removed_cnt: u32 = 0;
+                    while (win32.GetQueuedCompletionStatusEx(
+                        @ptrFromInt(slot.raw_bits),
+                        &drain_entries,
+                        16,
+                        &removed_cnt,
+                        0,
+                        0,
+                    ) != 0 and removed_cnt > 0) {
+                        removed_cnt = 0;
+                    }
+                    _ = win32.CloseHandle(@ptrFromInt(slot.raw_bits));
+                }
+            }
+            for (self.win_watches.items) |watch_rec| {
+                var spin_i: u32 = 0;
+                while (@atomicLoad(usize, &watch_rec.host_overlapped[0], .acquire) == 0x0000_0103 and spin_i < 50) : (spin_i += 1) {
+                    win32.Sleep(1);
+                }
+                allocator.free(watch_rec.host_buf);
+                allocator.destroy(watch_rec.host_overlapped);
+            }
+            for (self.win_sock_ios.items) |sock_rec| {
+                var spin_i: u32 = 0;
+                while (@atomicLoad(usize, &sock_rec.host_overlapped[0], .acquire) == 0x0000_0103 and spin_i < 50) : (spin_i += 1) {
+                    win32.Sleep(1);
+                }
+                allocator.free(sock_rec.host_buf);
+                allocator.destroy(sock_rec.host_overlapped);
             }
             if (self.win_dyn.wsa_cleanup) |cleanup_fn| {
                 var rem_cleanups = self.wsa_startup_count;
@@ -1543,7 +1580,7 @@ fn fillHostRandomBytes(sys_st: *VmHostSysState, out_slice: []u8) bool {
             const raw_rc = std.os.linux.getrandom(out_slice[pos..].ptr, out_slice.len - pos, 0);
             const signed_rc: isize = @bitCast(raw_rc);
             if (signed_rc < 0) {
-                if (signed_rc == -4) continue;  // Retry on `EINTR`.
+                if (signed_rc == -4) continue; // Retry on `EINTR`.
                 return false;
             }
             if (signed_rc == 0) return false;
@@ -1737,11 +1774,32 @@ fn evalWindowsHostOp(
             if (h_ptr.alloc_id == vm.dangling_empty_alloc and h_ptr.byte_offset >= HANDLE_SLOT_BASE) {
                 const idx: usize = h_ptr.byte_offset - HANDLE_SLOT_BASE;
                 if (idx < sys_st.win_handles.items.len) {
-                    const kind = sys_st.win_handles.items[idx].kind;
-                    if (kind == .os_handle or kind == .iocp_handle) {
-                        const raw_bits = sys_st.win_handles.items[idx].raw_bits;
+                    const slot = sys_st.win_handles.items[idx];
+                    if (slot.kind == .os_handle or slot.kind == .iocp_handle) {
                         sys_st.win_handles.items[idx] = .{};
-                        const ok = win32.CloseHandle(@ptrFromInt(raw_bits));
+                        if (slot.kind == .os_handle) {
+                            var watch_i: usize = 0;
+                            while (watch_i < sys_st.win_watches.items.len) {
+                                const watch_rec = &sys_st.win_watches.items[watch_i];
+                                if (watch_rec.dir_token == h_ptr.byte_offset) {
+                                    _ = win32.CancelIoEx(@ptrFromInt(slot.raw_bits), watch_rec.host_overlapped);
+                                    if (slot.is_bound_to_iocp or watch_rec.is_bound_to_iocp) {
+                                        watch_rec.dir_token = 0;
+                                        watch_rec.is_bound_to_iocp = true;
+                                        watch_i += 1;
+                                    } else {
+                                        var drain_xfer: u32 = 0;
+                                        _ = win32.GetOverlappedResult(@ptrFromInt(slot.raw_bits), watch_rec.host_overlapped, &drain_xfer, 1);
+                                        const removed = sys_st.win_watches.swapRemove(watch_i);
+                                        vm.allocator.free(removed.host_buf);
+                                        vm.allocator.destroy(removed.host_overlapped);
+                                    }
+                                } else {
+                                    watch_i += 1;
+                                }
+                            }
+                        }
+                        const ok = win32.CloseHandle(@ptrFromInt(slot.raw_bits));
                         sys_st.win_last_error = win32.GetLastError();
                         return try retSigned(vm, ret_ty, ok);
                     }
@@ -2275,8 +2333,13 @@ fn evalWindowsHostOp(
             const ok = win32.ReadDirectoryChangesW(os_dir_h, host_buf.ptr, notify_cap, subtree, filter, null, host_ov, null);
             sys_st.win_last_error = win32.GetLastError();
             if (ok != 0 or sys_st.win_last_error == 997) {
+                const is_dir_iocp = if (dir_vm_h.byte_offset >= HANDLE_SLOT_BASE) blk_iocp: {
+                    const d_idx: usize = dir_vm_h.byte_offset - HANDLE_SLOT_BASE;
+                    break :blk_iocp d_idx < sys_st.win_handles.items.len and sys_st.win_handles.items[d_idx].is_bound_to_iocp;
+                } else false;
                 sys_st.win_watches.append(vm.allocator, .{
                     .dir_token = dir_vm_h.byte_offset,
+                    .is_bound_to_iocp = is_dir_iocp,
                     .vm_notify_buf = notify_out,
                     .vm_overlapped = ov_ptr,
                     .host_buf = host_buf,
@@ -2313,6 +2376,10 @@ fn evalWindowsHostOp(
                         vm.allocator.free(watch_rec.host_buf);
                         vm.allocator.destroy(watch_rec.host_overlapped);
                         _ = sys_st.win_watches.swapRemove(w_i);
+                    } else if (sys_st.win_last_error != 996 and !watch_rec.is_bound_to_iocp) {
+                        vm.allocator.free(watch_rec.host_buf);
+                        vm.allocator.destroy(watch_rec.host_overlapped);
+                        _ = sys_st.win_watches.swapRemove(w_i);
                     }
                     return try retSigned(vm, ret_ty, ok);
                 }
@@ -2331,6 +2398,12 @@ fn evalWindowsHostOp(
                             try vm.writeScalarBytes(sock_rec.vm_buf, 0, sock_rec.host_buf[0..xfer]);
                         }
                         if (!xfer_out.alloc_id.isNullOrNone()) try writeVmU32(vm, xfer_out, xfer);
+                        if (!sock_rec.is_bound_to_iocp) {
+                            vm.allocator.free(sock_rec.host_buf);
+                            vm.allocator.destroy(sock_rec.host_overlapped);
+                            _ = sys_st.win_sock_ios.swapRemove(s_i);
+                        }
+                    } else if (sys_st.win_last_error != 996 and !sock_rec.is_bound_to_iocp) {
                         vm.allocator.free(sock_rec.host_buf);
                         vm.allocator.destroy(sock_rec.host_overlapped);
                         _ = sys_st.win_sock_ios.swapRemove(s_i);
@@ -2347,6 +2420,10 @@ fn evalWindowsHostOp(
                 sys_st.win_last_error = 6;
                 return try retSigned(vm, ret_ty, 0);
             };
+            const slot_is_iocp = if (dir_vm_h.alloc_id == vm.dangling_empty_alloc and dir_vm_h.byte_offset >= HANDLE_SLOT_BASE) blk_iocp: {
+                const h_idx: usize = dir_vm_h.byte_offset - HANDLE_SLOT_BASE;
+                break :blk_iocp h_idx < sys_st.win_handles.items.len and sys_st.win_handles.items[h_idx].is_bound_to_iocp;
+            } else false;
             const ov_filter = argPtr(vm, frame_idx, call_site, 1);
             const has_ov_filter = !ov_filter.alloc_id.isNullOrNone();
             var idx: usize = 0;
@@ -2357,9 +2434,15 @@ fn evalWindowsHostOp(
                         watch_rec.vm_overlapped.byte_offset == ov_filter.byte_offset);
                 if (watch_rec.dir_token == dir_vm_h.byte_offset and matches_ov) {
                     _ = win32.CancelIoEx(os_h, watch_rec.host_overlapped);
-                    vm.allocator.free(watch_rec.host_buf);
-                    vm.allocator.destroy(watch_rec.host_overlapped);
-                    _ = sys_st.win_watches.swapRemove(idx);
+                    if (slot_is_iocp or watch_rec.is_bound_to_iocp) {
+                        idx += 1;
+                    } else {
+                        var drain_xfer: u32 = 0;
+                        _ = win32.GetOverlappedResult(os_h, watch_rec.host_overlapped, &drain_xfer, 1);
+                        vm.allocator.free(watch_rec.host_buf);
+                        vm.allocator.destroy(watch_rec.host_overlapped);
+                        _ = sys_st.win_watches.swapRemove(idx);
+                    }
                 } else {
                     idx += 1;
                 }
@@ -2374,7 +2457,15 @@ fn evalWindowsHostOp(
                 if (sock_rec.sock_token == dir_vm_h.byte_offset and matches_ov) {
                     _ = win32.CancelIoEx(os_h, sock_rec.host_overlapped);
                     canceled_sock_ov = true;
-                    sock_idx += 1;
+                    if (slot_is_iocp or sock_rec.is_bound_to_iocp) {
+                        sock_idx += 1;
+                    } else {
+                        var drain_xfer: u32 = 0;
+                        _ = win32.GetOverlappedResult(os_h, sock_rec.host_overlapped, &drain_xfer, 1);
+                        vm.allocator.free(sock_rec.host_buf);
+                        vm.allocator.destroy(sock_rec.host_overlapped);
+                        _ = sys_st.win_sock_ios.swapRemove(sock_idx);
+                    }
                 } else {
                     sock_idx += 1;
                 }
@@ -3014,6 +3105,12 @@ fn evalWindowsHostOp(
             if (slot_idx < sys_st.win_handles.items.len) {
                 sys_st.win_handles.items[slot_idx].is_bound_to_iocp = true;
             }
+            for (sys_st.win_sock_ios.items) |*sock_rec| {
+                if (sock_rec.sock_token == file_vm_h.byte_offset) sock_rec.is_bound_to_iocp = true;
+            }
+            for (sys_st.win_watches.items) |*watch_rec| {
+                if (watch_rec.dir_token == file_vm_h.byte_offset) watch_rec.is_bound_to_iocp = true;
+            }
             return retPtr(existing_vm_h);
         },
         .win_set_file_completion_notification_modes => {
@@ -3211,15 +3308,25 @@ fn evalWindowsHostOp(
             };
             const sock_token: u32 = @intCast(vm_sock);
             const raw_sock = slot_ptr.raw_bits;
+            const is_iocp_sock = slot_ptr.is_bound_to_iocp;
             slot_ptr.* = .{};
             var io_i: usize = 0;
             while (io_i < sys_st.win_sock_ios.items.len) {
-                const sock_rec = sys_st.win_sock_ios.items[io_i];
+                const sock_rec = &sys_st.win_sock_ios.items[io_i];
                 if (sock_rec.sock_token == sock_token) {
                     _ = win32.CancelIoEx(@ptrFromInt(raw_sock), sock_rec.host_overlapped);
-                    vm.allocator.free(sock_rec.host_buf);
-                    vm.allocator.destroy(sock_rec.host_overlapped);
-                    _ = sys_st.win_sock_ios.swapRemove(io_i);
+                    if (is_iocp_sock or sock_rec.is_bound_to_iocp) {
+                        sock_rec.sock_token = 0;
+                        sock_rec.is_recv = false;
+                        sock_rec.is_bound_to_iocp = true;
+                        io_i += 1;
+                    } else {
+                        var drain_xfer: u32 = 0;
+                        _ = win32.GetOverlappedResult(@ptrFromInt(raw_sock), sock_rec.host_overlapped, &drain_xfer, 1);
+                        const removed = sys_st.win_sock_ios.swapRemove(io_i);
+                        vm.allocator.free(removed.host_buf);
+                        vm.allocator.destroy(removed.host_overlapped);
+                    }
                 } else {
                     io_i += 1;
                 }
@@ -3344,7 +3451,8 @@ fn evalWindowsHostOp(
                 return try retSigned(vm, ret_ty, -1);
             };
             const raw_sock = slot_ptr.raw_bits;
-            const keep_sync_cqe = slot_ptr.is_bound_to_iocp and !slot_ptr.has_skip_iocp_on_success;
+            const is_iocp_bound = slot_ptr.is_bound_to_iocp;
+            const keep_sync_cqe = is_iocp_bound and !slot_ptr.has_skip_iocp_on_success;
             const bufs_ptr = argPtr(vm, frame_idx, call_site, 1);
             const buf_cnt: u32 = @truncate(try argU64(vm, frame_idx, call_site, 2));
             const recvd_out = argPtr(vm, frame_idx, call_site, 3);
@@ -3416,6 +3524,7 @@ fn evalWindowsHostOp(
                     sys_st.win_sock_ios.append(vm.allocator, .{
                         .sock_token = @intCast(vm_sock),
                         .is_recv = false,
+                        .is_bound_to_iocp = true,
                         .vm_buf = SymbolicPtr.NULL,
                         .buf_len = 0,
                         .vm_overlapped = ov_ptr,
@@ -3433,6 +3542,7 @@ fn evalWindowsHostOp(
                 sys_st.win_sock_ios.append(vm.allocator, .{
                     .sock_token = @intCast(vm_sock),
                     .is_recv = true,
+                    .is_bound_to_iocp = is_iocp_bound,
                     .vm_buf = first_vm_buf,
                     .buf_len = first_len,
                     .vm_overlapped = ov_ptr,
@@ -3456,7 +3566,8 @@ fn evalWindowsHostOp(
                 return try retSigned(vm, ret_ty, -1);
             };
             const raw_sock = slot_ptr.raw_bits;
-            const keep_sync_cqe = slot_ptr.is_bound_to_iocp and !slot_ptr.has_skip_iocp_on_success;
+            const is_iocp_bound = slot_ptr.is_bound_to_iocp;
+            const keep_sync_cqe = is_iocp_bound and !slot_ptr.has_skip_iocp_on_success;
             const bufs_ptr = argPtr(vm, frame_idx, call_site, 1);
             const buf_cnt: u32 = @truncate(try argU64(vm, frame_idx, call_site, 2));
             const sent_out = argPtr(vm, frame_idx, call_site, 3);
@@ -3515,6 +3626,7 @@ fn evalWindowsHostOp(
                     sys_st.win_sock_ios.append(vm.allocator, .{
                         .sock_token = @intCast(vm_sock),
                         .is_recv = false,
+                        .is_bound_to_iocp = true,
                         .vm_buf = SymbolicPtr.NULL,
                         .buf_len = 0,
                         .vm_overlapped = ov_ptr,
@@ -3532,6 +3644,7 @@ fn evalWindowsHostOp(
                 sys_st.win_sock_ios.append(vm.allocator, .{
                     .sock_token = @intCast(vm_sock),
                     .is_recv = false,
+                    .is_bound_to_iocp = is_iocp_bound,
                     .vm_buf = SymbolicPtr.NULL,
                     .buf_len = first_len,
                     .vm_overlapped = ov_ptr,
@@ -3589,7 +3702,8 @@ fn evalWindowsHostOp(
                 return try retSigned(vm, ret_ty, 0);
             };
             const raw_sock = slot_ptr.raw_bits;
-            const keep_sync_cqe = slot_ptr.is_bound_to_iocp and !slot_ptr.has_skip_iocp_on_success;
+            const is_iocp_bound = slot_ptr.is_bound_to_iocp;
+            const keep_sync_cqe = is_iocp_bound and !slot_ptr.has_skip_iocp_on_success;
             const addr_ptr = argPtr(vm, frame_idx, call_site, 1);
             const addr_len: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
             const send_buf_ptr = argPtr(vm, frame_idx, call_site, 3);
@@ -3628,6 +3742,7 @@ fn evalWindowsHostOp(
                     sys_st.win_sock_ios.append(vm.allocator, .{
                         .sock_token = @intCast(vm_sock),
                         .is_recv = false,
+                        .is_bound_to_iocp = true,
                         .vm_buf = SymbolicPtr.NULL,
                         .buf_len = 0,
                         .vm_overlapped = ov_ptr,
@@ -3645,6 +3760,7 @@ fn evalWindowsHostOp(
                 sys_st.win_sock_ios.append(vm.allocator, .{
                     .sock_token = @intCast(vm_sock),
                     .is_recv = false,
+                    .is_bound_to_iocp = is_iocp_bound,
                     .vm_buf = SymbolicPtr.NULL,
                     .buf_len = send_len,
                     .vm_overlapped = ov_ptr,
@@ -3670,7 +3786,8 @@ fn evalWindowsHostOp(
                 return try retSigned(vm, ret_ty, 0);
             };
             const listen_raw = listen_slot.raw_bits;
-            const keep_sync_cqe = listen_slot.is_bound_to_iocp and !listen_slot.has_skip_iocp_on_success;
+            const is_iocp_bound = listen_slot.is_bound_to_iocp;
+            const keep_sync_cqe = is_iocp_bound and !listen_slot.has_skip_iocp_on_success;
             const accept_slot = resolveWinSocketSlotMut(sys_st, accept_vm_sock) orelse {
                 setWinSocketError(sys_st, 10_038);
                 return try retSigned(vm, ret_ty, 0);
@@ -3715,6 +3832,7 @@ fn evalWindowsHostOp(
                     sys_st.win_sock_ios.append(vm.allocator, .{
                         .sock_token = @intCast(listen_vm_sock),
                         .is_recv = false,
+                        .is_bound_to_iocp = true,
                         .vm_buf = SymbolicPtr.NULL,
                         .buf_len = 0,
                         .vm_overlapped = ov_ptr,
@@ -3732,6 +3850,7 @@ fn evalWindowsHostOp(
                 sys_st.win_sock_ios.append(vm.allocator, .{
                     .sock_token = @intCast(listen_vm_sock),
                     .is_recv = true,
+                    .is_bound_to_iocp = is_iocp_bound,
                     .vm_buf = out_buf_ptr,
                     .buf_len = @intCast(total_cap),
                     .vm_overlapped = ov_ptr,
@@ -4138,9 +4257,11 @@ fn evalWindowsHostOp(
             if (next_host_ctx == null) return retPtr(SymbolicPtr.NULL);
 
             const ctx_ref = next_host_ctx.?;
+            errdefer if (sys_st.win_dyn.cert_free_certificate_context) |free_fn| {
+                _ = free_fn(ctx_ref);
+            };
             const der_len: usize = ctx_ref.cert_encoded_len;
             if (der_len > vm.options.mem_limit) {
-                if (sys_st.win_dyn.cert_free_certificate_context) |free_fn| _ = free_fn(ctx_ref);
                 return error.ResourceLimitExceeded;
             }
             const vm_der_aid = try vm.allocMemory(@max(der_len, 1), 0, true, false, false, 0, span);

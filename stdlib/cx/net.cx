@@ -1,4 +1,4 @@
-/# Zero-Allocation Addresses, Async DNS, Non-Blocking Sockets, and Pure-.cx TLS 1.3 (cx.net)
+/# Zero-Allocation Addresses, Async DNS, Non-Blocking Sockets, and Pure-`.cx` TLS 1.3 (`cx.net`)
 /#
 /# Implements `@no_alloc @no_panic @no_block` IPv4/IPv6/socket address parsers, an asynchronous DNS
 /# stub resolver (`resolve_host`), `@linear` non-blocking `TcpStream` (with RFC 8305 Happy Eyeballs),
@@ -346,6 +346,14 @@ struct ParsedCert {
     san_off: usize,
     /| Byte length of `SubjectAltName` `GeneralNames` inner content (`0` when absent).
     san_len: usize,
+    /| Byte offset of `SubjectKeyIdentifier` `KeyIdentifier` octets (`0` when absent).
+    ski_off: u32,
+    /| Byte offset of `AuthorityKeyIdentifier.keyIdentifier` octets (`0` when absent).
+    aki_off: u32,
+    /| Byte length of `SubjectKeyIdentifier` octets (`0` when absent).
+    ski_len: u16,
+    /| Byte length of `AuthorityKeyIdentifier.keyIdentifier` octets (`0` when absent).
+    aki_len: u16,
     /| `true` when `basicConstraints` extension was present.
     has_basic_constraints: bool,
     /| `true` when `basicConstraints.cA == TRUE`.
@@ -354,6 +362,8 @@ struct ParsedCert {
     path_len_cap: u8,
     /| `true` when `keyUsage` extension was present.
     has_key_usage: bool,
+    /| `true` when `keyUsage` asserts bit 0 (`digitalSignature`).
+    key_usage_digital_sig: bool,
     /| `true` when `keyUsage` asserts bit 5 (`keyCertSign`).
     key_usage_cert_sign: bool,
     /| `true` when `extKeyUsage` extension was present.
@@ -597,7 +607,7 @@ const TLS_MAX_NEW_SESSION_TICKETS: u8 = 32;
 /| Maximum PEM / Keychain root bundle file size loaded from disk (`16 MiB`).
 const MAX_CERT_BUNDLE_FILE_BYTES: usize = 16_777_216;
 
-/| RFC 8446 §4.1.3 SHA-256("HelloRetryRequest") magic `ServerHello.random` sentinel (`H-07`).
+/| RFC 8446 §4.1.3 `SHA-256("HelloRetryRequest")` magic `ServerHello.random` sentinel (`H-07`).
 const TLS_HRR_RANDOM: [u8; 32] = [
     0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
     0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
@@ -674,7 +684,7 @@ const OID_EXT_EKU: [u8; 3] = [0x55, 0x1D, 0x25];
 /| OID `1.3.6.1.5.5.7.3.1` (`id-kp-serverAuth`).
 const OID_KP_SERVER_AUTH: [u8; 8] = [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
 
-/| Non-critical / handled standard X.509v3 extension OIDs (`SKI`, `Policies`, `CRL`, `AKI`).
+/| OID `2.5.29.14` (`id-ce-subjectKeyIdentifier`).
 const OID_EXT_SKI: [u8; 3] = [0x55, 0x1D, 0x0E];
 
 /| OID `2.5.29.35` (`id-ce-authorityKeyIdentifier`).
@@ -745,7 +755,7 @@ fn cert_range_at(slice: &[CertSliceRange], idx: usize, /) -> CertSliceRange? {
 
 /| Reinterprets an ASCII-validated byte subslice `bytes[start..end]` as `str` (`@no_alloc @no_panic`).
 @std_cap_boundary(clears: [unsafe_op])
-fn ascii_subslice_to_str(bytes: &[u8], start: usize, end: usize, /) -> str {
+fn ascii_subslice_as_str(bytes: &[u8], start: usize, end: usize, /) -> str {
     if start >= end or end > bytes.len() {
         return "";
     }
@@ -3438,10 +3448,10 @@ fn normalize_lookup_host(host: str, /) -> str {
     if raw.len() >= 2_usize
         and byte_at(raw, 0_usize) == b'['
         and byte_at(raw, raw.len() -% 1_usize) == b']' {
-        return ascii_subslice_to_str(raw, 1_usize, raw.len() -% 1_usize);
+        return ascii_subslice_as_str(raw, 1_usize, raw.len() -% 1_usize);
     }
     if raw.len() > 1_usize and byte_at(raw, raw.len() -% 1_usize) == b'.' {
-        return ascii_subslice_to_str(raw, 0_usize, raw.len() -% 1_usize);
+        return ascii_subslice_as_str(raw, 0_usize, raw.len() -% 1_usize);
     }
     host
 }
@@ -3479,7 +3489,7 @@ fn load_platform_hosts_bytes() -> Vec[u8]? {
 }
 
 /| Scans `/etc/hosts`-formatted `hosts_bytes` for `target_host`, populating `out_addrs`.
-fn parse_hosts_file_matches(
+fn extract_hosts_file_matches(
     hosts_bytes: &[u8],
     target_host: &[u8],
     port: u16,
@@ -3514,7 +3524,7 @@ fn parse_hosts_file_matches(
             cur += 1;
         }
         if cur > ip_start {
-            let ip_text: str = ascii_subslice_to_str(hosts_bytes, ip_start, cur);
+            let ip_text: str = ascii_subslice_as_str(hosts_bytes, ip_start, cur);
             if IpAddr.parse(ip_text) is .Ok(parsed_ip) {
                 while cur < comment_cut {
                     while cur < comment_cut {
@@ -3611,7 +3621,7 @@ fn load_nameservers(out_servers: &mut [SocketAddr; 4], /) -> usize {
                         cur += 1;
                     }
                     if cur > ns_start and count < 4_usize {
-                        let ns_str: str = ascii_subslice_to_str(raw, ns_start, cur);
+                        let ns_str: str = ascii_subslice_as_str(raw, ns_start, cur);
                         if IpAddr.parse(ns_str) is .Ok(ns_ip) {
                             out_servers[count] = match ns_ip {
                                 .V4(v4) => .V4(SocketAddrV4.new(v4, 53_u16)),
@@ -4627,33 +4637,25 @@ fn parse_x509_extensions(cert_der: &[u8], exts_seq_tlv: DerTlv, out_cert: &mut P
             let (ku_bits, after_ku) = parse_der_tlv(cert_der, oct_tlv.val_off)?;
             if ku_bits.tag != 0x03_u8
                 or after_ku != oct_tlv.val_off +% oct_tlv.val_len
-                or ku_bits.val_len == 0_usize {
+                or ku_bits.val_len < 2_usize {
                 return .Err(.CertSignatureInvalid);
             }
             let unused_bits: u8 = byte_at(cert_der, ku_bits.val_off);
             if unused_bits > 7_u8 {
                 return .Err(.CertSignatureInvalid);
             }
-            if ku_bits.val_len == 1_usize {
-                if unused_bits != 0_u8 {
-                    return .Err(.CertSignatureInvalid);
-                }
-                out_cert.key_usage_cert_sign = false;
-            } else {
-                let last_ku_byte: u8 = byte_at(
-                    cert_der,
-                    ku_bits.val_off +% ku_bits.val_len -% 1_usize,
-                );
-                let pad_mask: u8 = (1_u8 << unused_bits) -% 1_u8;
-                if (last_ku_byte & pad_mask) != 0_u8 {
-                    return .Err(.CertSignatureInvalid);
-                }
-                // ASN.1 `BIT STRING` bit 5 (`keyCertSign`) is mask `0x04` of the first bit octet:
-                out_cert.key_usage_cert_sign = (
-                    byte_at(cert_der, ku_bits.val_off +% 1_usize) & 0x04_u8
-                )
-                    != 0_u8;
+            let last_ku_byte: u8 = byte_at(
+                cert_der,
+                ku_bits.val_off +% ku_bits.val_len -% 1_usize,
+            );
+            let pad_mask: u8 = (1_u8 << unused_bits) -% 1_u8;
+            if (last_ku_byte & pad_mask) != 0_u8 {
+                return .Err(.CertSignatureInvalid);
             }
+            let first_ku_byte: u8 = byte_at(cert_der, ku_bits.val_off +% 1_usize);
+            // ASN.1 `BIT STRING` bit 0 (`digitalSignature`) is `0x80` and bit 5 (`keyCertSign`) is `0x04`:
+            out_cert.key_usage_digital_sig = (first_ku_byte & 0x80_u8) != 0_u8;
+            out_cert.key_usage_cert_sign = (first_ku_byte & 0x04_u8) != 0_u8;
         } else if is_bytes_eq(oid_bytes, &OID_EXT_EKU) {
             out_cert.has_ext_key_usage = true;
             let (eku_seq, after_eku) = parse_der_tlv(cert_der, oct_tlv.val_off)?;
@@ -4675,10 +4677,55 @@ fn parse_x509_extensions(cert_der: &[u8], exts_seq_tlv: DerTlv, out_cert: &mut P
                 }
                 eku_pos = next_kp;
             }
-        } else if is_critical
-            and not is_bytes_eq(oid_bytes, &OID_EXT_SKI)
-            and not is_bytes_eq(oid_bytes, &OID_EXT_AKI)
-            and not is_bytes_eq(oid_bytes, &OID_EXT_CERT_POLICIES) {
+        } else if is_bytes_eq(oid_bytes, &OID_EXT_SKI) {
+            if is_critical {
+                return .Err(.CertUntrustedRoot);
+            }
+            let (ski_oct, after_ski) = parse_der_tlv(cert_der, oct_tlv.val_off)?;
+            if ski_oct.tag != 0x04_u8
+                or after_ski != oct_tlv.val_off +% oct_tlv.val_len
+                or ski_oct.val_len == 0_usize
+                or ski_oct.val_len > (u16.MAX as usize)
+                or ski_oct.val_off > (u32.MAX as usize) {
+                return .Err(.CertSignatureInvalid);
+            }
+            out_cert.ski_off = ski_oct.val_off as u32;
+            out_cert.ski_len = ski_oct.val_len as u16;
+        } else if is_bytes_eq(oid_bytes, &OID_EXT_AKI) {
+            if is_critical {
+                return .Err(.CertUntrustedRoot);
+            }
+            let (aki_seq, after_aki) = parse_der_tlv(cert_der, oct_tlv.val_off)?;
+            if aki_seq.tag != 0x30_u8 or after_aki != oct_tlv.val_off +% oct_tlv.val_len {
+                return .Err(.CertSignatureInvalid);
+            }
+            let aki_end: usize = aki_seq.val_off +% aki_seq.val_len;
+            var aki_pos: usize = aki_seq.val_off;
+            while aki_pos < aki_end {
+                let (aki_item, next_aki) = parse_der_tlv(cert_der, aki_pos)?;
+                if next_aki > aki_end {
+                    return .Err(.CertSignatureInvalid);
+                }
+                if aki_item.tag == 0x80_u8 {
+                    if out_cert.aki_len != 0_u16
+                        or aki_item.val_len == 0_usize
+                        or aki_item.val_len > (u16.MAX as usize)
+                        or aki_item.val_off > (u32.MAX as usize) {
+                        return .Err(.CertSignatureInvalid);
+                    }
+                    out_cert.aki_off = aki_item.val_off as u32;
+                    out_cert.aki_len = aki_item.val_len as u16;
+                }
+                aki_pos = next_aki;
+            }
+        } else if is_bytes_eq(oid_bytes, &OID_EXT_CERT_POLICIES) {
+            let (pol_seq, after_pol) = parse_der_tlv(cert_der, oct_tlv.val_off)?;
+            if pol_seq.tag != 0x30_u8
+                or pol_seq.val_len == 0_usize
+                or after_pol != oct_tlv.val_off +% oct_tlv.val_len {
+                return .Err(.CertSignatureInvalid);
+            }
+        } else if is_critical {
             return .Err(.CertSignatureInvalid);
         }
         pos = next_ext;
@@ -4804,10 +4851,15 @@ fn parse_x509_cert(cert_der: &[u8], /) -> ParsedCert!TlsError {
         sig_len: sig_bits_tlv.val_len -% 1_usize,
         san_off: 0_usize,
         san_len: 0_usize,
+        ski_off: 0_u32,
+        aki_off: 0_u32,
+        ski_len: 0_u16,
+        aki_len: 0_u16,
         has_basic_constraints: false,
         is_ca: false,
         path_len_cap: u8.MAX,
         has_key_usage: false,
+        key_usage_digital_sig: false,
         key_usage_cert_sign: false,
         has_ext_key_usage: false,
         eku_server_auth: false,
@@ -5090,6 +5142,23 @@ fn count_non_self_issued_intermediates(
     count
 }
 
+/| Returns `true` unless both `child.aki_len > 0` and `issuer.ski_len > 0` with differing key identifiers.
+fn is_aki_ski_compatible(
+    child_der: &[u8],
+    child: &ParsedCert,
+    issuer_der: &[u8],
+    issuer: &ParsedCert,
+    /,
+) -> bool {
+    if child.aki_len == 0_u16 or issuer.ski_len == 0_u16 {
+        return true;
+    }
+    let child_aki_off = child.aki_off as usize;
+    let issuer_ski_off = issuer.ski_off as usize;
+    subslice_bytes(child_der, child_aki_off, child_aki_off +% (child.aki_len as usize))
+        == subslice_bytes(issuer_der, issuer_ski_off, issuer_ski_off +% (issuer.ski_len as usize))
+}
+
 /| Decodes a single Base64 character into `0..=63`, `64` for `'='`, `65` for whitespace, or `255` invalid.
 fn decode_base64_char(ch: u8, /) -> u8 {
     match ch {
@@ -5171,7 +5240,7 @@ fn find_subslice(haystack: &[u8], start: usize, needle: &[u8], /) -> usize? {
 }
 
 /| Parses Apple `kych` Keychain `0x8000_8000` X.509 certificate records into `bundle` (`STD-03` §1.3).
-fn parse_apple_keychain_bytes(kych_bytes: &[u8], bundle: &mut CertBundle, /) -> u32 {
+fn extract_apple_keychain_certs(kych_bytes: &[u8], bundle: &mut CertBundle, /) -> u32 {
     if kych_bytes.len() < 20_usize
         or not is_bytes_eq(subslice_bytes(kych_bytes, 0_usize, 4_usize), b"kych") {
         return 0_u32;
@@ -6634,7 +6703,7 @@ impl Ipv6Addr {
                 if seg_count > 6_usize or (ellipsis_at is .None and seg_count != 6_usize) {
                     return .Err(.InvalidIpv6Group);
                 }
-                let v4_part: Ipv4Addr = Ipv4Addr.parse(ascii_subslice_to_str(raw, pos, raw.len()))?;
+                let v4_part: Ipv4Addr = Ipv4Addr.parse(ascii_subslice_as_str(raw, pos, raw.len()))?;
                 write_u16_at(
                     &mut segs,
                     seg_count,
@@ -6842,7 +6911,7 @@ impl SocketAddrV4 {
         }
         let split_at: usize = colon_idx orelse return .Err(.MissingPort);
         let parsed_port: u16 = parse_port_bytes(subslice_bytes(raw, split_at +% 1_usize, raw.len()))?;
-        let parsed_ip: Ipv4Addr = Ipv4Addr.parse(ascii_subslice_to_str(raw, 0_usize, split_at))?;
+        let parsed_ip: Ipv4Addr = Ipv4Addr.parse(ascii_subslice_as_str(raw, 0_usize, split_at))?;
         .Ok(Self { ip: parsed_ip, port: parsed_port })
     }
 }
@@ -6929,7 +6998,7 @@ impl SocketAddrV6 {
         if ip_end <= 1_usize {
             return .Err(.InvalidIpv6Group);
         }
-        let parsed_ip: Ipv6Addr = Ipv6Addr.parse(ascii_subslice_to_str(raw, 1_usize, ip_end))?;
+        let parsed_ip: Ipv6Addr = Ipv6Addr.parse(ascii_subslice_as_str(raw, 1_usize, ip_end))?;
         .Ok(
             Self {
                 ip: parsed_ip,
@@ -7141,7 +7210,7 @@ pub async fn resolve_host(
 
     // [3] Check `/etc/hosts` (or `%SystemRoot%\System32\drivers\etc\hosts`) before network DNS:
     if load_platform_hosts_bytes() is .Some(hosts_data) {
-        parse_hosts_file_matches(hosts_data.as_slice(), host_raw, port, &mut out);
+        extract_hosts_file_matches(hosts_data.as_slice(), host_raw, port, &mut out);
         if out.count > 0_u8 {
             return .Ok(out);
         }
@@ -7604,7 +7673,7 @@ impl CertBundle {
                 Path.new("/System/Library/Keychains/SystemRootCertificates.keychain"),
                 max_bytes: MAX_CERT_BUNDLE_FILE_BYTES,
             ) is .Ok(kych_data) {
-                _ = parse_apple_keychain_bytes(kych_data.as_slice(), &mut bundle);
+                _ = extract_apple_keychain_certs(kych_data.as_slice(), &mut bundle);
             }
             _ = try_load_pem_file_into("/etc/ssl/cert.pem", &mut bundle);
             if bundle.is_empty() {
@@ -7842,10 +7911,15 @@ pub fn verify_x509_chain(
         sig_len: 0,
         san_off: 0,
         san_len: 0,
+        ski_off: 0,
+        aki_off: 0,
+        ski_len: 0,
+        aki_len: 0,
         has_basic_constraints: false,
         is_ca: false,
         path_len_cap: u8.MAX,
         has_key_usage: false,
+        key_usage_digital_sig: false,
         key_usage_cert_sign: false,
         has_ext_key_usage: false,
         eku_server_auth: false,
@@ -7871,8 +7945,11 @@ pub fn verify_x509_chain(
         c_i += 1;
     }
 
-    // Validate leaf (`chain_ders[0]`) SAN (`RFC 6125` + IP SAN) and `extKeyUsage`:
+    // Validate leaf (`chain_ders[0]`) SAN (`RFC 6125` + IP SAN), `keyUsage`, and `extKeyUsage`:
     verify_leaf_san(chain_ders[0], &parsed[0], server_name)?;
+    if parsed[0].has_key_usage and not parsed[0].key_usage_digital_sig {
+        return .Err(.CertUntrustedRoot);
+    }
     if parsed[0].has_ext_key_usage and not parsed[0].eku_server_auth {
         return .Err(.CertUntrustedRoot);
     }
@@ -7968,7 +8045,17 @@ pub fn verify_x509_chain(
                             or non_self_inter <= (r_parsed.path_len_cap as usize);
                         let root_time_ok: bool = now_epoch_secs >= r_parsed.not_before
                             and now_epoch_secs <= r_parsed.not_after;
-                        if root_ca_ok and root_ku_ok and root_plen_ok and root_time_ok {
+                        let root_aki_ok: bool = is_aki_ski_compatible(
+                            cur_der,
+                            &cur_cert,
+                            r_der,
+                            &r_parsed,
+                        );
+                        if root_ca_ok
+                            and root_ku_ok
+                            and root_plen_ok
+                            and root_time_ok
+                            and root_aki_ok {
                             saw_matching_root_subj = true;
                             // PKCS#1 v1.5 allowed only when `link_i > 0` or signer is a `cA == TRUE` CA:
                             let allow_pkcs1: bool = link_i > 0_usize or r_parsed.is_ca;
@@ -8000,7 +8087,8 @@ pub fn verify_x509_chain(
                 next_cert.subject_off,
                 next_cert.subject_off +% next_cert.subject_len,
             );
-            if cur_issuer != next_subj {
+            if cur_issuer != next_subj
+                or not is_aki_ski_compatible(cur_der, &cur_cert, next_der, &next_cert) {
                 return .Err(.CertUntrustedRoot);
             }
             if next_cert.path_len_cap != u8.MAX

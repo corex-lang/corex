@@ -378,6 +378,9 @@ const CHUNK_WIRE_SCRATCH_BYTES: usize = 2_048;
 /| Heap chunk buffer size (`8 KiB`) used by `fetch_blake3_verified` and `read_body_bounded`.
 const STREAM_COPY_BUF_BYTES: usize = 8_192;
 
+/| Maximum `Content-Length` (`64 KiB`) pre-allocated upfront in `Response.read_body_bounded` (`CWE-789`).
+const MAX_DIRECT_BODY_PREALLOC_BYTES: usize = 65_536;
+
 /| Exact leaf chunk size (`1 KiB`) required by `cx.crypto.blake3.BaoVerifier.verify_chunk`.
 const BAO_CHUNK_BYTES: usize = 1_024;
 
@@ -445,6 +448,17 @@ fn clone_http_err(err: HttpError, /) -> HttpError = match err {
     .Io(io_err) => .Io(io_err),
     .Tls(tls_err) => .Tls(tls_err),
 };
+
+/| Copies `src` into `dst_ptr[0..src.len()]` when `dst_ptr` is non-null and `src` is non-empty.
+@std_cap_boundary(clears: [unsafe_op])
+fn copy_into_raw_bytes(dst_ptr: *mut u8, src: &[u8], /) {
+    if dst_ptr.is_null() or src.is_empty() {
+        return;
+    }
+    unsafe {
+        @memcpy(dst_ptr as *mut opaque, src.as_ptr() as *opaque, src.len());
+    }
+}
 
 /| Safe immutable byte-slice projection from `(base_ptr, total_len)` without moving a `&mut [u8]`.
 @std_cap_boundary(clears: [unsafe_op])
@@ -2437,24 +2451,26 @@ impl Response {
                 resp.body_done = true;
                 return .Ok(b"");
             }
-            let out_ptr: *mut u8 = (
-                arena
-                    .try_alloc_slice[u8](exact_len, zeroed: false)
-                    catch {
-                        return .Err(.Io(IoError.from_kind(.OutOfMemory, op: .Read)));
+            if exact_len <= MAX_DIRECT_BODY_PREALLOC_BYTES {
+                let out_ptr: *mut u8 = (
+                    arena
+                        .try_alloc_slice[u8](exact_len, zeroed: false)
+                        catch {
+                            return .Err(.Io(IoError.from_kind(.OutOfMemory, op: .Read)));
+                        }
+                )
+                    .as_mut_ptr();
+                var filled: usize = 0;
+                while filled < exact_len {
+                    let got_n: usize = resp
+                        .read_body_chunk(raw_subslice_mut(out_ptr, exact_len, filled, exact_len)).await?;
+                    if got_n == 0_usize {
+                        return .Err(.Io(IoError.from_kind(.UnexpectedEof, op: .Read)));
                     }
-            )
-                .as_mut_ptr();
-            var filled: usize = 0;
-            while filled < exact_len {
-                let got_n: usize = resp
-                    .read_body_chunk(raw_subslice_mut(out_ptr, exact_len, filled, exact_len)).await?;
-                if got_n == 0_usize {
-                    return .Err(.Io(IoError.from_kind(.UnexpectedEof, op: .Read)));
+                    filled += got_n;
                 }
-                filled += got_n;
+                return .Ok(raw_subslice_const(out_ptr as *u8, exact_len, 0_usize, exact_len));
             }
-            return .Ok(raw_subslice_const(out_ptr as *u8, exact_len, 0_usize, exact_len));
         }
 
         var accum = Vec[u8].new();
@@ -2468,13 +2484,30 @@ impl Response {
             if got_n > max_bytes or accum.len() > max_bytes -% got_n {
                 return .Err(.BodyLimitExceeded);
             }
+            if accum.capacity() == 0_usize and resp.framing_kind == FRAMING_CONTENT_LENGTH {
+                accum.try_reserve(MAX_DIRECT_BODY_PREALLOC_BYTES) catch {
+                    return .Err(.Io(IoError.from_kind(.OutOfMemory, op: .Read)));
+                };
+            }
+            accum.try_reserve(got_n) catch {
+                return .Err(.Io(IoError.from_kind(.OutOfMemory, op: .Read)));
+            };
             accum.extend_from_slice(subslice_bytes(scratch.as_slice(), 0_usize, got_n));
         }
         if accum.is_empty() {
             return .Ok(b"");
         }
-        let duped_ptr: *u8 = arena.dupe[u8](accum.as_slice()).as_ptr();
-        .Ok(raw_subslice_const(duped_ptr, accum.len(), 0_usize, accum.len()))
+        let total_len: usize = accum.len();
+        let out_ptr: *mut u8 = (
+            arena
+                .try_alloc_slice[u8](total_len, zeroed: false)
+                catch {
+                    return .Err(.Io(IoError.from_kind(.OutOfMemory, op: .Read)));
+                }
+        )
+            .as_mut_ptr();
+        copy_into_raw_bytes(out_ptr, accum.as_slice());
+        .Ok(raw_subslice_const(out_ptr as *u8, total_len, 0_usize, total_len))
     }
 
     /| Returns `self`'s transport socket to `client`'s 8-slot keep-alive pool if clean, else closes it.

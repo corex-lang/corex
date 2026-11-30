@@ -240,6 +240,7 @@ struct SimLoopbackEndpoint {
 }
 
 /| Pure-`.cx` deterministic virtual-clock, `WyRand` PRNG, loopback-I/O, and `BUGGIFY` simulation reactor.
+@not_send @not_sync
 pub struct SimReactor {
     /| Embedded 8-word C-ABI dispatch vtable referenced by `as_reactor()`.
     vtable: SimTypedReactorVTable,
@@ -398,6 +399,15 @@ struct ChanWaiter[T] {
     state: AtomicU32,
 }
 
+/| Overflow FIFO node allocated from `ChannelInner.alloc` outside `queue_lock` on raced `recv` cancel (`Critique C-05`).
+@repr(C)
+struct ChanRequeuedNode[T] {
+    /| Address of next overflow node toward the FIFO tail (`0` when at tail).
+    next_addr: usize,
+    /| Raced payload recovered from an aborted `CHAN_WAIT_HANDOFF` receiver.
+    slot: T?,
+}
+
 /| Interior-mutable ring buffer and dual FIFO waiter queues backing `Channel[T]`.
 @repr(C)
 struct ChannelInner[T] {
@@ -413,9 +423,11 @@ struct ChannelInner[T] {
     head_idx: usize,
     /| Number of buffered items currently stored in `buf_addr` (`0` when `cap == 0`).
     elem_len: AtomicUsize,
-    /| Overflow FIFO queue holding raced handoff items recovered from canceled receivers (`Critique C-05`).
-    requeued: Vec[T],
-    /| Atomic count of items currently stored in `requeued` for lock-free `len()` / `is_empty()` queries.
+    /| Address of overflow FIFO head holding raced handoff items from canceled receivers (`0` when empty).
+    requeued_head_addr: usize,
+    /| Address of overflow FIFO tail holding raced handoff items from canceled receivers (`0` when empty).
+    requeued_tail_addr: usize,
+    /| Atomic count of items currently stored in the overflow FIFO for lock-free `len()` / `is_empty()` queries.
     requeued_len: AtomicUsize,
     /| Backing allocator handle (`context.allocator` or `Arena`) used to release `buf_addr` on drop.
     alloc: AllocatorHandle,
@@ -1221,6 +1233,61 @@ unsafe fn chan_ring_read[T](buf_addr: usize, phys_idx: usize, /) -> T {
     @ptr_read(buf_ptr.add(phys_idx) as *T)
 }
 
+/| Appends `node_addr` (`*mut ChanRequeuedNode[T]`) at the overflow FIFO tail under `queue_lock`.
+unsafe fn chan_requeued_push_back[T](inner_ref: &mut ChannelInner[T], node_addr: usize, /) {
+    let node_ptr = node_addr as *mut ChanRequeuedNode[T];
+    if node_ptr.is_null() {
+        return;
+    }
+    node_ptr.*.next_addr = 0_usize;
+    let prev_tail = inner_ref.requeued_tail_addr as *mut ChanRequeuedNode[T];
+    if prev_tail.is_null() {
+        inner_ref.requeued_head_addr = node_addr;
+    } else {
+        prev_tail.*.next_addr = node_addr;
+    }
+    inner_ref.requeued_tail_addr = node_addr;
+    let cur_req: usize = inner_ref.requeued_len.load(order: .Relaxed);
+    inner_ref.requeued_len.store(cur_req +% 1_usize, order: .Release);
+}
+
+/| Pops and unlinks the FIFO head node from `inner_ref` under `queue_lock` (`null` when empty).
+unsafe fn chan_requeued_pop_front[T](inner_ref: &mut ChannelInner[T], /) -> *mut ChanRequeuedNode[T] {
+    let head_ptr = inner_ref.requeued_head_addr as *mut ChanRequeuedNode[T];
+    if head_ptr.is_null() {
+        return head_ptr;
+    }
+    let next_addr: usize = head_ptr.*.next_addr;
+    inner_ref.requeued_head_addr = next_addr;
+    if next_addr == 0_usize {
+        inner_ref.requeued_tail_addr = 0_usize;
+    }
+    head_ptr.*.next_addr = 0_usize;
+    let cur_req: usize = inner_ref.requeued_len.load(order: .Relaxed);
+    inner_ref.requeued_len.store(cur_req -| 1_usize, order: .Release);
+    head_ptr
+}
+
+/| Drops `node_ptr.*` in place and releases its `ChanRequeuedNode[T]` slab in `node_alloc`.
+@std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+fn chan_free_requeued_node[T](
+    node_ptr: *mut ChanRequeuedNode[T],
+    node_alloc: AllocatorHandle,
+    /,
+) -> usize {
+    if node_ptr.is_null() {
+        return 0_usize;
+    }
+    let next_addr: usize = unsafe {
+        node_ptr.*.next_addr
+    };
+    unsafe {
+        @drop_in_place(node_ptr);
+    }
+    node_alloc.dealloc(node_ptr as *mut u8, Layout.of[ChanRequeuedNode[T]]());
+    next_addr
+}
+
 /| Unlinks an aborted `Channel.send` waiter under `queue_lock` before its stack frame exits (`Critique C-05`).
 @std_cap_boundary(clears: [unsafe_op])
 fn chan_cleanup_aborted_sender[T](inner_addr: usize, waiter_addr: usize, /) {
@@ -1302,7 +1369,9 @@ fn chan_cleanup_aborted_receiver[T](inner_addr: usize, waiter_addr: usize, /) ->
                 return rx_waker;
             }
             let cur_len: usize = inner_ref.elem_len.load(order: .Relaxed);
-            if inner_ref.cap > 0_usize and cur_len < inner_ref.cap and inner_ref.requeued.is_empty() {
+            if inner_ref.cap > 0_usize
+                and cur_len < inner_ref.cap
+                and inner_ref.requeued_head_addr == 0_usize {
                 let new_head: usize = if inner_ref.head_idx == 0_usize => inner_ref.cap -% 1_usize
                     else inner_ref.head_idx -% 1_usize;
                 inner_ref.head_idx = new_head;
@@ -1313,8 +1382,45 @@ fn chan_cleanup_aborted_receiver[T](inner_addr: usize, waiter_addr: usize, /) ->
                 spin_release(&raw inner_ref.queue_lock);
                 return Waker.noop();
             }
-            inner_ref.requeued.push(own raced_item);
-            inner_ref.requeued_len.store(inner_ref.requeued.len(), order: .Release);
+            // Allocate overflow node from `inner_ref.alloc` strictly outside `queue_lock`:
+            let node_alloc: AllocatorHandle = inner_ref.alloc;
+            spin_release(&raw inner_ref.queue_lock);
+            let node_layout = Layout.of[ChanRequeuedNode[T]]();
+            let raw_node: *mut u8 = node_alloc.alloc(node_layout) catch {
+                return Waker.noop();
+            };
+            let node_ptr = raw_node as *mut ChanRequeuedNode[T];
+            if node_ptr.is_null() {
+                return Waker.noop();
+            }
+            unsafe {
+                @ptr_write(
+                    node_ptr,
+                    ChanRequeuedNode[T] {
+                        next_addr: 0_usize,
+                        slot: .Some(own raced_item),
+                    },
+                );
+            }
+            spin_acquire(&raw inner_ref.queue_lock);
+            let late_rx: *mut ChanWaiter[T] = unsafe {
+                chan_waiter_pop_front(&mut inner_ref.recv_head_addr, &mut inner_ref.recv_tail_addr)
+            };
+            if not late_rx.is_null() {
+                let late_waker: Waker = unsafe {
+                    late_rx.*.waker
+                };
+                unsafe {
+                    late_rx.*.slot = take_opt_slot(&mut node_ptr.*.slot);
+                    late_rx.*.state.store(CHAN_WAIT_HANDOFF, order: .Release);
+                }
+                spin_release(&raw inner_ref.queue_lock);
+                node_alloc.dealloc(raw_node, node_layout);
+                return late_waker;
+            }
+            unsafe {
+                chan_requeued_push_back(inner_ref, node_ptr as usize);
+            }
             spin_release(&raw inner_ref.queue_lock);
             return Waker.noop();
         }
@@ -2720,7 +2826,8 @@ impl[T] Channel[T] {
                 cap: capacity,
                 head_idx: 0_usize,
                 elem_len: AtomicUsize.new(0_usize),
-                requeued: Vec[T].new(),
+                requeued_head_addr: 0_usize,
+                requeued_tail_addr: 0_usize,
                 requeued_len: AtomicUsize.new(0_usize),
                 alloc,
                 send_head_addr: 0_usize,
@@ -2806,11 +2913,20 @@ impl[T] Channel[T] {
             &mut inner_ptr.*
         };
         spin_acquire(&raw inner_ref.queue_lock);
-        if not inner_ref.requeued.is_empty() {
-            let requeued_item: T = inner_ref.requeued.remove(0_usize);
-            inner_ref.requeued_len.store(inner_ref.requeued.len(), order: .Release);
+        let req_node: *mut ChanRequeuedNode[T] = unsafe {
+            chan_requeued_pop_front(inner_ref)
+        };
+        if not req_node.is_null() {
+            let taken_req: T? = unsafe {
+                take_opt_slot(&mut req_node.*.slot)
+            };
+            let node_alloc: AllocatorHandle = inner_ref.alloc;
             spin_release(&raw inner_ref.queue_lock);
-            return .Ok(own requeued_item);
+            node_alloc.dealloc(req_node as *mut u8, Layout.of[ChanRequeuedNode[T]]());
+            if taken_req is .Some(requeued_item) {
+                return .Ok(own requeued_item);
+            }
+            return .Err(.Closed);
         }
         let cur_len: usize = inner_ref.elem_len.load(order: .Relaxed);
         if cur_len > 0_usize {
@@ -3018,7 +3134,7 @@ impl[T] Channel[T] {
     }
 
     /| Receives the next item in FIFO order, suspending in a zero-heap `ChanWaiter[T]` when empty.
-    @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic]) @no_alloc @no_panic
+    @std_cap_boundary(clears: [ffi, unsafe_op, may_panic]) @no_panic
     pub async fn recv(&self) -> T!RecvError {
         if context.cancel_token.is_canceled() {
             return .Err(.Canceled);
@@ -3044,11 +3160,20 @@ impl[T] Channel[T] {
                 &mut inner_ptr.*
             };
             spin_acquire(&raw inner_ref.queue_lock);
-            if not inner_ref.requeued.is_empty() {
-                let requeued_item: T = inner_ref.requeued.remove(0_usize);
-                inner_ref.requeued_len.store(inner_ref.requeued.len(), order: .Release);
+            let req_node: *mut ChanRequeuedNode[T] = unsafe {
+                chan_requeued_pop_front(inner_ref)
+            };
+            if not req_node.is_null() {
+                let taken_req: T? = unsafe {
+                    take_opt_slot(&mut req_node.*.slot)
+                };
+                let node_alloc: AllocatorHandle = inner_ref.alloc;
                 spin_release(&raw inner_ref.queue_lock);
-                return .Ok(own requeued_item);
+                node_alloc.dealloc(req_node as *mut u8, Layout.of[ChanRequeuedNode[T]]());
+                if taken_req is .Some(requeued_item) {
+                    return .Ok(own requeued_item);
+                }
+                return .Err(.Closed);
             }
             let cur_len: usize = inner_ref.elem_len.load(order: .Relaxed);
             if cur_len > 0_usize {
@@ -3252,11 +3377,17 @@ impl[T] Channel[T] {
 }
 
 impl[T] AutoDrop for Channel[T] {
-    /| Drops any remaining buffered `T` items and releases the backing ring allocation.
+    /| Drops any remaining buffered `T` items and releases the backing ring and overflow allocations.
     @std_cap_boundary(clears: [unsafe_op, alloc, may_panic]) @no_alloc @no_panic
     pub fn drop(&mut self) {
-        self.inner.requeued.clear();
+        let node_alloc: AllocatorHandle = self.inner.alloc;
+        var walk_addr: usize = self.inner.requeued_head_addr;
+        self.inner.requeued_head_addr = 0_usize;
+        self.inner.requeued_tail_addr = 0_usize;
         self.inner.requeued_len.store(0_usize, order: .Release);
+        while walk_addr != 0_usize {
+            walk_addr = chan_free_requeued_node[T](walk_addr as *mut ChanRequeuedNode[T], node_alloc);
+        }
         let count: usize = self.inner.elem_len.load(order: .Acquire);
         let ring_cap: usize = self.inner.cap;
         let ring_ptr = self.inner.buf_addr as *mut T;
@@ -3381,6 +3512,31 @@ test "Channel requeued handoff cancellation and Notify broadcast permit preserva
                     assert(rdv_ch.len() == 1_usize and not rdv_ch.is_empty());
                     assert(rdv_ch.try_recv() == .Ok(77_i32));
                     assert(rdv_ch.is_empty());
+
+                    var ch_arena = Arena.new(slab_bytes: 4_096_usize);
+                    defer ch_arena.release();
+                    {
+                        let init_only = Channel[i32].in_arena(&mut ch_arena, 0_usize);
+                        assert(init_only.is_empty());
+                    }
+                    let cp_init_only = ch_arena.checkpoint();
+                    ch_arena.reset();
+                    {
+                        let arena_ch = Channel[i32].in_arena(&mut ch_arena, 0_usize);
+                        var arena_rx = ChanWaiter[i32] {
+                            next_addr: 0_usize,
+                            prev_addr: 0_usize,
+                            waker: Waker.noop(),
+                            slot: .Some(88_i32),
+                            state: AtomicU32.new(CHAN_WAIT_HANDOFF),
+                        };
+                        _ = chan_cleanup_aborted_receiver[i32](
+                            (&raw arena_ch.inner) as usize,
+                            (&raw mut arena_rx) as usize,
+                        );
+                        assert(arena_ch.try_recv() == .Ok(88_i32));
+                    }
+                    assert(ch_arena.checkpoint() != cp_init_only);
 
                     // [2] Full ring (`cap == 1`) receiver handoff canceled -> `requeued` popped before newer ring item:
                     let ring_ch = Channel[i32].with_capacity(1_usize);

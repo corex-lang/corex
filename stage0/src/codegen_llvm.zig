@@ -3733,18 +3733,19 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
     // Core async runtime types and TLS/pool state:
     try emitter.print(
         "%_cx_fut_raw_t = type {{ ptr, {s}, {s}, {s} }}\n" ++
-            "%_cx_exec_state_t = type {{ ptr, {s}, {s}, i32, i32, i32, ptr, ptr, ptr, i8 }}\n" ++
+            "%_cx_exec_state_t = type {{ ptr, {s}, {s}, i32, i32, i32, ptr, ptr, ptr, i8, i32 }}\n" ++
             "%_cx_task_node_t = type {{ ptr, %_cx_fut_raw_t, ptr, {s}, ptr, [{d} x i8], {s}, ptr, ptr, i32, i32, i8, i8, i8 }}\n" ++
             "%_cx_task_group_t = type {{ ptr, {s}, {s}, i64, ptr, i32, i32, i8, i8 }}\n" ++
             "%_cx_timeout_state_t = type {{ %_cx_fut_raw_t, i64, i64, i64, {s}, {s}, {s}, ptr, ptr, i8, i8, i8 }}\n" ++
-            "%_cx_chunk_job_t = type {{ ptr, ptr, {s}, {s}, {s}, {s}, ptr, ptr, ptr, [{d} x i8], {s}, i32, i32, i8 }}\n",
+            "%_cx_chunk_job_t = type {{ ptr, ptr, {s}, {s}, {s}, {s}, ptr, ptr, ptr, [{d} x i8], {s}, i32, i32, i8, {s} }}\n",
         .{
-            ptr_int, ptr_int, ptr_int,
-            ptr_int, ptr_int,
-            ptr_int, total_ctx_save_bytes, ptr_int,
-            ptr_int, ptr_int,
-            ptr_int, ptr_int, ptr_int,
-            ptr_int, ptr_int, ptr_int, ptr_int, total_ctx_save_bytes, ptr_int,
+            ptr_int,              ptr_int, ptr_int,
+            ptr_int,              ptr_int, ptr_int,
+            total_ctx_save_bytes, ptr_int, ptr_int,
+            ptr_int,              ptr_int, ptr_int,
+            ptr_int,              ptr_int, ptr_int,
+            ptr_int,              ptr_int, total_ctx_save_bytes,
+            ptr_int,              ptr_int,
         },
     );
     try emitter.print(
@@ -3765,17 +3766,17 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "@_cx_pool_chunk_job = internal global ptr null, align {d}\n" ++
             "@_cx_mono_fallback = internal global i64 1000000, align 8\n",
         .{
-            tls_kw,  ptr_bytes,
-            tls_kw,  ptr_int,   ptr_bytes,
-            tls_kw,  ptr_int,   ptr_bytes,
-            tls_kw,  ptr_int,   ptr_bytes,
-            tls_kw,
-            tls_kw,  ptr_bytes,
-            ptr_bytes,
-            ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
+            tls_kw,    ptr_bytes,
+            tls_kw,    ptr_int,
+            ptr_bytes, tls_kw,
+            ptr_int,   ptr_bytes,
+            tls_kw,    ptr_int,
+            ptr_bytes, tls_kw,
+            tls_kw,    ptr_bytes,
+            ptr_bytes, ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
             ptr_bytes,
         },
     );
@@ -3864,14 +3865,19 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
                 "  ret void\n" ++
                 "}}\n\n",
             .{
-                ptr_int, fn_attrs, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
-                ptr_int, ptr_int,  fn_attrs, ptr_int, ptr_int, ptr_int, ptr_int,
+                ptr_int,  fn_attrs, ptr_int,  ptr_int, ptr_int, ptr_int, ptr_int,
+                ptr_int,  ptr_int,  fn_attrs, ptr_int, ptr_int, ptr_int, ptr_int,
                 fn_attrs,
             },
         );
     }
 
-    // Spinlock helpers `@_cx_spin_lock` and `@_cx_spin_unlock`:
+    // Spinlock and CPU-relax helpers `@_cx_spin_lock`, `@_cx_spin_unlock`, and `@_cx_cpu_relax`:
+    const cpu_relax_ir = switch (emitter.cfg.target.arch) {
+        .x86_64 => "  call void asm sideeffect \"pause\", \"~{dirflag},~{fpsr},~{flags},~{memory}\"()\n",
+        .aarch64 => "  call void asm sideeffect \"yield\", \"~{memory}\"()\n",
+        else => "  fence seq_cst\n",
+    };
     try emitter.print(
         "define internal void @_cx_spin_lock(ptr %lk) {s} {{\n" ++
             "entry:\n" ++
@@ -3887,8 +3893,13 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "entry:\n" ++
             "  store atomic i32 0, ptr %lk release, align 4\n" ++
             "  ret void\n" ++
+            "}}\n\n" ++
+            "define internal void @_cx_cpu_relax() {s} {{\n" ++
+            "entry:\n" ++
+            "{s}" ++
+            "  ret void\n" ++
             "}}\n\n",
-        .{ fn_attrs, fn_attrs },
+        .{ fn_attrs, fn_attrs, fn_attrs, cpu_relax_ir },
     );
 
     // `@_cx_host_mono_ns`, `@_cx_os_futex_wake`, `@_cx_os_futex_wait`, `@_cx_os_futex_destroy`, `@_cx_os_cpu_count`:
@@ -4298,10 +4309,13 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  store {s} %item, ptr %ep, align {d}\n" ++
             "  %nl = add {s} %len, 1\n" ++
             "  store {s} %nl, ptr %lp, align {d}\n" ++
+            "  %awp = getelementptr inbounds %_cx_exec_state_t, ptr %ex, i32 0, i32 10\n" ++
+            "  %_aw0 = atomicrmw add ptr %awp, i32 1 acq_rel, align 4\n" ++
             "  call void @_cx_spin_unlock(ptr %lkp)\n" ++
             "  %sqp = getelementptr inbounds %_cx_exec_state_t, ptr %ex, i32 0, i32 4\n" ++
             "  %evp = getelementptr inbounds %_cx_exec_state_t, ptr %ex, i32 0, i32 6\n" ++
             "  call void @_cx_os_futex_wake(ptr %sqp, ptr %evp)\n" ++
+            "  %_aw1 = atomicrmw sub ptr %awp, i32 1 acq_rel, align 4\n" ++
             "  br label %done\n" ++
             "done:\n" ++
             "  ret void\n" ++
@@ -4362,18 +4376,26 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "}}\n\n",
         .{
             fn_attrs,
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_bytes,
-            ptr_bytes,
-            ptr_int,   ptr_bytes,
             ptr_int,
-            ptr_int,   ptr_int,
-            ptr_int,   ptr_bytes,
-            ptr_int,
-            ptr_int,   ptr_int,
             ptr_bytes,
-            ptr_int,   ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
         },
     );
 
@@ -4430,15 +4452,22 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "}}\n\n",
         .{
             fn_attrs,
-            ptr_int, reactor_slot_off,
-            ptr_int, reactor_ctx_off,
-            ptr_bytes, ptr_bytes,
+            ptr_int,
+            reactor_slot_off,
+            ptr_int,
+            reactor_ctx_off,
+            ptr_bytes,
+            ptr_bytes,
             ptr_bytes,
             fn_attrs,
-            ptr_int, reactor_slot_off,
-            ptr_int, reactor_ctx_off,
-            ptr_bytes, ptr_bytes,
-            ptr_int, ptr_bytes,
+            ptr_int,
+            reactor_slot_off,
+            ptr_int,
+            reactor_ctx_off,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
             @as(u64, if (is_wasm) 28 else 32),
         },
     );
@@ -4512,21 +4541,35 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "}}\n\n",
         .{
             fn_attrs,
-            ptr_int, reactor_slot_off,
-            ptr_int, reactor_ctx_off,
-            ptr_bytes, ptr_bytes,
-            ptr_int, ptr_bytes,
+            ptr_int,
+            reactor_slot_off,
+            ptr_int,
+            reactor_ctx_off,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
             fn_attrs,
-            ptr_int, reactor_slot_off,
-            ptr_int, reactor_ctx_off,
-            ptr_bytes, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_int, ptr_int,
+            ptr_int,
+            reactor_slot_off,
+            ptr_int,
+            reactor_ctx_off,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_int,
             fn_attrs,
-            ptr_int, reactor_slot_off,
-            ptr_int, reactor_ctx_off,
-            ptr_bytes, ptr_bytes,
-            ptr_int, ptr_bytes,
+            ptr_int,
+            reactor_slot_off,
+            ptr_int,
+            reactor_ctx_off,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
         },
     );
 
@@ -4648,12 +4691,10 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             ptr_int,   ptr_int,
             ptr_int,   ptr_bytes,
             ptr_int,   ptr_bytes,
-            ptr_bytes,
+            ptr_bytes, fn_attrs,
+            ptr_int,   ptr_int,
             fn_attrs,  ptr_int,
-            ptr_int,
-            fn_attrs,
-            ptr_int,   ptr_bytes,
-            ptr_bytes,
+            ptr_bytes, ptr_bytes,
             ptr_int,   ptr_int,
             ptr_int,   ptr_int,
             ptr_int,   ptr_int,
@@ -4712,10 +4753,10 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  ret void\n" ++
             "}}\n\n",
         .{
-            fn_attrs, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
-            ptr_int,  ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
-            ptr_int,  ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
-            fn_attrs, ptr_int, ptr_int, ptr_int, ptr_int,
+            fn_attrs, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,  ptr_int, ptr_int,
+            ptr_int,  ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,  ptr_int, ptr_int,
+            ptr_int,  ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, fn_attrs, ptr_int, ptr_int,
+            ptr_int,  ptr_int,
         },
     );
     try emitter.print(
@@ -4869,7 +4910,7 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  br i1 %hh, label %disp, label %done\n" ++
             "disp:\n" ++
             "  %isk1 = icmp eq {s} %k, 1\n" ++
-            "  br i1 %isk1, label %canc_coro, label %chk5\n" ++
+            "  br i1 %isk1, label %canc_coro, label %chk3\n" ++
             "canc_coro:\n" ++
             "  %bp = getelementptr inbounds i8, ptr %h, {s} 4\n" ++
             "  %b_idx = load i32, ptr %bp, align 4\n" ++
@@ -4878,6 +4919,18 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %_ign = call i32 @_cx_coro_poll_dispatch(i32 %b_idx, ptr %h, ptr null, i32 1, ptr null)\n" ++
             "  store i8 %prev_c, ptr @_cx_coro_is_canceling, align 1\n" ++
             "  call void @_cx_coro_free(ptr %h)\n" ++
+            "  br label %done\n" ++
+            "chk3:\n" ++
+            "  %isk3 = icmp eq {s} %k, 3\n" ++
+            "  br i1 %isk3, label %canc_join, label %chk5\n" ++
+            "canc_join:\n" ++
+            "  %jwlk = getelementptr inbounds %_cx_task_node_t, ptr %h, i32 0, i32 10\n" ++
+            "  call void @_cx_spin_lock(ptr %jwlk)\n" ++
+            "  %jjwp = getelementptr inbounds %_cx_task_node_t, ptr %h, i32 0, i32 6\n" ++
+            "  %jjwep = getelementptr inbounds %_cx_task_node_t, ptr %h, i32 0, i32 7\n" ++
+            "  store {s} 0, ptr %jjwp, align {d}\n" ++
+            "  store ptr null, ptr %jjwep, align {d}\n" ++
+            "  call void @_cx_spin_unlock(ptr %jwlk)\n" ++
             "  br label %done\n" ++
             "chk5:\n" ++
             "  %isk5 = icmp eq {s} %k, 5\n" ++
@@ -4904,10 +4957,11 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  ret void\n" ++
             "}}\n\n",
         .{
-            fn_attrs, ptr_bytes, ptr_bytes, ptr_bytes, ptr_bytes, ptr_bytes,
-            ptr_bytes, ptr_bytes, ptr_bytes, ptr_bytes, ptr_bytes,
-            fn_attrs, ptr_int, ptr_bytes, ptr_int,
-            fn_attrs, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
+            fn_attrs,  ptr_bytes, ptr_bytes, ptr_bytes, ptr_bytes, ptr_bytes,
+            ptr_bytes, ptr_bytes, ptr_bytes, ptr_bytes, ptr_bytes, fn_attrs,
+            ptr_int,   ptr_bytes, ptr_int,   fn_attrs,  ptr_int,   ptr_int,
+            ptr_int,   ptr_int,   ptr_int,   ptr_int,   ptr_bytes, ptr_bytes,
+            ptr_int,
         },
     );
 
@@ -4973,11 +5027,26 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  ret i32 1\n",
         .{
             fn_attrs,
-            ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
-            ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
-            ptr_int, ptr_int, ptr_int,
             ptr_int,
-            if (is_wasm) "add" else "trunc", ptr_int, if (is_wasm) ", 0" else "to i32",
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            if (is_wasm) "add" else "trunc",
+            ptr_int,
+            if (is_wasm) ", 0" else "to i32",
             ptr_int,
         },
     );
@@ -5104,10 +5173,15 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  ret i32 0\n",
         .{
             ptr_int,
-            ptr_int, cancel_slot_off, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_int,
+            ptr_int,
+            cancel_slot_off,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
             ptr_int,
         },
     );
@@ -5200,13 +5274,11 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  ret i32 1\n" ++
             "}}\n\n",
         .{
-            ptr_bytes, ptr_int, ptr_bytes, ptr_int,
-            res_sz_i64_conv,
-            ptr_int,
-            ptr_int, ptr_bytes, ptr_bytes,
-            ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
-            ptr_int, ptr_bytes, ptr_bytes,
-            ptr_int, ptr_int, ptr_int,
+            ptr_bytes,       ptr_int, ptr_bytes, ptr_int,
+            res_sz_i64_conv, ptr_int, ptr_int,   ptr_bytes,
+            ptr_bytes,       ptr_int, ptr_int,   ptr_int,
+            ptr_int,         ptr_int, ptr_int,   ptr_bytes,
+            ptr_bytes,       ptr_int, ptr_int,   ptr_int,
         },
     );
 
@@ -5297,18 +5369,36 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "}}\n\n",
         .{
             fn_attrs,
-            ptr_int, ptr_bytes, ptr_bytes, ptr_int, ptr_bytes, ptr_bytes,
-            ptr_int, ptr_int,
-            fn_attrs,
-            ptr_int, ptr_bytes,
-            ptr_bytes, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
             ptr_int,
-            ptr_int, ptr_int, ptr_bytes,
-            ptr_bytes, ptr_int, ptr_bytes,
-            ptr_int, ptr_int, ptr_bytes, ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            fn_attrs,
+            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
         },
     );
     try emitter.print(
@@ -5365,10 +5455,15 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
         .{
             fn_attrs,
             total_ctx_save_bytes,
-            ptr_bytes, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
         },
     );
     try emitter.print(
@@ -5491,19 +5586,28 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "after_poll:\n" ++
             "  br i1 %w_hg, label %w_exit, label %done\n" ++
             "w_exit:\n" ++
-            "  %awp_e = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 5\n" ++
-            "  %prev_aw = atomicrmw sub ptr %awp_e, i32 1 acq_rel, align 4\n" ++
-            "  %was1 = icmp eq i32 %prev_aw, 1\n" ++
-            "  br i1 %was1, label %w_wake_last, label %done\n" ++
-            "w_wake_last:\n" ++
             "  %pep_e = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 4\n" ++
             "  %pex_e = load ptr, ptr %pep_e, align {d}\n" ++
             "  %hpee = icmp ne ptr %pex_e, null\n" ++
-            "  br i1 %hpee, label %do_wpee, label %done\n" ++
+            "  br i1 %hpee, label %w_pin_pe, label %w_sub_no_pe\n" ++
+            "w_pin_pe:\n" ++
+            "  %paw_p = getelementptr inbounds %_cx_exec_state_t, ptr %pex_e, i32 0, i32 10\n" ++
+            "  %_paw0 = atomicrmw add ptr %paw_p, i32 1 acq_rel, align 4\n" ++
+            "  %awp_e1 = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 5\n" ++
+            "  %prev_aw1 = atomicrmw sub ptr %awp_e1, i32 1 acq_rel, align 4\n" ++
+            "  %was1 = icmp eq i32 %prev_aw1, 1\n" ++
+            "  br i1 %was1, label %do_wpee, label %w_unpin_pe\n" ++
             "do_wpee:\n" ++
             "  %psqe = getelementptr inbounds %_cx_exec_state_t, ptr %pex_e, i32 0, i32 4\n" ++
             "  %peve = getelementptr inbounds %_cx_exec_state_t, ptr %pex_e, i32 0, i32 6\n" ++
             "  call void @_cx_os_futex_wake(ptr %psqe, ptr %peve)\n" ++
+            "  br label %w_unpin_pe\n" ++
+            "w_unpin_pe:\n" ++
+            "  %_paw1 = atomicrmw sub ptr %paw_p, i32 1 acq_rel, align 4\n" ++
+            "  br label %done\n" ++
+            "w_sub_no_pe:\n" ++
+            "  %awp_e0 = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 5\n" ++
+            "  %_prev_aw0 = atomicrmw sub ptr %awp_e0, i32 1 acq_rel, align 4\n" ++
             "  br label %done\n" ++
             "done:\n" ++
             "  ret void\n" ++
@@ -5513,10 +5617,14 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             total_ctx_save_bytes,
             ptr_bytes,
             ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_int, ptr_bytes,
+            ptr_int,
             ptr_bytes,
-            ptr_int, ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
             ptr_bytes,
             ptr_int,
             ptr_int,
@@ -5548,6 +5656,7 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %nx_p = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 10\n" ++
             "  %el_p = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 12\n" ++
             "  %he_p = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 13\n" ++
+            "  %ez_p = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 14\n" ++
             "  %bptr = load ptr, ptr %bp_p, align {d}\n" ++
             "  %tlen = load {s}, ptr %tl_p, align {d}\n" ++
             "  %estr = load {s}, ptr %es_p, align {d}\n" ++
@@ -5556,8 +5665,41 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %clos = load ptr, ptr %cl_p, align {d}\n" ++
             "  %cbfn = load ptr, ptr %cb_p, align {d}\n" ++
             "  %eout = load ptr, ptr %eo_p, align {d}\n" ++
-            "  br label %loop\n" ++
-            "loop:\n" ++
+            "  %esz = load {s}, ptr %ez_p, align {d}\n" ++
+            "  %gt64 = icmp ugt {s} %esz, 64\n" ++
+            "  br i1 %gt64, label %alloc_eb, label %stk_eb\n" ++
+            "alloc_eb:\n" ++
+            "  %heb = call ptr @_cx_async_zalloc({s} %esz)\n" ++
+            "  br label %eb_ready\n" ++
+            "stk_eb:\n" ++
+            "  br label %eb_ready\n" ++
+            "eb_ready:\n" ++
+            "  %ebuf_p = phi ptr [ %heb, %alloc_eb ], [ %etmp, %stk_eb ]\n" ++
+            "  br label %loop\n",
+        .{
+            fn_attrs,
+            total_ctx_save_bytes,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+        },
+    );
+    try emitter.print(
+        "loop:\n" ++
             "  %hev = load atomic i8, ptr %he_p acquire, align 1\n" ++
             "  %has_e = icmp ne i8 %hev, 0\n" ++
             "  br i1 %has_e, label %exit, label %chk_g\n" ++
@@ -5579,7 +5721,7 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %clen = select i1 %lt, {s} %rem, {s} %csz\n" ++
             "  %boff = mul {s} %off, %estr\n" ++
             "  %cptr = getelementptr inbounds i8, ptr %bptr, {s} %boff\n" ++
-            "  %rc = call i8 %cbfn(ptr %clos, {s} %ci, ptr %cptr, {s} %clen, ptr %etmp)\n" ++
+            "  %rc = call i8 %cbfn(ptr %clos, {s} %ci, ptr %cptr, {s} %clen, ptr %ebuf_p)\n" ++
             "  %fail = icmp ne i8 %rc, 0\n" ++
             "  br i1 %fail, label %on_err, label %loop\n" ++
             "on_err:\n" ++
@@ -5589,9 +5731,12 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  br i1 %first, label %cp_err, label %unlk_err\n" ++
             "cp_err:\n" ++
             "  %heo = icmp ne ptr %eout, null\n" ++
-            "  br i1 %heo, label %do_cpe, label %set_he\n" ++
-            "do_cpe:\n" ++
-            "  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %eout, ptr align 16 %etmp, i64 64, i1 false)\n" ++
+            "  %hesz = icmp ne {s} %esz, 0\n" ++
+            "  %do_cpe = and i1 %heo, %hesz\n" ++
+            "  br i1 %do_cpe, label %do_cpe_m, label %set_he\n" ++
+            "do_cpe_m:\n" ++
+            "  %esz64 = {s} {s} %esz {s}\n" ++
+            "  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %eout, ptr align 1 %ebuf_p, i64 %esz64, i1 false)\n" ++
             "  br label %set_he\n" ++
             "set_he:\n" ++
             "  store atomic i8 1, ptr %he_p release, align 1\n" ++
@@ -5600,22 +5745,31 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  call void @_cx_spin_unlock(ptr %el_p)\n" ++
             "  br label %exit\n" ++
             "exit:\n" ++
+            "  br i1 %gt64, label %free_eb, label %fin_ctx\n" ++
+            "free_eb:\n" ++
+            "  call void @_cx_async_free(ptr %ebuf_p)\n" ++
+            "  br label %fin_ctx\n" ++
+            "fin_ctx:\n" ++
             "  call void @_cx_ctx_restore(ptr %sctx)\n" ++
             "  ret void\n" ++
             "}}\n\n",
         .{
-            fn_attrs,
-            total_ctx_save_bytes,
-            ptr_bytes,
-            ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_bytes, ptr_bytes, ptr_bytes,
-            ptr_int, ptr_bytes,
             ptr_int,
-            ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            if (is_wasm) "zext" else "add",
+            ptr_int,
+            if (is_wasm) "to i64" else ", 0",
         },
     );
     try emitter.print(
@@ -5650,13 +5804,24 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "}}\n\n",
         .{
             fn_attrs,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
             ptr_int,
-            ptr_bytes, ptr_int, ptr_bytes,
-            ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
         },
     );
 
@@ -5926,17 +6091,36 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  br label %sloop\n",
         .{
             fn_attrs,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
+            ptr_int,
             ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_bytes, ptr_bytes, ptr_bytes,
-            ptr_int, ptr_bytes, ptr_int,
-            ptr_int, ptr_bytes, ptr_int,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_int, ptr_int, ptr_int, ptr_bytes, ptr_int, ptr_int, ptr_bytes,
-            ptr_bytes, ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_bytes,
         },
     );
     try emitter.print(
@@ -5968,11 +6152,11 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  ret i8 %fw\n" ++
             "}}\n\n",
         .{
-            ptr_int, ptr_bytes, ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes, ptr_int,
-            ptr_int, ptr_int, ptr_int, ptr_int, ptr_bytes,
-            ptr_int, ptr_int,
-            ptr_int, ptr_int, ptr_bytes,
+            ptr_int,   ptr_bytes, ptr_int, ptr_bytes,
+            ptr_int,   ptr_bytes, ptr_int, ptr_int,
+            ptr_int,   ptr_int,   ptr_int, ptr_bytes,
+            ptr_int,   ptr_int,   ptr_int, ptr_int,
+            ptr_bytes,
         },
     );
 
@@ -6010,10 +6194,10 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  ret ptr %ts\n" ++
             "}}\n\n",
         .{
-            fn_attrs, ptr_int, ptr_int, ptr_bytes, ptr_bytes,
-            ptr_int, ptr_int, fn_attrs,
-            ptr_int, ptr_int, fut_raw_bytes, ptr_int,
-            ptr_int, ptr_bytes, ptr_int, ptr_bytes,
+            fn_attrs,      ptr_int, ptr_int,  ptr_bytes, ptr_bytes,
+            ptr_int,       ptr_int, fn_attrs, ptr_int,   ptr_int,
+            fut_raw_bytes, ptr_int, ptr_int,  ptr_bytes, ptr_int,
+            ptr_bytes,
         },
     );
 
@@ -6051,11 +6235,12 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %hgrp = icmp ne ptr %grp, null\n" ++
             "  br i1 %hgrp, label %grp_add, label %disp\n",
         .{
-            ptr_int, fn_attrs,
-            ptr_int, ptr_int, ptr_bytes,
-            fut_raw_bytes, ptr_int,
-            ptr_int, ptr_bytes, ptr_int,
-            ptr_int, ptr_bytes,
+            ptr_int,   fn_attrs,
+            ptr_int,   ptr_int,
+            ptr_bytes, fut_raw_bytes,
+            ptr_int,   ptr_int,
+            ptr_bytes, ptr_int,
+            ptr_int,   ptr_bytes,
             ptr_bytes,
         },
     );
@@ -6097,17 +6282,20 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  call void @_cx_spin_unlock(ptr %glkp)\n" ++
             "  br label %disp\n",
         .{
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int,
-            ptr_int, ptr_int, ptr_int, ptr_int,
-            ptr_int, ptr_int, max_q_elems,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_bytes, ptr_int, ptr_int,
-            ptr_bytes, ptr_int, ptr_bytes,
-            ptr_bytes, ptr_int, ptr_bytes,
-            ptr_int, ptr_int, ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_int,
+            ptr_int,   max_q_elems,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_bytes, ptr_int,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_bytes, ptr_int,
+            ptr_bytes, ptr_int,
+            ptr_int,   ptr_bytes,
         },
     );
     try emitter.print(
@@ -6133,10 +6321,9 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  ret ptr %tn\n" ++
             "}}\n\n",
         .{
-            ptr_int, reactor_slot_off, ptr_bytes,
-            if (has_os_threads and !emitter.input.is_oracle_trace_enabled) "true" else "false",
-            ptr_bytes,
-            ptr_bytes, ptr_bytes, ptr_int, ptr_int,
+            ptr_int,                                                                            reactor_slot_off, ptr_bytes,
+            if (has_os_threads and !emitter.input.is_oracle_trace_enabled) "true" else "false", ptr_bytes,        ptr_bytes,
+            ptr_bytes,                                                                          ptr_int,          ptr_int,
         },
     );
 
@@ -6147,7 +6334,6 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "ptr %clos_p, ptr %cb_fn, ptr %err_out, {s} %err_sz) {s} {{\n" ++
             "entry:\n" ++
             "  %job = alloca %_cx_chunk_job_t, align 16\n" ++
-            "  %ebuf = alloca [64 x i8], align 16\n" ++
             "  %ci_s = alloca {s}, align {d}\n" ++
             "  %isz = icmp eq {s} %tot_len, 0\n" ++
             "  br i1 %isz, label %ret0, label %setup\n" ++
@@ -6173,7 +6359,6 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %jsz = ptrtoint ptr %jgep to {s}\n" ++
             "  %jsz64 = {s} {s} %jsz {s}\n" ++
             "  call void @llvm.memset.p0.i64(ptr align 16 %job, i8 0, i64 %jsz64, i1 false)\n" ++
-            "  call void @llvm.memset.p0.i64(ptr align 16 %ebuf, i8 0, i64 64, i1 false)\n" ++
             "  store ptr %grp, ptr %job, align 16\n" ++
             "  %j_bp = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 1\n" ++
             "  %j_tl = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 2\n" ++
@@ -6183,15 +6368,32 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %j_cl = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 6\n" ++
             "  %j_cb = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 7\n" ++
             "  %j_eo = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 8\n" ++
-            "  %j_cx = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 9\n",
+            "  %j_cx = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 9\n" ++
+            "  %j_esz = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 14\n",
         .{
-            ptr_int, ptr_int, ptr_int, ptr_int, fn_attrs,
-            ptr_int, ptr_bytes, ptr_int,
-            ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
-            ptr_int, reactor_slot_off, ptr_bytes, ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            fn_attrs,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            reactor_slot_off,
+            ptr_bytes,
+            ptr_int,
             if (has_os_threads and !emitter.input.is_oracle_trace_enabled) "true" else "false",
             ptr_int,
-            if (is_wasm) "zext" else "add", ptr_int, if (is_wasm) "to i64" else ", 0",
+            if (is_wasm) "zext" else "add",
+            ptr_int,
+            if (is_wasm) "to i64" else ", 0",
         },
     );
     try emitter.print(
@@ -6202,7 +6404,8 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  store {s} %num_c, ptr %j_nc, align {d}\n" ++
             "  store ptr %clos_p, ptr %j_cl, align {d}\n" ++
             "  store ptr %cb_fn, ptr %j_cb, align {d}\n" ++
-            "  store ptr %ebuf, ptr %j_eo, align {d}\n" ++
+            "  store ptr %err_out, ptr %j_eo, align {d}\n" ++
+            "  store {s} %err_sz, ptr %j_esz, align {d}\n" ++
             "  call void @_cx_ctx_save(ptr %j_cx)\n" ++
             "  %pcx = cmpxchg ptr @_cx_pool_chunk_job, ptr null, ptr %job acq_rel acquire, align {d}\n" ++
             "  %pub = extractvalue {{ ptr, i1 }} %pcx, 1\n" ++
@@ -6228,12 +6431,21 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  br i1 %has_pe, label %ret_err, label %ret0\n",
         .{
             ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_bytes, ptr_bytes, ptr_bytes,
-            ptr_bytes, ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_bytes,
         },
     );
     try emitter.print(
@@ -6259,7 +6471,7 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %sclen = select i1 %sclt, {s} %srem, {s} %eff_csz\n" ++
             "  %sboff = mul {s} %soff, %elem_stride\n" ++
             "  %scptr = getelementptr inbounds i8, ptr %base_p, {s} %sboff\n" ++
-            "  %src = call i8 %cb_fn(ptr %clos_p, {s} %ci, ptr %scptr, {s} %sclen, ptr %ebuf)\n" ++
+            "  %src = call i8 %cb_fn(ptr %clos_p, {s} %ci, ptr %scptr, {s} %sclen, ptr %err_out)\n" ++
             "  %sfail = icmp ne i8 %src, 0\n" ++
             "  br i1 %sfail, label %ret_err, label %seq_next\n" ++
             "seq_next:\n" ++
@@ -6267,27 +6479,19 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  store {s} %nci, ptr %ci_s, align {d}\n" ++
             "  br label %seq_loop\n" ++
             "ret_err:\n" ++
-            "  %heo = icmp ne ptr %err_out, null\n" ++
-            "  %hesz = icmp ne {s} %err_sz, 0\n" ++
-            "  %do_ecp = and i1 %heo, %hesz\n" ++
-            "  br i1 %do_ecp, label %cp_eout, label %canc_g\n" ++
-            "cp_eout:\n" ++
-            "  %esz64 = {s} {s} %err_sz {s}\n" ++
-            "  %gt64 = icmp ugt i64 %esz64, 64\n" ++
-            "  %min64 = select i1 %gt64, i64 64, i64 %esz64\n" ++
-            "  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %err_out, ptr align 16 %ebuf, i64 %min64, i1 false)\n" ++
-            "  br label %canc_g\n" ++
-            "canc_g:\n" ++
             "  call void @_cx_async_group_cancel_all(ptr %grp)\n" ++
             "  ret i8 1\n" ++
             "}}\n\n",
         .{
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes, ptr_int,
-            ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
-            ptr_int, ptr_int, ptr_bytes,
-            ptr_int,
-            if (is_wasm) "zext" else "add", ptr_int, if (is_wasm) "to i64" else ", 0",
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_int,
+            ptr_bytes,
         },
     );
 
@@ -6390,17 +6594,27 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  br i1 %hst1, label %outer_loop, label %outer_q_init\n",
         .{
             fn_attrs,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
             ptr_int,
-            ptr_bytes, ptr_int, ptr_bytes,
             ptr_bytes,
-            ptr_int, ptr_int, ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_bytes,
         },
     );
     try emitter.print(
@@ -6480,16 +6694,18 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  call void @_cx_rt_trap(i32 0)\n" ++
             "  unreachable\n",
         .{
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int,
-            ptr_bytes, ptr_int, ptr_int, ptr_int, ptr_bytes,
-            ptr_int, ptr_int, ptr_bytes, ptr_int,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_int, ptr_bytes,
-            ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_int,
+            ptr_bytes, ptr_int,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_int,
+            ptr_bytes, ptr_bytes,
         },
     );
     try emitter.print(
@@ -6526,14 +6742,16 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  store {s} %nsqi, ptr %qi_s, align {d}\n" ++
             "  br label %scrub_loop\n",
         .{
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int,
-            ptr_bytes, ptr_int, ptr_int, ptr_int, ptr_bytes, ptr_int,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_int, ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_int,
+            ptr_bytes, ptr_int,
+            ptr_bytes, ptr_int,
+            ptr_int,   ptr_bytes,
         },
     );
     try emitter.print(
@@ -6583,13 +6801,13 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  ret void\n" ++
             "}}\n\n",
         .{
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int,
-            ptr_bytes, ptr_int, ptr_bytes,
-            ptr_bytes,
-            ptr_int, ptr_int, ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_bytes, ptr_int,
+            ptr_int,   ptr_bytes,
             ptr_bytes,
         },
     );
@@ -6632,16 +6850,25 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             ptr_bytes,
             total_ctx_save_bytes,
             total_ctx_save_bytes,
-            ptr_int, ptr_bytes,
-            ptr_bytes, fut_raw_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            fut_raw_bytes,
             ptr_int,
             ptr_int,
-            if (is_wasm) "zext" else "add", ptr_int, if (is_wasm) "to i64" else ", 0",
-            ptr_bytes, ptr_bytes, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
+            if (is_wasm) "zext" else "add",
             ptr_int,
-            ptr_int, ptr_bytes,
+            if (is_wasm) "to i64" else ", 0",
+            ptr_bytes,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_bytes,
         },
     );
     try emitter.print(
@@ -6724,9 +6951,11 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
         .{
             ptr_int, ptr_bytes,
             ptr_int, ptr_bytes,
-            ptr_int,
-            ptr_bytes, ptr_int, ptr_int, ptr_int, ptr_bytes, ptr_int,
-            ptr_int, ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_int,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_int,
+            ptr_int, ptr_bytes,
             ptr_int, ptr_bytes,
             ptr_int, ptr_int,
             ptr_int, ptr_bytes,
@@ -6768,6 +6997,16 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  call void @_cx_ctx_restore(ptr %rctx)\n" ++
             "  store {s} %spoll, ptr @_cx_active_poll_item, align {d}\n" ++
             "  store ptr %prev_ex, ptr @_cx_tls_exec, align {d}\n" ++
+            "  %faw_p = getelementptr inbounds %_cx_exec_state_t, ptr %ex_st, i32 0, i32 10\n" ++
+            "  br label %wait_wakers\n" ++
+            "wait_wakers:\n" ++
+            "  %faw_v = load atomic i32, ptr %faw_p acquire, align 4\n" ++
+            "  %faw_nz = icmp ne i32 %faw_v, 0\n" ++
+            "  br i1 %faw_nz, label %relax_wakers, label %chk_ibx\n" ++
+            "relax_wakers:\n" ++
+            "  call void @_cx_cpu_relax()\n" ++
+            "  br label %wait_wakers\n" ++
+            "chk_ibx:\n" ++
             "  %ibx = load ptr, ptr %ex_st, align 16\n" ++
             "  %hibx = icmp ne ptr %ibx, null\n" ++
             "  br i1 %hibx, label %free_ibx, label %dest_ev\n" ++
@@ -6792,16 +7031,13 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  ret void\n" ++
             "}}\n\n",
         .{
-            ptr_int, ptr_bytes,
-            ptr_int,
-            ptr_int,
-            ptr_int, ptr_bytes,
-            ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_bytes,
-            ptr_int, ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_bytes,
+            ptr_bytes, ptr_int,
+            ptr_bytes, ptr_int,
+            ptr_bytes, ptr_bytes,
+            ptr_int,   ptr_bytes,
         },
     );
 }
@@ -17087,10 +17323,10 @@ fn emitIntrinsicOpLlvm(
                     "  %_vbl_{d} = load <{d} x {s}>, ptr {s}, align {d}\n" ++
                     "  %_vbr_{d} = load <{d} x {s}>, ptr {s}, align {d}\n",
                 .{
-                    lanes,  lane_llvm,    args[0],      slot_l, vec_align,
-                    lanes,  lane_llvm,    args[1],      slot_r, vec_align,
-                    tmp_id, lanes,        op_lane_llvm, slot_l, vec_align,
-                    tmp_id, lanes,        op_lane_llvm, slot_r, vec_align,
+                    lanes,  lane_llvm, args[0],      slot_l, vec_align,
+                    lanes,  lane_llvm, args[1],      slot_r, vec_align,
+                    tmp_id, lanes,     op_lane_llvm, slot_l, vec_align,
+                    tmp_id, lanes,     op_lane_llvm, slot_r, vec_align,
                 },
             );
             try state.print(
@@ -17163,11 +17399,12 @@ fn emitIntrinsicOpLlvm(
                         "  %_vsro_{d} = call <{d} x i{d}> @llvm.{s}.v{d}i{d}(" ++
                         "<{d} x i{d}> %_vsv_{d}, <{d} x i{d}> %_vsv_{d}, <{d} x i{d}> %_vshs_{d})\n",
                     .{
-                        tmp_id, lanes,     lane_bits, lane_bits, tmp_id,
-                        tmp_id, lanes,     lane_bits, tmp_id,    lanes,     lane_bits, lanes,
-                        tmp_id, lanes,     lane_bits, intr_fn,   lanes,     lane_bits, lanes,
-                        lane_bits, tmp_id, lanes,     lane_bits, tmp_id,    lanes,     lane_bits,
-                        tmp_id,
+                        tmp_id,    lanes,  lane_bits, lane_bits, tmp_id,
+                        tmp_id,    lanes,  lane_bits, tmp_id,    lanes,
+                        lane_bits, lanes,  tmp_id,    lanes,     lane_bits,
+                        intr_fn,   lanes,  lane_bits, lanes,     lane_bits,
+                        tmp_id,    lanes,  lane_bits, tmp_id,    lanes,
+                        lane_bits, tmp_id,
                     },
                 );
             } else {
@@ -17189,8 +17426,9 @@ fn emitIntrinsicOpLlvm(
                     "  %_vshi_{d} = insertelement <{d} x i{d}> poison, i{d} %_vshl_{d}, i32 0\n" ++
                         "  %_vshs_{d} = shufflevector <{d} x i{d}> %_vshi_{d}, <{d} x i{d}> poison, <{d} x i32> zeroinitializer\n",
                     .{
-                        tmp_id, lanes, lane_bits, lane_bits, tmp_id,
-                        tmp_id, lanes, lane_bits, tmp_id,    lanes, lane_bits, lanes,
+                        tmp_id,    lanes, lane_bits, lane_bits, tmp_id,
+                        tmp_id,    lanes, lane_bits, tmp_id,    lanes,
+                        lane_bits, lanes,
                     },
                 );
                 if (is_signed_shr) {
@@ -17204,8 +17442,9 @@ fn emitIntrinsicOpLlvm(
                         "  %_vsrw_{d} = {s} <{d} x i{d}> %_vsv_{d}, %_vshs_{d}\n" ++
                             "  %_vsro_{d} = select i1 %_vsge_{d}, <{d} x i{d}> zeroinitializer, <{d} x i{d}> %_vsrw_{d}\n",
                         .{
-                            tmp_id, sh_op,  lanes,  lane_bits, tmp_id, tmp_id,
-                            tmp_id, tmp_id, lanes,  lane_bits, lanes,  lane_bits, tmp_id,
+                            tmp_id, sh_op,  lanes, lane_bits, tmp_id, tmp_id,
+                            tmp_id, tmp_id, lanes, lane_bits, lanes,  lane_bits,
+                            tmp_id,
                         },
                     );
                 }
@@ -17276,10 +17515,11 @@ fn emitIntrinsicOpLlvm(
                             "  %_vs_el_{d} = extractelement <{d} x {s}> %_vshv_{d}, i32 %_vs_idx_{d}\n" ++
                             "  %_vs_ac_{d} = insertelement <{d} x {s}> {s}, {s} %_vs_el_{d}, i32 {d}\n",
                         .{
-                            step_t, lanes,     tmp_id, li,
-                            step_t, step_t,    lanes - 1,
-                            step_t, lanes,     lane_llvm, tmp_id, step_t,
-                            step_t, lanes,     lane_llvm, cur_acc, lane_llvm, step_t, li,
+                            step_t,    lanes,     tmp_id,    li,
+                            step_t,    step_t,    lanes - 1, step_t,
+                            lanes,     lane_llvm, tmp_id,    step_t,
+                            step_t,    lanes,     lane_llvm, cur_acc,
+                            lane_llvm, step_t,    li,
                         },
                     );
                     emitter.allocator.free(cur_acc);
@@ -18085,8 +18325,8 @@ fn emitIntrinsicOpLlvm(
                                 "  %_at_p_{d} = phi ptr [ %_at_fp_{d}, %_at_gep_{d} ], [ null, %{s} ]\n" ++
                                 "  store ptr %_at_p_{d}, ptr {s}, align 1\n",
                             .{
-                                tmp_id, args[0], tmp_id, tmp_id, tmp_id, tmp_id, tmp_id, tmp_id,
-                                tmp_id, tmp_id,  tmp_id, tmp_id, tmp_id, tmp_id, tmp_id, prev_lbl,
+                                tmp_id, args[0],  tmp_id, tmp_id, tmp_id, tmp_id, tmp_id, tmp_id,
+                                tmp_id, tmp_id,   tmp_id, tmp_id, tmp_id, tmp_id, tmp_id, prev_lbl,
                                 tmp_id, tok_slot,
                             },
                         );
@@ -18274,8 +18514,9 @@ fn emitIntrinsicOpLlvm(
                         "  store {s} 5, ptr %_to_kp_{d}, align 1\n" ++
                         "  store {s} {d}, ptr %_to_sp_{d}, align 1\n",
                     .{
-                        tmp_id, args[0], inner_slot, ptr_int, ok_lay.size_bytes, ptr_int, sum_lay.payload_offset, has_tag,
-                        tmp_id, fut_slot, tmp_id, fut_slot, tmp_id, fut_slot, ptr_int, tmp_id, ptr_int, res_lay.size_bytes, tmp_id,
+                        tmp_id,  args[0],            inner_slot, ptr_int,  ok_lay.size_bytes, ptr_int,  sum_lay.payload_offset, has_tag,
+                        tmp_id,  fut_slot,           tmp_id,     fut_slot, tmp_id,            fut_slot, ptr_int,                tmp_id,
+                        ptr_int, res_lay.size_bytes, tmp_id,
                     },
                 );
             }
@@ -18329,8 +18570,8 @@ fn emitIntrinsicOpLlvm(
                             "{s} %_fc_sl_{d}, {s} {d}, {s} %_v_{d}, ptr {s}, ptr @_cx_chunk_thunk_{d}, ptr null, {s} 0)\n" ++
                             "  %_v_{d} = add i8 0, 0\n",
                         .{
-                            tmp_id, tmp_id, tmp_id, ptr_int, tmp_id, ptr_int, elem_lay.size_bytes,
-                            ptr_int, args[2], cb_slot, c_idx, ptr_int, dst_raw,
+                            tmp_id,  tmp_id,  tmp_id,  ptr_int, tmp_id,  ptr_int, elem_lay.size_bytes,
+                            ptr_int, args[2], cb_slot, c_idx,   ptr_int, dst_raw,
                         },
                     );
                 } else {
@@ -18344,8 +18585,8 @@ fn emitIntrinsicOpLlvm(
                         "  %_fc_rc_{d} = call i8 @_cx_async_for_each_chunk(ptr %_fc_gp_{d}, ptr %_fc_sp_{d}, " ++
                             "{s} %_fc_sl_{d}, {s} {d}, {s} %_v_{d}, ptr {s}, ptr @_cx_chunk_thunk_{d}, ptr {s}, {s} {d})\n",
                         .{
-                            tmp_id, tmp_id, tmp_id, ptr_int, tmp_id, ptr_int, elem_lay.size_bytes,
-                            ptr_int, args[2], cb_slot, c_idx, out_slot, ptr_int, ret_lay.size_bytes,
+                            tmp_id,  tmp_id,  tmp_id,  ptr_int, tmp_id,   ptr_int, elem_lay.size_bytes,
+                            ptr_int, args[2], cb_slot, c_idx,   out_slot, ptr_int, ret_lay.size_bytes,
                         },
                     );
                     const loaded = try emitLoadValueFromPtr(emitter, state, ret_ty, out_slot, ret_lay.alignBytes(), null, 0, 0, 0);
@@ -20890,16 +21131,17 @@ fn emitStd01IntrinsicOpLlvm(
             if (args.len < 2) return;
             const dst_ty = try unwrapTransparentType(emitter, inst.type_id);
             const lay = try emitter.resolver.resolveType(dst_ty);
-            const n: usize = @intCast(@min(lay.size_bytes, 64));
-            const s_a = try state.allocEntryBytes(64, 16);
+            const n: usize = @intCast(@min(lay.size_bytes, 512));
+            const scratch_sz: u64 = @max(lay.size_bytes, 16);
+            const s_a = try state.allocEntryBytes(scratch_sz, 16);
             defer emitter.allocator.free(s_a);
-            const s_b = try state.allocEntryBytes(64, 16);
+            const s_b = try state.allocEntryBytes(scratch_sz, 16);
             defer emitter.allocator.free(s_b);
-            const s_o = try state.allocEntryBytes(64, 16);
+            const s_o = try state.allocEntryBytes(scratch_sz, 16);
             defer emitter.allocator.free(s_o);
-            try emitMemsetZero(emitter, state, s_a, 64, 16);
-            try emitMemsetZero(emitter, state, s_b, 64, 16);
-            try emitMemsetZero(emitter, state, s_o, 64, 16);
+            try emitMemsetZero(emitter, state, s_a, scratch_sz, 16);
+            try emitMemsetZero(emitter, state, s_b, scratch_sz, 16);
+            try emitMemsetZero(emitter, state, s_o, scratch_sz, 16);
             const a0_s = try std.fmt.allocPrint(emitter.allocator, "%_v_{d}", .{args[0]});
             defer emitter.allocator.free(a0_s);
             try emitStoreValueToPtr(emitter, state, body.getInst(MirValueId.fromInt(args[0])).type_id, a0_s, s_a, 16, 0, 0, 0);
@@ -21010,9 +21252,10 @@ fn emitStd01IntrinsicOpLlvm(
             const vec_ty = body.getInst(MirValueId.fromInt(args[0])).type_id;
             const lay = try emitter.resolver.resolveType(vec_ty);
             const n: usize = @intCast(@min(lay.size_bytes, 32));
-            const s_v = try state.allocEntryBytes(32, 16);
+            const scratch_sz: u64 = @max(lay.size_bytes, 32);
+            const s_v = try state.allocEntryBytes(scratch_sz, 16);
             defer emitter.allocator.free(s_v);
-            try emitMemsetZero(emitter, state, s_v, 32, 16);
+            try emitMemsetZero(emitter, state, s_v, scratch_sz, 16);
             const v_s = try std.fmt.allocPrint(emitter.allocator, "%_v_{d}", .{args[0]});
             defer emitter.allocator.free(v_s);
             try emitStoreValueToPtr(emitter, state, vec_ty, v_s, s_v, 16, 0, 0, 0);

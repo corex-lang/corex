@@ -51,6 +51,10 @@ const CANONICAL_TOP_DIVIDERS = [_]struct {
         .label = " MAIN ",
         .expected = "// ---------------------------------------- MAIN -----------------------------------------",
     },
+    .{
+        .label = " TESTS ",
+        .expected = "// ---------------------------------------- TESTS ----------------------------------------",
+    },
 };
 
 // -------------------------------------- INTERNALS --------------------------------------
@@ -946,7 +950,7 @@ test "test_drift_guard_phase7_abi_codegen_seam_layouts_and_core" {
 
     // [4] Verify all `core/**/*.cx` and `stdlib/cx/**/*.cx` files obey `< 150` cols, 90/65-char dividers, and `corex fmt --check`:
     try walkCxDirectoryFormatting(std.testing.allocator, std.testing.io, "core", 14);
-    try walkCxDirectoryFormatting(std.testing.allocator, std.testing.io, "stdlib/cx", 5);
+    try walkCxDirectoryFormatting(std.testing.allocator, std.testing.io, "stdlib/cx", 16);
 
     // [5] Verify Phase 7 diagnostics (`E0006`, `E0007`, `E0008`) and test-suite references:
     const phase7_specs = [_]struct {

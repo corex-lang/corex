@@ -87,13 +87,14 @@ const CX_STDLIB_PATHS = [_][]const u8{
     "stdlib/cx/time.cx",
 };
 
-/// Five mandatory cross-compilation targets for Gate 3 `--sast-strict` verification.
+/// Cross-compilation targets covering all 5 OS `@cfg` branches (`windows`, `linux`, `macos`, `wasi`, `freestanding`).
 const FIVE_TARGET_MATRIX = [_]TargetSpec{
     TargetSpec.X86_64_WINDOWS_MSVC,
     TargetSpec.X86_64_LINUX_GNU,
     TargetSpec.AARCH64_LINUX_GNU,
     TargetSpec.AARCH64_APPLE_DARWIN,
     TargetSpec.WASM32_UNKNOWN_WASI,
+    TargetSpec.WASM32_UNKNOWN_FREESTANDING,
 };
 
 /// Monotonic atomic counter guaranteeing collision-free `.zig-cache/std03_gates_tmp_*` directories.
@@ -3326,11 +3327,27 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
 
         var target_sink = DiagnosticSink.init(allocator);
         defer target_sink.deinit();
-        try collectAllDiagnostics(&target_db, target_app, &target_sink);
-        for (std03_cx_indices) |cx_idx| {
-            const std03_fid = target_bundle.storage[CORE_MODULE_PATHS.len + cx_idx];
-            try collectAllDiagnostics(&target_db, std03_fid, &target_sink);
+
+        var std03_lint_fids: [std03_cx_indices.len]FileId = undefined;
+        for (std03_cx_indices, 0..) |cx_idx, out_i| {
+            std03_lint_fids[out_i] = target_bundle.storage[CORE_MODULE_PATHS.len + cx_idx];
         }
+        try target_db.setExplicitLintTargetFiles(&std03_lint_fids);
+        for (target_bundle.asSlice()) |fid| {
+            _ = try target_db.parseCst(fid);
+        }
+        for (target_bundle.asSlice()) |fid| {
+            _ = try target_db.resolveSignatures(fid);
+        }
+        for (std03_cx_indices, 0..) |cx_idx, out_i| {
+            const proj_sink = try target_db.projectFileDiagnostics(std03_lint_fids[out_i]);
+            if (proj_sink.diagnostics.items.len > 0) {
+                dumpDiagnostics(CX_STDLIB_PATHS[cx_idx], proj_sink);
+            }
+            try std.testing.expectEqual(@as(usize, 0), proj_sink.diagnostics.items.len);
+        }
+
+        try collectAllDiagnostics(&target_db, target_app, &target_sink);
 
         if (target_spec.arch == .wasm32) {
             var c99_art = try target_db.compileModuleArtifact(
@@ -3355,8 +3372,12 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
             );
             defer llvm_art.deinit(allocator);
 
+            const expected_wasm_triple = if (target_spec.os == .wasi)
+                "wasm32-unknown-wasi"
+            else
+                "wasm32-unknown-unknown";
             try std.testing.expect(c99_art.emitted_text.len > 0);
-            try std.testing.expect(std.mem.indexOf(u8, llvm_art.emitted_text, "wasm32-unknown-wasi") != null);
+            try std.testing.expect(std.mem.indexOf(u8, llvm_art.emitted_text, expected_wasm_triple) != null);
         }
 
         if (target_sink.diagnostics.items.len > 0) {
@@ -3364,4 +3385,563 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         }
         try std.testing.expectEqual(@as(usize, 0), target_sink.diagnostics.items.len);
     }
+}
+
+// ------------ STD-03 Security & Parity Regressions ------------
+
+test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_http_cl_cap" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const regression_probe_src =
+        "/# Phase 11.2b `STD-03` Deterministic 4-Tier Security & Soundness Regression Probe\n" ++
+        "/#\n" ++
+        "/# Verifies `128 B` `Simd[u64, 16]` lane parity (`@simd_xor`, `@simd_rotl`), `> 64 B` `LargeChunkErr`\n" ++
+        "/# propagation in `TaskGroup.for_each_chunk_mut`, X.509v3 leaf `keyUsage.digitalSignature` +\n" ++
+        "/# `AKI`/`SKI` binding, and `CWE-789` `Response.read_body_bounded` `Content-Length` pre-alloc cap.\n\n" ++
+        "use core.async.{\n" ++
+        "    IoSubmission,\n" ++
+        "    Reactor,\n" ++
+        "    ReactorCtx,\n" ++
+        "    ReactorVTable,\n" ++
+        "    SIM_OP_CLOSE,\n" ++
+        "    SIM_OP_CONNECT,\n" ++
+        "    SIM_OP_NET_SOCKET,\n" ++
+        "    SIM_OP_NET_SOCKOPT,\n" ++
+        "    SIM_OP_READ,\n" ++
+        "    SIM_OP_SLEEP_NS,\n" ++
+        "    SIM_OP_WRITE,\n" ++
+        "    SIM_UNHANDLED_SENTINEL,\n" ++
+        "};\n" ++
+        "use core.simd.Simd;\n" ++
+        "use cx.async.{block_on, task_group};\n" ++
+        "use cx.col.Vec;\n" ++
+        "use cx.crypto.ed25519;\n" ++
+        "use cx.http.{Client, HttpError, Response};\n" ++
+        "use cx.mem.{Arena, ArenaCheckpoint};\n" ++
+        "use cx.net.{CertBundle, verify_x509_chain};\n\n" ++
+        "// ---------------------------------------- TYPES ----------------------------------------\n" ++
+        "/| `80 B` (`> 64 B`) error payload testing `TaskGroup.for_each_chunk_mut` error slot lowering.\n" ++
+        "@derive(Copy, Equatable, Debug)\n" ++
+        "struct LargeChunkErr {\n" ++
+        "    /| Ten 64-bit words (`80` bytes total; lanes `8..9` span bytes `64..79`).\n" ++
+        "    words: [u64; 10],\n" ++
+        "}\n\n" ++
+        "/| Typed C-ABI `ReactorVTable` overlay intercepting HTTP client socket I/O in memory.\n" ++
+        "@repr(C)\n" ++
+        "struct MockHttpReactorVTable {\n" ++
+        "    /| Monotonic nanosecond clock hook (`slot 0`).\n" ++
+        "    monotonic_ns: (extern \"C\" fn(*mut opaque) -> u64)?,\n" ++
+        "    /| Wall-clock Unix epoch nanosecond hook (`slot 1`).\n" ++
+        "    wall_epoch_ns: (extern \"C\" fn(*mut opaque) -> i64)?,\n" ++
+        "    /| Deterministic PRNG byte-fill hook (`slot 2`).\n" ++
+        "    fill_rng: (extern \"C\" fn(*mut opaque, *mut u8, usize) -> i32)?,\n" ++
+        "    /| Simulated socket/stream submission hook (`slot 3`).\n" ++
+        "    submit_io: (extern \"C\" fn(*mut opaque, *IoSubmission) -> i64)?,\n" ++
+        "    /| Unused `cancel_io` slot (`slot 4`).\n" ++
+        "    cancel_io: usize,\n" ++
+        "    /| Unused `poll_or_park` slot (`slot 5`).\n" ++
+        "    poll_or_park: usize,\n" ++
+        "    /| Unused `yield_task` slot (`slot 6`).\n" ++
+        "    yield_task: usize,\n" ++
+        "    /| Unused `buggify_gate` slot (`slot 7`).\n" ++
+        "    buggify_gate: usize,\n" ++
+        "}\n\n" ++
+        "/| In-memory HTTP wire response cursor driving `Client.get` + `Response.read_body_bounded` across 4 tiers.\n" ++
+        "@repr(C)\n" ++
+        "struct MockHttpWireState {\n" ++
+        "    /| Embedded 8-word C-ABI reactor vtable.\n" ++
+        "    vtable: MockHttpReactorVTable,\n" ++
+        "    /| Virtual monotonic nanosecond timestamp.\n" ++
+        "    mono_ns: u64,\n" ++
+        "    /| Pointer to active wire response bytes served on `SIM_OP_READ`.\n" ++
+        "    wire_ptr: *u8,\n" ++
+        "    /| Total byte length of `wire_ptr`.\n" ++
+        "    wire_len: usize,\n" ++
+        "    /| Current read offset within `wire_ptr` (`wire_len` triggers `0`-byte EOF).\n" ++
+        "    read_off: usize,\n" ++
+        "}\n\n" ++
+        "// -------------------------------------- INTERNALS --------------------------------------\n" ++
+        "/| C-ABI `monotonic_ns` hook for `MockHttpWireState`.\n" ++
+        "extern \"C\" fn mock_http_mono_ns(ctx_raw: *mut opaque) -> u64 {\n" ++
+        "    let state_ptr = ctx_raw as *MockHttpWireState;\n" ++
+        "    if state_ptr.is_null() {\n" ++
+        "        return 1_000_000_000_u64;\n" ++
+        "    }\n" ++
+        "    unsafe {\n" ++
+        "        state_ptr.*.mono_ns\n" ++
+        "    }\n" ++
+        "}\n\n" ++
+        "/| C-ABI `submit_io` hook serving scripted HTTP wire bytes followed by deterministic `0`-byte EOF.\n" ++
+        "extern \"C\" fn mock_http_submit_io(ctx_raw: *mut opaque, sub_ptr: *IoSubmission) -> i64 {\n" ++
+        "    let state_ptr = ctx_raw as *mut MockHttpWireState;\n" ++
+        "    if state_ptr.is_null() {\n" ++
+        "        return SIM_UNHANDLED_SENTINEL;\n" ++
+        "    }\n" ++
+        "    if sub_ptr.is_null() {\n" ++
+        "        return SIM_UNHANDLED_SENTINEL;\n" ++
+        "    }\n" ++
+        "    let state_ref: &mut MockHttpWireState = unsafe {\n" ++
+        "        &mut state_ptr.*\n" ++
+        "    };\n" ++
+        "    let sub_val: IoSubmission = unsafe {\n" ++
+        "        sub_ptr.*\n" ++
+        "    };\n" ++
+        "    match sub_val.kind {\n" ++
+        "        SIM_OP_SLEEP_NS => {\n" ++
+        "            state_ref.mono_ns = state_ref.mono_ns +| sub_val.offset_or_ns;\n" ++
+        "            0_i64\n" ++
+        "        },\n" ++
+        "        SIM_OP_NET_SOCKET | SIM_OP_CONNECT | SIM_OP_NET_SOCKOPT | SIM_OP_CLOSE => 0_i64,\n" ++
+        "        SIM_OP_WRITE => sub_val.buf_len as i64,\n" ++
+        "        SIM_OP_READ => {\n" ++
+        "            let dst_ptr: *mut u8 = sub_val.buf_ptr;\n" ++
+        "            if dst_ptr.is_null() or sub_val.buf_len == 0_u32 {\n" ++
+        "                return 0_i64;\n" ++
+        "            }\n" ++
+        "            let wire_base: *u8 = state_ref.wire_ptr;\n" ++
+        "            if wire_base.is_null() or state_ref.read_off >= state_ref.wire_len {\n" ++
+        "                return 0_i64;\n" ++
+        "            }\n" ++
+        "            let avail: usize = state_ref.wire_len -% state_ref.read_off;\n" ++
+        "            let req_cap = sub_val.buf_len as usize;\n" ++
+        "            let chunk_n: usize = if avail < req_cap => avail else req_cap;\n" ++
+        "            let step_n: usize = if chunk_n > 4_096_usize => 4_096_usize else chunk_n;\n" ++
+        "            unsafe {\n" ++
+        "                @memcpy(\n" ++
+        "                    dst_ptr as *mut opaque,\n" ++
+        "                    wire_base.add(state_ref.read_off) as *opaque,\n" ++
+        "                    step_n,\n" ++
+        "                );\n" ++
+        "            }\n" ++
+        "            state_ref.read_off = state_ref.read_off +% step_n;\n" ++
+        "            step_n as i64\n" ++
+        "        },\n" ++
+        "        _ => SIM_UNHANDLED_SENTINEL,\n" ++
+        "    }\n" ++
+        "}\n\n" ++
+        "/| [1] Verifies `128 B` `Simd[u64, 16]` `@simd_xor`, `@simd_eq`, `@simd_rotl`, and `@simd_shr` across all 16 lanes.\n" ++
+        "fn is_simd_u64x16_parity_ok() -> bool {\n" ++
+        "    var vec_a: Simd[u64, 16] = [0_u64; 16];\n" ++
+        "    var vec_b: Simd[u64, 16] = [0_u64; 16];\n" ++
+        "    var i: usize = 0;\n" ++
+        "    while i < 16_usize {\n" ++
+        "        let lane_u = i as u64;\n" ++
+        "        vec_a[i] = 0x0123_4567_89AB_CDEF_u64 ^ (lane_u *% 0x1111_2222_3333_4445_u64);\n" ++
+        "        vec_b[i] = 0xFEDC_BA98_7654_3210_u64 +% (lane_u *% 0x0102_0304_0506_0709_u64);\n" ++
+        "        i += 1_usize;\n" ++
+        "    }\n" ++
+        "    let xored: Simd[u64, 16] = @simd_xor(vec_a, vec_b);\n" ++
+        "    let eq_self: Simd[u64, 16] = @simd_eq(xored, xored);\n" ++
+        "    let rotated: Simd[u64, 16] = @simd_rotl(xored, 19_u32);\n" ++
+        "    let shifted: Simd[u64, 16] = @simd_shr(rotated, 7_u32);\n" ++
+        "    var check_i: usize = 0;\n" ++
+        "    while check_i < 16_usize {\n" ++
+        "        let exp_xor: u64 = vec_a[check_i] ^ vec_b[check_i];\n" ++
+        "        let exp_rot: u64 = (exp_xor << 19_u64) | (exp_xor >> 45_u64);\n" ++
+        "        let exp_shr: u64 = exp_rot >> 7_u64;\n" ++
+        "        if xored[check_i] != exp_xor\n" ++
+        "            or eq_self[check_i] != 0xFFFF_FFFF_FFFF_FFFF_u64\n" ++
+        "            or rotated[check_i] != exp_rot\n" ++
+        "            or shifted[check_i] != exp_shr\n" ++
+        "        {\n" ++
+        "            return false;\n" ++
+        "        }\n" ++
+        "        check_i += 1_usize;\n" ++
+        "    }\n" ++
+        "    rotated[8] != 0_u64 and rotated[15] != 0_u64\n" ++
+        "}\n\n" ++
+        "/| [2] Verifies `TaskGroup.for_each_chunk_mut` returning `.Err(LargeChunkErr)` (`80 B > 64 B`).\n" ++
+        "fn is_large_chunk_err_ok() -> bool {\n" ++
+        "    if @size_of[LargeChunkErr]() != 80_usize {\n" ++
+        "        return false;\n" ++
+        "    }\n" ++
+        "    block_on(\n" ++
+        "        async {\n" ++
+        "            var data: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];\n" ++
+        "            let data_slice: &mut [u64] = &mut data;\n" ++
+        "            let res: unit!LargeChunkErr = task_group[unit!LargeChunkErr, LargeChunkErr](\n" ++
+        "                |grp| -> unit!LargeChunkErr {\n" ++
+        "                    grp.for_each_chunk_mut(\n" ++
+        "                        data_slice,\n" ++
+        "                        2_usize,\n" ++
+        "                        |chunk_idx: usize, sub: &mut [u64]| -> unit!LargeChunkErr {\n" ++
+        "                            if chunk_idx == 2_usize {\n" ++
+        "                                return .Err(\n" ++
+        "                                    LargeChunkErr {\n" ++
+        "                                        words: [\n" ++
+        "                                            0xAA00_u64,\n" ++
+        "                                            0xAA01_u64,\n" ++
+        "                                            0xAA02_u64,\n" ++
+        "                                            0xAA03_u64,\n" ++
+        "                                            0xAA04_u64,\n" ++
+        "                                            0xAA05_u64,\n" ++
+        "                                            0xAA06_u64,\n" ++
+        "                                            0xAA07_u64,\n" ++
+        "                                            0xDEAD_BEEF_CAFE_0008_u64,\n" ++
+        "                                            0xFEED_FACE_1234_0009_u64,\n" ++
+        "                                        ],\n" ++
+        "                                    },\n" ++
+        "                                );\n" ++
+        "                            }\n" ++
+        "                            if not sub.is_empty() {\n" ++
+        "                                sub[0] += 100_u64;\n" ++
+        "                            }\n" ++
+        "                            .Ok(())\n" ++
+        "                        },\n" ++
+        "                    )?;\n" ++
+        "                    .Ok(())\n" ++
+        "                },\n" ++
+        "            ).await;\n" ++
+        "            match res {\n" ++
+        "                .Err(err_payload) => {\n" ++
+        "                    err_payload.words[0] == 0xAA00_u64\n" ++
+        "                        and err_payload.words[7] == 0xAA07_u64\n" ++
+        "                        and err_payload.words[8] == 0xDEAD_BEEF_CAFE_0008_u64\n" ++
+        "                        and err_payload.words[9] == 0xFEED_FACE_1234_0009_u64\n" ++
+        "                },\n" ++
+        "                .Ok(_) => false,\n" ++
+        "            }\n" ++
+        "        },\n" ++
+        "    )\n" ++
+        "}\n\n" ++
+        "/| Appends DER length bytes (`< 65,536`) to `out`.\n" ++
+        "fn push_der_len(out: &mut Vec[u8], len_val: usize, /) {\n" ++
+        "    if len_val < 128_usize {\n" ++
+        "        out.push(len_val as u8);\n" ++
+        "    } else if len_val < 256_usize {\n" ++
+        "        out.push(0x81_u8);\n" ++
+        "        out.push(len_val as u8);\n" ++
+        "    } else {\n" ++
+        "        out.push(0x82_u8);\n" ++
+        "        out.push(((len_val >> 8_usize) & 0xFF_usize) as u8);\n" ++
+        "        out.push((len_val & 0xFF_usize) as u8);\n" ++
+        "    }\n" ++
+        "}\n\n" ++
+        "/| Wraps `content` inside a DER TLV `[tag, len, content…]` appended to `out`.\n" ++
+        "fn push_der_tlv(out: &mut Vec[u8], tag: u8, content: &[u8], /) {\n" ++
+        "    out.push(tag);\n" ++
+        "    push_der_len(out, content.len());\n" ++
+        "    out.extend_from_slice(content);\n" ++
+        "}\n\n" ++
+        "/| Encodes a single `CN=<text>` X.509 `Name` `SEQUENCE`.\n" ++
+        "fn build_x509_cn_name(cn_text: str, /) -> Vec[u8] {\n" ++
+        "    var attr_seq = Vec[u8].new();\n" ++
+        "    push_der_tlv(&mut attr_seq, 0x06_u8, &[0x55_u8, 0x04_u8, 0x03_u8]);\n" ++
+        "    push_der_tlv(&mut attr_seq, 0x0C_u8, cn_text.as_bytes());\n" ++
+        "    var rdn_set = Vec[u8].new();\n" ++
+        "    push_der_tlv(&mut rdn_set, 0x30_u8, attr_seq.as_slice());\n" ++
+        "    var name_seq = Vec[u8].new();\n" ++
+        "    push_der_tlv(&mut name_seq, 0x31_u8, rdn_set.as_slice());\n" ++
+        "    var outer = Vec[u8].new();\n" ++
+        "    push_der_tlv(&mut outer, 0x30_u8, name_seq.as_slice());\n" ++
+        "    own outer\n" ++
+        "}\n\n" ++
+        "/| Builds a signed Ed25519 X.509v3 certificate with configurable `keyUsage`, `SKI`, and `AKI`.\n" ++
+        "fn build_ku_ski_aki_cert(\n" ++
+        "    serial: u8,\n" ++
+        "    issuer_cn: str,\n" ++
+        "    subject_cn: str,\n" ++
+        "    subj_pub: &[u8; 32],\n" ++
+        "    issuer_seed: &[u8; 32],\n" ++
+        "    is_ca: bool,\n" ++
+        "    has_ku: bool,\n" ++
+        "    ku_unused_bits: u8,\n" ++
+        "    ku_byte: u8,\n" ++
+        "    ski_id: &[u8],\n" ++
+        "    ski_critical: bool,\n" ++
+        "    aki_id: &[u8],\n" ++
+        "    aki_critical: bool,\n" ++
+        "    /,\n" ++
+        ") -> Vec[u8] {\n" ++
+        "    let ed_alg: [u8; 7] = [0x30_u8, 0x05_u8, 0x06_u8, 0x03_u8, 0x2B_u8, 0x65_u8, 0x70_u8];\n" ++
+        "    var tbs_body = Vec[u8].new();\n" ++
+        "    tbs_body.extend_from_slice(&[0xA0_u8, 0x03_u8, 0x02_u8, 0x01_u8, 0x02_u8]);\n" ++
+        "    tbs_body.extend_from_slice(&[0x02_u8, 0x01_u8, serial]);\n" ++
+        "    tbs_body.extend_from_slice(&ed_alg);\n" ++
+        "    let iss_name: Vec[u8] = build_x509_cn_name(issuer_cn);\n" ++
+        "    tbs_body.extend_from_slice(iss_name.as_slice());\n" ++
+        "    var val_inner = Vec[u8].new();\n" ++
+        "    push_der_tlv(&mut val_inner, 0x18_u8, b\"20200101000000Z\");\n" ++
+        "    push_der_tlv(&mut val_inner, 0x18_u8, b\"20350101000000Z\");\n" ++
+        "    push_der_tlv(&mut tbs_body, 0x30_u8, val_inner.as_slice());\n" ++
+        "    let subj_name: Vec[u8] = build_x509_cn_name(subject_cn);\n" ++
+        "    tbs_body.extend_from_slice(subj_name.as_slice());\n" ++
+        "    var spki_inner = Vec[u8].new();\n" ++
+        "    spki_inner.extend_from_slice(&ed_alg);\n" ++
+        "    var pk_bits = Vec[u8].with_capacity(33_usize);\n" ++
+        "    pk_bits.push(0x00_u8);\n" ++
+        "    pk_bits.extend_from_slice(subj_pub);\n" ++
+        "    push_der_tlv(&mut spki_inner, 0x03_u8, pk_bits.as_slice());\n" ++
+        "    push_der_tlv(&mut tbs_body, 0x30_u8, spki_inner.as_slice());\n\n" ++
+        "    var exts_inner = Vec[u8].new();\n" ++
+        "    if is_ca {\n" ++
+        "        exts_inner.extend_from_slice(&[\n" ++
+        "            0x30_u8, 0x0F_u8, 0x06_u8, 0x03_u8, 0x55_u8, 0x1D_u8, 0x13_u8,\n" ++
+        "            0x01_u8, 0x01_u8, 0xFF_u8, 0x04_u8, 0x05_u8, 0x30_u8, 0x03_u8, 0x01_u8, 0x01_u8, 0xFF_u8,\n" ++
+        "        ]);\n" ++
+        "    } else {\n" ++
+        "        exts_inner.extend_from_slice(&[\n" ++
+        "            0x30_u8, 0x09_u8, 0x06_u8, 0x03_u8, 0x55_u8, 0x1D_u8, 0x13_u8,\n" ++
+        "            0x04_u8, 0x02_u8, 0x30_u8, 0x00_u8,\n" ++
+        "        ]);\n" ++
+        "        var gn_item = Vec[u8].new();\n" ++
+        "        push_der_tlv(&mut gn_item, 0x82_u8, b\"api.example.com\");\n" ++
+        "        var gn_seq = Vec[u8].new();\n" ++
+        "        push_der_tlv(&mut gn_seq, 0x30_u8, gn_item.as_slice());\n" ++
+        "        var san_ext = Vec[u8].new();\n" ++
+        "        push_der_tlv(&mut san_ext, 0x06_u8, &[0x55_u8, 0x1D_u8, 0x11_u8]);\n" ++
+        "        push_der_tlv(&mut san_ext, 0x04_u8, gn_seq.as_slice());\n" ++
+        "        push_der_tlv(&mut exts_inner, 0x30_u8, san_ext.as_slice());\n" ++
+        "    }\n" ++
+        "    if has_ku {\n" ++
+        "        var ku_val = Vec[u8].new();\n" ++
+        "        push_der_tlv(&mut ku_val, 0x03_u8, &[ku_unused_bits, ku_byte]);\n" ++
+        "        var ku_ext = Vec[u8].new();\n" ++
+        "        push_der_tlv(&mut ku_ext, 0x06_u8, &[0x55_u8, 0x1D_u8, 0x0F_u8]);\n" ++
+        "        ku_ext.extend_from_slice(&[0x01_u8, 0x01_u8, 0xFF_u8]);\n" ++
+        "        push_der_tlv(&mut ku_ext, 0x04_u8, ku_val.as_slice());\n" ++
+        "        push_der_tlv(&mut exts_inner, 0x30_u8, ku_ext.as_slice());\n" ++
+        "    }\n" ++
+        "    if not ski_id.is_empty() {\n" ++
+        "        var ski_val = Vec[u8].new();\n" ++
+        "        push_der_tlv(&mut ski_val, 0x04_u8, ski_id);\n" ++
+        "        var ski_ext = Vec[u8].new();\n" ++
+        "        push_der_tlv(&mut ski_ext, 0x06_u8, &[0x55_u8, 0x1D_u8, 0x0E_u8]);\n" ++
+        "        if ski_critical {\n" ++
+        "            ski_ext.extend_from_slice(&[0x01_u8, 0x01_u8, 0xFF_u8]);\n" ++
+        "        }\n" ++
+        "        push_der_tlv(&mut ski_ext, 0x04_u8, ski_val.as_slice());\n" ++
+        "        push_der_tlv(&mut exts_inner, 0x30_u8, ski_ext.as_slice());\n" ++
+        "    }\n" ++
+        "    if not aki_id.is_empty() {\n" ++
+        "        var aki_key_id = Vec[u8].new();\n" ++
+        "        push_der_tlv(&mut aki_key_id, 0x80_u8, aki_id);\n" ++
+        "        var aki_seq = Vec[u8].new();\n" ++
+        "        push_der_tlv(&mut aki_seq, 0x30_u8, aki_key_id.as_slice());\n" ++
+        "        var aki_ext = Vec[u8].new();\n" ++
+        "        push_der_tlv(&mut aki_ext, 0x06_u8, &[0x55_u8, 0x1D_u8, 0x23_u8]);\n" ++
+        "        if aki_critical {\n" ++
+        "            aki_ext.extend_from_slice(&[0x01_u8, 0x01_u8, 0xFF_u8]);\n" ++
+        "        }\n" ++
+        "        push_der_tlv(&mut aki_ext, 0x04_u8, aki_seq.as_slice());\n" ++
+        "        push_der_tlv(&mut exts_inner, 0x30_u8, aki_ext.as_slice());\n" ++
+        "    }\n\n" ++
+        "    var exts_seq = Vec[u8].new();\n" ++
+        "    push_der_tlv(&mut exts_seq, 0x30_u8, exts_inner.as_slice());\n" ++
+        "    push_der_tlv(&mut tbs_body, 0xA3_u8, exts_seq.as_slice());\n\n" ++
+        "    var tbs_der = Vec[u8].new();\n" ++
+        "    push_der_tlv(&mut tbs_der, 0x30_u8, tbs_body.as_slice());\n" ++
+        "    let sig64: [u8; 64] = ed25519.sign(issuer_seed, tbs_der.as_slice());\n\n" ++
+        "    var cert_inner = Vec[u8].new();\n" ++
+        "    cert_inner.extend_from_slice(tbs_der.as_slice());\n" ++
+        "    cert_inner.extend_from_slice(&ed_alg);\n" ++
+        "    var sig_bits = Vec[u8].with_capacity(65_usize);\n" ++
+        "    sig_bits.push(0x00_u8);\n" ++
+        "    sig_bits.extend_from_slice(&sig64);\n" ++
+        "    push_der_tlv(&mut cert_inner, 0x03_u8, sig_bits.as_slice());\n\n" ++
+        "    var full_cert = Vec[u8].new();\n" ++
+        "    push_der_tlv(&mut full_cert, 0x30_u8, cert_inner.as_slice());\n" ++
+        "    own full_cert\n" ++
+        "}\n\n" ++
+        "/| [3] Verifies leaf `keyUsage.digitalSignature` enforcement and `AKI` -> `SKI` binding / criticality.\n" ++
+        "fn is_x509_ku_and_aki_ski_ok() -> bool {\n" ++
+        "    let root_seed_a: [u8; 32] = [0x41_u8; 32];\n" ++
+        "    let root_seed_b: [u8; 32] = [0x42_u8; 32];\n" ++
+        "    let inter_seed: [u8; 32] = [0x43_u8; 32];\n" ++
+        "    let leaf_seed: [u8; 32] = [0x44_u8; 32];\n" ++
+        "    let root_pub_a: [u8; 32] = ed25519.public_key_from_seed(&root_seed_a);\n" ++
+        "    let root_pub_b: [u8; 32] = ed25519.public_key_from_seed(&root_seed_b);\n" ++
+        "    let inter_pub: [u8; 32] = ed25519.public_key_from_seed(&inter_seed);\n" ++
+        "    let leaf_pub: [u8; 32] = ed25519.public_key_from_seed(&leaf_seed);\n\n" ++
+        "    let ski_root_a: [u8; 4] = [0xAA, 0x01, 0x02, 0x03];\n" ++
+        "    let ski_root_b: [u8; 4] = [0xBB, 0x01, 0x02, 0x03];\n" ++
+        "    let ski_inter: [u8; 4] = [0xCC, 0x04, 0x05, 0x06];\n" ++
+        "    let bad_aki: [u8; 4] = [0xFF, 0xEE, 0xDD, 0xCC];\n\n" ++
+        "    // Two roots sharing Subject DN (`CN=CoreX Shared Root`), distinguished by `SKI`:\n" ++
+        "    let root_a = build_ku_ski_aki_cert(\n" ++
+        "        1_u8, \"CoreX Shared Root\", \"CoreX Shared Root\", &root_pub_a, &root_seed_a,\n" ++
+        "        true, true, 1_u8, 0x06_u8, &ski_root_a, false, &[], false,\n" ++
+        "    );\n" ++
+        "    let root_b = build_ku_ski_aki_cert(\n" ++
+        "        2_u8, \"CoreX Shared Root\", \"CoreX Shared Root\", &root_pub_b, &root_seed_b,\n" ++
+        "        true, true, 1_u8, 0x06_u8, &ski_root_b, false, &[], false,\n" ++
+        "    );\n" ++
+        "    let inter_ok = build_ku_ski_aki_cert(\n" ++
+        "        3_u8, \"CoreX Shared Root\", \"CoreX Inter\", &inter_pub, &root_seed_b,\n" ++
+        "        true, true, 1_u8, 0x06_u8, &ski_inter, false, &ski_root_b, false,\n" ++
+        "    );\n" ++
+        "    let leaf_digsig = build_ku_ski_aki_cert(\n" ++
+        "        4_u8, \"CoreX Inter\", \"api.example.com\", &leaf_pub, &inter_seed,\n" ++
+        "        false, true, 7_u8, 0x80_u8, &[], false, &ski_inter, false,\n" ++
+        "    );\n" ++
+        "    let leaf_enc_only = build_ku_ski_aki_cert(\n" ++
+        "        5_u8, \"CoreX Inter\", \"api.example.com\", &leaf_pub, &inter_seed,\n" ++
+        "        false, true, 5_u8, 0x20_u8, &[], false, &ski_inter, false,\n" ++
+        "    );\n" ++
+        "    let leaf_certsign_only = build_ku_ski_aki_cert(\n" ++
+        "        6_u8, \"CoreX Inter\", \"api.example.com\", &leaf_pub, &inter_seed,\n" ++
+        "        false, true, 2_u8, 0x04_u8, &[], false, &ski_inter, false,\n" ++
+        "    );\n" ++
+        "    let leaf_bad_inter_aki = build_ku_ski_aki_cert(\n" ++
+        "        7_u8, \"CoreX Inter\", \"api.example.com\", &leaf_pub, &inter_seed,\n" ++
+        "        false, true, 7_u8, 0x80_u8, &[], false, &bad_aki, false,\n" ++
+        "    );\n" ++
+        "    let leaf_bad_root_aki = build_ku_ski_aki_cert(\n" ++
+        "        8_u8, \"CoreX Shared Root\", \"api.example.com\", &leaf_pub, &root_seed_b,\n" ++
+        "        false, true, 7_u8, 0x80_u8, &[], false, &ski_root_a, false,\n" ++
+        "    );\n" ++
+        "    let leaf_crit_ski = build_ku_ski_aki_cert(\n" ++
+        "        9_u8, \"CoreX Inter\", \"api.example.com\", &leaf_pub, &inter_seed,\n" ++
+        "        false, true, 7_u8, 0x80_u8, &ski_inter, true, &[], false,\n" ++
+        "    );\n" ++
+        "    let leaf_crit_aki = build_ku_ski_aki_cert(\n" ++
+        "        10_u8, \"CoreX Inter\", \"api.example.com\", &leaf_pub, &inter_seed,\n" ++
+        "        false, true, 7_u8, 0x80_u8, &[], false, &ski_inter, true,\n" ++
+        "    );\n\n" ++
+        "    var roots_both = CertBundle.new();\n" ++
+        "    roots_both.add_der(root_a.as_slice()) catch return false;\n" ++
+        "    roots_both.add_der(root_b.as_slice()) catch return false;\n\n" ++
+        "    var roots_only_a = CertBundle.new();\n" ++
+        "    roots_only_a.add_der(root_a.as_slice()) catch return false;\n\n" ++
+        "    var roots_only_b = CertBundle.new();\n" ++
+        "    roots_only_b.add_der(root_b.as_slice()) catch return false;\n\n" ++
+        "    let now_ts = 1_750_000_000_i64;\n" ++
+        "    let chain_ok: [&[u8]; 2] = [leaf_digsig.as_slice(), inter_ok.as_slice()];\n" ++
+        "    let chain_enc: [&[u8]; 2] = [leaf_enc_only.as_slice(), inter_ok.as_slice()];\n" ++
+        "    let chain_cs: [&[u8]; 2] = [leaf_certsign_only.as_slice(), inter_ok.as_slice()];\n" ++
+        "    let chain_bad_inter: [&[u8]; 2] = [leaf_bad_inter_aki.as_slice(), inter_ok.as_slice()];\n" ++
+        "    let chain_bad_root: [&[u8]; 1] = [leaf_bad_root_aki.as_slice()];\n" ++
+        "    let chain_crit_ski: [&[u8]; 2] = [leaf_crit_ski.as_slice(), inter_ok.as_slice()];\n" ++
+        "    let chain_crit_aki: [&[u8]; 2] = [leaf_crit_aki.as_slice(), inter_ok.as_slice()];\n\n" ++
+        "    verify_x509_chain(&chain_ok, \"api.example.com\", &roots_both, now_ts) == .Ok(())\n" ++
+        "        and verify_x509_chain(&chain_ok, \"api.example.com\", &roots_only_a, now_ts) == .Err(.CertUntrustedRoot)\n" ++
+        "        and verify_x509_chain(&chain_enc, \"api.example.com\", &roots_both, now_ts) == .Err(.CertUntrustedRoot)\n" ++
+        "        and verify_x509_chain(&chain_cs, \"api.example.com\", &roots_both, now_ts) == .Err(.CertUntrustedRoot)\n" ++
+        "        and verify_x509_chain(&chain_bad_inter, \"api.example.com\", &roots_both, now_ts) == .Err(.CertUntrustedRoot)\n" ++
+        "        and verify_x509_chain(&chain_bad_root, \"api.example.com\", &roots_only_b, now_ts) == .Err(.CertUntrustedRoot)\n" ++
+        "        and verify_x509_chain(&chain_bad_root, \"api.example.com\", &roots_both, now_ts) == .Err(.CertSignatureInvalid)\n" ++
+        "        and verify_x509_chain(&chain_crit_ski, \"api.example.com\", &roots_both, now_ts) == .Err(.CertUntrustedRoot)\n" ++
+        "        and verify_x509_chain(&chain_crit_aki, \"api.example.com\", &roots_both, now_ts) == .Err(.CertUntrustedRoot)\n" ++
+        "}\n\n" ++
+        "/| [4] Verifies `Response.read_body_bounded` caps upfront `Content-Length` pre-allocation (`CWE-789`).\n" ++
+        "fn is_http_cl_prealloc_cap_ok() -> bool {\n" ++
+        "    let spoof_wire: &[u8] = b\"HTTP/1.1 200 OK\\r\\nContent-Length: 50000000\\r\\n\\r\\n\";\n" ++
+        "    var mock = MockHttpWireState {\n" ++
+        "        vtable: MockHttpReactorVTable {\n" ++
+        "            monotonic_ns: .Some(mock_http_mono_ns),\n" ++
+        "            wall_epoch_ns: .None,\n" ++
+        "            fill_rng: .None,\n" ++
+        "            submit_io: .Some(mock_http_submit_io),\n" ++
+        "            cancel_io: 0_usize,\n" ++
+        "            poll_or_park: 0_usize,\n" ++
+        "            yield_task: 0_usize,\n" ++
+        "            buggify_gate: 0_usize,\n" ++
+        "        },\n" ++
+        "        mono_ns: 1_000_000_000_u64,\n" ++
+        "        wire_ptr: spoof_wire.as_ptr(),\n" ++
+        "        wire_len: spoof_wire.len(),\n" ++
+        "        read_off: 0_usize,\n" ++
+        "    };\n" ++
+        "    let reactor_handle = Reactor { vtable: (&raw mock.vtable) as *ReactorVTable };\n" ++
+        "    let reactor_ctx = ReactorCtx { state: (&raw mut mock) as *mut opaque };\n\n" ++
+        "    let spoof_eof_ok: bool = with context.reactor = reactor_handle {\n" ++
+        "        with context.reactor_ctx = reactor_ctx {\n" ++
+        "            block_on(\n" ++
+        "                async {\n" ++
+        "                    var body_arena = Arena.new(slab_bytes: 65_536_usize);\n" ++
+        "                    defer body_arena.release();\n" ++
+        "                    let cp_before: ArenaCheckpoint = body_arena.checkpoint();\n\n" ++
+        "                    var client = Client.with_roots(CertBundle.new());\n" ++
+        "                    defer client.close();\n\n" ++
+        "                    let resp: Response = match client.get(\"http://127.0.0.1:8080/spoof-cl\").await {\n" ++
+        "                        .Ok(got_resp) => own got_resp,\n" ++
+        "                        .Err(_) => return false,\n" ++
+        "                    };\n" ++
+        "                    let max_limit: usize = 64_usize * 1_024_usize * 1_024_usize;\n" ++
+        "                    let body_res: &[u8]!HttpError = resp.read_body_bounded(&mut body_arena, max_limit).await;\n" ++
+        "                    let is_eof_err: bool = match body_res {\n" ++
+        "                        .Err(.Io(io_err)) => io_err.kind() == .UnexpectedEof,\n" ++
+        "                        _ => false,\n" ++
+        "                    };\n" ++
+        "                    let arena_under_256k: bool = body_arena.bypass_head.is_null()\n" ++
+        "                        and (body_arena.used_offset as usize) < 262_144_usize\n" ++
+        "                        and body_arena.checkpoint() == cp_before;\n" ++
+        "                    is_eof_err and arena_under_256k\n" ++
+        "                },\n" ++
+        "            )\n" ++
+        "        }\n" ++
+        "    };\n" ++
+        "    if not spoof_eof_ok {\n" ++
+        "        return false;\n" ++
+        "    }\n\n" ++
+        "    // Verify a valid `70,000 B` (`> 64 KiB`) `Content-Length` body streams and completes cleanly:\n" ++
+        "    let hdr_70k: &[u8] = b\"HTTP/1.1 200 OK\\r\\nContent-Length: 70000\\r\\n\\r\\n\";\n" ++
+        "    var full_70k = Vec[u8].with_capacity(hdr_70k.len() +% 70_000_usize);\n" ++
+        "    full_70k.extend_from_slice(hdr_70k);\n" ++
+        "    var b_idx: usize = 0;\n" ++
+        "    while b_idx < 70_000_usize {\n" ++
+        "        full_70k.push(((b_idx *% 31_usize) & 0xFF_usize) as u8);\n" ++
+        "        b_idx += 1_usize;\n" ++
+        "    }\n" ++
+        "    mock.wire_ptr = full_70k.as_slice().as_ptr();\n" ++
+        "    mock.wire_len = full_70k.len();\n" ++
+        "    mock.read_off = 0_usize;\n\n" ++
+        "    let reactor_handle2 = Reactor { vtable: (&raw mock.vtable) as *ReactorVTable };\n" ++
+        "    let reactor_ctx2 = ReactorCtx { state: (&raw mut mock) as *mut opaque };\n" ++
+        "    with context.reactor = reactor_handle2 {\n" ++
+        "        with context.reactor_ctx = reactor_ctx2 {\n" ++
+        "            block_on(\n" ++
+        "                async {\n" ++
+        "                    var body_arena = Arena.new(slab_bytes: 65_536_usize);\n" ++
+        "                    defer body_arena.release();\n" ++
+        "                    var client = Client.with_roots(CertBundle.new());\n" ++
+        "                    defer client.close();\n" ++
+        "                    let resp: Response = match client.get(\"http://127.0.0.1:8080/ok-70k\").await {\n" ++
+        "                        .Ok(got_resp) => own got_resp,\n" ++
+        "                        .Err(_) => return false,\n" ++
+        "                    };\n" ++
+        "                    let body_bytes: &[u8] = resp\n" ++
+        "                        .read_body_bounded(&mut body_arena, 1_048_576_usize).await\n" ++
+        "                        catch return false;\n" ++
+        "                    body_bytes.len() == 70_000_usize\n" ++
+        "                        and body_bytes[0] == 0_u8\n" ++
+        "                        and body_bytes[69_999] == (((69_999_usize *% 31_usize) & 0xFF_usize) as u8)\n" ++
+        "                },\n" ++
+        "            )\n" ++
+        "        }\n" ++
+        "    }\n" ++
+        "}\n\n" ++
+        "// ------------------------------------- PUBLIC API --------------------------------------\n" ++
+        "/| Runs all four `STD-03` security and parity regression checks, returning `15` (`1 | 2 | 4 | 8`).\n" ++
+        "pub fn run_std03_regressions() -> i32 {\n" ++
+        "    var mask: i32 = 0;\n" ++
+        "    if is_simd_u64x16_parity_ok() {\n" ++
+        "        mask |= 1;\n" ++
+        "    }\n" ++
+        "    if is_large_chunk_err_ok() {\n" ++
+        "        mask |= 2;\n" ++
+        "    }\n" ++
+        "    if is_x509_ku_and_aki_ski_ok() {\n" ++
+        "        mask |= 4;\n" ++
+        "    }\n" ++
+        "    if is_http_cl_prealloc_cap_ok() {\n" ++
+        "        mask |= 8;\n" ++
+        "    }\n" ++
+        "    mask\n" ++
+        "}\n";
+
+    const regression_app_src =
+        "pub fn main() -> i32 {\n" ++
+        "    cx.__std03_probe.run_std03_regressions()\n" ++
+        "}\n";
+
+    try verifyFourTierDevAndRelease(
+        allocator,
+        io,
+        "std03_security_and_parity_regressions",
+        regression_app_src,
+        regression_probe_src,
+        15,
+    );
 }

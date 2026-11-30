@@ -361,7 +361,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (inherent `Option[T]` methods lowered directly to MIR place swap with `.None` / `.Some(own val)`).
 -   **Real Call-Site Evidence:**
-    -   `7` tuple-swap extraction/replacement sites in `stdlib/cx/http.cx:960, 1021, 1069, 2722, 2876, 2987, 3094`.
+    -   `9+` tuple-swap extraction/replacement sites across `stdlib/cx/http.cx:960, 1021, 1069, 2722, 2876, 2987-2993, 3082-3094` and `tests/unit/phase11_std03_gates_test.zig:2466-2471, 2818-2823` (complementing `SW-012`).
 
 ### `SW-016` – Fixed-Size Arrays of Non-`Copy` / `@linear` Optionals (`[T?; N]` `[.None; N]` Init & Element-Wise Consumption)
 
@@ -508,29 +508,6 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   **`TokenKind` Delta:** `0` (`TypeChecker` bidirectional slice-expected propagation on `.range_index` + byte-string `==` coercion).
 -   **Real Call-Site Evidence:**
     -   `17+` sites in `tests/unit/phase11_std03_gates_test.zig:760, 1875, 2472, 2558, 2583, 2595, 2824` plus byte-protocol parsers across `stdlib/cx/{net,http,crypto}.cx`.
-
-### `SW-024` – Inherent `Option.take(&mut self) -> T?` Compatible with `@linear` Cleanup Slots
-
--   **Category:** `Stdlib Ergonomics` / `SAST Ergonomics`
--   **Problem & Friction:**
-    -   Guarding a `@linear` handle (`Response`, `TlsClientStream`) across `.await` points via an `Option[T]` `defer` slot currently requires a 3-line tuple-swap pattern (`var done_opt: Response? = .None; (resp_slot, done_opt) = (done_opt, resp_slot); match done_opt { … }`) to extract the `@linear` payload while leaving `.None` in place.
--   **Candidate CoreX Design(s):**
-    -   Provide a built-in `@no_alloc @no_panic @no_block` inherent method `Option[T].take(&mut self) -> T?` that atomically replaces `*self` with `.None` and returns the prior `T?` (supported for all ownership tiers including `@linear`):
-
-        ```cx
-        // Before (stdlib/cx/http.cx:2988-2993, 3082-3087):
-        var done_opt: Response? = .None;
-        (resp_slot, done_opt) = (done_opt, resp_slot);
-        if done_opt is .Some(done_resp) { done_resp.finish_into_pool(&mut self.*).await; }
-
-        // After:
-        if resp_slot.take() is .Some(done_resp) { done_resp.finish_into_pool(&mut self.*).await; }
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (`1` built-in inherent `Option[T]` method lowered to MIR swap-with-`.None`).
--   **Real Call-Site Evidence:**
-    -   `6+` sites across `stdlib/cx/http.cx:2988-2993, 3082-3087` and `tests/unit/phase11_std03_gates_test.zig:2466-2471, 2818-2823`, complementing `SW-012`.
 
 ---
 
