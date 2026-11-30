@@ -1,4 +1,4 @@
-//! Oracle Runtime Host Syscall Shims for `MirVm` (`STD-02`)
+//! Oracle Runtime Host Syscall Shims for `MirVm` (`STD-02` & `STD-03`)
 //!
 //! Dispatches `core.sys` `extern "C"` OS calls inside `MirVm` exclusively when `is_oracle_runtime_mode`
 //! is enabled (`diff_oracle` Tiers 1 & 2), keeping compile-time `comptime` evaluation 100% hermetic (`E0503`).
@@ -9,12 +9,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const mem_foundation = @import("mem_foundation.zig");
+const query_db = @import("query_db.zig");
 const mir = @import("mir.zig");
 const mir_vm = @import("mir_vm.zig");
 
 const Span = mem_foundation.Span;
 const MirValueId = mem_foundation.MirValueId;
 const TypeId = mem_foundation.TypeId;
+const DefId = query_db.DefId;
 const MirVm = mir_vm.MirVm;
 const VmEvalError = mir_vm.VmEvalError;
 const RegSlot = mir_vm.RegSlot;
@@ -27,10 +29,24 @@ const VmCallableEntry = mir_vm.VmCallableEntry;
 // --------------------- Host Handle Types ----------------------
 
 /// Opaque dispatch tag resolved in $O(1)$ from `core.sys` `@link(name: "…")` symbol names.
-const ShimOp = enum(u8) {
+const ShimOp = enum(u16) {
     rt_get_argc,
     rt_get_argv,
-    // Windows `kernel32` / `ntdll` / `advapi32`:
+    // Shared cross-OS BSD/Winsock socket operations:
+    net_accept,
+    net_bind,
+    net_connect,
+    net_getpeername,
+    net_getsockname,
+    net_getsockopt,
+    net_listen,
+    net_recv,
+    net_recvfrom,
+    net_send,
+    net_sendto,
+    net_setsockopt,
+    net_shutdown,
+    // Windows `kernel32` / `ntdll` / `advapi32` / `bcrypt` / `ws2_32` / `mswsock` / `crypt32`:
     win_get_last_error,
     win_set_last_error,
     win_get_std_handle,
@@ -104,6 +120,31 @@ const ShimOp = enum(u8) {
     win_reg_open_key_ex_w,
     win_reg_query_value_ex_w,
     win_reg_close_key,
+    win_bcrypt_gen_random,
+    win_wait_on_address,
+    win_wake_by_address_single,
+    win_wake_by_address_all,
+    win_switch_to_thread,
+    win_get_system_info,
+    win_create_io_completion_port,
+    win_get_queued_completion_status_ex,
+    win_post_queued_completion_status,
+    win_set_file_completion_notification_modes,
+    win_wsa_startup,
+    win_wsa_cleanup,
+    win_wsa_get_last_error,
+    win_wsa_socket_w,
+    win_closesocket,
+    win_ioctlsocket,
+    win_wsa_ioctl,
+    win_wsa_recv,
+    win_wsa_send,
+    win_wsa_poll,
+    win_connect_ex,
+    win_accept_ex,
+    win_cert_open_system_store_w,
+    win_cert_enum_certificates_in_store,
+    win_cert_close_store,
     // POSIX (`linux` & `macos`):
     posix_errno_location,
     posix_openat,
@@ -176,6 +217,29 @@ const ShimOp = enum(u8) {
     posix_kill,
     posix_syscall,
     posix_exit,
+    posix_getentropy,
+    posix_arc4random_buf,
+    posix_ulock_wait,
+    posix_ulock_wait2,
+    posix_ulock_wake,
+    posix_sched_yield,
+    posix_sysconf,
+    posix_socket,
+    posix_socketpair,
+    posix_accept4,
+    posix_epoll_create1,
+    posix_epoll_ctl,
+    posix_epoll_pwait,
+    posix_eventfd,
+    posix_timerfd_create,
+    posix_timerfd_settime,
+    // WASI Preview 1 (`wasm32-wasi`):
+    wasi_random_get,
+    wasi_fd_fdstat_set_flags,
+    wasi_sock_accept,
+    wasi_sock_recv,
+    wasi_sock_send,
+    wasi_sock_shutdown,
 };
 
 /// Discriminant for host resources stored in `VmHostSysState.win_handles`.
@@ -185,13 +249,20 @@ const WinSlotKind = enum(u8) {
     find_handle = 2,
     reg_key = 3,
     module_handle = 4,
+    socket_handle = 5,
+    iocp_handle = 6,
+    cert_store = 7,
 };
 
 /// Tracked Windows host handle slot mapped to `dangling_empty_alloc + HANDLE_SLOT_BASE + idx`.
 const WinHandleSlot = struct {
     /// Resource category stored in `raw_bits`.
     kind: WinSlotKind = .free,
-    /// Host `HANDLE` / `HKEY` / `HMODULE` integer value.
+    /// `true` when this socket/file handle has been bound to an IOCP port via `CreateIoCompletionPort`.
+    is_bound_to_iocp: bool = false,
+    /// `true` when `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` (`0x01`) is enabled on this handle.
+    has_skip_iocp_on_success: bool = false,
+    /// Host `HANDLE` / `SOCKET` / `HKEY` / `HMODULE` / `HCERTSTORE` integer value.
     raw_bits: usize = 0,
 };
 
@@ -219,6 +290,119 @@ const WinPendingWatch = struct {
     host_overlapped: *[4]usize,
 };
 
+/// Pending overlapped Winsock2 operation (`WSARecv`, `WSASend`, `ConnectEx`, `AcceptEx`) bridged to `MirVm`.
+const WinPendingSockIo = struct {
+    /// Socket `MirVm` handle offset (`HANDLE_SLOT_BASE + idx`).
+    sock_token: u32,
+    /// `true` when completed kernel bytes must be copied from `host_buf` into `vm_buf`.
+    is_recv: bool,
+    /// Destination/source buffer pointer inside `MirVm` (`NULL` when `buf_len == 0`).
+    vm_buf: SymbolicPtr,
+    /// Active payload capacity of `host_buf`.
+    buf_len: u32,
+    /// `OVERLAPPED*` address inside `MirVm` echoed back on `GetQueuedCompletionStatusEx`.
+    vm_overlapped: SymbolicPtr,
+    /// Host-pinned bounce buffer owned by `vm.allocator`.
+    host_buf: []u8,
+    /// Heap-pinned 32-byte Win32 `OVERLAPPED` passed to Winsock2 / `mswsock`.
+    host_overlapped: *[4]usize,
+};
+
+/// Active `CERT_CONTEXT` enumerated from `crypt32.dll` and mirrored into `MirVm` memory.
+const WinCertContextRecord = struct {
+    /// Owning `cert_store` token (`HANDLE_SLOT_BASE + idx`).
+    store_token: u32,
+    /// 40-byte `Win32CertContext` allocation in `MirVm`.
+    vm_ctx_alloc: ComptimeAllocId,
+    /// DER certificate byte buffer allocation in `MirVm`.
+    vm_der_alloc: ComptimeAllocId,
+    /// Host `PCCERT_CONTEXT` pointer (`0` once consumed by `CertEnumCertificatesInStore` or freed).
+    host_ctx_bits: usize,
+};
+
+/// Lazily resolved Windows subsystem DLL function pointers (`0` cold-start cost when unused).
+const WinDynApis = if (builtin.os.tag == .windows) struct {
+    // `bcrypt.dll`:
+    is_bcrypt_loaded: bool = false,
+    bcrypt_gen_random: ?*const fn (?*anyopaque, [*]u8, u32, u32) callconv(.winapi) i32 = null,
+
+    // `ws2_32.dll` & `mswsock.dll`:
+    is_ws2_loaded: bool = false,
+    wsa_startup: ?*const fn (u16, [*]u8) callconv(.winapi) i32 = null,
+    wsa_cleanup: ?*const fn () callconv(.winapi) i32 = null,
+    wsa_get_last_error: ?*const fn () callconv(.winapi) i32 = null,
+    wsa_socket_w: ?*const fn (i32, i32, i32, ?*const anyopaque, u32, u32) callconv(.winapi) usize = null,
+    closesocket: ?*const fn (usize) callconv(.winapi) i32 = null,
+    ioctlsocket: ?*const fn (usize, i32, *u32) callconv(.winapi) i32 = null,
+    bind: ?*const fn (usize, [*]const u8, i32) callconv(.winapi) i32 = null,
+    listen: ?*const fn (usize, i32) callconv(.winapi) i32 = null,
+    accept: ?*const fn (usize, ?[*]u8, ?*i32) callconv(.winapi) usize = null,
+    connect: ?*const fn (usize, [*]const u8, i32) callconv(.winapi) i32 = null,
+    recv: ?*const fn (usize, [*]u8, i32, i32) callconv(.winapi) i32 = null,
+    send: ?*const fn (usize, [*]const u8, i32, i32) callconv(.winapi) i32 = null,
+    recvfrom: ?*const fn (usize, [*]u8, i32, i32, ?[*]u8, ?*i32) callconv(.winapi) i32 = null,
+    sendto: ?*const fn (usize, [*]const u8, i32, i32, ?[*]const u8, i32) callconv(.winapi) i32 = null,
+    setsockopt: ?*const fn (usize, i32, i32, ?[*]const u8, i32) callconv(.winapi) i32 = null,
+    getsockopt: ?*const fn (usize, i32, i32, ?[*]u8, *i32) callconv(.winapi) i32 = null,
+    getsockname: ?*const fn (usize, [*]u8, *i32) callconv(.winapi) i32 = null,
+    getpeername: ?*const fn (usize, [*]u8, *i32) callconv(.winapi) i32 = null,
+    shutdown: ?*const fn (usize, i32) callconv(.winapi) i32 = null,
+    wsa_ioctl: ?*const fn (
+        usize,
+        u32,
+        ?[*]const u8,
+        u32,
+        ?[*]u8,
+        u32,
+        *u32,
+        ?*anyopaque,
+        ?*anyopaque,
+    ) callconv(.winapi) i32 = null,
+    wsa_recv: ?*const fn (usize, [*][2]usize, u32, ?*u32, *u32, ?*anyopaque, ?*anyopaque) callconv(.winapi) i32 = null,
+    wsa_send: ?*const fn (usize, [*]const [2]usize, u32, ?*u32, u32, ?*anyopaque, ?*anyopaque) callconv(.winapi) i32 = null,
+    wsa_poll: ?*const fn ([*]u8, u32, i32) callconv(.winapi) i32 = null,
+    connect_ex: ?*const fn (
+        usize,
+        [*]const u8,
+        i32,
+        ?[*]const u8,
+        u32,
+        ?*u32,
+        ?*anyopaque,
+    ) callconv(.winapi) i32 = null,
+    accept_ex: ?*const fn (
+        usize,
+        usize,
+        [*]u8,
+        u32,
+        u32,
+        u32,
+        *u32,
+        ?*anyopaque,
+    ) callconv(.winapi) i32 = null,
+
+    // `crypt32.dll`:
+    is_crypt32_loaded: bool = false,
+    cert_open_system_store_w: ?*const fn (usize, [*:0]const u16) callconv(.winapi) ?*anyopaque = null,
+    cert_enum_certificates_in_store: ?*const fn (*anyopaque, ?*const anyopaque) callconv(.winapi) ?*const HostWinCertContext = null,
+    cert_free_certificate_context: ?*const fn (*const anyopaque) callconv(.winapi) i32 = null,
+    cert_close_store: ?*const fn (*anyopaque, u32) callconv(.winapi) i32 = null,
+} else struct {};
+
+/// Host-ABI Win64 `CERT_CONTEXT` layout returned by `crypt32.CertEnumCertificatesInStore`.
+const HostWinCertContext = extern struct {
+    /// Certificate encoding flags (`X509_ASN_ENCODING = 1`).
+    cert_encoding_type: u32,
+    /// Pointer to DER-encoded certificate bytes.
+    cert_encoded_ptr: [*]const u8,
+    /// Byte length of `cert_encoded_ptr`.
+    cert_encoded_len: u32,
+    /// Parsed `PCERT_INFO` pointer.
+    cert_info_ptr: ?*anyopaque,
+    /// Owning `HCERTSTORE` handle.
+    cert_store_handle: ?*anyopaque,
+};
+
 /// Per-`MirVm` host OS state owned by `MirVm.host_sys_state` during `is_oracle_runtime_mode` runs.
 pub const VmHostSysState = struct {
     /// Lazily allocated `4`-byte mutable `errno` cell inside `MirVm` memory.
@@ -229,12 +413,26 @@ pub const VmHostSysState = struct {
     cmdline_w_alloc: ComptimeAllocId = .none,
     /// Thread-local Win32 error code (`GetLastError` / `SetLastError`).
     win_last_error: u32 = 0,
-    /// Bounded table of open Win32/NT/Registry handles (`<= MAX_HOST_HANDLES`).
+    /// Thread-local Winsock2 error code (`WSAGetLastError`).
+    wsa_last_error: i32 = 0,
+    /// Active `WSAStartup` balance count cleaned up automatically on `deinit`.
+    wsa_startup_count: u32 = 0,
+    /// Synthetic `MirVm` callable slot index for dynamically resolved `ConnectEx` (`null` until queried).
+    connect_ex_callable_idx: ?u32 = null,
+    /// Synthetic `MirVm` callable slot index for dynamically resolved `AcceptEx` (`null` until queried).
+    accept_ex_callable_idx: ?u32 = null,
+    /// Lazily loaded Windows subsystem DLL entry points.
+    win_dyn: WinDynApis = .{},
+    /// Bounded table of open Win32/NT/Registry/Winsock/IOCP/CertStore handles (`<= MAX_HOST_HANDLES`).
     win_handles: std.ArrayListUnmanaged(WinHandleSlot) = .empty,
     /// Active mapped file views (`MapViewOfFile` / `mmap`).
     mapped_views: std.ArrayListUnmanaged(MappedViewRecord) = .empty,
     /// Active overlapped `ReadDirectoryChangesW` buffers on Windows.
     win_watches: std.ArrayListUnmanaged(WinPendingWatch) = .empty,
+    /// Active overlapped Winsock2 bounce buffers on Windows.
+    win_sock_ios: std.ArrayListUnmanaged(WinPendingSockIo) = .empty,
+    /// Active enumerated `CERT_CONTEXT` handles on Windows.
+    win_cert_contexts: std.ArrayListUnmanaged(WinCertContextRecord) = .empty,
     /// Host-side `LPPROC_THREAD_ATTRIBUTE_LIST` buffers keyed by `vm_attr_ptr` virtual address.
     win_proc_attrs: std.AutoHashMapUnmanaged(u64, []align(8) u8) = .empty,
     /// Tracked POSIX file descriptors opened during this `MirVm` run (closed on teardown if still open).
@@ -242,7 +440,7 @@ pub const VmHostSysState = struct {
     /// In-VM POSIX environment overrides (`key -> NUL-terminated MirVm pointer`).
     posix_env_ptrs: std.StringHashMapUnmanaged(SymbolicPtr) = .empty,
 
-    /// Releases all remaining host descriptors, mapped views, and scratch allocations.
+    /// Releases all remaining host descriptors, sockets, cert stores, mapped views, and scratch allocations.
     pub fn deinit(self: *VmHostSysState, allocator: std.mem.Allocator) void {
         if (builtin.os.tag == .windows) {
             for (self.win_watches.items) |watch_rec| {
@@ -252,6 +450,20 @@ pub const VmHostSysState = struct {
                 allocator.free(watch_rec.host_buf);
                 allocator.destroy(watch_rec.host_overlapped);
             }
+            for (self.win_sock_ios.items) |sock_rec| {
+                if (resolveRawWinHandleOpt(self, sock_rec.sock_token, .socket_handle)) |sock_bits| {
+                    _ = win32.CancelIoEx(@ptrFromInt(sock_bits), @ptrCast(sock_rec.host_overlapped));
+                }
+                allocator.free(sock_rec.host_buf);
+                allocator.destroy(sock_rec.host_overlapped);
+            }
+            for (self.win_cert_contexts.items) |cert_rec| {
+                if (cert_rec.host_ctx_bits != 0) {
+                    if (self.win_dyn.cert_free_certificate_context) |free_ctx_fn| {
+                        _ = free_ctx_fn(@ptrFromInt(cert_rec.host_ctx_bits));
+                    }
+                }
+            }
             for (self.mapped_views.items) |view| {
                 if (view.host_addr != 0) {
                     _ = win32.UnmapViewOfFile(@ptrFromInt(view.host_addr));
@@ -260,9 +472,25 @@ pub const VmHostSysState = struct {
             for (self.win_handles.items) |slot| {
                 switch (slot.kind) {
                     .free, .module_handle => {},
-                    .os_handle => _ = win32.CloseHandle(@ptrFromInt(slot.raw_bits)),
+                    .os_handle, .iocp_handle => _ = win32.CloseHandle(@ptrFromInt(slot.raw_bits)),
                     .find_handle => _ = win32.FindClose(@ptrFromInt(slot.raw_bits)),
                     .reg_key => _ = advapi32.RegCloseKey(@ptrFromInt(slot.raw_bits)),
+                    .socket_handle => {
+                        if (self.win_dyn.closesocket) |close_sock_fn| {
+                            _ = close_sock_fn(slot.raw_bits);
+                        }
+                    },
+                    .cert_store => {
+                        if (self.win_dyn.cert_close_store) |close_store_fn| {
+                            _ = close_store_fn(@ptrFromInt(slot.raw_bits), 0);
+                        }
+                    },
+                }
+            }
+            if (self.win_dyn.wsa_cleanup) |cleanup_fn| {
+                var rem_cleanups = self.wsa_startup_count;
+                while (rem_cleanups > 0) : (rem_cleanups -= 1) {
+                    _ = cleanup_fn();
                 }
             }
         } else if (builtin.os.tag == .linux) {
@@ -302,6 +530,8 @@ pub const VmHostSysState = struct {
         }
         self.posix_env_ptrs.deinit(allocator);
         self.posix_open_fds.deinit(allocator);
+        self.win_cert_contexts.deinit(allocator);
+        self.win_sock_ios.deinit(allocator);
         self.win_watches.deinit(allocator);
         self.mapped_views.deinit(allocator);
         self.win_handles.deinit(allocator);
@@ -464,6 +694,30 @@ const win32 = if (builtin.os.tag == .windows) struct {
     ) callconv(.winapi) i32;
     extern "kernel32" fn GetExitCodeProcess(proc_h: *anyopaque, code_out: *u32) callconv(.winapi) i32;
     extern "kernel32" fn TerminateProcess(proc_h: *anyopaque, code: u32) callconv(.winapi) i32;
+    extern "kernel32" fn LoadLibraryExW(name: [*:0]const u16, file_null: ?*anyopaque, flags: u32) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn SwitchToThread() callconv(.winapi) i32;
+    extern "kernel32" fn GetSystemInfo(info_out: [*]u8) callconv(.winapi) void;
+    extern "kernel32" fn CreateIoCompletionPort(
+        file_h: ?*anyopaque,
+        existing_port: ?*anyopaque,
+        comp_key: usize,
+        concurrent_threads: u32,
+    ) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn GetQueuedCompletionStatusEx(
+        port_h: *anyopaque,
+        entries_out: [*][4]usize,
+        entry_cap: u32,
+        num_removed_out: *u32,
+        timeout_ms: u32,
+        alertable: i32,
+    ) callconv(.winapi) i32;
+    extern "kernel32" fn PostQueuedCompletionStatus(
+        port_h: *anyopaque,
+        bytes_transferred: u32,
+        comp_key: usize,
+        overlapped: ?*anyopaque,
+    ) callconv(.winapi) i32;
+    extern "kernel32" fn SetFileCompletionNotificationModes(handle: *anyopaque, mode_flags: u8) callconv(.winapi) i32;
 } else struct {};
 
 /// Direct NT `ntdll.dll` C-ABI declarations compiled only when targeting a Windows host.
@@ -589,6 +843,28 @@ const darwin_c = if (builtin.os.tag == .macos) struct {
     ) c_int;
     extern "c" fn waitpid(pid: c_int, status_out: ?*c_int, opts: c_int) c_int;
     extern "c" fn kill(pid: c_int, sig: c_int) c_int;
+    extern "c" fn getentropy(buf: [*]u8, len: usize) c_int;
+    extern "c" fn arc4random_buf(buf: [*]u8, len: usize) void;
+    extern "c" fn __ulock_wait(operation: u32, addr: *const anyopaque, value: u64, timeout_us: u32) c_int;
+    extern "c" fn __ulock_wait2(operation: u32, addr: *const anyopaque, value: u64, timeout_ns: u64, value2: u64) c_int;
+    extern "c" fn __ulock_wake(operation: u32, addr: *const anyopaque, wake_value: u64) c_int;
+    extern "c" fn sched_yield() c_int;
+    extern "c" fn sysconf(name_code: c_int) isize;
+    extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
+    extern "c" fn socketpair(domain: c_int, sock_type: c_int, protocol: c_int, sv_out: *[2]c_int) c_int;
+    extern "c" fn bind(sock_fd: c_int, addr: [*]const u8, addr_len: u32) c_int;
+    extern "c" fn listen(sock_fd: c_int, backlog: c_int) c_int;
+    extern "c" fn accept(sock_fd: c_int, addr: ?[*]u8, addr_len: ?*u32) c_int;
+    extern "c" fn connect(sock_fd: c_int, addr: [*]const u8, addr_len: u32) c_int;
+    extern "c" fn recv(sock_fd: c_int, buf: [*]u8, len: usize, flags: c_int) isize;
+    extern "c" fn send(sock_fd: c_int, buf: [*]const u8, len: usize, flags: c_int) isize;
+    extern "c" fn recvfrom(sock_fd: c_int, buf: [*]u8, len: usize, flags: c_int, src_addr: ?[*]u8, addr_len: ?*u32) isize;
+    extern "c" fn sendto(sock_fd: c_int, buf: [*]const u8, len: usize, flags: c_int, dest_addr: ?[*]const u8, addr_len: u32) isize;
+    extern "c" fn setsockopt(sock_fd: c_int, level: c_int, opt_name: c_int, opt_val: ?[*]const u8, opt_len: u32) c_int;
+    extern "c" fn getsockopt(sock_fd: c_int, level: c_int, opt_name: c_int, opt_val: ?[*]u8, opt_len: *u32) c_int;
+    extern "c" fn getsockname(sock_fd: c_int, addr: [*]u8, addr_len: *u32) c_int;
+    extern "c" fn getpeername(sock_fd: c_int, addr: [*]u8, addr_len: *u32) c_int;
+    extern "c" fn shutdown(sock_fd: c_int, how: c_int) c_int;
 } else struct {};
 
 // --------------------------------------- CONSTS ----------------------------------------
@@ -599,6 +875,8 @@ const MAX_HOST_HANDLES: usize = 4_096;
 const MAX_SHIM_PATH_UNITS: usize = 32_768;
 /// Maximum UTF-16 code units in a Win32 `lpEnvironment` block marshaled across the `MirVm` FFI boundary.
 const MAX_SHIM_ENV_UNITS: usize = 262_144;
+/// Maximum finite futex sleep duration inside single-threaded `MirVm` oracle evaluation (ms).
+const MAX_SHIM_FUTEX_SLEEP_MS: u32 = 5_000;
 /// Base `byte_offset` on `dangling_empty_alloc` for standard input (`0x0001_0000`).
 const STD_IN_TOKEN: u32 = 0x0001_0000;
 /// Base `byte_offset` on `dangling_empty_alloc` for standard output (`0x0001_0001`).
@@ -607,16 +885,38 @@ const STD_OUT_TOKEN: u32 = 0x0001_0001;
 const STD_ERR_TOKEN: u32 = 0x0001_0002;
 /// Base `byte_offset` on `dangling_empty_alloc` for allocated `win_handles` slots (`0x0002_0000 + idx`).
 const HANDLE_SLOT_BASE: u32 = 0x0002_0000;
+/// Synthetic `DefId` sentinel identifying a dynamically resolved `ConnectEx` callable in `MirVm`.
+const EXT_FN_DEF_CONNECT_EX: u32 = 0xFFFF_FFF1;
+/// Synthetic `DefId` sentinel identifying a dynamically resolved `AcceptEx` callable in `MirVm`.
+const EXT_FN_DEF_ACCEPT_EX: u32 = 0xFFFF_FFF2;
+/// `LoadLibraryExW` flag restricting DLL search strictly to `%SystemRoot%\System32` (`0x0000_0800`).
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+/// Raw 16-byte little-endian `GUID` representation of `WSAID_CONNECTEX`.
+const WSAID_CONNECTEX_BYTES = [16]u8{
+    0xB9, 0x07, 0xA2, 0x25, 0xF3, 0xDD, 0x60, 0x46,
+    0x8E, 0xE9, 0x76, 0xE5, 0x8C, 0x74, 0x06, 0x3E,
+};
+/// Raw 16-byte little-endian `GUID` representation of `WSAID_ACCEPTEX`.
+const WSAID_ACCEPTEX_BYTES = [16]u8{
+    0xF1, 0x7D, 0x36, 0xB5, 0xAC, 0xCB, 0xCF, 0x11,
+    0x95, 0xCA, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92,
+};
 
 /// $O(1)$ lookup table mapping `@link(name: "…")` extern symbols in `core.sys` to `ShimOp`.
 const SHIM_OP_MAP = std.StaticStringMap(ShimOp).initComptime(.{
+    .{ "AcceptEx", .win_accept_ex },
+    .{ "BCryptGenRandom", .win_bcrypt_gen_random },
     .{ "CancelIoEx", .win_cancel_io_ex },
+    .{ "CertCloseStore", .win_cert_close_store },
+    .{ "CertEnumCertificatesInStore", .win_cert_enum_certificates_in_store },
+    .{ "CertOpenSystemStoreW", .win_cert_open_system_store_w },
     .{ "CloseHandle", .win_close_handle },
     .{ "CreateDirectoryW", .win_create_directory_w },
     .{ "CreateEventW", .win_create_event_w },
     .{ "CreateFileMappingW", .win_create_file_mapping_w },
     .{ "CreateFileW", .win_create_file_w },
     .{ "CreateHardLinkW", .win_create_hard_link_w },
+    .{ "CreateIoCompletionPort", .win_create_io_completion_port },
     .{ "CreatePipe", .win_create_pipe },
     .{ "CreateProcessW", .win_create_process_w },
     .{ "DeleteFileW", .win_delete_file_w },
@@ -649,7 +949,9 @@ const SHIM_OP_MAP = std.StaticStringMap(ShimOp).initComptime(.{
     .{ "GetModuleHandleW", .win_get_module_handle_w },
     .{ "GetOverlappedResult", .win_get_overlapped_result },
     .{ "GetProcAddress", .win_get_proc_address },
+    .{ "GetQueuedCompletionStatusEx", .win_get_queued_completion_status_ex },
     .{ "GetStdHandle", .win_get_std_handle },
+    .{ "GetSystemInfo", .win_get_system_info },
     .{ "GetSystemTimePreciseAsFileTime", .win_get_system_time_precise },
     .{ "GetTempPathW", .win_get_temp_path_w },
     .{ "InitializeProcThreadAttributeList", .win_init_proc_thread_attr_list },
@@ -657,6 +959,7 @@ const SHIM_OP_MAP = std.StaticStringMap(ShimOp).initComptime(.{
     .{ "MapViewOfFile", .win_map_view_of_file },
     .{ "MoveFileExW", .win_move_file_ex_w },
     .{ "NtCreateFile", .win_nt_create_file },
+    .{ "PostQueuedCompletionStatus", .win_post_queued_completion_status },
     .{ "QueryPerformanceCounter", .win_query_performance_counter },
     .{ "QueryPerformanceFrequency", .win_query_performance_frequency },
     .{ "ReadDirectoryChangesW", .win_read_directory_changes_w },
@@ -672,35 +975,62 @@ const SHIM_OP_MAP = std.StaticStringMap(ShimOp).initComptime(.{
     .{ "SetEndOfFile", .win_set_end_of_file },
     .{ "SetEnvironmentVariableW", .win_set_environment_variable_w },
     .{ "SetFileAttributesW", .win_set_file_attributes_w },
+    .{ "SetFileCompletionNotificationModes", .win_set_file_completion_notification_modes },
     .{ "SetFileInformationByHandle", .win_set_file_info_by_handle },
     .{ "SetFilePointerEx", .win_set_file_pointer_ex },
     .{ "SetHandleInformation", .win_set_handle_information },
     .{ "SetLastError", .win_set_last_error },
     .{ "Sleep", .win_sleep },
+    .{ "SwitchToThread", .win_switch_to_thread },
     .{ "TerminateProcess", .win_terminate_process },
     .{ "UnlockFileEx", .win_unlock_file_ex },
     .{ "UnmapViewOfFile", .win_unmap_view_of_file },
     .{ "UpdateProcThreadAttribute", .win_update_proc_thread_attr },
+    .{ "WSACleanup", .win_wsa_cleanup },
+    .{ "WSAGetLastError", .win_wsa_get_last_error },
+    .{ "WSAIoctl", .win_wsa_ioctl },
+    .{ "WSAPoll", .win_wsa_poll },
+    .{ "WSARecv", .win_wsa_recv },
+    .{ "WSASend", .win_wsa_send },
+    .{ "WSASocketW", .win_wsa_socket_w },
+    .{ "WSAStartup", .win_wsa_startup },
     .{ "WaitForSingleObject", .win_wait_for_single_object },
+    .{ "WaitOnAddress", .win_wait_on_address },
+    .{ "WakeByAddressAll", .win_wake_by_address_all },
+    .{ "WakeByAddressSingle", .win_wake_by_address_single },
     .{ "WriteFile", .win_write_file },
     .{ "_NSGetEnviron", .posix_ns_get_environ },
     .{ "_NSGetExecutablePath", .posix_ns_get_executable_path },
     .{ "__errno_location", .posix_errno_location },
     .{ "__error", .posix_errno_location },
     .{ "__getdirentries64", .posix_getdirentries64 },
+    .{ "__ulock_wait", .posix_ulock_wait },
+    .{ "__ulock_wait2", .posix_ulock_wait2 },
+    .{ "__ulock_wake", .posix_ulock_wake },
     .{ "_cx_rt_get_argc", .rt_get_argc },
     .{ "_cx_rt_get_argv", .rt_get_argv },
     .{ "_exit", .posix_exit },
+    .{ "accept", .net_accept },
+    .{ "accept4", .posix_accept4 },
+    .{ "arc4random_buf", .posix_arc4random_buf },
+    .{ "bind", .net_bind },
     .{ "chdir", .posix_chdir },
     .{ "clock_gettime", .posix_clock_gettime },
     .{ "clock_gettime_nsec_np", .posix_clock_gettime_nsec_np },
     .{ "clonefileat", .posix_clonefileat },
     .{ "close", .posix_close },
+    .{ "closesocket", .win_closesocket },
+    .{ "connect", .net_connect },
     .{ "copy_file_range", .posix_copy_file_range },
     .{ "dlsym", .posix_dlsym },
+    .{ "epoll_create1", .posix_epoll_create1 },
+    .{ "epoll_ctl", .posix_epoll_ctl },
+    .{ "epoll_pwait", .posix_epoll_pwait },
+    .{ "eventfd", .posix_eventfd },
     .{ "fchmod", .posix_fchmod },
     .{ "fcntl", .posix_fcntl },
     .{ "fcopyfile", .posix_fcopyfile },
+    .{ "fd_fdstat_set_flags", .wasi_fd_fdstat_set_flags },
     .{ "fdatasync", .posix_fdatasync },
     .{ "flock", .posix_flock },
     .{ "fstat", .posix_fstat },
@@ -710,17 +1040,23 @@ const SHIM_OP_MAP = std.StaticStringMap(ShimOp).initComptime(.{
     .{ "fsync", .posix_fsync },
     .{ "ftruncate", .posix_ftruncate },
     .{ "getcwd", .posix_getcwd },
+    .{ "getentropy", .posix_getentropy },
     .{ "getenv", .posix_getenv },
+    .{ "getpeername", .net_getpeername },
     .{ "getpid", .posix_getpid },
+    .{ "getsockname", .net_getsockname },
+    .{ "getsockopt", .net_getsockopt },
     .{ "inotify_add_watch", .posix_inotify_add_watch },
     .{ "inotify_init1", .posix_inotify_init1 },
     .{ "inotify_rm_watch", .posix_inotify_rm_watch },
     .{ "ioctl", .posix_ioctl },
+    .{ "ioctlsocket", .win_ioctlsocket },
     .{ "isatty", .posix_isatty },
     .{ "kevent64", .posix_kevent64 },
     .{ "kill", .posix_kill },
     .{ "kqueue", .posix_kqueue },
     .{ "linkat", .posix_linkat },
+    .{ "listen", .net_listen },
     .{ "lseek", .posix_lseek },
     .{ "lstat", .posix_lstat },
     .{ "lstat$INODE64", .posix_lstat },
@@ -746,16 +1082,33 @@ const SHIM_OP_MAP = std.StaticStringMap(ShimOp).initComptime(.{
     .{ "posix_spawnp", .posix_spawnp },
     .{ "pread", .posix_pread },
     .{ "pwrite", .posix_pwrite },
+    .{ "random_get", .wasi_random_get },
     .{ "read", .posix_read },
     .{ "readlinkat", .posix_readlinkat },
     .{ "readv", .posix_readv },
     .{ "realpath", .posix_realpath },
+    .{ "recv", .net_recv },
+    .{ "recvfrom", .net_recvfrom },
     .{ "renameat", .posix_renameat },
+    .{ "sched_yield", .posix_sched_yield },
+    .{ "send", .net_send },
+    .{ "sendto", .net_sendto },
     .{ "setenv", .posix_setenv },
+    .{ "setsockopt", .net_setsockopt },
+    .{ "shutdown", .net_shutdown },
+    .{ "sock_accept", .wasi_sock_accept },
+    .{ "sock_recv", .wasi_sock_recv },
+    .{ "sock_send", .wasi_sock_send },
+    .{ "sock_shutdown", .wasi_sock_shutdown },
+    .{ "socket", .posix_socket },
+    .{ "socketpair", .posix_socketpair },
     .{ "stat", .posix_stat },
     .{ "stat$INODE64", .posix_stat },
     .{ "symlinkat", .posix_symlinkat },
     .{ "syscall", .posix_syscall },
+    .{ "sysconf", .posix_sysconf },
+    .{ "timerfd_create", .posix_timerfd_create },
+    .{ "timerfd_settime", .posix_timerfd_settime },
     .{ "unlinkat", .posix_unlinkat },
     .{ "unsetenv", .posix_unsetenv },
     .{ "waitpid", .posix_waitpid },
@@ -1026,6 +1379,184 @@ fn resolveWinOsHandle(vm: *MirVm, handle_ptr: SymbolicPtr) ?*anyopaque {
     return null;
 }
 
+/// Resolves a `SymbolicPtr` to either an `.os_handle` or `.socket_handle` host `HANDLE` (`CreateIoCompletionPort`, `CancelIoEx`).
+fn resolveWinOsOrSocketHandle(vm: *MirVm, handle_ptr: SymbolicPtr) ?*anyopaque {
+    if (builtin.os.tag != .windows) return null;
+    if (resolveWinOsHandle(vm, handle_ptr)) |os_h| return os_h;
+    if (handle_ptr.alloc_id == vm.dangling_empty_alloc) {
+        if (resolveRawWinHandleOpt(ensureSysState(vm), handle_ptr.byte_offset, .socket_handle)) |sock_bits| {
+            return @ptrFromInt(sock_bits);
+        }
+    }
+    return null;
+}
+
+/// Looks up a mutable `WinHandleSlot` for a `MirVm` Winsock `SOCKET` (`usize` token `HANDLE_SLOT_BASE + idx`).
+fn resolveWinSocketSlotMut(sys_st: *VmHostSysState, vm_sock: u64) ?*WinHandleSlot {
+    if (vm_sock < HANDLE_SLOT_BASE or vm_sock > std.math.maxInt(u32)) return null;
+    const idx: usize = @intCast(vm_sock - HANDLE_SLOT_BASE);
+    if (idx >= sys_st.win_handles.items.len) return null;
+    const slot = &sys_st.win_handles.items[idx];
+    if (slot.kind != .socket_handle) return null;
+    return slot;
+}
+
+// ------------------ Win32 Subsystem Loaders -------------------
+
+/// Lazily loads `bcrypt.dll` (`BCryptGenRandom`) from `System32` on Windows hosts.
+fn ensureWinBcrypt(sys_st: *VmHostSysState) bool {
+    if (builtin.os.tag != .windows) return false;
+    if (!sys_st.win_dyn.is_bcrypt_loaded) {
+        sys_st.win_dyn.is_bcrypt_loaded = true;
+        const dll_w = [_:0]u16{ 'b', 'c', 'r', 'y', 'p', 't', '.', 'd', 'l', 'l' };
+        if (win32.LoadLibraryExW(&dll_w, null, LOAD_LIBRARY_SEARCH_SYSTEM32)) |mod_h| {
+            if (win32.GetProcAddress(mod_h, "BCryptGenRandom")) |proc_ptr| {
+                sys_st.win_dyn.bcrypt_gen_random = @ptrCast(@alignCast(proc_ptr));
+            }
+        }
+    }
+    return sys_st.win_dyn.bcrypt_gen_random != null;
+}
+
+/// Lazily loads `ws2_32.dll` (and optional `mswsock.dll` `AcceptEx`) from `System32` on Windows hosts.
+fn ensureWinWs2(sys_st: *VmHostSysState) bool {
+    if (builtin.os.tag != .windows) return false;
+    if (!sys_st.win_dyn.is_ws2_loaded) {
+        sys_st.win_dyn.is_ws2_loaded = true;
+        const ws2_w = [_:0]u16{ 'w', 's', '2', '_', '3', '2', '.', 'd', 'l', 'l' };
+        if (win32.LoadLibraryExW(&ws2_w, null, LOAD_LIBRARY_SEARCH_SYSTEM32)) |mod_h| {
+            if (win32.GetProcAddress(mod_h, "WSAStartup")) |fn_p| sys_st.win_dyn.wsa_startup = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "WSACleanup")) |fn_p| sys_st.win_dyn.wsa_cleanup = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "WSAGetLastError")) |fn_p| sys_st.win_dyn.wsa_get_last_error = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "WSASocketW")) |fn_p| sys_st.win_dyn.wsa_socket_w = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "closesocket")) |fn_p| sys_st.win_dyn.closesocket = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "ioctlsocket")) |fn_p| sys_st.win_dyn.ioctlsocket = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "bind")) |fn_p| sys_st.win_dyn.bind = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "listen")) |fn_p| sys_st.win_dyn.listen = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "accept")) |fn_p| sys_st.win_dyn.accept = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "connect")) |fn_p| sys_st.win_dyn.connect = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "recv")) |fn_p| sys_st.win_dyn.recv = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "send")) |fn_p| sys_st.win_dyn.send = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "recvfrom")) |fn_p| sys_st.win_dyn.recvfrom = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "sendto")) |fn_p| sys_st.win_dyn.sendto = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "setsockopt")) |fn_p| sys_st.win_dyn.setsockopt = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "getsockopt")) |fn_p| sys_st.win_dyn.getsockopt = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "getsockname")) |fn_p| sys_st.win_dyn.getsockname = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "getpeername")) |fn_p| sys_st.win_dyn.getpeername = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "shutdown")) |fn_p| sys_st.win_dyn.shutdown = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "WSAIoctl")) |fn_p| sys_st.win_dyn.wsa_ioctl = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "WSARecv")) |fn_p| sys_st.win_dyn.wsa_recv = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "WSASend")) |fn_p| sys_st.win_dyn.wsa_send = @ptrCast(@alignCast(fn_p));
+            if (win32.GetProcAddress(mod_h, "WSAPoll")) |fn_p| sys_st.win_dyn.wsa_poll = @ptrCast(@alignCast(fn_p));
+        }
+        const mswsock_w = [_:0]u16{ 'm', 's', 'w', 's', 'o', 'c', 'k', '.', 'd', 'l', 'l' };
+        if (win32.LoadLibraryExW(&mswsock_w, null, LOAD_LIBRARY_SEARCH_SYSTEM32)) |msw_h| {
+            if (win32.GetProcAddress(msw_h, "AcceptEx")) |fn_p| sys_st.win_dyn.accept_ex = @ptrCast(@alignCast(fn_p));
+        }
+    }
+    return sys_st.win_dyn.wsa_socket_w != null;
+}
+
+/// Lazily loads `crypt32.dll` root certificate store entry points from `System32` on Windows hosts.
+fn ensureWinCrypt32(sys_st: *VmHostSysState) bool {
+    if (builtin.os.tag != .windows) return false;
+    if (!sys_st.win_dyn.is_crypt32_loaded) {
+        sys_st.win_dyn.is_crypt32_loaded = true;
+        const dll_w = [_:0]u16{ 'c', 'r', 'y', 'p', 't', '3', '2', '.', 'd', 'l', 'l' };
+        if (win32.LoadLibraryExW(&dll_w, null, LOAD_LIBRARY_SEARCH_SYSTEM32)) |mod_h| {
+            if (win32.GetProcAddress(mod_h, "CertOpenSystemStoreW")) |fn_p| {
+                sys_st.win_dyn.cert_open_system_store_w = @ptrCast(@alignCast(fn_p));
+            }
+            if (win32.GetProcAddress(mod_h, "CertEnumCertificatesInStore")) |fn_p| {
+                sys_st.win_dyn.cert_enum_certificates_in_store = @ptrCast(@alignCast(fn_p));
+            }
+            if (win32.GetProcAddress(mod_h, "CertFreeCertificateContext")) |fn_p| {
+                sys_st.win_dyn.cert_free_certificate_context = @ptrCast(@alignCast(fn_p));
+            }
+            if (win32.GetProcAddress(mod_h, "CertCloseStore")) |fn_p| {
+                sys_st.win_dyn.cert_close_store = @ptrCast(@alignCast(fn_p));
+            }
+        }
+    }
+    return sys_st.win_dyn.cert_open_system_store_w != null;
+}
+
+/// Synchronizes `sys_st.wsa_last_error` and `sys_st.win_last_error` after a Winsock2 host call.
+fn syncWinSocketError(sys_st: *VmHostSysState) void {
+    if (builtin.os.tag != .windows) return;
+    if (sys_st.win_dyn.wsa_get_last_error) |err_fn| {
+        const err_code = err_fn();
+        sys_st.wsa_last_error = err_code;
+        sys_st.win_last_error = @bitCast(err_code);
+    } else {
+        const win_err = win32.GetLastError();
+        sys_st.win_last_error = win_err;
+        sys_st.wsa_last_error = @bitCast(win_err);
+    }
+}
+
+/// Sets an explicit Winsock2 error code in both `wsa_last_error` and `win_last_error`.
+inline fn setWinSocketError(sys_st: *VmHostSysState, err_code: i32) void {
+    sys_st.wsa_last_error = err_code;
+    sys_st.win_last_error = @bitCast(err_code);
+}
+
+/// Allocates or reuses a synthetic `MirVm` `extern` callable slot for `ConnectEx` / `AcceptEx`.
+fn ensureWinExtCallable(vm: *MirVm, sys_st: *VmHostSysState, base_entry: VmCallableEntry, is_connect_ex: bool) VmEvalError!SymbolicPtr {
+    const cached_slot = if (is_connect_ex) &sys_st.connect_ex_callable_idx else &sys_st.accept_ex_callable_idx;
+    if (cached_slot.*) |existing_idx| {
+        return .{ .alloc_id = ComptimeAllocId.fromFnIndex(existing_idx), .byte_offset = 0 };
+    }
+    const eff_sym_table = vm.options.sym_table orelse vm.sym_table;
+    var resolved_sym = base_entry.symbol_index;
+    if (resolved_sym.isNone() and !base_entry.def_id.isNone()) {
+        resolved_sym = eff_sym_table.def_to_symbol.get(base_entry.def_id.asInt()) orelse .none;
+    }
+    const new_idx: u32 = @intCast(vm.callables.items.len);
+    const sentinel_def = DefId.fromInt(if (is_connect_ex) EXT_FN_DEF_CONNECT_EX else EXT_FN_DEF_ACCEPT_EX);
+    vm.callables.append(vm.allocator, .{
+        .body = null,
+        .def_id = sentinel_def,
+        .symbol_index = resolved_sym,
+        .is_extern = true,
+    }) catch return error.OutOfMemory;
+    cached_slot.* = new_idx;
+    return .{ .alloc_id = ComptimeAllocId.fromFnIndex(new_idx), .byte_offset = 0 };
+}
+
+/// Fills `out_slice` from the host kernel CSPRNG (`BCryptGenRandom`, `SYS_getrandom`, or `arc4random_buf`).
+fn fillHostRandomBytes(sys_st: *VmHostSysState, out_slice: []u8) bool {
+    if (out_slice.len == 0) return true;
+    if (builtin.os.tag == .windows) {
+        if (!ensureWinBcrypt(sys_st)) return false;
+        const rng_fn = sys_st.win_dyn.bcrypt_gen_random.?;
+        var pos: usize = 0;
+        while (pos < out_slice.len) {
+            const chunk_len: u32 = @intCast(@min(out_slice.len - pos, 1_048_576));
+            if (rng_fn(null, out_slice[pos..].ptr, chunk_len, 0x0000_0002) != 0) return false;
+            pos += chunk_len;
+        }
+        return true;
+    } else if (builtin.os.tag == .linux) {
+        var pos: usize = 0;
+        while (pos < out_slice.len) {
+            const raw_rc = std.os.linux.getrandom(out_slice[pos..].ptr, out_slice.len - pos, 0);
+            const signed_rc: isize = @bitCast(raw_rc);
+            if (signed_rc < 0) {
+                if (signed_rc == -4) continue;  // Retry on `EINTR`.
+                return false;
+            }
+            if (signed_rc == 0) return false;
+            pos += @intCast(signed_rc);
+        }
+        return true;
+    } else if (builtin.os.tag == .macos) {
+        darwin_c.arc4random_buf(out_slice.ptr, out_slice.len);
+        return true;
+    }
+    return false;
+}
+
 /// Evaluates `_cx_rt_get_argc` / `_cx_rt_get_argv` matching `diff_oracle`'s 1-arg `[exe_path, null]` launch.
 fn evalRuntimeProcessArgs(vm: *MirVm, op: ShimOp, ret_ty: TypeId, span: Span) VmEvalError!RegSlot {
     if (op == .rt_get_argc) {
@@ -1052,6 +1583,7 @@ fn evalRuntimeProcessArgs(vm: *MirVm, op: ShimOp, ret_ty: TypeId, span: Span) Vm
 fn evalWindowsHostOp(
     vm: *MirVm,
     frame_idx: usize,
+    entry: VmCallableEntry,
     op: ShimOp,
     call_site: mir.MirCallSite,
     ret_ty: TypeId,
@@ -1204,12 +1736,15 @@ fn evalWindowsHostOp(
             const h_ptr = argPtr(vm, frame_idx, call_site, 0);
             if (h_ptr.alloc_id == vm.dangling_empty_alloc and h_ptr.byte_offset >= HANDLE_SLOT_BASE) {
                 const idx: usize = h_ptr.byte_offset - HANDLE_SLOT_BASE;
-                if (idx < sys_st.win_handles.items.len and sys_st.win_handles.items[idx].kind == .os_handle) {
-                    const raw_bits = sys_st.win_handles.items[idx].raw_bits;
-                    sys_st.win_handles.items[idx] = .{};
-                    const ok = win32.CloseHandle(@ptrFromInt(raw_bits));
-                    sys_st.win_last_error = win32.GetLastError();
-                    return try retSigned(vm, ret_ty, ok);
+                if (idx < sys_st.win_handles.items.len) {
+                    const kind = sys_st.win_handles.items[idx].kind;
+                    if (kind == .os_handle or kind == .iocp_handle) {
+                        const raw_bits = sys_st.win_handles.items[idx].raw_bits;
+                        sys_st.win_handles.items[idx] = .{};
+                        const ok = win32.CloseHandle(@ptrFromInt(raw_bits));
+                        sys_st.win_last_error = win32.GetLastError();
+                        return try retSigned(vm, ret_ty, ok);
+                    }
                 }
             }
             sys_st.win_last_error = 6;
@@ -1755,7 +2290,7 @@ fn evalWindowsHostOp(
         },
         .win_get_overlapped_result => {
             const dir_vm_h = argPtr(vm, frame_idx, call_site, 0);
-            const os_h = resolveWinOsHandle(vm, dir_vm_h) orelse {
+            const os_h = resolveWinOsOrSocketHandle(vm, dir_vm_h) orelse {
                 sys_st.win_last_error = 6;
                 return try retSigned(vm, ret_ty, 0);
             };
@@ -1782,19 +2317,45 @@ fn evalWindowsHostOp(
                     return try retSigned(vm, ret_ty, ok);
                 }
             }
+            for (sys_st.win_sock_ios.items, 0..) |sock_rec, s_i| {
+                if (sock_rec.sock_token == dir_vm_h.byte_offset and
+                    sock_rec.vm_overlapped.alloc_id == ov_ptr.alloc_id and
+                    sock_rec.vm_overlapped.byte_offset == ov_ptr.byte_offset)
+                {
+                    var xfer: u32 = 0;
+                    const ok = win32.GetOverlappedResult(os_h, sock_rec.host_overlapped, &xfer, wait_flag);
+                    sys_st.win_last_error = win32.GetLastError();
+                    sys_st.wsa_last_error = @bitCast(sys_st.win_last_error);
+                    if (ok != 0) {
+                        if (sock_rec.is_recv and xfer > 0 and xfer <= sock_rec.buf_len and !sock_rec.vm_buf.alloc_id.isNullOrNone()) {
+                            try vm.writeScalarBytes(sock_rec.vm_buf, 0, sock_rec.host_buf[0..xfer]);
+                        }
+                        if (!xfer_out.alloc_id.isNullOrNone()) try writeVmU32(vm, xfer_out, xfer);
+                        vm.allocator.free(sock_rec.host_buf);
+                        vm.allocator.destroy(sock_rec.host_overlapped);
+                        _ = sys_st.win_sock_ios.swapRemove(s_i);
+                    }
+                    return try retSigned(vm, ret_ty, ok);
+                }
+            }
             sys_st.win_last_error = 87;
             return try retSigned(vm, ret_ty, 0);
         },
         .win_cancel_io_ex => {
             const dir_vm_h = argPtr(vm, frame_idx, call_site, 0);
-            const os_h = resolveWinOsHandle(vm, dir_vm_h) orelse {
+            const os_h = resolveWinOsOrSocketHandle(vm, dir_vm_h) orelse {
                 sys_st.win_last_error = 6;
                 return try retSigned(vm, ret_ty, 0);
             };
+            const ov_filter = argPtr(vm, frame_idx, call_site, 1);
+            const has_ov_filter = !ov_filter.alloc_id.isNullOrNone();
             var idx: usize = 0;
             while (idx < sys_st.win_watches.items.len) {
                 const watch_rec = sys_st.win_watches.items[idx];
-                if (watch_rec.dir_token == dir_vm_h.byte_offset) {
+                const matches_ov = !has_ov_filter or
+                    (watch_rec.vm_overlapped.alloc_id == ov_filter.alloc_id and
+                        watch_rec.vm_overlapped.byte_offset == ov_filter.byte_offset);
+                if (watch_rec.dir_token == dir_vm_h.byte_offset and matches_ov) {
                     _ = win32.CancelIoEx(os_h, watch_rec.host_overlapped);
                     vm.allocator.free(watch_rec.host_buf);
                     vm.allocator.destroy(watch_rec.host_overlapped);
@@ -1802,6 +2363,25 @@ fn evalWindowsHostOp(
                 } else {
                     idx += 1;
                 }
+            }
+            var sock_idx: usize = 0;
+            var canceled_sock_ov = false;
+            while (sock_idx < sys_st.win_sock_ios.items.len) {
+                const sock_rec = sys_st.win_sock_ios.items[sock_idx];
+                const matches_ov = !has_ov_filter or
+                    (sock_rec.vm_overlapped.alloc_id == ov_filter.alloc_id and
+                        sock_rec.vm_overlapped.byte_offset == ov_filter.byte_offset);
+                if (sock_rec.sock_token == dir_vm_h.byte_offset and matches_ov) {
+                    _ = win32.CancelIoEx(os_h, sock_rec.host_overlapped);
+                    canceled_sock_ov = true;
+                    sock_idx += 1;
+                } else {
+                    sock_idx += 1;
+                }
+            }
+            if (canceled_sock_ov and has_ov_filter) {
+                sys_st.win_last_error = win32.GetLastError();
+                return try retSigned(vm, ret_ty, 1);
             }
             const ok = win32.CancelIoEx(os_h, null);
             sys_st.win_last_error = win32.GetLastError();
@@ -2341,6 +2921,1291 @@ fn evalWindowsHostOp(
             }
             return try retSigned(vm, ret_ty, 6);
         },
+        .win_bcrypt_gen_random => {
+            const buf_out = argPtr(vm, frame_idx, call_site, 1);
+            const buf_bytes: u32 = @truncate(try argU64(vm, frame_idx, call_site, 2));
+            const flags: u32 = @truncate(try argU64(vm, frame_idx, call_site, 3));
+            if (buf_bytes > vm.options.mem_limit) return error.ResourceLimitExceeded;
+            if (buf_bytes == 0) return try retSigned(vm, ret_ty, 0);
+            if (!ensureWinBcrypt(sys_st)) return try retSigned(vm, ret_ty, -1_073_741_823);
+            const host_buf = vm.allocator.alloc(u8, buf_bytes) catch return error.OutOfMemory;
+            defer vm.allocator.free(host_buf);
+            const nt_status = sys_st.win_dyn.bcrypt_gen_random.?(null, host_buf.ptr, buf_bytes, flags);
+            if (nt_status == 0) {
+                try vm.writeScalarBytes(buf_out, 0, host_buf);
+            }
+            return try retSigned(vm, ret_ty, nt_status);
+        },
+        .win_wait_on_address => {
+            const addr_ptr = argPtr(vm, frame_idx, call_site, 0);
+            const cmp_ptr = argPtr(vm, frame_idx, call_site, 1);
+            const addr_bytes: usize = @intCast(try argU64(vm, frame_idx, call_site, 2));
+            const timeout_ms: u32 = @truncate(try argU64(vm, frame_idx, call_site, 3));
+            if (addr_bytes != 1 and addr_bytes != 2 and addr_bytes != 4 and addr_bytes != 8) {
+                sys_st.win_last_error = 87;
+                return try retSigned(vm, ret_ty, 0);
+            }
+            var cur_bytes: [8]u8 = @splat(0);
+            var cmp_bytes: [8]u8 = @splat(0);
+            try vm.readScalarBytes(addr_ptr, 0, cur_bytes[0..addr_bytes]);
+            try vm.readScalarBytes(cmp_ptr, 0, cmp_bytes[0..addr_bytes]);
+            if (!std.mem.eql(u8, cur_bytes[0..addr_bytes], cmp_bytes[0..addr_bytes])) {
+                sys_st.win_last_error = 0;
+                return try retSigned(vm, ret_ty, 1);
+            }
+            if (timeout_ms != 0xFFFF_FFFF and timeout_ms > 0) {
+                win32.Sleep(@min(timeout_ms, MAX_SHIM_FUTEX_SLEEP_MS));
+            }
+            sys_st.win_last_error = 1460;
+            return try retSigned(vm, ret_ty, 0);
+        },
+        .win_wake_by_address_single, .win_wake_by_address_all => {
+            return .{ .scalar_u64 = 0 };
+        },
+        .win_switch_to_thread => {
+            return try retSigned(vm, ret_ty, win32.SwitchToThread());
+        },
+        .win_get_system_info => {
+            const out_ptr = argPtr(vm, frame_idx, call_site, 0);
+            var info_buf: [48]u8 align(8) = @splat(0);
+            win32.GetSystemInfo(&info_buf);
+            try vm.writeScalarBytes(out_ptr, 0, &info_buf);
+            const ptr_align = vm.options.target_layout.ptr_align_log2;
+            try vm.writePointerAt(try vm.advanceSymbolicPtr(out_ptr, 8), ptr_align, SymbolicPtr.NULL);
+            try vm.writePointerAt(try vm.advanceSymbolicPtr(out_ptr, 16), ptr_align, SymbolicPtr.NULL);
+            return .{ .scalar_u64 = 0 };
+        },
+        .win_create_io_completion_port => {
+            const file_vm_h = argPtr(vm, frame_idx, call_site, 0);
+            const existing_vm_h = argPtr(vm, frame_idx, call_site, 1);
+            const comp_key: usize = @intCast(try argU64(vm, frame_idx, call_site, 2));
+            const concurrent_threads: u32 = @truncate(try argU64(vm, frame_idx, call_site, 3));
+            if (existing_vm_h.alloc_id.isNullOrNone() and
+                file_vm_h.alloc_id == vm.dangling_empty_alloc and
+                file_vm_h.byte_offset == std.math.maxInt(u32))
+            {
+                const port_h = win32.CreateIoCompletionPort(
+                    @ptrFromInt(invalid_handle_val),
+                    null,
+                    0,
+                    concurrent_threads,
+                );
+                sys_st.win_last_error = win32.GetLastError();
+                if (port_h == null) return retPtr(SymbolicPtr.NULL);
+                return retPtr(try registerWinHandle(vm, .iocp_handle, @intFromPtr(port_h.?)));
+            }
+            const port_bits = resolveRawWinHandleOpt(sys_st, existing_vm_h.byte_offset, .iocp_handle) orelse {
+                sys_st.win_last_error = 6;
+                return retPtr(SymbolicPtr.NULL);
+            };
+            const target_h = resolveWinOsOrSocketHandle(vm, file_vm_h) orelse {
+                sys_st.win_last_error = 6;
+                return retPtr(SymbolicPtr.NULL);
+            };
+            const res_port = win32.CreateIoCompletionPort(
+                target_h,
+                @ptrFromInt(port_bits),
+                comp_key,
+                concurrent_threads,
+            );
+            sys_st.win_last_error = win32.GetLastError();
+            if (res_port == null) return retPtr(SymbolicPtr.NULL);
+            const slot_idx: usize = file_vm_h.byte_offset - HANDLE_SLOT_BASE;
+            if (slot_idx < sys_st.win_handles.items.len) {
+                sys_st.win_handles.items[slot_idx].is_bound_to_iocp = true;
+            }
+            return retPtr(existing_vm_h);
+        },
+        .win_set_file_completion_notification_modes => {
+            const file_vm_h = argPtr(vm, frame_idx, call_site, 0);
+            const mode_flags: u8 = @truncate(try argU64(vm, frame_idx, call_site, 1));
+            const target_h = resolveWinOsOrSocketHandle(vm, file_vm_h) orelse {
+                sys_st.win_last_error = 6;
+                return try retSigned(vm, ret_ty, 0);
+            };
+            const ok = win32.SetFileCompletionNotificationModes(target_h, mode_flags);
+            sys_st.win_last_error = win32.GetLastError();
+            if (ok != 0 and file_vm_h.byte_offset >= HANDLE_SLOT_BASE) {
+                const slot_idx: usize = file_vm_h.byte_offset - HANDLE_SLOT_BASE;
+                if (slot_idx < sys_st.win_handles.items.len) {
+                    sys_st.win_handles.items[slot_idx].has_skip_iocp_on_success = (mode_flags & 0x01) != 0;
+                }
+            }
+            return try retSigned(vm, ret_ty, ok);
+        },
+        .win_post_queued_completion_status => {
+            const port_vm_h = argPtr(vm, frame_idx, call_site, 0);
+            const port_bits = resolveRawWinHandleOpt(sys_st, port_vm_h.byte_offset, .iocp_handle) orelse {
+                sys_st.win_last_error = 6;
+                return try retSigned(vm, ret_ty, 0);
+            };
+            const bytes_xfer: u32 = @truncate(try argU64(vm, frame_idx, call_site, 1));
+            const comp_key: usize = @intCast(try argU64(vm, frame_idx, call_site, 2));
+            const ov_ptr = argPtr(vm, frame_idx, call_site, 3);
+            const ov_vaddr: usize = if (ov_ptr.alloc_id.isNullOrNone())
+                0
+            else
+                @intCast(try vm.ptrToVirtualAddr(ov_ptr, 3));
+            const ok = win32.PostQueuedCompletionStatus(
+                @ptrFromInt(port_bits),
+                bytes_xfer,
+                comp_key,
+                if (ov_vaddr == 0) null else @ptrFromInt(ov_vaddr),
+            );
+            sys_st.win_last_error = win32.GetLastError();
+            return try retSigned(vm, ret_ty, ok);
+        },
+        .win_get_queued_completion_status_ex => {
+            const port_vm_h = argPtr(vm, frame_idx, call_site, 0);
+            const port_bits = resolveRawWinHandleOpt(sys_st, port_vm_h.byte_offset, .iocp_handle) orelse {
+                sys_st.win_last_error = 6;
+                return try retSigned(vm, ret_ty, 0);
+            };
+            const entries_out = argPtr(vm, frame_idx, call_site, 1);
+            const entry_cap: u32 = @truncate(try argU64(vm, frame_idx, call_site, 2));
+            const num_removed_out = argPtr(vm, frame_idx, call_site, 3);
+            const timeout_ms: u32 = @truncate(try argU64(vm, frame_idx, call_site, 4));
+            const alertable: i32 = @truncate(try argI64(vm, frame_idx, call_site, 5));
+            if (entry_cap == 0 or entry_cap > 1024) {
+                sys_st.win_last_error = 87;
+                return try retSigned(vm, ret_ty, 0);
+            }
+            const host_entries = vm.allocator.alloc([4]usize, entry_cap) catch return error.OutOfMemory;
+            defer vm.allocator.free(host_entries);
+            @memset(host_entries, .{ 0, 0, 0, 0 });
+            var num_removed: u32 = 0;
+            const ok = win32.GetQueuedCompletionStatusEx(
+                @ptrFromInt(port_bits),
+                host_entries.ptr,
+                entry_cap,
+                &num_removed,
+                timeout_ms,
+                alertable,
+            );
+            sys_st.win_last_error = win32.GetLastError();
+            if (ok != 0) {
+                const ptr_align = vm.options.target_layout.ptr_align_log2;
+                var idx: u32 = 0;
+                while (idx < num_removed) : (idx += 1) {
+                    const host_ent = host_entries[idx];
+                    const comp_key = host_ent[0];
+                    const host_ov_addr = host_ent[1];
+                    const internal_status = host_ent[2];
+                    const bytes_xfer: u32 = @truncate(host_ent[3]);
+                    var vm_ov_ptr = SymbolicPtr.NULL;
+                    var matched_pending = false;
+
+                    for (sys_st.win_sock_ios.items, 0..) |sock_rec, s_i| {
+                        if (@intFromPtr(sock_rec.host_overlapped) == host_ov_addr) {
+                            if (sock_rec.is_recv and bytes_xfer > 0 and bytes_xfer <= sock_rec.buf_len and
+                                !sock_rec.vm_buf.alloc_id.isNullOrNone())
+                            {
+                                try vm.writeScalarBytes(sock_rec.vm_buf, 0, sock_rec.host_buf[0..bytes_xfer]);
+                            }
+                            vm_ov_ptr = sock_rec.vm_overlapped;
+                            vm.allocator.free(sock_rec.host_buf);
+                            vm.allocator.destroy(sock_rec.host_overlapped);
+                            _ = sys_st.win_sock_ios.swapRemove(s_i);
+                            matched_pending = true;
+                            break;
+                        }
+                    }
+                    if (!matched_pending) {
+                        for (sys_st.win_watches.items, 0..) |watch_rec, w_i| {
+                            if (@intFromPtr(watch_rec.host_overlapped) == host_ov_addr) {
+                                if (bytes_xfer > 0 and bytes_xfer <= watch_rec.host_buf.len) {
+                                    try vm.writeScalarBytes(watch_rec.vm_notify_buf, 0, watch_rec.host_buf[0..bytes_xfer]);
+                                }
+                                vm_ov_ptr = watch_rec.vm_overlapped;
+                                vm.allocator.free(watch_rec.host_buf);
+                                vm.allocator.destroy(watch_rec.host_overlapped);
+                                _ = sys_st.win_watches.swapRemove(w_i);
+                                matched_pending = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matched_pending and host_ov_addr != 0) {
+                        vm_ov_ptr = try vm.virtualAddrToPtr(host_ov_addr);
+                    }
+
+                    const dst_ent = try vm.advanceSymbolicPtr(entries_out, @as(u64, idx) * 32);
+                    try writeVmUsize(vm, dst_ent, comp_key);
+                    try vm.writePointerAt(try vm.advanceSymbolicPtr(dst_ent, 8), ptr_align, vm_ov_ptr);
+                    try writeVmUsize(vm, try vm.advanceSymbolicPtr(dst_ent, 16), internal_status);
+                    try writeVmU32(vm, try vm.advanceSymbolicPtr(dst_ent, 24), bytes_xfer);
+                    try writeVmU32(vm, try vm.advanceSymbolicPtr(dst_ent, 28), 0);
+                }
+                if (!num_removed_out.alloc_id.isNullOrNone()) {
+                    try writeVmU32(vm, num_removed_out, num_removed);
+                }
+            }
+            return try retSigned(vm, ret_ty, ok);
+        },
+        .win_wsa_startup => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.wsa_startup == null) {
+                return try retSigned(vm, ret_ty, 10_091);
+            }
+            const ver_req: u16 = @truncate(try argU64(vm, frame_idx, call_site, 0));
+            const out_ptr = argPtr(vm, frame_idx, call_site, 1);
+            var wsa_buf: [408]u8 align(8) = @splat(0);
+            const rc = sys_st.win_dyn.wsa_startup.?(ver_req, &wsa_buf);
+            if (rc == 0) {
+                sys_st.wsa_startup_count += 1;
+                if (!out_ptr.alloc_id.isNullOrNone()) {
+                    try vm.writeScalarBytes(out_ptr, 0, &wsa_buf);
+                    try vm.writePointerAt(
+                        try vm.advanceSymbolicPtr(out_ptr, 8),
+                        vm.options.target_layout.ptr_align_log2,
+                        SymbolicPtr.NULL,
+                    );
+                }
+            } else {
+                setWinSocketError(sys_st, rc);
+            }
+            return try retSigned(vm, ret_ty, rc);
+        },
+        .win_wsa_cleanup => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.wsa_cleanup == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const rc = sys_st.win_dyn.wsa_cleanup.?();
+            if (rc == 0) {
+                sys_st.wsa_startup_count -|= 1;
+            } else {
+                syncWinSocketError(sys_st);
+            }
+            return try retSigned(vm, ret_ty, rc);
+        },
+        .win_wsa_get_last_error => {
+            return try retSigned(vm, ret_ty, sys_st.wsa_last_error);
+        },
+        .win_wsa_socket_w => {
+            if (!ensureWinWs2(sys_st)) {
+                setWinSocketError(sys_st, 10_091);
+                return try retUnsigned(vm, ret_ty, invalid_handle_val);
+            }
+            const af_family: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const sock_type: i32 = @truncate(try argI64(vm, frame_idx, call_site, 1));
+            const protocol: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            const group_id: u32 = @truncate(try argU64(vm, frame_idx, call_site, 4));
+            const flags: u32 = @truncate(try argU64(vm, frame_idx, call_site, 5));
+            const host_sock = sys_st.win_dyn.wsa_socket_w.?(af_family, sock_type, protocol, null, group_id, flags);
+            if (host_sock == invalid_handle_val) {
+                syncWinSocketError(sys_st);
+                return try retUnsigned(vm, ret_ty, invalid_handle_val);
+            }
+            const vm_h = try registerWinHandle(vm, .socket_handle, host_sock);
+            return try retUnsigned(vm, ret_ty, vm_h.byte_offset);
+        },
+        .win_closesocket => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.closesocket == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const vm_sock = try argU64(vm, frame_idx, call_site, 0);
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, vm_sock) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, -1);
+            };
+            const sock_token: u32 = @intCast(vm_sock);
+            const raw_sock = slot_ptr.raw_bits;
+            slot_ptr.* = .{};
+            var io_i: usize = 0;
+            while (io_i < sys_st.win_sock_ios.items.len) {
+                const sock_rec = sys_st.win_sock_ios.items[io_i];
+                if (sock_rec.sock_token == sock_token) {
+                    _ = win32.CancelIoEx(@ptrFromInt(raw_sock), sock_rec.host_overlapped);
+                    vm.allocator.free(sock_rec.host_buf);
+                    vm.allocator.destroy(sock_rec.host_overlapped);
+                    _ = sys_st.win_sock_ios.swapRemove(io_i);
+                } else {
+                    io_i += 1;
+                }
+            }
+            const rc = sys_st.win_dyn.closesocket.?(raw_sock);
+            if (rc != 0) syncWinSocketError(sys_st);
+            return try retSigned(vm, ret_ty, rc);
+        },
+        .win_ioctlsocket => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.ioctlsocket == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, try argU64(vm, frame_idx, call_site, 0)) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, -1);
+            };
+            const cmd_code: i32 = @truncate(try argI64(vm, frame_idx, call_site, 1));
+            const argp_ptr = argPtr(vm, frame_idx, call_site, 2);
+            var arg_b: [4]u8 = undefined;
+            try vm.readScalarBytes(argp_ptr, 0, &arg_b);
+            var arg_val = std.mem.readInt(u32, &arg_b, .little);
+            const rc = sys_st.win_dyn.ioctlsocket.?(slot_ptr.raw_bits, cmd_code, &arg_val);
+            if (rc == 0) {
+                try writeVmU32(vm, argp_ptr, arg_val);
+            } else {
+                syncWinSocketError(sys_st);
+            }
+            return try retSigned(vm, ret_ty, rc);
+        },
+        .win_wsa_ioctl => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.wsa_ioctl == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, try argU64(vm, frame_idx, call_site, 0)) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, -1);
+            };
+            const ctl_code: u32 = @truncate(try argU64(vm, frame_idx, call_site, 1));
+            const in_ptr = argPtr(vm, frame_idx, call_site, 2);
+            const in_bytes: u32 = @truncate(try argU64(vm, frame_idx, call_site, 3));
+            const out_ptr = argPtr(vm, frame_idx, call_site, 4);
+            const out_bytes: u32 = @truncate(try argU64(vm, frame_idx, call_site, 5));
+            const ret_bytes_ptr = argPtr(vm, frame_idx, call_site, 6);
+            if (in_bytes > 4096 or out_bytes > 4096) return error.ResourceLimitExceeded;
+
+            if (ctl_code == 0xC800_0006 and in_bytes == 16 and out_bytes >= @sizeOf(usize)) {
+                var guid_buf: [16]u8 = undefined;
+                try vm.readScalarBytes(in_ptr, 0, &guid_buf);
+                var host_fn_addr: usize = 0;
+                var ret_cb: u32 = 0;
+                const rc = sys_st.win_dyn.wsa_ioctl.?(
+                    slot_ptr.raw_bits,
+                    ctl_code,
+                    &guid_buf,
+                    16,
+                    @ptrCast(&host_fn_addr),
+                    @sizeOf(usize),
+                    &ret_cb,
+                    null,
+                    null,
+                );
+                if (rc != 0) {
+                    syncWinSocketError(sys_st);
+                    return try retSigned(vm, ret_ty, rc);
+                }
+                const ptr_align = vm.options.target_layout.ptr_align_log2;
+                if (std.mem.eql(u8, &guid_buf, &WSAID_CONNECTEX_BYTES)) {
+                    sys_st.win_dyn.connect_ex = @ptrFromInt(host_fn_addr);
+                    const ext_fn_ptr = try ensureWinExtCallable(vm, sys_st, entry, true);
+                    try vm.writePointerAt(out_ptr, ptr_align, ext_fn_ptr);
+                    if (!ret_bytes_ptr.alloc_id.isNullOrNone()) try writeVmU32(vm, ret_bytes_ptr, @sizeOf(usize));
+                    return try retSigned(vm, ret_ty, 0);
+                } else if (std.mem.eql(u8, &guid_buf, &WSAID_ACCEPTEX_BYTES)) {
+                    sys_st.win_dyn.accept_ex = @ptrFromInt(host_fn_addr);
+                    const ext_fn_ptr = try ensureWinExtCallable(vm, sys_st, entry, false);
+                    try vm.writePointerAt(out_ptr, ptr_align, ext_fn_ptr);
+                    if (!ret_bytes_ptr.alloc_id.isNullOrNone()) try writeVmU32(vm, ret_bytes_ptr, @sizeOf(usize));
+                    return try retSigned(vm, ret_ty, 0);
+                }
+                setWinSocketError(sys_st, 10_022);
+                return try retSigned(vm, ret_ty, -1);
+            }
+
+            const host_in = vm.allocator.alloc(u8, @max(in_bytes, 1)) catch return error.OutOfMemory;
+            defer vm.allocator.free(host_in);
+            if (in_bytes > 0 and !in_ptr.alloc_id.isNullOrNone()) try vm.readScalarBytes(in_ptr, 0, host_in[0..in_bytes]);
+            const host_out = vm.allocator.alloc(u8, @max(out_bytes, 1)) catch return error.OutOfMemory;
+            defer vm.allocator.free(host_out);
+            @memset(host_out, 0);
+            var ret_cb: u32 = 0;
+            const rc = sys_st.win_dyn.wsa_ioctl.?(
+                slot_ptr.raw_bits,
+                ctl_code,
+                if (in_bytes > 0 and !in_ptr.alloc_id.isNullOrNone()) host_in.ptr else null,
+                in_bytes,
+                if (out_bytes > 0 and !out_ptr.alloc_id.isNullOrNone()) host_out.ptr else null,
+                out_bytes,
+                &ret_cb,
+                null,
+                null,
+            );
+            if (rc == 0) {
+                if (ret_cb > 0 and ret_cb <= out_bytes and !out_ptr.alloc_id.isNullOrNone()) {
+                    try vm.writeScalarBytes(out_ptr, 0, host_out[0..ret_cb]);
+                }
+                if (!ret_bytes_ptr.alloc_id.isNullOrNone()) try writeVmU32(vm, ret_bytes_ptr, ret_cb);
+            } else {
+                syncWinSocketError(sys_st);
+            }
+            return try retSigned(vm, ret_ty, rc);
+        },
+        .win_wsa_recv => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.wsa_recv == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const vm_sock = try argU64(vm, frame_idx, call_site, 0);
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, vm_sock) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, -1);
+            };
+            const raw_sock = slot_ptr.raw_bits;
+            const keep_sync_cqe = slot_ptr.is_bound_to_iocp and !slot_ptr.has_skip_iocp_on_success;
+            const bufs_ptr = argPtr(vm, frame_idx, call_site, 1);
+            const buf_cnt: u32 = @truncate(try argU64(vm, frame_idx, call_site, 2));
+            const recvd_out = argPtr(vm, frame_idx, call_site, 3);
+            const flags_inout = argPtr(vm, frame_idx, call_site, 4);
+            const ov_ptr = argPtr(vm, frame_idx, call_site, 5);
+            if (buf_cnt == 0 or buf_cnt > 64) {
+                setWinSocketError(sys_st, 10_022);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            var len_b: [4]u8 = undefined;
+            try vm.readScalarBytes(bufs_ptr, 0, &len_b);
+            const first_len = std.mem.readInt(u32, &len_b, .little);
+            if (first_len > vm.options.mem_limit) return error.ResourceLimitExceeded;
+            const ptr_align = vm.options.target_layout.ptr_align_log2;
+            const first_vm_buf = if (first_len > 0)
+                try vm.readPointerAt(try vm.advanceSymbolicPtr(bufs_ptr, 8), ptr_align)
+            else
+                SymbolicPtr.NULL;
+            var wsa_flags: u32 = 0;
+            if (!flags_inout.alloc_id.isNullOrNone()) {
+                var flg_b: [4]u8 = undefined;
+                try vm.readScalarBytes(flags_inout, 0, &flg_b);
+                wsa_flags = std.mem.readInt(u32, &flg_b, .little);
+            }
+
+            if (ov_ptr.alloc_id.isNullOrNone()) {
+                const sync_buf = vm.allocator.alloc(u8, @max(first_len, 1)) catch return error.OutOfMemory;
+                defer vm.allocator.free(sync_buf);
+                var host_wsabuf = [1][2]usize{.{ first_len, @intFromPtr(sync_buf.ptr) }};
+                var got_bytes: u32 = 0;
+                const rc = sys_st.win_dyn.wsa_recv.?(raw_sock, &host_wsabuf, 1, &got_bytes, &wsa_flags, null, null);
+                if (rc == 0) {
+                    if (got_bytes > 0 and got_bytes <= first_len) {
+                        try vm.writeScalarBytes(first_vm_buf, 0, sync_buf[0..got_bytes]);
+                    }
+                    if (!recvd_out.alloc_id.isNullOrNone()) try writeVmU32(vm, recvd_out, got_bytes);
+                    if (!flags_inout.alloc_id.isNullOrNone()) try writeVmU32(vm, flags_inout, wsa_flags);
+                } else {
+                    syncWinSocketError(sys_st);
+                }
+                return try retSigned(vm, ret_ty, rc);
+            }
+
+            const ev_vm_h = try vm.readPointerAt(try vm.advanceSymbolicPtr(ov_ptr, 24), ptr_align);
+            const host_ev = if (ev_vm_h.alloc_id.isNullOrNone()) null else resolveWinOsHandle(vm, ev_vm_h);
+            const host_buf = vm.allocator.alloc(u8, @max(first_len, 1)) catch return error.OutOfMemory;
+            errdefer vm.allocator.free(host_buf);
+            const host_ov = vm.allocator.create([4]usize) catch return error.OutOfMemory;
+            errdefer vm.allocator.destroy(host_ov);
+            host_ov.* = .{ 0, 0, 0, if (host_ev) |eh| @intFromPtr(eh) else 0 };
+            var host_wsabuf = [1][2]usize{.{ first_len, @intFromPtr(host_buf.ptr) }};
+            var got_bytes: u32 = 0;
+            const rc = sys_st.win_dyn.wsa_recv.?(
+                raw_sock,
+                &host_wsabuf,
+                1,
+                if (recvd_out.alloc_id.isNullOrNone()) null else &got_bytes,
+                &wsa_flags,
+                host_ov,
+                null,
+            );
+            if (rc == 0) {
+                if (got_bytes > 0 and got_bytes <= first_len and !first_vm_buf.alloc_id.isNullOrNone()) {
+                    try vm.writeScalarBytes(first_vm_buf, 0, host_buf[0..got_bytes]);
+                }
+                if (!recvd_out.alloc_id.isNullOrNone()) try writeVmU32(vm, recvd_out, got_bytes);
+                if (!flags_inout.alloc_id.isNullOrNone()) try writeVmU32(vm, flags_inout, wsa_flags);
+                if (keep_sync_cqe) {
+                    sys_st.win_sock_ios.append(vm.allocator, .{
+                        .sock_token = @intCast(vm_sock),
+                        .is_recv = false,
+                        .vm_buf = SymbolicPtr.NULL,
+                        .buf_len = 0,
+                        .vm_overlapped = ov_ptr,
+                        .host_buf = host_buf,
+                        .host_overlapped = host_ov,
+                    }) catch return error.OutOfMemory;
+                } else {
+                    vm.allocator.free(host_buf);
+                    vm.allocator.destroy(host_ov);
+                }
+                return try retSigned(vm, ret_ty, 0);
+            }
+            syncWinSocketError(sys_st);
+            if (sys_st.wsa_last_error == 997) {
+                sys_st.win_sock_ios.append(vm.allocator, .{
+                    .sock_token = @intCast(vm_sock),
+                    .is_recv = true,
+                    .vm_buf = first_vm_buf,
+                    .buf_len = first_len,
+                    .vm_overlapped = ov_ptr,
+                    .host_buf = host_buf,
+                    .host_overlapped = host_ov,
+                }) catch return error.OutOfMemory;
+                return try retSigned(vm, ret_ty, -1);
+            }
+            vm.allocator.free(host_buf);
+            vm.allocator.destroy(host_ov);
+            return try retSigned(vm, ret_ty, rc);
+        },
+        .win_wsa_send => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.wsa_send == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const vm_sock = try argU64(vm, frame_idx, call_site, 0);
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, vm_sock) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, -1);
+            };
+            const raw_sock = slot_ptr.raw_bits;
+            const keep_sync_cqe = slot_ptr.is_bound_to_iocp and !slot_ptr.has_skip_iocp_on_success;
+            const bufs_ptr = argPtr(vm, frame_idx, call_site, 1);
+            const buf_cnt: u32 = @truncate(try argU64(vm, frame_idx, call_site, 2));
+            const sent_out = argPtr(vm, frame_idx, call_site, 3);
+            const send_flags: u32 = @truncate(try argU64(vm, frame_idx, call_site, 4));
+            const ov_ptr = argPtr(vm, frame_idx, call_site, 5);
+            if (buf_cnt == 0 or buf_cnt > 64) {
+                setWinSocketError(sys_st, 10_022);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            var len_b: [4]u8 = undefined;
+            try vm.readScalarBytes(bufs_ptr, 0, &len_b);
+            const first_len = std.mem.readInt(u32, &len_b, .little);
+            if (first_len > vm.options.mem_limit) return error.ResourceLimitExceeded;
+            const ptr_align = vm.options.target_layout.ptr_align_log2;
+            const first_vm_buf = if (first_len > 0)
+                try vm.readPointerAt(try vm.advanceSymbolicPtr(bufs_ptr, 8), ptr_align)
+            else
+                SymbolicPtr.NULL;
+
+            const host_buf = vm.allocator.alloc(u8, @max(first_len, 1)) catch return error.OutOfMemory;
+            errdefer vm.allocator.free(host_buf);
+            if (first_len > 0) try vm.readScalarBytes(first_vm_buf, 0, host_buf[0..first_len]);
+
+            if (ov_ptr.alloc_id.isNullOrNone()) {
+                defer vm.allocator.free(host_buf);
+                const host_wsabuf = [1][2]usize{.{ first_len, @intFromPtr(host_buf.ptr) }};
+                var sent_bytes: u32 = 0;
+                const rc = sys_st.win_dyn.wsa_send.?(raw_sock, &host_wsabuf, 1, &sent_bytes, send_flags, null, null);
+                if (rc == 0) {
+                    if (!sent_out.alloc_id.isNullOrNone()) try writeVmU32(vm, sent_out, sent_bytes);
+                } else {
+                    syncWinSocketError(sys_st);
+                }
+                return try retSigned(vm, ret_ty, rc);
+            }
+
+            const ev_vm_h = try vm.readPointerAt(try vm.advanceSymbolicPtr(ov_ptr, 24), ptr_align);
+            const host_ev = if (ev_vm_h.alloc_id.isNullOrNone()) null else resolveWinOsHandle(vm, ev_vm_h);
+            const host_ov = vm.allocator.create([4]usize) catch return error.OutOfMemory;
+            errdefer vm.allocator.destroy(host_ov);
+            host_ov.* = .{ 0, 0, 0, if (host_ev) |eh| @intFromPtr(eh) else 0 };
+            const host_wsabuf = [1][2]usize{.{ first_len, @intFromPtr(host_buf.ptr) }};
+            var sent_bytes: u32 = 0;
+            const rc = sys_st.win_dyn.wsa_send.?(
+                raw_sock,
+                &host_wsabuf,
+                1,
+                if (sent_out.alloc_id.isNullOrNone()) null else &sent_bytes,
+                send_flags,
+                host_ov,
+                null,
+            );
+            if (rc == 0) {
+                if (!sent_out.alloc_id.isNullOrNone()) try writeVmU32(vm, sent_out, sent_bytes);
+                if (keep_sync_cqe) {
+                    sys_st.win_sock_ios.append(vm.allocator, .{
+                        .sock_token = @intCast(vm_sock),
+                        .is_recv = false,
+                        .vm_buf = SymbolicPtr.NULL,
+                        .buf_len = 0,
+                        .vm_overlapped = ov_ptr,
+                        .host_buf = host_buf,
+                        .host_overlapped = host_ov,
+                    }) catch return error.OutOfMemory;
+                } else {
+                    vm.allocator.free(host_buf);
+                    vm.allocator.destroy(host_ov);
+                }
+                return try retSigned(vm, ret_ty, 0);
+            }
+            syncWinSocketError(sys_st);
+            if (sys_st.wsa_last_error == 997) {
+                sys_st.win_sock_ios.append(vm.allocator, .{
+                    .sock_token = @intCast(vm_sock),
+                    .is_recv = false,
+                    .vm_buf = SymbolicPtr.NULL,
+                    .buf_len = first_len,
+                    .vm_overlapped = ov_ptr,
+                    .host_buf = host_buf,
+                    .host_overlapped = host_ov,
+                }) catch return error.OutOfMemory;
+                return try retSigned(vm, ret_ty, -1);
+            }
+            vm.allocator.free(host_buf);
+            vm.allocator.destroy(host_ov);
+            return try retSigned(vm, ret_ty, rc);
+        },
+        .win_wsa_poll => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.wsa_poll == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const fds_ptr = argPtr(vm, frame_idx, call_site, 0);
+            const fd_count: u32 = @truncate(try argU64(vm, frame_idx, call_site, 1));
+            const timeout_ms: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            if (fd_count > 1024) return error.ResourceLimitExceeded;
+            const total_bytes: usize = @as(usize, fd_count) * 16;
+            const host_fds = vm.allocator.alignedAlloc(u8, .@"8", @max(total_bytes, 16)) catch return error.OutOfMemory;
+            defer vm.allocator.free(host_fds);
+            if (total_bytes > 0) try vm.readScalarBytes(fds_ptr, 0, host_fds[0..total_bytes]);
+            var idx: usize = 0;
+            while (idx < fd_count) : (idx += 1) {
+                const vm_sock = std.mem.readInt(usize, host_fds[idx * 16 ..][0..8], .little);
+                const host_sock: usize = if (resolveWinSocketSlotMut(sys_st, vm_sock)) |slot|
+                    slot.raw_bits
+                else
+                    invalid_handle_val;
+                std.mem.writeInt(usize, host_fds[idx * 16 ..][0..8], host_sock, .little);
+            }
+            const rc = sys_st.win_dyn.wsa_poll.?(host_fds.ptr, fd_count, timeout_ms);
+            if (rc >= 0) {
+                var wb_i: usize = 0;
+                while (wb_i < fd_count) : (wb_i += 1) {
+                    const revents_ptr = try vm.advanceSymbolicPtr(fds_ptr, @as(u64, @intCast(wb_i * 16 + 10)));
+                    try vm.writeScalarBytes(revents_ptr, 0, host_fds[wb_i * 16 + 10 ..][0..2]);
+                }
+            } else {
+                syncWinSocketError(sys_st);
+            }
+            return try retSigned(vm, ret_ty, rc);
+        },
+        .win_connect_ex => {
+            const connect_ex_fn = sys_st.win_dyn.connect_ex orelse {
+                setWinSocketError(sys_st, 10_045);
+                return try retSigned(vm, ret_ty, 0);
+            };
+            const vm_sock = try argU64(vm, frame_idx, call_site, 0);
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, vm_sock) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, 0);
+            };
+            const raw_sock = slot_ptr.raw_bits;
+            const keep_sync_cqe = slot_ptr.is_bound_to_iocp and !slot_ptr.has_skip_iocp_on_success;
+            const addr_ptr = argPtr(vm, frame_idx, call_site, 1);
+            const addr_len: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            const send_buf_ptr = argPtr(vm, frame_idx, call_site, 3);
+            const send_len: u32 = @truncate(try argU64(vm, frame_idx, call_site, 4));
+            const sent_out = argPtr(vm, frame_idx, call_site, 5);
+            const ov_ptr = argPtr(vm, frame_idx, call_site, 6);
+            if (addr_len <= 0 or addr_len > 256 or send_len > vm.options.mem_limit or ov_ptr.alloc_id.isNullOrNone()) {
+                setWinSocketError(sys_st, 10_022);
+                return try retSigned(vm, ret_ty, 0);
+            }
+            var host_addr: [256]u8 align(8) = @splat(0);
+            try vm.readScalarBytes(addr_ptr, 0, host_addr[0..@intCast(addr_len)]);
+            const ev_vm_h = try vm.readPointerAt(try vm.advanceSymbolicPtr(ov_ptr, 24), vm.options.target_layout.ptr_align_log2);
+            const host_ev = if (ev_vm_h.alloc_id.isNullOrNone()) null else resolveWinOsHandle(vm, ev_vm_h);
+            const host_buf = vm.allocator.alloc(u8, @max(send_len, 1)) catch return error.OutOfMemory;
+            errdefer vm.allocator.free(host_buf);
+            if (send_len > 0 and !send_buf_ptr.alloc_id.isNullOrNone()) {
+                try vm.readScalarBytes(send_buf_ptr, 0, host_buf[0..send_len]);
+            }
+            const host_ov = vm.allocator.create([4]usize) catch return error.OutOfMemory;
+            errdefer vm.allocator.destroy(host_ov);
+            host_ov.* = .{ 0, 0, 0, if (host_ev) |eh| @intFromPtr(eh) else 0 };
+            var sent_bytes: u32 = 0;
+            const ok = connect_ex_fn(
+                raw_sock,
+                &host_addr,
+                addr_len,
+                if (send_len > 0 and !send_buf_ptr.alloc_id.isNullOrNone()) host_buf.ptr else null,
+                send_len,
+                if (sent_out.alloc_id.isNullOrNone()) null else &sent_bytes,
+                host_ov,
+            );
+            if (ok != 0) {
+                if (!sent_out.alloc_id.isNullOrNone()) try writeVmU32(vm, sent_out, sent_bytes);
+                if (keep_sync_cqe) {
+                    sys_st.win_sock_ios.append(vm.allocator, .{
+                        .sock_token = @intCast(vm_sock),
+                        .is_recv = false,
+                        .vm_buf = SymbolicPtr.NULL,
+                        .buf_len = 0,
+                        .vm_overlapped = ov_ptr,
+                        .host_buf = host_buf,
+                        .host_overlapped = host_ov,
+                    }) catch return error.OutOfMemory;
+                } else {
+                    vm.allocator.free(host_buf);
+                    vm.allocator.destroy(host_ov);
+                }
+                return try retSigned(vm, ret_ty, ok);
+            }
+            syncWinSocketError(sys_st);
+            if (sys_st.wsa_last_error == 997) {
+                sys_st.win_sock_ios.append(vm.allocator, .{
+                    .sock_token = @intCast(vm_sock),
+                    .is_recv = false,
+                    .vm_buf = SymbolicPtr.NULL,
+                    .buf_len = send_len,
+                    .vm_overlapped = ov_ptr,
+                    .host_buf = host_buf,
+                    .host_overlapped = host_ov,
+                }) catch return error.OutOfMemory;
+                return try retSigned(vm, ret_ty, 0);
+            }
+            vm.allocator.free(host_buf);
+            vm.allocator.destroy(host_ov);
+            return try retSigned(vm, ret_ty, 0);
+        },
+        .win_accept_ex => {
+            _ = ensureWinWs2(sys_st);
+            const accept_ex_fn = sys_st.win_dyn.accept_ex orelse {
+                setWinSocketError(sys_st, 10_045);
+                return try retSigned(vm, ret_ty, 0);
+            };
+            const listen_vm_sock = try argU64(vm, frame_idx, call_site, 0);
+            const accept_vm_sock = try argU64(vm, frame_idx, call_site, 1);
+            const listen_slot = resolveWinSocketSlotMut(sys_st, listen_vm_sock) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, 0);
+            };
+            const listen_raw = listen_slot.raw_bits;
+            const keep_sync_cqe = listen_slot.is_bound_to_iocp and !listen_slot.has_skip_iocp_on_success;
+            const accept_slot = resolveWinSocketSlotMut(sys_st, accept_vm_sock) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, 0);
+            };
+            const accept_raw = accept_slot.raw_bits;
+            const out_buf_ptr = argPtr(vm, frame_idx, call_site, 2);
+            const recv_data_len: u32 = @truncate(try argU64(vm, frame_idx, call_site, 3));
+            const local_addr_len: u32 = @truncate(try argU64(vm, frame_idx, call_site, 4));
+            const remote_addr_len: u32 = @truncate(try argU64(vm, frame_idx, call_site, 5));
+            const recvd_out = argPtr(vm, frame_idx, call_site, 6);
+            const ov_ptr = argPtr(vm, frame_idx, call_site, 7);
+            const total_cap: u64 = @as(u64, recv_data_len) + local_addr_len + remote_addr_len;
+            if (total_cap > vm.options.mem_limit or ov_ptr.alloc_id.isNullOrNone()) {
+                setWinSocketError(sys_st, 10_022);
+                return try retSigned(vm, ret_ty, 0);
+            }
+            const ev_vm_h = try vm.readPointerAt(try vm.advanceSymbolicPtr(ov_ptr, 24), vm.options.target_layout.ptr_align_log2);
+            const host_ev = if (ev_vm_h.alloc_id.isNullOrNone()) null else resolveWinOsHandle(vm, ev_vm_h);
+            const host_buf = vm.allocator.alloc(u8, @intCast(@max(total_cap, 1))) catch return error.OutOfMemory;
+            errdefer vm.allocator.free(host_buf);
+            @memset(host_buf, 0);
+            const host_ov = vm.allocator.create([4]usize) catch return error.OutOfMemory;
+            errdefer vm.allocator.destroy(host_ov);
+            host_ov.* = .{ 0, 0, 0, if (host_ev) |eh| @intFromPtr(eh) else 0 };
+            var got_bytes: u32 = 0;
+            const ok = accept_ex_fn(
+                listen_raw,
+                accept_raw,
+                host_buf.ptr,
+                recv_data_len,
+                local_addr_len,
+                remote_addr_len,
+                &got_bytes,
+                host_ov,
+            );
+            if (ok != 0) {
+                if (total_cap > 0 and !out_buf_ptr.alloc_id.isNullOrNone()) {
+                    try vm.writeScalarBytes(out_buf_ptr, 0, host_buf[0..@intCast(total_cap)]);
+                }
+                if (!recvd_out.alloc_id.isNullOrNone()) try writeVmU32(vm, recvd_out, got_bytes);
+                if (keep_sync_cqe) {
+                    sys_st.win_sock_ios.append(vm.allocator, .{
+                        .sock_token = @intCast(listen_vm_sock),
+                        .is_recv = false,
+                        .vm_buf = SymbolicPtr.NULL,
+                        .buf_len = 0,
+                        .vm_overlapped = ov_ptr,
+                        .host_buf = host_buf,
+                        .host_overlapped = host_ov,
+                    }) catch return error.OutOfMemory;
+                } else {
+                    vm.allocator.free(host_buf);
+                    vm.allocator.destroy(host_ov);
+                }
+                return try retSigned(vm, ret_ty, ok);
+            }
+            syncWinSocketError(sys_st);
+            if (sys_st.wsa_last_error == 997) {
+                sys_st.win_sock_ios.append(vm.allocator, .{
+                    .sock_token = @intCast(listen_vm_sock),
+                    .is_recv = true,
+                    .vm_buf = out_buf_ptr,
+                    .buf_len = @intCast(total_cap),
+                    .vm_overlapped = ov_ptr,
+                    .host_buf = host_buf,
+                    .host_overlapped = host_ov,
+                }) catch return error.OutOfMemory;
+                return try retSigned(vm, ret_ty, 0);
+            }
+            vm.allocator.free(host_buf);
+            vm.allocator.destroy(host_ov);
+            return try retSigned(vm, ret_ty, 0);
+        },
+        .net_bind => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.bind == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, try argU64(vm, frame_idx, call_site, 0)) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, -1);
+            };
+            const addr_ptr = argPtr(vm, frame_idx, call_site, 1);
+            const addr_len: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            if (addr_len <= 0 or addr_len > 256) {
+                setWinSocketError(sys_st, 10_014);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            var host_addr: [256]u8 align(8) = @splat(0);
+            try vm.readScalarBytes(addr_ptr, 0, host_addr[0..@intCast(addr_len)]);
+            const rc = sys_st.win_dyn.bind.?(slot_ptr.raw_bits, &host_addr, addr_len);
+            if (rc != 0) syncWinSocketError(sys_st);
+            return try retSigned(vm, ret_ty, rc);
+        },
+        .net_listen => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.listen == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, try argU64(vm, frame_idx, call_site, 0)) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, -1);
+            };
+            const backlog: i32 = @truncate(try argI64(vm, frame_idx, call_site, 1));
+            const rc = sys_st.win_dyn.listen.?(slot_ptr.raw_bits, backlog);
+            if (rc != 0) syncWinSocketError(sys_st);
+            return try retSigned(vm, ret_ty, rc);
+        },
+        .net_accept => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.accept == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retUnsigned(vm, ret_ty, invalid_handle_val);
+            }
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, try argU64(vm, frame_idx, call_site, 0)) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retUnsigned(vm, ret_ty, invalid_handle_val);
+            };
+            const raw_listen = slot_ptr.raw_bits;
+            const addr_out = argPtr(vm, frame_idx, call_site, 1);
+            const len_inout = argPtr(vm, frame_idx, call_site, 2);
+            var host_addr: [256]u8 align(8) = @splat(0);
+            var host_len: i32 = 0;
+            var has_addr = false;
+            if (!addr_out.alloc_id.isNullOrNone() and !len_inout.alloc_id.isNullOrNone()) {
+                var len_b: [4]u8 = undefined;
+                try vm.readScalarBytes(len_inout, 0, &len_b);
+                host_len = std.mem.readInt(i32, &len_b, .little);
+                if (host_len < 0 or host_len > 256) {
+                    setWinSocketError(sys_st, 10_014);
+                    return try retUnsigned(vm, ret_ty, invalid_handle_val);
+                }
+                has_addr = true;
+            }
+            const cap_len = host_len;
+            const accepted = sys_st.win_dyn.accept.?(
+                raw_listen,
+                if (has_addr) &host_addr else null,
+                if (has_addr) &host_len else null,
+            );
+            if (accepted == invalid_handle_val) {
+                syncWinSocketError(sys_st);
+                return try retUnsigned(vm, ret_ty, invalid_handle_val);
+            }
+            if (has_addr) {
+                const copy_len: usize = @intCast(@max(@min(host_len, cap_len), 0));
+                if (copy_len > 0) try vm.writeScalarBytes(addr_out, 0, host_addr[0..copy_len]);
+                try writeVmI32(vm, len_inout, host_len);
+            }
+            const vm_h = try registerWinHandle(vm, .socket_handle, accepted);
+            return try retUnsigned(vm, ret_ty, vm_h.byte_offset);
+        },
+        .net_connect => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.connect == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, try argU64(vm, frame_idx, call_site, 0)) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, -1);
+            };
+            const addr_ptr = argPtr(vm, frame_idx, call_site, 1);
+            const addr_len: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            if (addr_len <= 0 or addr_len > 256) {
+                setWinSocketError(sys_st, 10_014);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            var host_addr: [256]u8 align(8) = @splat(0);
+            try vm.readScalarBytes(addr_ptr, 0, host_addr[0..@intCast(addr_len)]);
+            const rc = sys_st.win_dyn.connect.?(slot_ptr.raw_bits, &host_addr, addr_len);
+            if (rc != 0) syncWinSocketError(sys_st);
+            return try retSigned(vm, ret_ty, rc);
+        },
+        .net_recv => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.recv == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, try argU64(vm, frame_idx, call_site, 0)) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, -1);
+            };
+            const buf_out = argPtr(vm, frame_idx, call_site, 1);
+            const buf_len: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            const flags: i32 = @truncate(try argI64(vm, frame_idx, call_site, 3));
+            if (buf_len < 0 or @as(u64, @intCast(buf_len)) > vm.options.mem_limit) return error.ResourceLimitExceeded;
+            const host_buf = vm.allocator.alloc(u8, @intCast(@max(buf_len, 1))) catch return error.OutOfMemory;
+            defer vm.allocator.free(host_buf);
+            const got = sys_st.win_dyn.recv.?(slot_ptr.raw_bits, host_buf.ptr, buf_len, flags);
+            if (got > 0) {
+                try vm.writeScalarBytes(buf_out, 0, host_buf[0..@intCast(got)]);
+            } else if (got < 0) {
+                syncWinSocketError(sys_st);
+            }
+            return try retSigned(vm, ret_ty, got);
+        },
+        .net_send => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.send == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, try argU64(vm, frame_idx, call_site, 0)) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, -1);
+            };
+            const buf_ptr = argPtr(vm, frame_idx, call_site, 1);
+            const buf_len: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            const flags: i32 = @truncate(try argI64(vm, frame_idx, call_site, 3));
+            if (buf_len < 0 or @as(u64, @intCast(buf_len)) > vm.options.mem_limit) return error.ResourceLimitExceeded;
+            const host_buf = vm.allocator.alloc(u8, @intCast(@max(buf_len, 1))) catch return error.OutOfMemory;
+            defer vm.allocator.free(host_buf);
+            if (buf_len > 0) try vm.readScalarBytes(buf_ptr, 0, host_buf[0..@intCast(buf_len)]);
+            const sent = sys_st.win_dyn.send.?(slot_ptr.raw_bits, host_buf.ptr, buf_len, flags);
+            if (sent < 0) syncWinSocketError(sys_st);
+            return try retSigned(vm, ret_ty, sent);
+        },
+        .net_recvfrom => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.recvfrom == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, try argU64(vm, frame_idx, call_site, 0)) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, -1);
+            };
+            const buf_out = argPtr(vm, frame_idx, call_site, 1);
+            const buf_len: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            const flags: i32 = @truncate(try argI64(vm, frame_idx, call_site, 3));
+            const src_addr_out = argPtr(vm, frame_idx, call_site, 4);
+            const len_inout = argPtr(vm, frame_idx, call_site, 5);
+            if (buf_len < 0 or @as(u64, @intCast(buf_len)) > vm.options.mem_limit) return error.ResourceLimitExceeded;
+            var host_addr: [256]u8 align(8) = @splat(0);
+            var host_alen: i32 = 0;
+            var has_addr = false;
+            if (!src_addr_out.alloc_id.isNullOrNone() and !len_inout.alloc_id.isNullOrNone()) {
+                var len_b: [4]u8 = undefined;
+                try vm.readScalarBytes(len_inout, 0, &len_b);
+                host_alen = std.mem.readInt(i32, &len_b, .little);
+                if (host_alen < 0 or host_alen > 256) {
+                    setWinSocketError(sys_st, 10_014);
+                    return try retSigned(vm, ret_ty, -1);
+                }
+                has_addr = true;
+            }
+            const cap_alen = host_alen;
+            const host_buf = vm.allocator.alloc(u8, @intCast(@max(buf_len, 1))) catch return error.OutOfMemory;
+            defer vm.allocator.free(host_buf);
+            const got = sys_st.win_dyn.recvfrom.?(
+                slot_ptr.raw_bits,
+                host_buf.ptr,
+                buf_len,
+                flags,
+                if (has_addr) &host_addr else null,
+                if (has_addr) &host_alen else null,
+            );
+            if (got >= 0) {
+                if (got > 0) try vm.writeScalarBytes(buf_out, 0, host_buf[0..@intCast(got)]);
+                if (has_addr) {
+                    const copy_alen: usize = @intCast(@max(@min(host_alen, cap_alen), 0));
+                    if (copy_alen > 0) try vm.writeScalarBytes(src_addr_out, 0, host_addr[0..copy_alen]);
+                    try writeVmI32(vm, len_inout, host_alen);
+                }
+            } else {
+                syncWinSocketError(sys_st);
+            }
+            return try retSigned(vm, ret_ty, got);
+        },
+        .net_sendto => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.sendto == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, try argU64(vm, frame_idx, call_site, 0)) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, -1);
+            };
+            const buf_ptr = argPtr(vm, frame_idx, call_site, 1);
+            const buf_len: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            const flags: i32 = @truncate(try argI64(vm, frame_idx, call_site, 3));
+            const dest_addr_ptr = argPtr(vm, frame_idx, call_site, 4);
+            const addr_len: i32 = @truncate(try argI64(vm, frame_idx, call_site, 5));
+            if (buf_len < 0 or @as(u64, @intCast(buf_len)) > vm.options.mem_limit or addr_len < 0 or addr_len > 256) {
+                setWinSocketError(sys_st, 10_014);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            var host_addr: [256]u8 align(8) = @splat(0);
+            const has_dest = !dest_addr_ptr.alloc_id.isNullOrNone() and addr_len > 0;
+            if (has_dest) try vm.readScalarBytes(dest_addr_ptr, 0, host_addr[0..@intCast(addr_len)]);
+            const host_buf = vm.allocator.alloc(u8, @intCast(@max(buf_len, 1))) catch return error.OutOfMemory;
+            defer vm.allocator.free(host_buf);
+            if (buf_len > 0) try vm.readScalarBytes(buf_ptr, 0, host_buf[0..@intCast(buf_len)]);
+            const sent = sys_st.win_dyn.sendto.?(
+                slot_ptr.raw_bits,
+                host_buf.ptr,
+                buf_len,
+                flags,
+                if (has_dest) &host_addr else null,
+                addr_len,
+            );
+            if (sent < 0) syncWinSocketError(sys_st);
+            return try retSigned(vm, ret_ty, sent);
+        },
+        .net_setsockopt => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.setsockopt == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, try argU64(vm, frame_idx, call_site, 0)) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, -1);
+            };
+            const raw_sock = slot_ptr.raw_bits;
+            const level: i32 = @truncate(try argI64(vm, frame_idx, call_site, 1));
+            const opt_name: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            const opt_val_ptr = argPtr(vm, frame_idx, call_site, 3);
+            const opt_len: i32 = @truncate(try argI64(vm, frame_idx, call_site, 4));
+            if (opt_len < 0 or opt_len > 1024) {
+                setWinSocketError(sys_st, 10_014);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            var host_opt: [1024]u8 align(8) = @splat(0);
+            const has_opt = !opt_val_ptr.alloc_id.isNullOrNone() and opt_len > 0;
+            if (has_opt) {
+                try vm.readScalarBytes(opt_val_ptr, 0, host_opt[0..@intCast(opt_len)]);
+                if (level == 0xFFFF and opt_name == 0x700B and opt_len == @sizeOf(usize)) {
+                    const vm_listen_sock = std.mem.readInt(usize, host_opt[0..8], .little);
+                    if (resolveWinSocketSlotMut(sys_st, vm_listen_sock)) |listen_slot| {
+                        std.mem.writeInt(usize, host_opt[0..8], listen_slot.raw_bits, .little);
+                    }
+                }
+            }
+            const rc = sys_st.win_dyn.setsockopt.?(
+                raw_sock,
+                level,
+                opt_name,
+                if (has_opt) &host_opt else null,
+                opt_len,
+            );
+            if (rc != 0) syncWinSocketError(sys_st);
+            return try retSigned(vm, ret_ty, rc);
+        },
+        .net_getsockopt => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.getsockopt == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, try argU64(vm, frame_idx, call_site, 0)) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, -1);
+            };
+            const level: i32 = @truncate(try argI64(vm, frame_idx, call_site, 1));
+            const opt_name: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            const opt_out = argPtr(vm, frame_idx, call_site, 3);
+            const len_inout = argPtr(vm, frame_idx, call_site, 4);
+            var len_b: [4]u8 = undefined;
+            try vm.readScalarBytes(len_inout, 0, &len_b);
+            var host_len = std.mem.readInt(i32, &len_b, .little);
+            if (host_len < 0 or host_len > 1024) {
+                setWinSocketError(sys_st, 10_014);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const cap_len = host_len;
+            var host_opt: [1024]u8 align(8) = @splat(0);
+            const rc = sys_st.win_dyn.getsockopt.?(slot_ptr.raw_bits, level, opt_name, &host_opt, &host_len);
+            if (rc == 0) {
+                const copy_len: usize = @intCast(@max(@min(host_len, cap_len), 0));
+                if (copy_len > 0 and !opt_out.alloc_id.isNullOrNone()) {
+                    try vm.writeScalarBytes(opt_out, 0, host_opt[0..copy_len]);
+                }
+                try writeVmI32(vm, len_inout, host_len);
+            } else {
+                syncWinSocketError(sys_st);
+            }
+            return try retSigned(vm, ret_ty, rc);
+        },
+        .net_getsockname, .net_getpeername => {
+            if (!ensureWinWs2(sys_st)) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const name_fn = (if (op == .net_getsockname) sys_st.win_dyn.getsockname else sys_st.win_dyn.getpeername) orelse {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            };
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, try argU64(vm, frame_idx, call_site, 0)) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, -1);
+            };
+            const addr_out = argPtr(vm, frame_idx, call_site, 1);
+            const len_inout = argPtr(vm, frame_idx, call_site, 2);
+            var len_b: [4]u8 = undefined;
+            try vm.readScalarBytes(len_inout, 0, &len_b);
+            var host_len = std.mem.readInt(i32, &len_b, .little);
+            if (host_len < 0 or host_len > 256) {
+                setWinSocketError(sys_st, 10_014);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const cap_len = host_len;
+            var host_addr: [256]u8 align(8) = @splat(0);
+            const rc = name_fn(slot_ptr.raw_bits, &host_addr, &host_len);
+            if (rc == 0) {
+                const copy_len: usize = @intCast(@max(@min(host_len, cap_len), 0));
+                if (copy_len > 0 and !addr_out.alloc_id.isNullOrNone()) {
+                    try vm.writeScalarBytes(addr_out, 0, host_addr[0..copy_len]);
+                }
+                try writeVmI32(vm, len_inout, host_len);
+            } else {
+                syncWinSocketError(sys_st);
+            }
+            return try retSigned(vm, ret_ty, rc);
+        },
+        .net_shutdown => {
+            if (!ensureWinWs2(sys_st) or sys_st.win_dyn.shutdown == null) {
+                setWinSocketError(sys_st, 10_093);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const slot_ptr = resolveWinSocketSlotMut(sys_st, try argU64(vm, frame_idx, call_site, 0)) orelse {
+                setWinSocketError(sys_st, 10_038);
+                return try retSigned(vm, ret_ty, -1);
+            };
+            const how: i32 = @truncate(try argI64(vm, frame_idx, call_site, 1));
+            const rc = sys_st.win_dyn.shutdown.?(slot_ptr.raw_bits, how);
+            if (rc != 0) syncWinSocketError(sys_st);
+            return try retSigned(vm, ret_ty, rc);
+        },
+        .win_cert_open_system_store_w => {
+            if (!ensureWinCrypt32(sys_st)) {
+                sys_st.win_last_error = 126;
+                return retPtr(SymbolicPtr.NULL);
+            }
+            const prov_zero: usize = @intCast(try argU64(vm, frame_idx, call_site, 0));
+            const proto_w = try readVmWideStringZ(vm, argPtr(vm, frame_idx, call_site, 1));
+            defer vm.allocator.free(proto_w);
+            const store_h = sys_st.win_dyn.cert_open_system_store_w.?(prov_zero, proto_w.ptr);
+            sys_st.win_last_error = win32.GetLastError();
+            if (store_h == null) return retPtr(SymbolicPtr.NULL);
+            return retPtr(try registerWinHandle(vm, .cert_store, @intFromPtr(store_h.?)));
+        },
+        .win_cert_enum_certificates_in_store => {
+            if (!ensureWinCrypt32(sys_st) or sys_st.win_dyn.cert_enum_certificates_in_store == null) {
+                sys_st.win_last_error = 126;
+                return retPtr(SymbolicPtr.NULL);
+            }
+            const store_vm_h = argPtr(vm, frame_idx, call_site, 0);
+            const store_bits = resolveRawWinHandleOpt(sys_st, store_vm_h.byte_offset, .cert_store) orelse {
+                sys_st.win_last_error = 6;
+                return retPtr(SymbolicPtr.NULL);
+            };
+            const prev_vm_ptr = argPtr(vm, frame_idx, call_site, 1);
+            var host_prev_ptr: ?*const anyopaque = null;
+            if (!prev_vm_ptr.alloc_id.isNullOrNone()) {
+                for (sys_st.win_cert_contexts.items, 0..) |cert_rec, c_i| {
+                    if (cert_rec.vm_ctx_alloc == prev_vm_ptr.alloc_id and prev_vm_ptr.byte_offset == 0) {
+                        if (cert_rec.host_ctx_bits != 0) {
+                            host_prev_ptr = @ptrFromInt(cert_rec.host_ctx_bits);
+                        }
+                        vm.allocations.items[cert_rec.vm_ctx_alloc.payloadIndex()].is_live = false;
+                        vm.allocations.items[cert_rec.vm_der_alloc.payloadIndex()].is_live = false;
+                        _ = sys_st.win_cert_contexts.swapRemove(c_i);
+                        break;
+                    }
+                }
+            }
+            const next_host_ctx = sys_st.win_dyn.cert_enum_certificates_in_store.?(@ptrFromInt(store_bits), host_prev_ptr);
+            sys_st.win_last_error = win32.GetLastError();
+            if (next_host_ctx == null) return retPtr(SymbolicPtr.NULL);
+
+            const ctx_ref = next_host_ctx.?;
+            const der_len: usize = ctx_ref.cert_encoded_len;
+            if (der_len > vm.options.mem_limit) {
+                if (sys_st.win_dyn.cert_free_certificate_context) |free_fn| _ = free_fn(ctx_ref);
+                return error.ResourceLimitExceeded;
+            }
+            const vm_der_aid = try vm.allocMemory(@max(der_len, 1), 0, true, false, false, 0, span);
+            const vm_der_ptr = SymbolicPtr{ .alloc_id = vm_der_aid, .byte_offset = 0 };
+            if (der_len > 0) {
+                try vm.writeScalarBytes(vm_der_ptr, 0, ctx_ref.cert_encoded_ptr[0..der_len]);
+            }
+            vm.allocations.items[vm_der_aid.payloadIndex()].is_mutable = false;
+
+            const vm_ctx_aid = try vm.allocMemory(40, 3, true, false, false, 0, span);
+            const vm_ctx_ptr = SymbolicPtr{ .alloc_id = vm_ctx_aid, .byte_offset = 0 };
+            const ptr_align = vm.options.target_layout.ptr_align_log2;
+            try writeVmU32(vm, vm_ctx_ptr, ctx_ref.cert_encoding_type);
+            try writeVmU32(vm, try vm.advanceSymbolicPtr(vm_ctx_ptr, 4), 0);
+            try vm.writePointerAt(try vm.advanceSymbolicPtr(vm_ctx_ptr, 8), ptr_align, vm_der_ptr);
+            try writeVmU32(vm, try vm.advanceSymbolicPtr(vm_ctx_ptr, 16), ctx_ref.cert_encoded_len);
+            try writeVmU32(vm, try vm.advanceSymbolicPtr(vm_ctx_ptr, 20), 0);
+            try vm.writePointerAt(try vm.advanceSymbolicPtr(vm_ctx_ptr, 24), ptr_align, SymbolicPtr.NULL);
+            try vm.writePointerAt(try vm.advanceSymbolicPtr(vm_ctx_ptr, 32), ptr_align, store_vm_h);
+            vm.allocations.items[vm_ctx_aid.payloadIndex()].is_mutable = false;
+
+            sys_st.win_cert_contexts.append(vm.allocator, .{
+                .store_token = store_vm_h.byte_offset,
+                .vm_ctx_alloc = vm_ctx_aid,
+                .vm_der_alloc = vm_der_aid,
+                .host_ctx_bits = @intFromPtr(ctx_ref),
+            }) catch return error.OutOfMemory;
+            return retPtr(vm_ctx_ptr);
+        },
+        .win_cert_close_store => {
+            if (!ensureWinCrypt32(sys_st) or sys_st.win_dyn.cert_close_store == null) {
+                sys_st.win_last_error = 126;
+                return try retSigned(vm, ret_ty, 0);
+            }
+            const store_vm_h = argPtr(vm, frame_idx, call_site, 0);
+            const close_flags: u32 = @truncate(try argU64(vm, frame_idx, call_site, 1));
+            if (store_vm_h.alloc_id == vm.dangling_empty_alloc and store_vm_h.byte_offset >= HANDLE_SLOT_BASE) {
+                const slot_idx: usize = store_vm_h.byte_offset - HANDLE_SLOT_BASE;
+                if (slot_idx < sys_st.win_handles.items.len and sys_st.win_handles.items[slot_idx].kind == .cert_store) {
+                    const store_bits = sys_st.win_handles.items[slot_idx].raw_bits;
+                    sys_st.win_handles.items[slot_idx] = .{};
+                    var c_i: usize = 0;
+                    while (c_i < sys_st.win_cert_contexts.items.len) {
+                        const cert_rec = sys_st.win_cert_contexts.items[c_i];
+                        if (cert_rec.store_token == store_vm_h.byte_offset) {
+                            if (cert_rec.host_ctx_bits != 0) {
+                                if (sys_st.win_dyn.cert_free_certificate_context) |free_fn| {
+                                    _ = free_fn(@ptrFromInt(cert_rec.host_ctx_bits));
+                                }
+                            }
+                            vm.allocations.items[cert_rec.vm_ctx_alloc.payloadIndex()].is_live = false;
+                            vm.allocations.items[cert_rec.vm_der_alloc.payloadIndex()].is_live = false;
+                            _ = sys_st.win_cert_contexts.swapRemove(c_i);
+                        } else {
+                            c_i += 1;
+                        }
+                    }
+                    const ok = sys_st.win_dyn.cert_close_store.?(@ptrFromInt(store_bits), close_flags);
+                    sys_st.win_last_error = win32.GetLastError();
+                    return try retSigned(vm, ret_ty, ok);
+                }
+            }
+            sys_st.win_last_error = 6;
+            return try retSigned(vm, ret_ty, 0);
+        },
         else => return null,
     }
 }
@@ -2557,9 +4422,20 @@ fn evalPosixHostOp(
             return try retSigned(vm, ret_ty, rc);
         },
         .posix_fcntl => {
-            if (builtin.os.tag == .macos) {
-                const fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
-                const cmd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 1));
+            const fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const cmd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 1));
+            if (builtin.os.tag == .linux) {
+                const arg_u: usize = if (call_site.args_len >= 3)
+                    @bitCast(@as(isize, @truncate(try argI64(vm, frame_idx, call_site, 2))))
+                else
+                    0;
+                const raw = std.os.linux.syscall3(.fcntl, @as(u32, @bitCast(fd)), @as(u32, @bitCast(cmd)), arg_u);
+                const res = try finishLinuxSyscall(vm, raw, span);
+                if ((cmd == 0 or cmd == 1_030) and res >= 3) {
+                    sys_st.posix_open_fds.put(vm.allocator, @intCast(res), {}) catch return error.OutOfMemory;
+                }
+                return try retSigned(vm, ret_ty, res);
+            } else if (builtin.os.tag == .macos) {
                 if (cmd == 50) {
                     const out_ptr = argPtr(vm, frame_idx, call_site, 2);
                     var path_buf: [1024]u8 = @splat(0);
@@ -2574,7 +4450,11 @@ fn evalPosixHostOp(
                 }
                 const arg_i: c_int = if (call_site.args_len >= 3) @truncate(try argI64(vm, frame_idx, call_site, 2)) else 0;
                 const res = darwin_c.fcntl(fd, cmd, arg_i);
-                if (res < 0) _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                if (res < 0) {
+                    _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                } else if ((cmd == 0 or cmd == 67) and res >= 3) {
+                    sys_st.posix_open_fds.put(vm.allocator, res, {}) catch return error.OutOfMemory;
+                }
                 return try retSigned(vm, ret_ty, res);
             }
             return null;
@@ -2947,6 +4827,8 @@ fn evalPosixHostOp(
             const arch_fstatat: i64 = if (builtin.cpu.arch == .aarch64) 79 else 262;
             const arch_getdents64: i64 = if (builtin.cpu.arch == .aarch64) 61 else 217;
             const arch_renameat2: i64 = if (builtin.cpu.arch == .aarch64) 276 else 316;
+            const arch_futex: i64 = if (builtin.cpu.arch == .aarch64) 98 else 202;
+            const arch_getrandom: i64 = if (builtin.cpu.arch == .aarch64) 278 else 318;
 
             if (sys_num == 437) {
                 const dir_fd: usize = @bitCast(@as(isize, @truncate(try argI64(vm, frame_idx, call_site, 1))));
@@ -3024,6 +4906,55 @@ fn evalPosixHostOp(
                     rflags,
                 );
                 return try retSigned(vm, ret_ty, try finishLinuxSyscall(vm, raw, span));
+            } else if (sys_num == arch_futex) {
+                const uaddr_ptr = argPtr(vm, frame_idx, call_site, 1);
+                const futex_op: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+                const expected_val: u32 = @truncate(try argU64(vm, frame_idx, call_site, 3));
+                const timeout_ptr = if (call_site.args_len >= 5) argPtr(vm, frame_idx, call_site, 4) else SymbolicPtr.NULL;
+                const cmd_low = futex_op & 0x7F;
+                if (cmd_low == 0) {
+                    var cur_bytes: [4]u8 = undefined;
+                    try vm.readScalarBytes(uaddr_ptr, 0, &cur_bytes);
+                    if (std.mem.readInt(u32, &cur_bytes, .little) != expected_val) {
+                        _ = try setVmErrno(vm, 11, span);
+                        return try retSigned(vm, ret_ty, -1);
+                    }
+                    if (!timeout_ptr.alloc_id.isNullOrNone()) {
+                        var ts_bytes: [16]u8 = undefined;
+                        try vm.readScalarBytes(timeout_ptr, 0, &ts_bytes);
+                        const sec = std.mem.readInt(i64, ts_bytes[0..8], .little);
+                        const nsec = std.mem.readInt(i64, ts_bytes[8..16], .little);
+                        if (sec < 0 or nsec < 0 or nsec >= 1_000_000_000) {
+                            _ = try setVmErrno(vm, 22, span);
+                            return try retSigned(vm, ret_ty, -1);
+                        }
+                        const max_ns: u64 = @as(u64, MAX_SHIM_FUTEX_SLEEP_MS) * 1_000_000;
+                        const req_ns: u64 = @min(@as(u64, @intCast(sec)) *| 1_000_000_000 +| @as(u64, @intCast(nsec)), max_ns);
+                        if (req_ns > 0) {
+                            var req_ts: std.os.linux.timespec = .{
+                                .sec = @intCast(req_ns / 1_000_000_000),
+                                .nsec = @intCast(req_ns % 1_000_000_000),
+                            };
+                            _ = std.os.linux.nanosleep(&req_ts, null);
+                        }
+                    }
+                    _ = try setVmErrno(vm, 110, span);
+                    return try retSigned(vm, ret_ty, -1);
+                } else if (cmd_low == 1) {
+                    return try retSigned(vm, ret_ty, 0);
+                }
+                _ = try setVmErrno(vm, 38, span);
+                return try retSigned(vm, ret_ty, -1);
+            } else if (sys_num == arch_getrandom) {
+                const buf_out = argPtr(vm, frame_idx, call_site, 1);
+                const byte_len: usize = @intCast(try argU64(vm, frame_idx, call_site, 2));
+                const grnd_flags: u32 = if (call_site.args_len >= 4) @truncate(try argU64(vm, frame_idx, call_site, 3)) else 0;
+                if (byte_len > vm.options.mem_limit) return error.ResourceLimitExceeded;
+                const host_buf = vm.allocator.alloc(u8, @max(byte_len, 1)) catch return error.OutOfMemory;
+                defer vm.allocator.free(host_buf);
+                const got = try finishLinuxSyscall(vm, std.os.linux.getrandom(host_buf.ptr, byte_len, grnd_flags), span);
+                if (got > 0) try vm.writeScalarBytes(buf_out, 0, host_buf[0..@intCast(got)]);
+                return try retSigned(vm, ret_ty, got);
             }
             _ = try setVmErrno(vm, 38, span);
             return try retSigned(vm, ret_ty, -1);
@@ -3431,8 +5362,623 @@ fn evalPosixHostOp(
             };
             return try retSigned(vm, ret_ty, rc);
         },
+        .posix_getentropy => {
+            const buf_out = argPtr(vm, frame_idx, call_site, 0);
+            const byte_len: usize = @intCast(try argU64(vm, frame_idx, call_site, 1));
+            if (byte_len > 256) {
+                _ = try setVmErrno(vm, 5, span);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            var host_buf: [256]u8 = @splat(0);
+            if (builtin.os.tag == .macos) {
+                const res = darwin_c.getentropy(&host_buf, byte_len);
+                if (res < 0) {
+                    _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                    return try retSigned(vm, ret_ty, res);
+                }
+            } else {
+                if (!fillHostRandomBytes(sys_st, host_buf[0..byte_len])) {
+                    _ = try setVmErrno(vm, 5, span);
+                    return try retSigned(vm, ret_ty, -1);
+                }
+            }
+            if (byte_len > 0) try vm.writeScalarBytes(buf_out, 0, host_buf[0..byte_len]);
+            return try retSigned(vm, ret_ty, 0);
+        },
+        .posix_arc4random_buf => {
+            const buf_out = argPtr(vm, frame_idx, call_site, 0);
+            const byte_len: usize = @intCast(try argU64(vm, frame_idx, call_site, 1));
+            if (byte_len > vm.options.mem_limit) return error.ResourceLimitExceeded;
+            if (byte_len > 0) {
+                const host_buf = vm.allocator.alloc(u8, byte_len) catch return error.OutOfMemory;
+                defer vm.allocator.free(host_buf);
+                if (!fillHostRandomBytes(sys_st, host_buf)) return error.ResourceLimitExceeded;
+                try vm.writeScalarBytes(buf_out, 0, host_buf);
+            }
+            return .{ .scalar_u64 = 0 };
+        },
+        .posix_ulock_wait, .posix_ulock_wait2 => {
+            if (builtin.os.tag != .macos) return null;
+            const ulock_op: u32 = @truncate(try argU64(vm, frame_idx, call_site, 0));
+            const addr_ptr = argPtr(vm, frame_idx, call_site, 1);
+            const expected_val: u32 = @truncate(try argU64(vm, frame_idx, call_site, 2));
+            const raw_timeout = try argU64(vm, frame_idx, call_site, 3);
+            var cur_bytes: [4]u8 = undefined;
+            try vm.readScalarBytes(addr_ptr, 0, &cur_bytes);
+            if (std.mem.readInt(u32, &cur_bytes, .little) != expected_val) {
+                return try retSigned(vm, ret_ty, 0);
+            }
+            const req_ns_raw: u64 = if (op == .posix_ulock_wait)
+                @as(u64, @as(u32, @truncate(raw_timeout))) * 1_000
+            else
+                raw_timeout;
+            const max_ns: u64 = @as(u64, MAX_SHIM_FUTEX_SLEEP_MS) * 1_000_000;
+            const sleep_ns: u64 = if (raw_timeout == 0) 0 else @min(req_ns_raw, max_ns);
+            if (sleep_ns > 0) {
+                const req_ts: [2]i64 = .{ @intCast(sleep_ns / 1_000_000_000), @intCast(sleep_ns % 1_000_000_000) };
+                _ = darwin_c.nanosleep(&req_ts, null);
+            }
+            if ((ulock_op & 0x0100_0000) != 0) {
+                return try retSigned(vm, ret_ty, -60);
+            }
+            _ = try setVmErrno(vm, 60, span);
+            return try retSigned(vm, ret_ty, -1);
+        },
+        .posix_ulock_wake => {
+            if (builtin.os.tag != .macos) return null;
+            return try retSigned(vm, ret_ty, 0);
+        },
+        .posix_sysconf => {
+            const name_code: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            if (builtin.os.tag == .linux) {
+                if (name_code == 84) {
+                    var cpu_mask: [128]u8 align(8) = @splat(0);
+                    const raw = std.os.linux.syscall3(.sched_getaffinity, 0, cpu_mask.len, @intFromPtr(&cpu_mask));
+                    const signed_rc: isize = @bitCast(raw);
+                    if (signed_rc > 0) {
+                        const valid_len: usize = @min(@as(usize, @intCast(signed_rc)), cpu_mask.len);
+                        var cpu_count: i64 = 0;
+                        for (cpu_mask[0..valid_len]) |mask_byte| {
+                            cpu_count += @popCount(mask_byte);
+                        }
+                        return try retSigned(vm, ret_ty, @max(cpu_count, 1));
+                    }
+                    return try retSigned(vm, ret_ty, 1);
+                }
+                if (name_code == 30) {
+                    return try retSigned(vm, ret_ty, @intCast(std.heap.pageSize()));
+                }
+                _ = try setVmErrno(vm, 22, span);
+                return try retSigned(vm, ret_ty, -1);
+            } else {
+                darwin_c.__error().* = 0;
+                const res = darwin_c.sysconf(name_code);
+                if (res < 0 and darwin_c.__error().* != 0) {
+                    _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                }
+                return try retSigned(vm, ret_ty, res);
+            }
+        },
+        .posix_socket => {
+            const domain: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const sock_type: i32 = @truncate(try argI64(vm, frame_idx, call_site, 1));
+            const protocol: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            const fd_res: i64 = if (builtin.os.tag == .linux)
+                try finishLinuxSyscall(vm, std.os.linux.socket(@bitCast(domain), @bitCast(sock_type), @bitCast(protocol)), span)
+            else blk: {
+                const res = darwin_c.socket(domain, sock_type, protocol);
+                if (res < 0) _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                break :blk res;
+            };
+            if (fd_res >= 3) sys_st.posix_open_fds.put(vm.allocator, @intCast(fd_res), {}) catch return error.OutOfMemory;
+            return try retSigned(vm, ret_ty, fd_res);
+        },
+        .posix_socketpair => {
+            const domain: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const sock_type: i32 = @truncate(try argI64(vm, frame_idx, call_site, 1));
+            const protocol: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            const sv_out = argPtr(vm, frame_idx, call_site, 3);
+            if (builtin.os.tag == .linux) {
+                var sv_fds: [2]i32 = .{ -1, -1 };
+                const rc = try finishLinuxSyscall(
+                    vm,
+                    std.os.linux.socketpair(@bitCast(domain), @bitCast(sock_type), @bitCast(protocol), &sv_fds),
+                    span,
+                );
+                if (rc == 0) {
+                    try writeVmI32(vm, sv_out, sv_fds[0]);
+                    try writeVmI32(vm, try vm.advanceSymbolicPtr(sv_out, 4), sv_fds[1]);
+                    if (sv_fds[0] >= 3) sys_st.posix_open_fds.put(vm.allocator, sv_fds[0], {}) catch return error.OutOfMemory;
+                    if (sv_fds[1] >= 3) sys_st.posix_open_fds.put(vm.allocator, sv_fds[1], {}) catch return error.OutOfMemory;
+                }
+                return try retSigned(vm, ret_ty, rc);
+            } else {
+                var sv_fds: [2]c_int = .{ -1, -1 };
+                const res = darwin_c.socketpair(domain, sock_type, protocol, &sv_fds);
+                if (res == 0) {
+                    try writeVmI32(vm, sv_out, sv_fds[0]);
+                    try writeVmI32(vm, try vm.advanceSymbolicPtr(sv_out, 4), sv_fds[1]);
+                    if (sv_fds[0] >= 3) sys_st.posix_open_fds.put(vm.allocator, sv_fds[0], {}) catch return error.OutOfMemory;
+                    if (sv_fds[1] >= 3) sys_st.posix_open_fds.put(vm.allocator, sv_fds[1], {}) catch return error.OutOfMemory;
+                } else {
+                    _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                }
+                return try retSigned(vm, ret_ty, res);
+            }
+        },
+        .net_bind, .net_connect => {
+            const sock_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const addr_ptr = argPtr(vm, frame_idx, call_site, 1);
+            const addr_len: u32 = @truncate(try argU64(vm, frame_idx, call_site, 2));
+            if (addr_len == 0 or addr_len > 256) {
+                _ = try setVmErrno(vm, 22, span);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            var addr_buf: [256]u8 align(8) = @splat(0);
+            try vm.readScalarBytes(addr_ptr, 0, addr_buf[0..addr_len]);
+            if (builtin.os.tag == .linux) {
+                const raw = std.os.linux.syscall3(
+                    if (op == .net_bind) .bind else .connect,
+                    @as(u32, @bitCast(sock_fd)),
+                    @intFromPtr(&addr_buf),
+                    addr_len,
+                );
+                return try retSigned(vm, ret_ty, try finishLinuxSyscall(vm, raw, span));
+            } else {
+                const res = if (op == .net_bind)
+                    darwin_c.bind(sock_fd, &addr_buf, addr_len)
+                else
+                    darwin_c.connect(sock_fd, &addr_buf, addr_len);
+                if (res < 0) _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                return try retSigned(vm, ret_ty, res);
+            }
+        },
+        .net_listen => {
+            const sock_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const backlog: i32 = @truncate(try argI64(vm, frame_idx, call_site, 1));
+            if (builtin.os.tag == .linux) {
+                return try retSigned(vm, ret_ty, try finishLinuxSyscall(vm, std.os.linux.listen(sock_fd, @bitCast(backlog)), span));
+            } else {
+                const res = darwin_c.listen(sock_fd, backlog);
+                if (res < 0) _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                return try retSigned(vm, ret_ty, res);
+            }
+        },
+        .net_accept, .posix_accept4 => {
+            if (op == .posix_accept4 and builtin.os.tag != .linux) return null;
+            const sock_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const addr_out = argPtr(vm, frame_idx, call_site, 1);
+            const len_inout = argPtr(vm, frame_idx, call_site, 2);
+            const accept_flags: u32 = if (op == .posix_accept4) @truncate(try argU64(vm, frame_idx, call_site, 3)) else 0;
+            const has_addr = !addr_out.alloc_id.isNullOrNone() and !len_inout.alloc_id.isNullOrNone();
+            var addr_buf: [256]u8 align(8) = @splat(0);
+            var host_len: u32 = 0;
+            if (has_addr) {
+                var len_bytes: [4]u8 = undefined;
+                try vm.readScalarBytes(len_inout, 0, &len_bytes);
+                host_len = std.mem.readInt(u32, &len_bytes, .little);
+                if (host_len > 256) return error.ResourceLimitExceeded;
+            }
+            const orig_cap = host_len;
+            const fd_res: i64 = if (builtin.os.tag == .linux) blk: {
+                const raw = std.os.linux.syscall4(
+                    .accept4,
+                    @as(u32, @bitCast(sock_fd)),
+                    if (has_addr) @intFromPtr(&addr_buf) else 0,
+                    if (has_addr) @intFromPtr(&host_len) else 0,
+                    accept_flags,
+                );
+                break :blk try finishLinuxSyscall(vm, raw, span);
+            } else blk: {
+                const res = darwin_c.accept(sock_fd, if (has_addr) &addr_buf else null, if (has_addr) &host_len else null);
+                if (res < 0) _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                break :blk res;
+            };
+            if (fd_res >= 0) {
+                if (fd_res >= 3) sys_st.posix_open_fds.put(vm.allocator, @intCast(fd_res), {}) catch return error.OutOfMemory;
+                if (has_addr) {
+                    const copy_len: usize = @min(host_len, orig_cap);
+                    if (copy_len > 0) try vm.writeScalarBytes(addr_out, 0, addr_buf[0..copy_len]);
+                    try writeVmU32(vm, len_inout, host_len);
+                }
+            }
+            return try retSigned(vm, ret_ty, fd_res);
+        },
+        .net_recv => {
+            const sock_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const buf_out = argPtr(vm, frame_idx, call_site, 1);
+            const byte_len: usize = @intCast(try argU64(vm, frame_idx, call_site, 2));
+            const msg_flags: i32 = @truncate(try argI64(vm, frame_idx, call_site, 3));
+            if (byte_len > vm.options.mem_limit) return error.ResourceLimitExceeded;
+            const host_buf = vm.allocator.alloc(u8, @max(byte_len, 1)) catch return error.OutOfMemory;
+            defer vm.allocator.free(host_buf);
+            const got: i64 = if (builtin.os.tag == .linux) blk: {
+                const raw = std.os.linux.syscall6(
+                    .recvfrom,
+                    @as(u32, @bitCast(sock_fd)),
+                    @intFromPtr(host_buf.ptr),
+                    byte_len,
+                    @as(u32, @bitCast(msg_flags)),
+                    0,
+                    0,
+                );
+                break :blk try finishLinuxSyscall(vm, raw, span);
+            } else blk: {
+                const res = darwin_c.recv(sock_fd, host_buf.ptr, byte_len, msg_flags);
+                if (res < 0) _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                break :blk res;
+            };
+            if (got > 0) try vm.writeScalarBytes(buf_out, 0, host_buf[0..@intCast(got)]);
+            return try retSigned(vm, ret_ty, got);
+        },
+        .net_send => {
+            const sock_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const buf_ptr = argPtr(vm, frame_idx, call_site, 1);
+            const byte_len: usize = @intCast(try argU64(vm, frame_idx, call_site, 2));
+            const msg_flags: i32 = @truncate(try argI64(vm, frame_idx, call_site, 3));
+            if (byte_len > vm.options.mem_limit) return error.ResourceLimitExceeded;
+            const host_buf = vm.allocator.alloc(u8, @max(byte_len, 1)) catch return error.OutOfMemory;
+            defer vm.allocator.free(host_buf);
+            if (byte_len > 0) try vm.readScalarBytes(buf_ptr, 0, host_buf[0..byte_len]);
+            const sent: i64 = if (builtin.os.tag == .linux) blk: {
+                const raw = std.os.linux.syscall6(
+                    .sendto,
+                    @as(u32, @bitCast(sock_fd)),
+                    @intFromPtr(host_buf.ptr),
+                    byte_len,
+                    @as(u32, @bitCast(msg_flags)),
+                    0,
+                    0,
+                );
+                break :blk try finishLinuxSyscall(vm, raw, span);
+            } else blk: {
+                const res = darwin_c.send(sock_fd, host_buf.ptr, byte_len, msg_flags);
+                if (res < 0) _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                break :blk res;
+            };
+            return try retSigned(vm, ret_ty, sent);
+        },
+        .net_recvfrom => {
+            const sock_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const buf_out = argPtr(vm, frame_idx, call_site, 1);
+            const byte_len: usize = @intCast(try argU64(vm, frame_idx, call_site, 2));
+            const msg_flags: i32 = @truncate(try argI64(vm, frame_idx, call_site, 3));
+            const addr_out = argPtr(vm, frame_idx, call_site, 4);
+            const len_inout = argPtr(vm, frame_idx, call_site, 5);
+            if (byte_len > vm.options.mem_limit) return error.ResourceLimitExceeded;
+            const has_addr = !addr_out.alloc_id.isNullOrNone() and !len_inout.alloc_id.isNullOrNone();
+            var addr_buf: [256]u8 align(8) = @splat(0);
+            var host_len: u32 = 0;
+            if (has_addr) {
+                var len_bytes: [4]u8 = undefined;
+                try vm.readScalarBytes(len_inout, 0, &len_bytes);
+                host_len = std.mem.readInt(u32, &len_bytes, .little);
+                if (host_len > 256) return error.ResourceLimitExceeded;
+            }
+            const orig_cap = host_len;
+            const host_buf = vm.allocator.alloc(u8, @max(byte_len, 1)) catch return error.OutOfMemory;
+            defer vm.allocator.free(host_buf);
+            const got: i64 = if (builtin.os.tag == .linux) blk: {
+                const raw = std.os.linux.syscall6(
+                    .recvfrom,
+                    @as(u32, @bitCast(sock_fd)),
+                    @intFromPtr(host_buf.ptr),
+                    byte_len,
+                    @as(u32, @bitCast(msg_flags)),
+                    if (has_addr) @intFromPtr(&addr_buf) else 0,
+                    if (has_addr) @intFromPtr(&host_len) else 0,
+                );
+                break :blk try finishLinuxSyscall(vm, raw, span);
+            } else blk: {
+                const res = darwin_c.recvfrom(
+                    sock_fd,
+                    host_buf.ptr,
+                    byte_len,
+                    msg_flags,
+                    if (has_addr) &addr_buf else null,
+                    if (has_addr) &host_len else null,
+                );
+                if (res < 0) _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                break :blk res;
+            };
+            if (got >= 0) {
+                if (got > 0) try vm.writeScalarBytes(buf_out, 0, host_buf[0..@intCast(got)]);
+                if (has_addr) {
+                    const copy_len: usize = @min(host_len, orig_cap);
+                    if (copy_len > 0) try vm.writeScalarBytes(addr_out, 0, addr_buf[0..copy_len]);
+                    try writeVmU32(vm, len_inout, host_len);
+                }
+            }
+            return try retSigned(vm, ret_ty, got);
+        },
+        .net_sendto => {
+            const sock_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const buf_ptr = argPtr(vm, frame_idx, call_site, 1);
+            const byte_len: usize = @intCast(try argU64(vm, frame_idx, call_site, 2));
+            const msg_flags: i32 = @truncate(try argI64(vm, frame_idx, call_site, 3));
+            const addr_ptr = argPtr(vm, frame_idx, call_site, 4);
+            const addr_len: u32 = @truncate(try argU64(vm, frame_idx, call_site, 5));
+            if (byte_len > vm.options.mem_limit or addr_len > 256) return error.ResourceLimitExceeded;
+            const has_addr = !addr_ptr.alloc_id.isNullOrNone() and addr_len > 0;
+            var addr_buf: [256]u8 align(8) = @splat(0);
+            if (has_addr) try vm.readScalarBytes(addr_ptr, 0, addr_buf[0..addr_len]);
+            const host_buf = vm.allocator.alloc(u8, @max(byte_len, 1)) catch return error.OutOfMemory;
+            defer vm.allocator.free(host_buf);
+            if (byte_len > 0) try vm.readScalarBytes(buf_ptr, 0, host_buf[0..byte_len]);
+            const sent: i64 = if (builtin.os.tag == .linux) blk: {
+                const raw = std.os.linux.syscall6(
+                    .sendto,
+                    @as(u32, @bitCast(sock_fd)),
+                    @intFromPtr(host_buf.ptr),
+                    byte_len,
+                    @as(u32, @bitCast(msg_flags)),
+                    if (has_addr) @intFromPtr(&addr_buf) else 0,
+                    if (has_addr) addr_len else 0,
+                );
+                break :blk try finishLinuxSyscall(vm, raw, span);
+            } else blk: {
+                const res = darwin_c.sendto(
+                    sock_fd,
+                    host_buf.ptr,
+                    byte_len,
+                    msg_flags,
+                    if (has_addr) &addr_buf else null,
+                    if (has_addr) addr_len else 0,
+                );
+                if (res < 0) _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                break :blk res;
+            };
+            return try retSigned(vm, ret_ty, sent);
+        },
+        .net_setsockopt => {
+            const sock_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const level: i32 = @truncate(try argI64(vm, frame_idx, call_site, 1));
+            const opt_name: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            const opt_ptr = argPtr(vm, frame_idx, call_site, 3);
+            const opt_len: u32 = @truncate(try argU64(vm, frame_idx, call_site, 4));
+            if (opt_len > 1024) return error.ResourceLimitExceeded;
+            var opt_buf: [1024]u8 align(8) = @splat(0);
+            const has_opt = !opt_ptr.alloc_id.isNullOrNone() and opt_len > 0;
+            if (has_opt) try vm.readScalarBytes(opt_ptr, 0, opt_buf[0..opt_len]);
+            if (builtin.os.tag == .linux) {
+                const raw = std.os.linux.syscall5(
+                    .setsockopt,
+                    @as(u32, @bitCast(sock_fd)),
+                    @as(usize, @bitCast(@as(isize, level))),
+                    @as(u32, @bitCast(opt_name)),
+                    if (has_opt) @intFromPtr(&opt_buf) else 0,
+                    opt_len,
+                );
+                return try retSigned(vm, ret_ty, try finishLinuxSyscall(vm, raw, span));
+            } else {
+                const res = darwin_c.setsockopt(sock_fd, level, opt_name, if (has_opt) &opt_buf else null, opt_len);
+                if (res < 0) _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                return try retSigned(vm, ret_ty, res);
+            }
+        },
+        .net_getsockopt => {
+            const sock_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const level: i32 = @truncate(try argI64(vm, frame_idx, call_site, 1));
+            const opt_name: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            const opt_out = argPtr(vm, frame_idx, call_site, 3);
+            const len_inout = argPtr(vm, frame_idx, call_site, 4);
+            var len_bytes: [4]u8 = undefined;
+            try vm.readScalarBytes(len_inout, 0, &len_bytes);
+            var host_len = std.mem.readInt(u32, &len_bytes, .little);
+            if (host_len > 1024) return error.ResourceLimitExceeded;
+            const orig_cap = host_len;
+            var opt_buf: [1024]u8 align(8) = @splat(0);
+            const has_opt = !opt_out.alloc_id.isNullOrNone() and orig_cap > 0;
+            const rc: i64 = if (builtin.os.tag == .linux) blk: {
+                const raw = std.os.linux.syscall5(
+                    .getsockopt,
+                    @as(u32, @bitCast(sock_fd)),
+                    @as(usize, @bitCast(@as(isize, level))),
+                    @as(u32, @bitCast(opt_name)),
+                    if (has_opt) @intFromPtr(&opt_buf) else 0,
+                    @intFromPtr(&host_len),
+                );
+                break :blk try finishLinuxSyscall(vm, raw, span);
+            } else blk: {
+                const res = darwin_c.getsockopt(sock_fd, level, opt_name, if (has_opt) &opt_buf else null, &host_len);
+                if (res < 0) _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                break :blk res;
+            };
+            if (rc == 0) {
+                const copy_len: usize = @min(host_len, orig_cap);
+                if (has_opt and copy_len > 0) try vm.writeScalarBytes(opt_out, 0, opt_buf[0..copy_len]);
+                try writeVmU32(vm, len_inout, host_len);
+            }
+            return try retSigned(vm, ret_ty, rc);
+        },
+        .net_getsockname, .net_getpeername => {
+            const sock_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const addr_out = argPtr(vm, frame_idx, call_site, 1);
+            const len_inout = argPtr(vm, frame_idx, call_site, 2);
+            var len_bytes: [4]u8 = undefined;
+            try vm.readScalarBytes(len_inout, 0, &len_bytes);
+            var host_len = std.mem.readInt(u32, &len_bytes, .little);
+            if (host_len > 256) return error.ResourceLimitExceeded;
+            const orig_cap = host_len;
+            var addr_buf: [256]u8 align(8) = @splat(0);
+            const rc: i64 = if (builtin.os.tag == .linux) blk: {
+                const raw = std.os.linux.syscall3(
+                    if (op == .net_getsockname) .getsockname else .getpeername,
+                    @as(u32, @bitCast(sock_fd)),
+                    @intFromPtr(&addr_buf),
+                    @intFromPtr(&host_len),
+                );
+                break :blk try finishLinuxSyscall(vm, raw, span);
+            } else blk: {
+                const res = if (op == .net_getsockname)
+                    darwin_c.getsockname(sock_fd, &addr_buf, &host_len)
+                else
+                    darwin_c.getpeername(sock_fd, &addr_buf, &host_len);
+                if (res < 0) _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                break :blk res;
+            };
+            if (rc == 0) {
+                const copy_len: usize = @min(host_len, orig_cap);
+                if (copy_len > 0) try vm.writeScalarBytes(addr_out, 0, addr_buf[0..copy_len]);
+                try writeVmU32(vm, len_inout, host_len);
+            }
+            return try retSigned(vm, ret_ty, rc);
+        },
+        .net_shutdown => {
+            const sock_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const how: i32 = @truncate(try argI64(vm, frame_idx, call_site, 1));
+            if (builtin.os.tag == .linux) {
+                return try retSigned(vm, ret_ty, try finishLinuxSyscall(vm, std.os.linux.shutdown(sock_fd, how), span));
+            } else {
+                const res = darwin_c.shutdown(sock_fd, how);
+                if (res < 0) _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                return try retSigned(vm, ret_ty, res);
+            }
+        },
+        .posix_epoll_create1 => {
+            if (builtin.os.tag != .linux) return null;
+            const ep_flags: u32 = @truncate(try argU64(vm, frame_idx, call_site, 0));
+            const fd_res = try finishLinuxSyscall(vm, std.os.linux.epoll_create1(ep_flags), span);
+            if (fd_res >= 3) sys_st.posix_open_fds.put(vm.allocator, @intCast(fd_res), {}) catch return error.OutOfMemory;
+            return try retSigned(vm, ret_ty, fd_res);
+        },
+        .posix_epoll_ctl => {
+            if (builtin.os.tag != .linux) return null;
+            const ep_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const ctl_op: u32 = @truncate(try argU64(vm, frame_idx, call_site, 1));
+            const target_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 2));
+            const ev_ptr = argPtr(vm, frame_idx, call_site, 3);
+            const ev_sz: usize = if (builtin.cpu.arch == .aarch64) 16 else 12;
+            var ev_buf: [16]u8 align(8) = @splat(0);
+            const has_ev = !ev_ptr.alloc_id.isNullOrNone();
+            if (has_ev) try vm.readScalarBytes(ev_ptr, 0, ev_buf[0..ev_sz]);
+            const raw = std.os.linux.syscall4(
+                .epoll_ctl,
+                @as(u32, @bitCast(ep_fd)),
+                ctl_op,
+                @as(u32, @bitCast(target_fd)),
+                if (has_ev) @intFromPtr(&ev_buf) else 0,
+            );
+            return try retSigned(vm, ret_ty, try finishLinuxSyscall(vm, raw, span));
+        },
+        .posix_epoll_pwait => {
+            if (builtin.os.tag != .linux) return null;
+            const ep_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const events_out = argPtr(vm, frame_idx, call_site, 1);
+            const max_events_raw = try argI64(vm, frame_idx, call_site, 2);
+            const timeout_ms: i32 = @truncate(try argI64(vm, frame_idx, call_site, 3));
+            const sigmask_ptr = argPtr(vm, frame_idx, call_site, 4);
+            if (max_events_raw <= 0 or max_events_raw > 1024) {
+                _ = try setVmErrno(vm, 22, span);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const max_events: usize = @intCast(max_events_raw);
+            const ev_sz: usize = if (builtin.cpu.arch == .aarch64) 16 else 12;
+            const total_bytes = max_events * ev_sz;
+            const host_evs = vm.allocator.alignedAlloc(u8, .@"8", total_bytes) catch return error.OutOfMemory;
+            defer vm.allocator.free(host_evs);
+            var sig_buf: [8]u8 align(8) = @splat(0);
+            const has_sig = !sigmask_ptr.alloc_id.isNullOrNone();
+            if (has_sig) try vm.readScalarBytes(sigmask_ptr, 0, &sig_buf);
+            const raw = std.os.linux.syscall6(
+                .epoll_pwait,
+                @as(u32, @bitCast(ep_fd)),
+                @intFromPtr(host_evs.ptr),
+                max_events,
+                @as(u32, @bitCast(timeout_ms)),
+                if (has_sig) @intFromPtr(&sig_buf) else 0,
+                8,
+            );
+            const ready_cnt = try finishLinuxSyscall(vm, raw, span);
+            if (ready_cnt > 0) try vm.writeScalarBytes(events_out, 0, host_evs[0 .. @as(usize, @intCast(ready_cnt)) * ev_sz]);
+            return try retSigned(vm, ret_ty, ready_cnt);
+        },
+        .posix_eventfd => {
+            if (builtin.os.tag != .linux) return null;
+            const init_val: u32 = @truncate(try argU64(vm, frame_idx, call_site, 0));
+            const ev_flags: u32 = @truncate(try argU64(vm, frame_idx, call_site, 1));
+            const fd_res = try finishLinuxSyscall(vm, std.os.linux.eventfd(init_val, ev_flags), span);
+            if (fd_res >= 3) sys_st.posix_open_fds.put(vm.allocator, @intCast(fd_res), {}) catch return error.OutOfMemory;
+            return try retSigned(vm, ret_ty, fd_res);
+        },
+        .posix_timerfd_create => {
+            if (builtin.os.tag != .linux) return null;
+            const clock_id: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const tfd_flags: u32 = @truncate(try argU64(vm, frame_idx, call_site, 1));
+            const raw = std.os.linux.syscall2(.timerfd_create, @as(u32, @bitCast(clock_id)), tfd_flags);
+            const fd_res = try finishLinuxSyscall(vm, raw, span);
+            if (fd_res >= 3) sys_st.posix_open_fds.put(vm.allocator, @intCast(fd_res), {}) catch return error.OutOfMemory;
+            return try retSigned(vm, ret_ty, fd_res);
+        },
+        .posix_timerfd_settime => {
+            if (builtin.os.tag != .linux) return null;
+            const timer_fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const tfd_flags: u32 = @truncate(try argU64(vm, frame_idx, call_site, 1));
+            const new_ptr = argPtr(vm, frame_idx, call_site, 2);
+            const old_out = argPtr(vm, frame_idx, call_site, 3);
+            var new_buf: [32]u8 align(8) = @splat(0);
+            try vm.readScalarBytes(new_ptr, 0, &new_buf);
+            var old_buf: [32]u8 align(8) = @splat(0);
+            const has_old = !old_out.alloc_id.isNullOrNone();
+            const raw = std.os.linux.syscall4(
+                .timerfd_settime,
+                @as(u32, @bitCast(timer_fd)),
+                tfd_flags,
+                @intFromPtr(&new_buf),
+                if (has_old) @intFromPtr(&old_buf) else 0,
+            );
+            const rc = try finishLinuxSyscall(vm, raw, span);
+            if (rc == 0 and has_old) try vm.writeScalarBytes(old_out, 0, &old_buf);
+            return try retSigned(vm, ret_ty, rc);
+        },
         else => return null,
     }
+}
+
+// -------------------- Cross-Host Dispatch ---------------------
+
+/// Evaluates cross-host `sched_yield` and WASI Preview 1 `STD-03` shims on any host OS.
+fn evalCommonShimOp(
+    vm: *MirVm,
+    frame_idx: usize,
+    op: ShimOp,
+    call_site: mir.MirCallSite,
+    ret_ty: TypeId,
+) VmEvalError!?RegSlot {
+    const sys_st = ensureSysState(vm);
+    return switch (op) {
+        .posix_sched_yield => {
+            if (builtin.os.tag == .windows) {
+                _ = win32.SwitchToThread();
+            } else if (builtin.os.tag == .linux) {
+                _ = std.os.linux.sched_yield();
+            } else if (builtin.os.tag == .macos) {
+                _ = darwin_c.sched_yield();
+            }
+            return try retSigned(vm, ret_ty, 0);
+        },
+        .wasi_random_get => {
+            const buf_out = argPtr(vm, frame_idx, call_site, 0);
+            const byte_len: usize = @intCast(try argU64(vm, frame_idx, call_site, 1));
+            if (byte_len > vm.options.mem_limit) return error.ResourceLimitExceeded;
+            if (byte_len > 0) {
+                const host_buf = vm.allocator.alloc(u8, byte_len) catch return error.OutOfMemory;
+                defer vm.allocator.free(host_buf);
+                if (!fillHostRandomBytes(sys_st, host_buf)) {
+                    return try retUnsigned(vm, ret_ty, 29);
+                }
+                try vm.writeScalarBytes(buf_out, 0, host_buf);
+            }
+            return try retUnsigned(vm, ret_ty, 0);
+        },
+        .wasi_fd_fdstat_set_flags,
+        .wasi_sock_accept,
+        .wasi_sock_recv,
+        .wasi_sock_send,
+        .wasi_sock_shutdown,
+        => try retUnsigned(vm, ret_ty, 52),
+        else => null,
+    };
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -3446,6 +5992,15 @@ pub fn tryEvalStdCoreExternCall(
     call_span: Span,
 ) VmEvalError!?RegSlot {
     if (!vm.options.is_oracle_runtime_mode) return null;
+    if (entry.def_id.asInt() == EXT_FN_DEF_CONNECT_EX) {
+        vm.context_op_counter += 1;
+        return try evalWindowsHostOp(vm, frame_idx, entry, .win_connect_ex, call_site, .i32_ty, call_span);
+    }
+    if (entry.def_id.asInt() == EXT_FN_DEF_ACCEPT_EX) {
+        vm.context_op_counter += 1;
+        return try evalWindowsHostOp(vm, frame_idx, entry, .win_accept_ex, call_site, .i32_ty, call_span);
+    }
+
     const eff_sym_table = vm.options.sym_table orelse vm.sym_table;
     var sym_idx = entry.symbol_index;
     if (sym_idx.isNone() and !entry.def_id.isNone()) {
@@ -3469,7 +6024,10 @@ pub fn tryEvalStdCoreExternCall(
     if (op == .rt_get_argc or op == .rt_get_argv) {
         return try evalRuntimeProcessArgs(vm, op, ret_ty, call_span);
     }
-    if (try evalWindowsHostOp(vm, frame_idx, op, call_site, ret_ty, call_span)) |win_slot| {
+    if (try evalCommonShimOp(vm, frame_idx, op, call_site, ret_ty)) |common_slot| {
+        return common_slot;
+    }
+    if (try evalWindowsHostOp(vm, frame_idx, entry, op, call_site, ret_ty, call_span)) |win_slot| {
         return win_slot;
     }
     if (try evalPosixHostOp(vm, frame_idx, op, call_site, ret_ty, call_span)) |posix_slot| {

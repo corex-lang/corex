@@ -817,10 +817,13 @@ test "test_regression_codegen_llvm_tls_80b_40b_context_and_wasm32_rng_seed_rv2_c
     const ctx_wasm_src =
         \\pub fn read_ctx_snapshot_seed() -> u64 {
         \\    let snap_ctx = context;
-        \\    return snap_ctx.rng_seed + (context.cancel_token._handle as u64);
+        \\    let fp = context.cancel_token.flag_ptr;
+        \\    let tok_v: u64 = if fp.is_null() => 0_u64 else unsafe { fp.* };
+        \\    return snap_ctx.rng_seed + tok_v;
         \\}
         \\pub fn run_scoped_ctx() -> u64 {
-        \\    let scoped_tok = CancelToken { _handle: 42 };
+        \\    let scoped_flag: u64 = 42;
+        \\    let scoped_tok = CancelToken { flag_ptr: &raw scoped_flag };
         \\    return with context.cancel_token = scoped_tok {
         \\        read_ctx_snapshot_seed()
         \\    };

@@ -131,9 +131,12 @@ const PHASE5_SEED_ITEMS = [_][]const u8{
         "    return idx_acc + found_val;\n" ++
         "}\n",
     "pub fn dr21_scoped_context() -> i64 {\n" ++
-        "    let local_tok = CancelToken { _handle: 9 };\n" ++
+        "    let local_flag: u64 = 9;\n" ++
+        "    let local_tok = CancelToken { flag_ptr: &raw local_flag };\n" ++
         "    return with context.cancel_token = local_tok {\n" ++
-        "        (context.cancel_token._handle as i64) + (context.rng_seed as i64)\n" ++
+        "        let fp = context.cancel_token.flag_ptr;\n" ++
+        "        let tv: i64 = if fp.is_null() => 0_i64 else unsafe { fp.* as i64 };\n" ++
+        "        tv + (context.rng_seed as i64)\n" ++
         "    };\n" ++
         "}\n",
     "pub fn consume_fault_into(fault_in: own IoFault, out_code: &out i32, /) {\n" ++
@@ -204,9 +207,12 @@ const INCREMENTAL_WORKER_VARIANTS = [_][]const u8{
         "        return add_offset(offset: SCALE_FACTOR, val: shifted);\n" ++
         "    }\n" ++
         "    return (opt_num orelse 5) + add_offset(input_val);\n",
-    "    let local_tok = CancelToken { _handle: 14 };\n" ++
+    "    let local_flag: u64 = 14;\n" ++
+        "    let local_tok = CancelToken { flag_ptr: &raw local_flag };\n" ++
         "    let ctx_bonus: i64 = with context.cancel_token = local_tok {\n" ++
-        "        (context.cancel_token._handle as i64) + (context.rng_seed as i64)\n" ++
+        "        let fp = context.cancel_token.flag_ptr;\n" ++
+        "        let tv: i64 = if fp.is_null() => 0_i64 else unsafe { fp.* as i64 };\n" ++
+        "        tv + (context.rng_seed as i64)\n" ++
         "    };\n" ++
         "    return add_offset(input_val, SCALE_FACTOR) + ctx_bonus;\n",
 };
@@ -311,7 +317,7 @@ fn generateWellTypedDifferentialProgram(
     else
         "    return pair.left + pair.right + tup.0 - tup.1 + matched + mode_val + audit_acc + (small_sum as i64) + dr21_total;\n}\n";
 
-    var main_buf: [4096]u8 = undefined;
+    var main_buf: [6144]u8 = undefined;
     try src_buf.appendSlice(
         allocator,
         try std.fmt.bufPrint(
@@ -380,9 +386,12 @@ fn generateWellTypedDifferentialProgram(
                 "        }}\n" ++
                 "    }} orelse 7;\n" ++
                 "    let named_val: i64 = affine_window(safe_seed) + affine_window(scale_val: 3, lhs_val: safe_seed, mid_val: 4);\n" ++
-                "    let tok_override = CancelToken {{ _handle: {d} }};\n" ++
+                "    let tok_flag: u64 = {d};\n" ++
+                "    let tok_override = CancelToken {{ flag_ptr: &raw tok_flag }};\n" ++
                 "    let ctx_val: i64 = with context.cancel_token = tok_override {{\n" ++
-                "        (context.cancel_token._handle as i64) + (context.rng_seed as i64)\n" ++
+                "        let fp = context.cancel_token.flag_ptr;\n" ++
+                "        let tv: i64 = if fp.is_null() => 0_i64 else unsafe {{ fp.* as i64 }};\n" ++
+                "        tv + (context.rng_seed as i64)\n" ++
                 "    }};\n" ++
                 "    let dr21_total: i64 = is_val + walrus_val + orelse_val + indexed_sum + search_val + named_val + ctx_val +\n" ++
                 "        out_slot_val + raw_read_val + fsm_term + (b\"ok\".len() as i64);\n" ++

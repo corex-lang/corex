@@ -1674,6 +1674,31 @@ const ARENA_TYPE_NAME_MAP = std.StaticStringMap(void).initComptime(.{
     .{ "BumpArena", {} },
 });
 
+/// $O(1)$ lookup set of `.std_core` synchronization/atomic cell names whose memory address is semantically significant.
+const ADDRESS_SIGNIFICANT_SYNC_NAMES = std.StaticStringMap(void).initComptime(.{
+    .{ "AtomicBool", {} },
+    .{ "AtomicI16", {} },
+    .{ "AtomicI32", {} },
+    .{ "AtomicI64", {} },
+    .{ "AtomicI8", {} },
+    .{ "AtomicIsize", {} },
+    .{ "AtomicPtr", {} },
+    .{ "AtomicU16", {} },
+    .{ "AtomicU32", {} },
+    .{ "AtomicU64", {} },
+    .{ "AtomicU8", {} },
+    .{ "AtomicUsize", {} },
+    .{ "CancelSource", {} },
+    .{ "Channel", {} },
+    .{ "Condvar", {} },
+    .{ "Mutex", {} },
+    .{ "Notify", {} },
+    .{ "Once", {} },
+    .{ "RwLock", {} },
+    .{ "Semaphore", {} },
+    .{ "WaitGroup", {} },
+});
+
 /// $O(1)$ static map of lifecycle-only `Arena` methods that do NOT count as arena allocation (`W0308`).
 const ARENA_LIFECYCLE_METHOD_MAP = std.StaticStringMap(void).initComptime(.{
     .{ "checkpoint", {} },
@@ -1887,17 +1912,39 @@ fn isClosureMakeCapturingLinear(
     return false;
 }
 
-/// Returns `true` if `inst` (`MirIntrinsicKind.async_future_make`) captures any `@linear` value or `own` closure.
+/// Returns `true` if `inst` (`async_future_make` / `async_with_timeout`) captures any `@linear` value or `own` closure.
 fn isAsyncFutureMakeCapturingLinear(
     body: *const MirBody,
     pool: *const InternPool,
     sym_table: *const SymbolTable,
     inst: MirInst,
 ) bool {
-    if (inst.op != .intrinsic_op or
-        @as(MirIntrinsicKind, @fromBackingInt(inst.aux_u16)) != .async_future_make or
-        inst.operands.rhs < 3)
-    {
+    return isAsyncFutureMakeCapturingLinearBounded(body, pool, sym_table, inst, 0);
+}
+
+/// Bounded recursive helper inspecting `async_future_make` and `async_with_timeout` `@linear` captures.
+fn isAsyncFutureMakeCapturingLinearBounded(
+    body: *const MirBody,
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    inst: MirInst,
+    depth: u8,
+) bool {
+    if (depth >= 8 or inst.op != .intrinsic_op) return false;
+    const ikind: MirIntrinsicKind = @fromBackingInt(inst.aux_u16);
+    if (ikind == .async_with_timeout) {
+        if (inst.operands.rhs >= 2 and inst.operands.lhs + 1 < body.extra_args.items.len) {
+            const inner_val = peelCopyValId(body, body.extra_args.items[inst.operands.lhs + 1]);
+            if (inner_val < body.insts.len) {
+                const inner_inst = body.getInst(MirValueId.fromInt(inner_val));
+                if (doesFutureTypeHaveLinearInputParam(pool, sym_table, inner_inst.type_id)) return true;
+                if (isClosureMakeCapturingLinear(body, pool, sym_table, inner_inst)) return true;
+                return isAsyncFutureMakeCapturingLinearBounded(body, pool, sym_table, inner_inst, depth + 1);
+            }
+        }
+        return false;
+    }
+    if (ikind != .async_future_make or inst.operands.rhs < 3) {
         return false;
     }
     if (inst.operands.lhs + 2 < body.extra_args.items.len) {
@@ -3090,10 +3137,11 @@ fn isStringConcatOrFormatReadingLocal(
             const agg_k: AggregateKind = @fromBackingInt(@intCast(@as(u8, @truncate(inst.aux_u16))));
             if (agg_k == .str_concat or agg_k == .fmt_args_make) {
                 const elem_len: usize = inst.operands.rhs;
-                const end_i = @min(body.extra_args.items.len, @as(usize, inst.operands.lhs) + elem_len);
+                const start_i = @min(body.extra_args.items.len, @as(usize, inst.operands.lhs));
+                const end_i = @min(body.extra_args.items.len, start_i + elem_len);
                 var local_set = DenseBitSet.EMPTY;
                 if (target_lid < 64) {
-                    for (body.extra_args.items[inst.operands.lhs..end_i]) |elem_v| {
+                    for (body.extra_args.items[start_i..end_i]) |elem_v| {
                         markValueDirectRootLocals(body, elem_v, 64, &local_set, 0);
                     }
                     if (local_set.isSet(target_lid)) return true;
@@ -3561,6 +3609,53 @@ fn emitConversionPrefixMismatchW0207(
     });
 }
 
+/// Returns `true` when `raw_ty` is (or transitively embeds) a `.std_core` interior-mutable synchronization cell.
+fn containsAddressSignificantSyncCell(
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    raw_ty: TypeId,
+    depth: u8,
+) bool {
+    if (depth > 8) return false;
+    const ty = pool.unwrapUnderlyingType(raw_ty);
+    if (ty.isError() or ty.isPrimitiveOrSentinel()) return false;
+    const node = pool.getNode(ty);
+    return switch (node.tag) {
+        .array_ty => containsAddressSignificantSyncCell(pool, sym_table, TypeId.fromInt(node.lhs), depth + 1),
+        .tuple_ty => blk: {
+            for (pool.getTupleElements(ty)) |elem_raw| {
+                if (containsAddressSignificantSyncCell(pool, sym_table, TypeId.fromInt(elem_raw), depth + 1)) {
+                    break :blk true;
+                }
+            }
+            break :blk false;
+        },
+        .struct_ty, .union_ty => blk: {
+            const sym_idx = SymbolIndex.fromInt(node.rhs);
+            if (sym_idx.isNone() or sym_idx.asInt() >= sym_table.symbols.items.len) break :blk false;
+            const sym = sym_table.getSymbol(sym_idx).*;
+            if (!sym.decl_span.file_id.isNone() and
+                sym_table.getFilePackageId(sym.decl_span.file_id) == .std_core and
+                ADDRESS_SIGNIFICANT_SYNC_NAMES.has(sym.name_text))
+            {
+                break :blk true;
+            }
+            if (!sym.target_scope.isNone()) {
+                for (sym_table.getScopeMembers(sym.target_scope)) |mem_idx| {
+                    const mem_sym = sym_table.getSymbol(mem_idx).*;
+                    if (mem_sym.kind == .field_sym and
+                        containsAddressSignificantSyncCell(pool, sym_table, mem_sym.type_id, depth + 1))
+                    {
+                        break :blk true;
+                    }
+                }
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
 /// Post-Pass-4 check for `W0413` (`trivially-copy-pass-by-ref`, `RuleId 41`, `Auto` private / `Unsafe` `pub`).
 fn emitTriviallyCopyPassByRefW0413(
     body: *const MirBody,
@@ -3675,6 +3770,7 @@ fn emitTriviallyCopyPassByRefW0413(
             continue;
         }
         if (!isMirCopyType(pool, sym_table, inner_ty)) continue;
+        if (containsAddressSignificantSyncCell(pool, sym_table, inner_ty, 0)) continue;
 
         const lay = type_system.computeTypeLayoutWithPool(pool, sym_table, inner_ty, body.target_layout);
         if (lay.byte_size > max_bytes) continue;
@@ -4885,7 +4981,10 @@ fn computeBottomUpTarjanSccs(
             const async_inst = body.getInst(MirValueId.fromInt(@intCast(inst_i)));
             if (async_inst.op != .intrinsic_op) continue;
             const async_ik: MirIntrinsicKind = @fromBackingInt(async_inst.aux_u16);
-            if (async_ik != .async_spawn and async_ik != .async_future_make) continue;
+            if (async_ik != .async_spawn and
+                async_ik != .async_future_make and
+                async_ik != .async_with_timeout and
+                async_ik != .async_for_each_chunk) continue;
             awaited_targets.clearRetainingCapacity();
             try collectAwaitedCalleeTargets(
                 arena_alloc,
@@ -7081,6 +7180,13 @@ fn computeBodyProvenanceAndNllHorizonExt(
                                     }
                                 }
                             }
+                        } else if (ikind == .async_with_timeout) {
+                            if (inst.operands.rhs >= 2 and inst.operands.lhs + 1 < body.extra_args.items.len) {
+                                const src_v = body.extra_args.items[inst.operands.lhs + 1];
+                                if (src_v < inst_count) {
+                                    next_p = try ValueProvenance.merge(next_p, val_prov[src_v], arena_alloc);
+                                }
+                            }
                         } else if (ikind == .async_join or ikind == .async_cancel or ikind == .async_block_on) {
                             if (inst.operands.rhs > 0 and inst.operands.lhs < body.extra_args.items.len) {
                                 const src_v = body.extra_args.items[inst.operands.lhs];
@@ -8091,15 +8197,41 @@ fn hasProvenanceCarrierBounded(
             if (isStdCoreOrBuiltinNominal(sym_table, sym, "TaskHandle")) break :blk true;
             if (sym.target_scope.isNone()) break :blk false;
             const child_subst = type_system.NominalTypeSubst.fromNominal(pool, sym_table, unwrapped, sym, subst);
-            if (isStdCoreOrBuiltinNominal(sym_table, sym, "OwnPtr")) {
-                break :blk child_subst.len > 0 and hasProvenanceCarrierBounded(
-                    pool,
-                    sym_table,
-                    child_subst.vals[0],
-                    subst,
-                    depth + 1,
-                    memo,
-                );
+            if (isStdCoreOrBuiltinNominal(sym_table, sym, "String") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "PathBuf") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "CString") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "CertBundle") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "InFlightOpSlot") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "CompletionReaper") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "SimReactor") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "Semaphore") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "Notify") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "Response") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "HeaderSpan") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "ResponseHead") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "Client"))
+            {
+                break :blk false;
+            }
+            if (isStdCoreOrBuiltinNominal(sym_table, sym, "OwnPtr") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "Vec") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "SmallVec") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "Deque") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "Map") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "Set") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "SlotMap") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "Pool") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "Channel") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "Sender") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "Receiver") or
+                isStdCoreOrBuiltinNominal(sym_table, sym, "Mutex"))
+            {
+                for (child_subst.vals[0..child_subst.len]) |sub_ty| {
+                    if (hasProvenanceCarrierBounded(pool, sym_table, sub_ty, subst, depth + 1, memo)) {
+                        break :blk true;
+                    }
+                }
+                break :blk false;
             }
             const active_subst = if (child_subst.len > 0) &child_subst else subst;
             for (sym_table.getScopeMembers(sym.target_scope)) |mem_idx| {
@@ -8153,7 +8285,7 @@ fn extractConstCtxSlotOrd(body: *const MirBody, inst: MirInst) ?u8 {
     const slot_inst = body.getInst(MirValueId.fromInt(slot_val));
     if (slot_inst.op != .const_scalar or slot_inst.operands.lhs >= body.consts.items.len) return null;
     const mc = body.consts.items[slot_inst.operands.lhs];
-    if (mc != .int_val or mc.int_val < 0 or mc.int_val > 7) return null;
+    if (mc != .int_val or mc.int_val < 0 or mc.int_val >= ContextFieldLayout.CANONICAL_FIELDS.len) return null;
     return @intCast(mc.int_val);
 }
 
@@ -9705,6 +9837,30 @@ fn applyPathWriteToState(trie: *const MovePathTrie, lookup: PlacePathLookup, sta
 }
 
 /// Applies strong or weak move/free transition of `lookup` onto `state`.
+/// Marks `cur_idx` and its owned (non-`.deref`) descendants as moved-from in `state`.
+fn applyOwnedSubtreeMove(
+    trie: *const MovePathTrie,
+    cur_idx: usize,
+    is_partial: bool,
+    state: *TypestateState,
+) void {
+    if (cur_idx >= trie.nodes.len) return;
+    state.maybe_uninit.set(cur_idx);
+    state.ever_moved.set(cur_idx);
+    if (!is_partial) {
+        state.maybe_init.unset(cur_idx);
+    }
+    var walk_ch = trie.nodes[cur_idx].first_child;
+    while (!walk_ch.isNone()) {
+        const ch_idx = walk_ch.asInt();
+        const ch_node = trie.nodes[ch_idx];
+        if (ch_node.proj_kind_raw != @backingInt(mir.ProjKind.deref)) {
+            applyOwnedSubtreeMove(trie, ch_idx, is_partial, state);
+        }
+        walk_ch = ch_node.next_sibling;
+    }
+}
+
 fn applyPathMoveOrFreeToState(
     trie: *const MovePathTrie,
     lookup: PlacePathLookup,
@@ -9713,15 +9869,15 @@ fn applyPathMoveOrFreeToState(
 ) void {
     if (lookup.id.isNone()) return;
     const m_idx = lookup.id.asInt();
-    state.maybe_uninit.unionInPlace(trie.subtree[m_idx]);
     state.maybe_uninit.unionInPlace(trie.strict_anc[m_idx]);
     if (is_explicit_free) {
+        state.maybe_uninit.unionInPlace(trie.subtree[m_idx]);
         state.ever_freed.unionInPlace(trie.subtree[m_idx]);
+        if (!lookup.is_partial) {
+            state.maybe_init.differenceInPlace(trie.subtree[m_idx]);
+        }
     } else {
-        state.ever_moved.unionInPlace(trie.subtree[m_idx]);
-    }
-    if (!lookup.is_partial) {
-        state.maybe_init.differenceInPlace(trie.subtree[m_idx]);
+        applyOwnedSubtreeMove(trie, m_idx, lookup.is_partial, state);
     }
 }
 
@@ -11261,8 +11417,10 @@ fn applyCallStateTransitionSilent(
         const recv_inst = body.getInst(MirValueId.fromInt(arg0_word));
         if (recv_inst.op == .place_load and recv_inst.operands.lhs < trie.place_map.len) {
             state.ever_freed.unionInPlace(trie.subtree[trie.place_map[recv_inst.operands.lhs].id.asInt()]);
-        } else if (recv_inst.op == .place_addr and recv_inst.operands.lhs < trie.place_map.len) {
-            // `&mut self` receiver lowered via `place_addr`:
+        } else if (recv_inst.op == .place_addr and recv_inst.operands.lhs < trie.place_map.len and
+            pool.getTag(pool.unwrapUnderlyingType(recv_inst.type_id)) != .ref_ty)
+        {
+            // `&mut self` / `*mut T` receiver lowered via `place_addr` (shared `&self` never frees `self`):
             const lookup = trie.place_map[recv_inst.operands.lhs];
             applyPathMoveOrFreeToState(trie, lookup, true, state);
         }
@@ -12440,9 +12598,13 @@ fn isMutContainerAddrUsedSafely(
                             if (cv == addr_raw) return false;
                         }
                     } else if (agg_k != .array_repeat and agg_k != .closure_make) {
-                        const elen = if (agg_k == .tagged_variant) (u_inst.operands.rhs & 0xFFFF) else u_inst.operands.rhs;
-                        for (body.extra_args.items[u_inst.operands.lhs .. u_inst.operands.lhs + elen]) |ev| {
-                            if (ev == addr_raw) return false;
+                        const elen: usize = if (agg_k == .tagged_variant) (u_inst.operands.rhs & 0xFFFF) else u_inst.operands.rhs;
+                        if (elen > 0 and u_inst.operands.lhs < body.extra_args.items.len) {
+                            const estart: usize = u_inst.operands.lhs;
+                            const eend = @min(body.extra_args.items.len, estart + elen);
+                            for (body.extra_args.items[estart..eend]) |ev| {
+                                if (ev == addr_raw) return false;
+                            }
                         }
                     }
                 }
@@ -12797,6 +12959,40 @@ fn runPass2TypestateNllAndDrops(
         for (body.getBlockInsts(MirBlockId.fromInt(pre_bb_idx))) |pre_vid| {
             const pre_inst = body.getInst(pre_vid);
             if (pre_inst.op == .intrinsic_op) {
+                if (pre_inst.aux_u16 == @backingInt(MirIntrinsicKind.async_future_make) and
+                    pre_inst.operands.rhs >= 3)
+                {
+                    const fut_arg_start = @min(
+                        body.extra_args.items.len,
+                        @as(usize, pre_inst.operands.lhs) + 3,
+                    );
+                    const fut_arg_end = @min(
+                        body.extra_args.items.len,
+                        @as(usize, pre_inst.operands.lhs) + @as(usize, pre_inst.operands.rhs),
+                    );
+                    for (body.extra_args.items[fut_arg_start..fut_arg_end]) |fut_arg| {
+                        const peeled_arg = peelCopyValId(body, fut_arg);
+                        if (peeled_arg < body.insts.len) {
+                            const arg_inst = body.getInst(MirValueId.fromInt(peeled_arg));
+                            if (arg_inst.op == .place_addr and arg_inst.operands.lhs < body.places.items.len) {
+                                const ab = body.places.items[arg_inst.operands.lhs].base;
+                                if (ab < local_count and
+                                    isOwnedArenaType(pool, sym_table, body.locals.items[ab].type_id))
+                                {
+                                    is_arena_local_used[ab] = true;
+                                }
+                            }
+                        }
+                        if (fut_arg < horizon.val_prov.len) {
+                            const orig_f = horizon.val_prov[fut_arg].origin_local;
+                            if (!orig_f.isNone() and orig_f.asInt() < local_count and
+                                isOwnedArenaType(pool, sym_table, body.locals.items[orig_f.asInt()].type_id))
+                            {
+                                is_arena_local_used[orig_f.asInt()] = true;
+                            }
+                        }
+                    }
+                }
                 const cand_val: u32 = if (pre_inst.aux_u16 == @backingInt(MirIntrinsicKind.ctx_set))
                     pre_inst.operands.rhs
                 else if (pre_inst.aux_u16 == @backingInt(MirIntrinsicKind.soa_vec_new) and
@@ -12814,6 +13010,35 @@ fn runPass2TypestateNllAndDrops(
                         }
                     }
                 }
+            } else if (pre_inst.op == .aggregate_make) {
+                const agg_k: AggregateKind = @fromBackingInt(@intCast(@as(u8, @truncate(pre_inst.aux_u16))));
+                if (agg_k == .closure_make and pre_inst.operands.rhs < body.extra_args.items.len) {
+                    const cap_len = body.extra_args.items[pre_inst.operands.rhs];
+                    const cap_start = @min(body.extra_args.items.len, @as(usize, pre_inst.operands.rhs) + 1);
+                    const cap_end = @min(body.extra_args.items.len, cap_start + @as(usize, cap_len));
+                    for (body.extra_args.items[cap_start..cap_end]) |cap_arg| {
+                        const peeled_cap = peelCopyValId(body, cap_arg);
+                        if (peeled_cap < body.insts.len) {
+                            const cap_inst = body.getInst(MirValueId.fromInt(peeled_cap));
+                            if (cap_inst.op == .place_addr and cap_inst.operands.lhs < body.places.items.len) {
+                                const ab = body.places.items[cap_inst.operands.lhs].base;
+                                if (ab < local_count and
+                                    isOwnedArenaType(pool, sym_table, body.locals.items[ab].type_id))
+                                {
+                                    is_arena_local_used[ab] = true;
+                                }
+                            }
+                        }
+                        if (cap_arg < horizon.val_prov.len) {
+                            const orig_c = horizon.val_prov[cap_arg].origin_local;
+                            if (!orig_c.isNone() and orig_c.asInt() < local_count and
+                                isOwnedArenaType(pool, sym_table, body.locals.items[orig_c.asInt()].type_id))
+                            {
+                                is_arena_local_used[orig_c.asInt()] = true;
+                            }
+                        }
+                    }
+                }
             }
         }
         const pre_term = body.blocks.items[pre_bb_idx].terminator;
@@ -12826,11 +13051,25 @@ fn runPass2TypestateNllAndDrops(
         for (0..pre_call.args_len) |arg_i| {
             const mode = body.call_arg_modes.items[pre_call.modes_start + arg_i];
             const word = body.extra_args.items[pre_call.args_start + arg_i];
+            if ((mode == .let_mode or mode == .sink_mode) and word < horizon.val_prov.len) {
+                const orig_v = horizon.val_prov[word].origin_local;
+                if (!orig_v.isNone() and orig_v.asInt() < local_count and
+                    isOwnedArenaType(pool, sym_table, body.locals.items[orig_v.asInt()].type_id))
+                {
+                    is_arena_local_used[orig_v.asInt()] = true;
+                }
+            }
             if (extractArgBaseLocal(body, mode, word)) |arg_base| {
                 if (arg_base < local_count) {
                     if (isOwnedArenaType(pool, sym_table, body.locals.items[arg_base].type_id)) {
                         is_arena_local_used[arg_base] = true;
                     } else {
+                        const orig_loc = horizon.local_prov[arg_base].origin_local;
+                        if (!orig_loc.isNone() and orig_loc.asInt() < local_count and
+                            isOwnedArenaType(pool, sym_table, body.locals.items[orig_loc.asInt()].type_id))
+                        {
+                            is_arena_local_used[orig_loc.asInt()] = true;
+                        }
                         const scan_end = @min(@as(usize, word), body.insts.len);
                         for (0..scan_end) |st_idx| {
                             const st = body.getInst(MirValueId.fromInt(@intCast(st_idx)));
@@ -13854,7 +14093,7 @@ fn runPass2TypestateNllAndDrops(
                         if (base < work_state.local_raw_ptr.len) {
                             work_state.local_raw_ptr[base] = .freed_or_dangling;
                         }
-                    } else if (ikind == .async_future_make) {
+                    } else if (ikind == .async_future_make or ikind == .async_with_timeout) {
                         if (isAsyncFutureMakeCapturingLinear(body, pool, sym_table, inst) and
                             isUnusedSsaValue(body, val_idx))
                         {
@@ -14166,17 +14405,28 @@ fn runPass2TypestateNllAndDrops(
                 const ret_inst = body.getInst(MirValueId.fromInt(peelCopyValId(body, term.cond_or_val)));
                 if (ret_inst.op == .aggregate_make) {
                     const agg_k: AggregateKind = @fromBackingInt(@intCast(@as(u8, @truncate(ret_inst.aux_u16))));
-                    const elem_len: usize = switch (agg_k) {
-                        .tuple_agg, .struct_agg, .array_elems => ret_inst.operands.rhs,
-                        .tagged_variant => ret_inst.operands.rhs & 0xFFFF,
-                        else => 0,
-                    };
-                    const end_arg = @min(body.extra_args.items.len, @as(usize, ret_inst.operands.lhs) + elem_len);
-                    for (body.extra_args.items[ret_inst.operands.lhs..end_arg]) |elem_raw| {
-                        if (resolveValueFfiSlot(body, val_to_ssa_ffi_slot, elem_raw, false)) |elem_s| {
+                    if (agg_k == .array_repeat) {
+                        if (resolveValueFfiSlot(body, val_to_ssa_ffi_slot, ret_inst.operands.lhs, false)) |elem_s| {
                             if (work_state.ffi_slots[elem_s].is_owned or work_state.ffi_slots[elem_s].origin_alloc_id != 0) {
                                 ret_agg_slot_opt = elem_s;
-                                break;
+                            }
+                        }
+                    } else {
+                        const elem_len: usize = switch (agg_k) {
+                            .tuple_agg, .struct_agg, .array_elems => ret_inst.operands.rhs,
+                            .tagged_variant => ret_inst.operands.rhs & 0xFFFF,
+                            else => 0,
+                        };
+                        if (elem_len > 0 and ret_inst.operands.lhs < body.extra_args.items.len) {
+                            const start_arg: usize = ret_inst.operands.lhs;
+                            const end_arg = @min(body.extra_args.items.len, start_arg + elem_len);
+                            for (body.extra_args.items[start_arg..end_arg]) |elem_raw| {
+                                if (resolveValueFfiSlot(body, val_to_ssa_ffi_slot, elem_raw, false)) |elem_s| {
+                                    if (work_state.ffi_slots[elem_s].is_owned or work_state.ffi_slots[elem_s].origin_alloc_id != 0) {
+                                        ret_agg_slot_opt = elem_s;
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -15600,9 +15850,10 @@ fn extractExplicitFreeCallTarget(
         return trie.place_map[arg0_word];
     } else if ((arg0_mode == .let_mode or arg0_mode == .sink_mode) and arg0_word < body.insts.len) {
         const recv_inst = body.getInst(MirValueId.fromInt(arg0_word));
-        if ((recv_inst.op == .place_load or recv_inst.op == .place_addr) and
-            recv_inst.operands.lhs < trie.place_map.len)
-        {
+        const is_mut_or_val_recv = recv_inst.op == .place_load or
+            (recv_inst.op == .place_addr and
+                pool.getTag(pool.unwrapUnderlyingType(recv_inst.type_id)) != .ref_ty);
+        if (is_mut_or_val_recv and recv_inst.operands.lhs < trie.place_map.len) {
             return trie.place_map[recv_inst.operands.lhs];
         }
     }
@@ -20223,8 +20474,20 @@ fn collectAwaitedCalleeTargets(
             },
             .intrinsic_op => {
                 const ikind: MirIntrinsicKind = @fromBackingInt(inst.aux_u16);
-                if (ikind == .async_yield or (ikind == .async_cancel and inst.operands.rhs == 1)) {
+                if (ikind == .async_yield or
+                    ikind == .async_park_if_eq or
+                    (ikind == .async_cancel and inst.operands.rhs == 1))
+                {
                     has_seen_leaf_future = true;
+                } else if (ikind == .async_with_timeout) {
+                    has_seen_leaf_future = true;
+                    if (inst.operands.rhs >= 2 and inst.operands.lhs + 1 < body.extra_args.items.len) {
+                        try worklist.append(alloc, body.extra_args.items[inst.operands.lhs + 1]);
+                    }
+                } else if (ikind == .async_for_each_chunk) {
+                    if (inst.operands.rhs >= 4 and inst.operands.lhs + 3 < body.extra_args.items.len) {
+                        try worklist.append(alloc, body.extra_args.items[inst.operands.lhs + 3]);
+                    }
                 } else if (ikind == .async_join) {
                     if (inst.operands.rhs >= 1 and inst.operands.lhs < body.extra_args.items.len) {
                         const handle_val = body.extra_args.items[inst.operands.lhs];
@@ -20292,7 +20555,7 @@ fn collectAwaitedCalleeTargets(
     if (out_targets.items.len == before_len) {
         const fut_ty = pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(root_fut_val)).type_id);
         const prod_id = pool.getFutureProducerId(fut_ty);
-        if (prod_id != 0) {
+        if (!has_seen_leaf_future and prod_id != 0) {
             try out_targets.append(alloc, .{ .raw_producer_id = prod_id });
         } else if (!pool.isFutureType(fut_ty)) {
             if (extractConcreteNominalSymbol(pool, fut_ty)) |nom_sym_idx| {
@@ -21619,9 +21882,17 @@ fn verifyNoThreadLocalBorrowsAcrossAwait(
                                 }
                             }
                         }
+                    } else if (agg_k == .array_repeat and hasProvenanceCarrier(pool, sym_table, inst.type_id)) {
+                        const elem_v = inst.operands.lhs;
+                        if (elem_v < val_count and is_val_tls.isSet(elem_v) and
+                            hasProvenanceCarrier(pool, sym_table, body.getInst(MirValueId.fromInt(elem_v)).type_id))
+                        {
+                            src_tok = if (!val_tls_tok[elem_v].isNone()) val_tls_tok[elem_v] else inst_tok;
+                        }
                     } else if (hasProvenanceCarrier(pool, sym_table, inst.type_id)) {
+                        const raw_elem_len: usize = if (agg_k == .tagged_variant) (inst.operands.rhs & 0xFFFF) else inst.operands.rhs;
                         const elem_start = @min(body.extra_args.items.len, @as(usize, inst.operands.lhs));
-                        const elem_end = @min(body.extra_args.items.len, elem_start + @as(usize, inst.operands.rhs));
+                        const elem_end = @min(body.extra_args.items.len, elem_start + raw_elem_len);
                         for (body.extra_args.items[elem_start..elem_end]) |elem_v| {
                             if (elem_v < val_count and is_val_tls.isSet(elem_v) and
                                 hasProvenanceCarrier(pool, sym_table, body.getInst(MirValueId.fromInt(elem_v)).type_id))
@@ -21991,9 +22262,12 @@ fn verifyNoThreadLocalBorrowsAcrossAwait(
                                     markSsaValueReadInBitSet(&ssa_scratch, cap_v, val_count);
                                 }
                             }
+                        } else if (agg_k == .array_repeat) {
+                            markSsaValueReadInBitSet(&ssa_scratch, inst.operands.lhs, val_count);
                         } else {
+                            const raw_elem_len: usize = if (agg_k == .tagged_variant) (inst.operands.rhs & 0xFFFF) else inst.operands.rhs;
                             const elem_start = @min(body.extra_args.items.len, @as(usize, inst.operands.lhs));
-                            const elem_end = @min(body.extra_args.items.len, elem_start + @as(usize, inst.operands.rhs));
+                            const elem_end = @min(body.extra_args.items.len, elem_start + raw_elem_len);
                             for (body.extra_args.items[elem_start..elem_end]) |elem_v| {
                                 markSsaValueReadInBitSet(&ssa_scratch, elem_v, val_count);
                             }
@@ -22464,8 +22738,17 @@ fn runPass3SummaryContractsAndSandbox(
                         .panic, .trap => direct_eff.may_panic = true,
                         .fmt_value, .async_spawn => direct_eff.alloc = true,
                         .async_block_on => direct_eff.blocking_sync = true,
-                        .async_future_make => {
-                            if (inst.operands.rhs >= 3 and inst.operands.lhs + 2 < body.extra_args.items.len) {
+                        .async_future_make, .async_with_timeout, .async_for_each_chunk => {
+                            if (ikind == .async_with_timeout) {
+                                direct_eff.clock = true;
+                            }
+                            const has_target_operand = (ikind == .async_future_make and
+                                inst.operands.rhs >= 3 and inst.operands.lhs + 2 < body.extra_args.items.len) or
+                                (ikind == .async_with_timeout and
+                                    inst.operands.rhs >= 2 and inst.operands.lhs + 1 < body.extra_args.items.len) or
+                                (ikind == .async_for_each_chunk and
+                                    inst.operands.rhs >= 4 and inst.operands.lhs + 3 < body.extra_args.items.len);
+                            if (has_target_operand) {
                                 var reify_targets: std.ArrayListUnmanaged(AwaitedCalleeTarget) = .empty;
                                 defer reify_targets.deinit(allocator);
                                 try collectAwaitedCalleeTargets(

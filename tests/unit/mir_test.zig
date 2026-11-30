@@ -1394,11 +1394,15 @@ test "test_phase75_mir_v6_contextless_ctx_intrinsic_and_vm_with_context_se08" {
     // [2] `SE-08` `with context.cancel_token`: `MirVm` `PureCallMemoCache` never caches stale `context` reads:
     const with_ctx_src =
         \\pub fn read_token_plus(offset: u64) -> u64 {
-        \\    return (context.cancel_token._handle as u64) + offset;
+        \\    let fp = context.cancel_token.flag_ptr;
+        \\    let cur: u64 = if fp.is_null() => 0_u64 else unsafe { fp.* };
+        \\    return cur + offset;
         \\}
         \\pub fn run_scoped_tokens() -> i64 {
-        \\    let outer_tok = CancelToken { _handle: 40 };
-        \\    let inner_tok = CancelToken { _handle: 100 };
+        \\    let outer_flag: u64 = 40;
+        \\    let inner_flag: u64 = 100;
+        \\    let outer_tok = CancelToken { flag_ptr: &raw outer_flag };
+        \\    let inner_tok = CancelToken { flag_ptr: &raw inner_flag };
         \\    let first_read: u64 = with context.cancel_token = outer_tok {
         \\        let inner_read: u64 = with context.cancel_token = inner_tok {
         \\            read_token_plus(5)

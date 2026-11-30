@@ -206,10 +206,13 @@ fn generateRandomValidCxProgram(allocator: std.mem.Allocator, prng_seed: u64) ![
             "            break :search_lane lane_item +% (lane_idx as i32);\n" ++
             "        }}\n" ++
             "    }} orelse -5;\n" ++
-            "    let active_tok = CancelToken {{ _handle: {d} }};\n" ++
+            "    let active_flag: u64 = {d};\n" ++
+            "    let active_tok = CancelToken {{ flag_ptr: &raw active_flag }};\n" ++
             "    let ctx_term: i32 = with context.cancel_token = active_tok {{\n" ++
             "        let snap = context;\n" ++
-            "        (context.cancel_token._handle as i32) +% (snap.rng_seed as i32)\n" ++
+            "        let fp = context.cancel_token.flag_ptr;\n" ++
+            "        let tv: i32 = if fp.is_null() => 0 else unsafe {{ fp.* as i32 }};\n" ++
+            "        tv +% (snap.rng_seed as i32)\n" ++
             "    }};\n" ++
             "    let res_term: i32 = match eval_gate_wrapper({s}, {d}) {{\n" ++
             "        .Ok(ok_v) => ok_v,\n" ++

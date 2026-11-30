@@ -533,6 +533,8 @@ pub const MAX_CALLER_INLINE_INSTS: u32 = 2_048;
 /// Maximum scalar field count for composite local decomposition in `R2` SROA.
 pub const MAX_SROA_COMPOSITE_FIELDS: u32 = 8;
 
+/// Maximum local + SSA spill byte footprint of a 1-block sync helper eligible for `R1` splicing into `is_async`.
+const MAX_ASYNC_CALLER_SYNC_CALLEE_BYTES: u64 = 64;
 /// Canonical quiet `f64` `NaN` payload matching `mir_vm.CANONICAL_F64_QNAN_BITS`.
 const CANONICAL_F64_QNAN_BITS: u64 = 0x7FF8_0000_0000_0000;
 /// Canonical quiet `f32` `NaN` payload matching `mir_vm.CANONICAL_F32_QNAN_BITS`.
@@ -2963,6 +2965,17 @@ fn isGenericTemplateBody(
         for (body.locals.items) |loc| {
             if (hasGenericVarsInType(pool, loc.type_id)) return true;
         }
+        for (0..body.insts.len) |inst_i| {
+            const inst = body.insts.get(inst_i);
+            if (inst.op == .fn_addr) continue;
+            if (hasGenericVarsInType(pool, inst.type_id)) return true;
+            if (inst.op == .intrinsic_op) {
+                const ikind: MirIntrinsicKind = @fromBackingInt(inst.aux_u16);
+                if (ikind.hasTypeIdInLhs() and hasGenericVarsInType(pool, TypeId.fromInt(inst.operands.lhs))) {
+                    return true;
+                }
+            }
+        }
     }
     const sym_idx: SymbolIndex = if (!body.symbol_index.isNone())
         body.symbol_index
@@ -3876,6 +3889,9 @@ fn resolveMonomorphizedTraitMethodCall(
     if (impl_sym_idx.isNone()) return;
     const impl_sym = sym_table.getSymbol(impl_sym_idx).*;
     if (impl_sym.kind != .fn_sym) return;
+    if (pool.getFnSignatureView(impl_sym.type_id)) |impl_sig| {
+        if (impl_sig.paramCount() != sub_cs.args_len) return;
+    }
 
     sub_cs.direct_symbol = impl_sym_idx;
     sub_cs.direct_def_id = impl_sym.def_id;
@@ -3887,6 +3903,151 @@ fn resolveMonomorphizedTraitMethodCall(
             cal_inst.operands.rhs = impl_sym_idx.asInt();
             spec.insts.set(sub_cs.callee_val.asInt(), cal_inst);
         }
+    }
+}
+
+/// Lowers unredirected `Clone.clone(&x) -> T` trait prototype calls on concrete `Copy` types into a bitwise load.
+fn rewriteMonomorphizedCopyCloneCalls(
+    allocator: std.mem.Allocator,
+    spec: *MirBody,
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+) !void {
+    var did_rewrite = false;
+    for (0..spec.blocks.items.len) |bb_i| {
+        const term = spec.blocks.items[bb_i].terminator;
+        if (term.kind != .call or term.cond_or_val >= spec.calls.items.len or term.edge_len == 0) continue;
+        const cs = spec.calls.items[term.cond_or_val];
+        if (cs.args_len != 1 or cs.direct_symbol.isNone() or
+            cs.direct_symbol.asInt() >= sym_table.symbols.items.len)
+        {
+            continue;
+        }
+        const proto_sym = sym_table.getSymbol(cs.direct_symbol).*;
+        if (proto_sym.kind != .fn_sym or !std.mem.eql(u8, proto_sym.name_text, "clone")) continue;
+
+        var is_trait_proto = false;
+        for (sym_table.symbols.items) |cand_sym| {
+            if (cand_sym.kind == .trait_sym and cand_sym.target_scope == proto_sym.scope_id) {
+                is_trait_proto = true;
+                break;
+            }
+        }
+        if (!is_trait_proto) continue;
+
+        const ret_unwrapped = pool.unwrapUnderlyingType(cs.ret_ty);
+        if (ret_unwrapped.isError() or hasGenericVarsInType(pool, ret_unwrapped) or
+            !pool.getFlags(ret_unwrapped).is_copy)
+        {
+            continue;
+        }
+        if (cs.modes_start >= spec.call_arg_modes.items.len or cs.args_start >= spec.extra_args.items.len) continue;
+
+        const mode0 = spec.call_arg_modes.items[cs.modes_start];
+        const word0 = spec.extra_args.items[cs.args_start];
+        const origin_tok = cs.origin_token;
+
+        var appended_insts: [2]MirValueId = undefined;
+        var appended_len: usize = 0;
+        var res_vid: MirValueId = .none;
+
+        if (mode0 == .let_mode or mode0 == .sink_mode) {
+            if (word0 >= spec.insts.len) continue;
+            const src_vid = MirValueId.fromInt(word0);
+            const raw_src_ty = spec.getInst(src_vid).type_id;
+            const uw_src = pool.unwrapUnderlyingType(raw_src_ty);
+            const src_tag = pool.getTag(uw_src);
+            if (src_tag == .ref_ty or src_tag == .mut_ref_ty) {
+                const ref_loc_idx: u32 = @intCast(spec.locals.items.len);
+                try spec.locals.append(
+                    spec.allocator,
+                    mir.LocalDecl.init(
+                        .empty,
+                        raw_src_ty,
+                        origin_tok,
+                        0,
+                        .let_mode,
+                        .{ .is_mut = true, .is_synthetic_temp = true },
+                    ),
+                );
+                if (spec.local_scope_depths.items.len + 1 == spec.locals.items.len) {
+                    try spec.local_scope_depths.append(spec.allocator, 1);
+                }
+                const ref_pl_idx: u32 = @intCast(spec.places.items.len);
+                try spec.places.append(spec.allocator, .{
+                    .base = ref_loc_idx,
+                    .proj_start = 0,
+                    .proj_len = 0,
+                });
+                const deref_proj_idx: u24 = @intCast(spec.projections.items.len);
+                try spec.projections.append(spec.allocator, .{ .kind = .deref, .payload = 0 });
+                const deref_pl_idx: u32 = @intCast(spec.places.items.len);
+                try spec.places.append(spec.allocator, .{
+                    .base = ref_loc_idx,
+                    .proj_start = deref_proj_idx,
+                    .proj_len = 1,
+                });
+                const st_vid = try spec.appendInst(.{
+                    .op = .place_store,
+                    .flags = .{ .has_side_effects = true, .is_synthetic = true },
+                    .type_id = .unit_ty,
+                    .operands = .{ .lhs = ref_pl_idx, .rhs = src_vid.asInt() },
+                }, origin_tok);
+                appended_insts[0] = st_vid;
+                res_vid = try spec.appendInst(.{
+                    .op = .place_load,
+                    .flags = .{ .is_synthetic = true },
+                    .type_id = cs.ret_ty,
+                    .operands = .{ .lhs = deref_pl_idx, .rhs = 0 },
+                }, origin_tok);
+                appended_insts[1] = res_vid;
+                appended_len = 2;
+            } else {
+                res_vid = src_vid;
+            }
+        } else {
+            res_vid = try spec.appendInst(.{
+                .op = .place_load,
+                .flags = .{ .is_synthetic = true },
+                .type_id = cs.ret_ty,
+                .operands = .{ .lhs = word0, .rhs = 0 },
+            }, origin_tok);
+            appended_insts[0] = res_vid;
+            appended_len = 1;
+        }
+
+        if (appended_len > 0) {
+            const old_bb = spec.blocks.items[bb_i];
+            const new_start: u32 = @intCast(spec.block_insts.items.len);
+            try spec.block_insts.ensureUnusedCapacity(
+                spec.allocator,
+                @as(usize, old_bb.inst_len) + appended_len,
+            );
+            const existing = spec.block_insts.items[old_bb.inst_start .. old_bb.inst_start + old_bb.inst_len];
+            spec.block_insts.appendSliceAssumeCapacity(existing);
+            spec.block_insts.appendSliceAssumeCapacity(appended_insts[0..appended_len]);
+            spec.blocks.items[bb_i].inst_start = new_start;
+            spec.blocks.items[bb_i].inst_len = old_bb.inst_len + @as(u32, @intCast(appended_len));
+        }
+
+        const ret_edge = &spec.extra_edges.items[term.edge_start];
+        const ret_bb = spec.blocks.items[ret_edge.target_bb.asInt()];
+        if (ret_bb.paramLen() >= 1) {
+            const edge_arg_start: u32 = @intCast(spec.extra_args.items.len);
+            try spec.extra_args.append(spec.allocator, res_vid.asInt());
+            spec.extra_edges.items[term.edge_start].args_start = edge_arg_start;
+            spec.extra_edges.items[term.edge_start].args_len = 1;
+        }
+        spec.blocks.items[bb_i].terminator = .{
+            .kind = .br,
+            .edge_len = 1,
+            .cond_or_val = mir.NONE_U32,
+            .edge_start = term.edge_start,
+        };
+        did_rewrite = true;
+    }
+    if (did_rewrite) {
+        try rebuildPredsAndSweepUnreachable(allocator, spec);
     }
 }
 
@@ -5268,6 +5429,7 @@ fn specializeClosureTemplateRecursive(
         }
         resolveMonomorphizedTraitMethodCall(&spec, sub_cs, pool, sym_table);
     }
+    try rewriteMonomorphizedCopyCloneCalls(allocator, &spec, pool, sym_table);
 
     try runPassD2ReachableConstFold(allocator, &spec, pool, sym_table, config, sink);
     try runPassD3StripGhostInstructions(allocator, &spec);
@@ -5958,6 +6120,7 @@ fn runPassD5MonomorphizeAndPromote(
                     has_nested_generic_call = true;
                 }
             }
+            try rewriteMonomorphizedCopyCloneCalls(allocator, &spec, pool, sym_table);
 
             // Run `D2`–`D4` on `spec` so specialized body matches module post-strip invariants:
             try runPassD2ReachableConstFold(allocator, &spec, pool, sym_table, config, sink);
@@ -6354,26 +6517,19 @@ fn estimateBodyLocalAndSpillBytes(
     return total_bytes;
 }
 
-/// Returns `true` if inlining `callee_body` into `is_async` `caller_body` could push its frame past `16 KiB`.
-fn isAsyncInlineExceedingFrameCap(
+/// Returns `true` when opportunistic `R1` splicing of synchronous `callee_body` into `is_async` `caller_body`
+/// should be skipped to keep multi-block or stack-heavy temporaries off the persistent `16 KiB` coroutine frame.
+fn shouldSkipSyncInlineIntoAsyncCaller(
     caller_body: *const MirBody,
     callee_body: *const MirBody,
     pool: *const InternPool,
     sym_table: *const SymbolTable,
     target_layout: TargetLayout,
 ) bool {
-    const caller_bytes = estimateBodyLocalAndSpillBytes(caller_body, pool, sym_table, target_layout);
+    if (!caller_body.is_async) return false;
+    if (callee_body.blocks.items.len > 1) return true;
     const callee_bytes = estimateBodyLocalAndSpillBytes(callee_body, pool, sym_table, target_layout);
-    var max_child_bytes: u64 = 0;
-    for (caller_body.blocks.items) |blk_rec| {
-        if (blk_rec.terminator.kind == .coro_suspend and blk_rec.terminator.cond_or_val < caller_body.insts.len) {
-            const fut_ty = pool.unwrapUnderlyingType(caller_body.insts.get(blk_rec.terminator.cond_or_val).type_id);
-            const fut_lay = type_system.computeTypeLayoutWithPool(pool, sym_table, fut_ty, target_layout);
-            max_child_bytes = @max(max_child_bytes, @max(fut_lay.byte_size, @as(u64, target_layout.ptr_byte_size) * 4));
-        }
-    }
-    const combined = @as(u64, mir_async.CORO_HEADER_BYTES) +| caller_bytes +| callee_bytes +| max_child_bytes;
-    return combined > mir_async.ASYNC_INLINE_FRAME_CAP_BYTES;
+    return callee_bytes > MAX_ASYNC_CALLER_SYNC_CALLEE_BYTES;
 }
 
 /// Pass `R1`: Inlines small functions (`<= AUTO_INLINE_BUDGET`) and `@inline` functions (`<= INLINE_HINT_BUDGET`),
@@ -6398,6 +6554,9 @@ fn runPassR1CostModelInliner(
     var warned_w0501: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer warned_w0501.deinit(allocator);
 
+    var baseline_async_exceeded: ?[]bool = null;
+    defer if (baseline_async_exceeded) |flags| allocator.free(flags);
+
     for (0..bodies.len) |caller_idx| {
         var rounds: usize = 0;
         while (rounds < 16) : (rounds += 1) {
@@ -6411,7 +6570,7 @@ fn runPassR1CostModelInliner(
                 const dir = directives[callee_idx];
                 if (dir == .inline_never) continue;
                 if (bodies[callee_idx].is_async or mir_async.hasBodyAsyncOperations(&bodies[callee_idx])) continue;
-                if (bodies[caller_idx].is_async and isAsyncInlineExceedingFrameCap(
+                if (shouldSkipSyncInlineIntoAsyncCaller(
                     &bodies[caller_idx],
                     &bodies[callee_idx],
                     pool,
@@ -6458,10 +6617,20 @@ fn runPassR1CostModelInliner(
                     continue;
                 }
 
+                var pre_splice_caller: ?MirBody = if (bodies[caller_idx].is_async)
+                    try bodies[caller_idx].clone(allocator)
+                else
+                    null;
+                errdefer if (pre_splice_caller) |*saved_body| saved_body.deinit();
+
                 var callee_snapshot = try bodies[callee_idx].clone(allocator);
                 defer callee_snapshot.deinit();
                 spliceDirectCallSite(allocator, &bodies[caller_idx], @intCast(bb_i), &callee_snapshot) catch |err| switch (err) {
                     error.ProjectionDepthExceeded => {
+                        if (pre_splice_caller) |*saved_body| {
+                            saved_body.deinit();
+                            pre_splice_caller = null;
+                        }
                         if (dir == .inline_hint) {
                             const warn_key = (@as(u64, @intCast(caller_idx)) << 32) | @as(u64, @intCast(callee_idx));
                             if (!warned_w0501.contains(warn_key)) {
@@ -6487,6 +6656,70 @@ fn runPassR1CostModelInliner(
                     },
                     else => return err,
                 };
+
+                if (pre_splice_caller) |*saved_body| {
+                    if (baseline_async_exceeded == null) {
+                        var base_swap = saved_body.*;
+                        std.mem.swap(MirBody, &bodies[caller_idx], &base_swap);
+                        var base_plan = mir_async.analyzeAsyncModule(
+                            allocator,
+                            bodies,
+                            pool,
+                            sym_table,
+                            config.target_layout,
+                            null,
+                        ) catch |err| {
+                            std.mem.swap(MirBody, &bodies[caller_idx], &base_swap);
+                            saved_body.* = base_swap;
+                            return err;
+                        };
+                        std.mem.swap(MirBody, &bodies[caller_idx], &base_swap);
+                        saved_body.* = base_swap;
+                        defer base_plan.deinit();
+                        const base_flags = try allocator.alloc(bool, bodies.len);
+                        @memset(base_flags, false);
+                        for (base_plan.body_plans, 0..) |b_plan, b_idx| {
+                            base_flags[b_idx] = b_plan.has_exceeded_inline_cap;
+                        }
+                        baseline_async_exceeded = base_flags;
+                    }
+                    const base_flags = baseline_async_exceeded.?;
+                    var trial_caller = try bodies[caller_idx].clone(allocator);
+                    errdefer trial_caller.deinit();
+                    try mir_async.demoteCrossSuspendSsaValues(allocator, &trial_caller, pool, sym_table);
+                    std.mem.swap(MirBody, &bodies[caller_idx], &trial_caller);
+                    var trial_plan = mir_async.analyzeAsyncModule(
+                        allocator,
+                        bodies,
+                        pool,
+                        sym_table,
+                        config.target_layout,
+                        null,
+                    ) catch |err| {
+                        std.mem.swap(MirBody, &bodies[caller_idx], &trial_caller);
+                        return err;
+                    };
+                    std.mem.swap(MirBody, &bodies[caller_idx], &trial_caller);
+                    trial_caller.deinit();
+                    defer trial_plan.deinit();
+
+                    var has_new_cap_overflow = false;
+                    for (trial_plan.body_plans, 0..) |t_plan, b_idx| {
+                        if (t_plan.has_exceeded_inline_cap and !base_flags[b_idx]) {
+                            has_new_cap_overflow = true;
+                            break;
+                        }
+                    }
+                    if (has_new_cap_overflow) {
+                        bodies[caller_idx].deinit();
+                        bodies[caller_idx] = saved_body.*;
+                        pre_splice_caller = null;
+                        continue;
+                    }
+                    saved_body.deinit();
+                    pre_splice_caller = null;
+                }
+
                 has_spliced_one = true;
                 break;
             }
@@ -11513,4 +11746,147 @@ test "test_mir_opt_d5_asyncmono_specializes_sync_callees_size_of_and_rejects_pol
         if (diag_item.code == .e0508_comptime_resource_limit_exceeded) has_e0508 = true;
     }
     try std.testing.expect(has_e0508);
+}
+
+test "test_mir_opt_r1_async_caller_preserves_16kib_cap_and_const_array_repeat" {
+    const allocator = std.testing.allocator;
+    const mir_vm = @import("mir_vm.zig");
+
+    const src =
+        \\use cx.async.block_on;
+        \\use cx.async.yield_now;
+        \\
+        \\pub const ZERO_WORDS: [u16; 8] = [0; 8];
+        \\
+        \\@inline
+        \\fn sync_branch_helper(seed: u64) -> u64 {
+        \\    var scratch: [u8; 4096] = [7; 4096];
+        \\    if seed > 0 {
+        \\        scratch[0] = 9;
+        \\    }
+        \\    return (scratch[0] as u64) + (ZERO_WORDS[1] as u64);
+        \\}
+        \\
+        \\async fn child_step(seed: u64) -> u64 {
+        \\    let keep: [u8; 14000] = [1; 14000];
+        \\    let step_val: u64 = sync_branch_helper(seed);
+        \\    yield_now().await;
+        \\    return (keep[0] as u64) + step_val;
+        \\}
+        \\
+        \\async fn parent_step(seed: u64) -> u64 {
+        \\    let local_pad: [u8; 1500] = [2; 1500];
+        \\    let res: u64 = child_step(seed).await;
+        \\    return res + (local_pad[0] as u64);
+        \\}
+        \\
+        \\pub fn run_entry() -> u64 {
+        \\    return block_on(parent_step(1));
+        \\}
+    ;
+
+    var bundle = try mir.lowerSourceToMir(allocator, .fromInt(912), src, TargetLayout.NATIVE_64, .{});
+    defer bundle.deinit();
+    try std.testing.expect(!bundle.hir_bundle.diagnostics.hasErrors());
+
+    var rel_sink = DiagnosticSink.init(allocator);
+    defer rel_sink.deinit();
+    var rel_opt = try optimizeMirModule(
+        allocator,
+        bundle.mir_bundle.bodies.items,
+        &bundle.hir_bundle.pool,
+        &bundle.hir_bundle.sym_table,
+        &bundle.hir_bundle.interner,
+        .{ .is_release_mode = true, .target_layout = TargetLayout.NATIVE_64 },
+        &rel_sink,
+    );
+    defer rel_opt.deinit();
+    // `--release` `R1` MUST NOT splice `sync_branch_helper` (`4 KiB` stack buffer) into `child_step`,
+    // keeping `parent_step` (`1500 + 14000 < 16384`) below `E0317` AND evaluating `ZERO_WORDS[1] == 0`!
+    try std.testing.expect(!rel_sink.hasErrors());
+
+    var rodata_pool = mir_vm.RodataPool.init(allocator);
+    defer rodata_pool.deinit();
+    var vm = try mir_vm.MirVm.init(
+        allocator,
+        &bundle.hir_bundle.interner,
+        &bundle.hir_bundle.pool,
+        &bundle.hir_bundle.sym_table,
+        &rodata_pool,
+        null,
+        null,
+        .{},
+    );
+    defer vm.deinit();
+    for (rel_opt.bodies.items) |*body_ptr| {
+        _ = try vm.registerBody(body_ptr, .none);
+    }
+    const entry_body = rel_opt.findBodyByName(&bundle.hir_bundle.interner, "run_entry").?;
+    const eval_res = try vm.evalBody(entry_body, &.{});
+    try std.testing.expectEqual(@as(u64, 1 + 9 + 0 + 2), eval_res.slot.scalar_u64);
+}
+
+test "test_renamed_struct_pat_autodrop_binding_and_unknown_field_diag" {
+    const allocator = std.testing.allocator;
+
+    // [1] Renamed `.struct_pat` field (`raw_buf: _dropped`) MUST resolve `AutoDrop` `Payload` and emit drops:
+    const ok_src =
+        \\pub struct Payload {
+        \\    pub tag: i64,
+        \\}
+        \\impl AutoDrop for Payload {
+        \\    pub fn drop(&mut self) {}
+        \\}
+        \\pub struct Envelope {
+        \\    pub raw_buf: Payload,
+        \\    pub status: i64,
+        \\}
+        \\pub fn unpack_envelope(env: own Envelope) -> i64 {
+        \\    let Envelope { raw_buf: _dropped, status } = env;
+        \\    return status;
+        \\}
+    ;
+    var ok_hir = try hir.lowerSourceToHir(allocator, ok_src, TargetLayout.NATIVE_64);
+    defer ok_hir.deinit();
+    try std.testing.expect(!ok_hir.diagnostics.hasErrors());
+
+    var mir_sink = DiagnosticSink.init(allocator);
+    defer mir_sink.deinit();
+    var mir_mod = try mir.lowerHirToMirForSast(
+        allocator,
+        &ok_hir.hir_store,
+        &ok_hir.pool,
+        &ok_hir.sym_table,
+        &ok_hir.interner,
+        &mir_sink,
+    );
+    defer mir_mod.deinit();
+    try std.testing.expect(!mir_sink.hasErrors());
+
+    var opt_sink = DiagnosticSink.init(allocator);
+    defer opt_sink.deinit();
+    var opt_res = try optimizeMirModule(
+        allocator,
+        mir_mod.bodies.items,
+        &ok_hir.pool,
+        &ok_hir.sym_table,
+        &ok_hir.interner,
+        .{ .is_sast_enabled = true, .is_sast_strict = true, .is_release_mode = true },
+        &opt_sink,
+    );
+    defer opt_res.deinit();
+    try std.testing.expect(!opt_sink.hasErrors());
+    try std.testing.expect(opt_res.sast_result.?.emitted_drops >= 1);
+
+    // [2] Unknown `.struct_pat` field (`typo_field: _x`) MUST emit an unresolved-symbol diagnostic:
+    const bad_src =
+        \\pub struct Point { pub x_coord: i64 }
+        \\pub fn bad_unpack(pt: Point) -> i64 {
+        \\    let Point { typo_field: _val } = pt;
+        \\    return 0;
+        \\}
+    ;
+    var bad_hir = try hir.lowerSourceToHir(allocator, bad_src, TargetLayout.NATIVE_64);
+    defer bad_hir.deinit();
+    try std.testing.expect(bad_hir.diagnostics.hasErrors());
 }

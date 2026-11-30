@@ -1,8 +1,8 @@
 /# Windows Win32 & NT Native Syscall Constants and Prototypes (`core.sys.windows`)
 /#
-/# Declares `@repr(C)` Win32 and NT structures (`OVERLAPPED`, `BY_HANDLE_FILE_INFORMATION`,
-/# `FILE_*_INFO`, `WIN32_FIND_DATAW`, `STARTUPINFOEXW`, `PROCESS_INFORMATION`, `OBJECT_ATTRIBUTES`,
-/# `UNICODE_STRING`) alongside `kernel32`, `ntdll`, and `advapi32` `extern "C"` prototypes.
+/# Declares `@repr(C)` Win32, NT, Winsock2, IOCP, and CryptoAPI structures (`OVERLAPPED`, `OVERLAPPED_ENTRY`,
+/# `WSADATA`, `WSABUF`, `WSAPOLLFD`, `SOCKADDR_*`, `SYSTEM_INFO`, `CERT_CONTEXT`) alongside `kernel32`,
+/# `ntdll`, `advapi32`, `bcrypt`, `api-ms-win-core-synch-l1-2-0`, `ws2_32`, `mswsock`, and `crypt32` prototypes.
 /#
 /# Standard directory resolution queries environment variables and `advapi32` `User Shell Folders`
 /# directly with zero GUI/COM subsystem dependencies, avoiding `user32`/`gdi32` cold-start overhead.
@@ -316,6 +316,169 @@ pub struct NtIoStatusBlock {
     /| Dispositional or byte-transfer count (`ULONG_PTR Information`).
     pub information: usize,
 }
+
+/| Win32 128-bit globally unique identifier (`GUID`, `16` bytes) for Winsock extension lookup.
+@repr(C, align: 4) @derive(Copy, Equatable)
+pub struct Win32Guid {
+    /| First 32-bit hex group (`Data1`).
+    pub data1: u32,
+    /| Second 16-bit hex group (`Data2`).
+    pub data2: u16,
+    /| Third 16-bit hex group (`Data3`).
+    pub data3: u16,
+    /| Trailing 8-byte big-endian array (`Data4`).
+    pub data4: [u8; 8],
+}
+
+/| Win32 `GetSystemInfo` hardware topology descriptor (`SYSTEM_INFO`, `48` bytes on Win64).
+@repr(C, align: 8)
+pub struct Win32SystemInfo {
+    /| Packed `wProcessorArchitecture` and `wReserved` (`dwOemId`).
+    pub arch_and_reserved: u32,
+    /| Virtual-memory page size in bytes (`dwPageSize`).
+    pub page_size: u32,
+    /| Lowest accessible user-mode virtual address (`lpMinimumApplicationAddress`).
+    pub min_app_addr: *mut opaque,
+    /| Highest accessible user-mode virtual address (`lpMaximumApplicationAddress`).
+    pub max_app_addr: *mut opaque,
+    /| Bitmask of configured logical processors (`dwActiveProcessorMask`).
+    pub active_processor_mask: usize,
+    /| Number of logical processors in the current group (`dwNumberOfProcessors`).
+    pub number_of_processors: u32,
+    /| Legacy processor type code (`dwProcessorType`).
+    pub processor_type: u32,
+    /| VirtualAlloc region-reservation granularity in bytes (`dwAllocationGranularity`).
+    pub allocation_granularity: u32,
+    /| Architecture-dependent processor family level (`wProcessorLevel`).
+    pub processor_level: u16,
+    /| Architecture-dependent processor stepping/revision (`wProcessorRevision`).
+    pub processor_revision: u16,
+}
+
+/| Winsock 2.2 `WSAStartup` initialization record in Win64 `_WIN64` field order (`WSADATA`, `408` bytes).
+@repr(C, align: 8)
+pub struct Win32WsaData {
+    /| Negotiated Winsock specification version (`wVersion`).
+    pub version: u16,
+    /| Highest Winsock version supported by `ws2_32.dll` (`wHighVersion`).
+    pub high_version: u16,
+    /| Legacy maximum socket count (`iMaxSockets`, placed before `lpVendorInfo` on `_WIN64`).
+    pub max_sockets: u16,
+    /| Legacy maximum UDP datagram size (`iMaxUdpDg`, placed before `lpVendorInfo` on `_WIN64`).
+    pub max_udp_dg: u16,
+    /| Deprecated vendor-specific pointer (`lpVendorInfo`).
+    pub vendor_info: *mut u8,
+    /| NUL-terminated implementation description (`szDescription`, `257` bytes).
+    pub description: [u8; 257],
+    /| NUL-terminated status string (`szSystemStatus`, `129` bytes).
+    pub system_status: [u8; 129],
+    /| Explicit trailing alignment bytes bringing `sizeof(Win32WsaData)` to `408` bytes on Win64.
+    pub reserved_pad: [u8; 6] = [0; 6],
+}
+
+/| Winsock2 scatter/gather buffer descriptor (`WSABUF`, `16` bytes on Win64).
+@repr(C, align: 8)
+pub struct Win32WsaBuf {
+    /| Buffer length in bytes (`ULONG len`).
+    pub byte_len: u32,
+    /| Explicit 4-byte pointer-alignment padding on Win64 (`0`).
+    pub pad0: u32 = 0,
+    /| Pointer to contiguous payload bytes (`CHAR *buf`).
+    pub buf_ptr: *mut u8,
+}
+
+/| Winsock2 `WSAPoll` readiness descriptor (`WSAPOLLFD`, `16` bytes on Win64 where `SOCKET` is `usize`).
+@repr(C, align: 8)
+pub struct Win32WsaPollFd {
+    /| Winsock `SOCKET` handle (`INVALID_SOCKET` entries are ignored).
+    pub sock_handle: usize,
+    /| Requested input readiness flags (`WSAPOLL_IN`, `WSAPOLL_OUT`).
+    pub events: i16,
+    /| Returned readiness and error flags populated by `WSAPoll`.
+    pub revents: i16,
+    /| Trailing 4-byte struct-alignment padding on Win64 (`0`).
+    pub pad0: u32 = 0,
+}
+
+/| Win32 batched I/O completion port dequeue record (`OVERLAPPED_ENTRY`, `32` bytes on Win64).
+@repr(C, align: 8)
+pub struct Win32OverlappedEntry {
+    /| Per-handle `lpCompletionKey` registered with `CreateIoCompletionPort`.
+    pub completion_key: usize,
+    /| Pointer to the `Win32Overlapped` structure submitted with the completed operation.
+    pub overlapped_ptr: *mut Win32Overlapped,
+    /| Internal `NTSTATUS` value (`Internal`).
+    pub internal_status: usize,
+    /| Number of bytes transferred during the I/O operation.
+    pub bytes_transferred: u32,
+    /| Trailing 4-byte struct-alignment padding on Win64 (`0`).
+    pub pad0: u32 = 0,
+}
+
+/| Winsock2 IPv4 socket address record (`SOCKADDR_IN`, `16` bytes).
+@repr(C)
+pub struct Win32SockaddrIn {
+    /| Address family (`AF_INET = 2`).
+    pub sin_family: u16,
+    /| Network byte-order (big-endian) 16-bit port number.
+    pub sin_port: u16,
+    /| Four-octet IPv4 address in network byte order.
+    pub sin_addr: [u8; 4],
+    /| Zero-padded tail matching `sizeof(SOCKADDR)` (`[0; 8]`).
+    pub sin_zero: [u8; 8] = [0; 8],
+}
+
+/| Winsock2 IPv6 socket address record (`SOCKADDR_IN6`, `28` bytes).
+@repr(C, align: 4)
+pub struct Win32SockaddrIn6 {
+    /| Address family (`AF_INET6 = 23` on Windows).
+    pub sin6_family: u16,
+    /| Network byte-order (big-endian) 16-bit port number.
+    pub sin6_port: u16,
+    /| IPv6 traffic class and 20-bit flow label.
+    pub sin6_flowinfo: u32,
+    /| Sixteen-octet IPv6 address in network byte order.
+    pub sin6_addr: [u8; 16],
+    /| Zone / interface scope identifier (`sin6_scope_id`).
+    pub sin6_scope_id: u32,
+}
+
+/| Winsock2 protocol-independent socket address storage (`SOCKADDR_STORAGE`, `128` bytes).
+@repr(C, align: 8)
+pub struct Win32SockaddrStorage {
+    /| Address family tag (`AF_INET = 2`, `AF_INET6 = 23`).
+    pub ss_family: u16,
+    /| Opaque address payload bytes bringing total size to `128` bytes.
+    pub ss_pad: [u8; 126],
+}
+
+/| Windows CryptoAPI X.509 certificate context (`CERT_CONTEXT`, `40` bytes on Win64).
+@repr(C, align: 8)
+pub struct Win32CertContext {
+    /| Encoding type bitmask (`X509_ASN_ENCODING = 1`).
+    pub cert_encoding_type: u32,
+    /| Explicit 4-byte pointer-alignment padding on Win64 (`0`).
+    pub pad0: u32 = 0,
+    /| Pointer to raw DER-encoded X.509 certificate bytes (`pbCertEncoded`).
+    pub cert_encoded_ptr: *u8,
+    /| Byte length of `cert_encoded_ptr` (`cbCertEncoded`).
+    pub cert_encoded_len: u32,
+    /| Explicit 4-byte pointer-alignment padding on Win64 (`0`).
+    pub pad1: u32 = 0,
+    /| Opaque parsed `PCERT_INFO` pointer (`pCertInfo`).
+    pub cert_info_ptr: *mut opaque,
+    /| Owning `HCERTSTORE` handle (`hCertStore`).
+    pub cert_store_handle: *mut opaque,
+}
+
+/| Win32 `CreateThread` worker entry-point C-ABI function-pointer signature (`LPTHREAD_START_ROUTINE`).
+pub type Win32ThreadStartFn = extern "C" fn(*mut opaque) -> u32;
+
+/| Winsock2 `ConnectEx` extension function-pointer signature resolved via `SIO_GET_EXTENSION_FUNCTION_POINTER`.
+pub type Win32ConnectExFn = extern "C" fn(usize, *opaque, i32, *opaque, u32, *mut u32, *mut Win32Overlapped) -> i32;
+
+/| Winsock2 `AcceptEx` extension function-pointer signature resolved via `SIO_GET_EXTENSION_FUNCTION_POINTER`.
+pub type Win32AcceptExFn = extern "C" fn(usize, usize, *mut u8, u32, u32, u32, *mut u32, *mut Win32Overlapped) -> i32;
 
 // --------------------------------------- CONSTS ----------------------------------------
 /| Win32 `STD_INPUT_HANDLE` (`0xFFFF_FFF6`).
@@ -693,11 +856,231 @@ pub const ERROR_MORE_DATA: u32 = 234;
 /| Win32 `ERROR_DIRECTORY` (`267`).
 pub const ERROR_DIRECTORY: u32 = 267;
 
+/| Win32 `ERROR_OPERATION_ABORTED` canceled overlapped I/O status (`995`).
+pub const ERROR_OPERATION_ABORTED: u32 = 995;
+
 /| Win32 `ERROR_IO_PENDING` (`997`).
 pub const ERROR_IO_PENDING: u32 = 997;
 
 /| Win32 `ERROR_PRIVILEGE_NOT_HELD` (`1314`).
 pub const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+
+/| Win32 `ERROR_TIMEOUT` `WaitOnAddress` expiration status (`1460`).
+pub const ERROR_TIMEOUT: u32 = 1460;
+
+/| CNG `BCryptGenRandom` flag selecting the OS-preferred CSPRNG (`0x0000_0002`).
+pub const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+/| CryptoAPI ASN.1 DER X.509 certificate encoding flag (`0x0000_0001`).
+pub const X509_ASN_ENCODING: u32 = 0x0000_0001;
+
+/| Winsock 2.2 version word passed to `WSAStartup` (`0x0202`).
+pub const WINSOCK_VERSION_2_2: u16 = 0x0202;
+
+/| Winsock `INVALID_SOCKET` sentinel (`usize.MAX` / `~0`).
+pub const INVALID_SOCKET: usize = usize.MAX;
+
+/| Winsock `SOCKET_ERROR` status return sentinel (`-1`).
+pub const SOCKET_ERROR: i32 = -1;
+
+/| Unspecified socket address family (`0`).
+pub const AF_UNSPEC: i32 = 0;
+
+/| IPv4 socket address family (`2`).
+pub const AF_INET: i32 = 2;
+
+/| IPv6 socket address family (`23` on Windows).
+pub const AF_INET6: i32 = 23;
+
+/| Reliable byte-stream socket type (`1`).
+pub const SOCK_STREAM: i32 = 1;
+
+/| Connectionless datagram socket type (`2`).
+pub const SOCK_DGRAM: i32 = 2;
+
+/| Dummy IPv4 protocol level (`0`).
+pub const IPPROTO_IP: i32 = 0;
+
+/| Transmission Control Protocol number (`6`).
+pub const IPPROTO_TCP: i32 = 6;
+
+/| User Datagram Protocol number (`17`).
+pub const IPPROTO_UDP: i32 = 17;
+
+/| IPv6 protocol level (`41`).
+pub const IPPROTO_IPV6: i32 = 41;
+
+/| `WSASocketW` enable overlapped I/O completion (`0x01`).
+pub const WSA_FLAG_OVERLAPPED: u32 = 0x01;
+
+/| `WSASocketW` atomic close-on-spawn handle flag (`0x80`).
+pub const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
+
+/| Socket-level option level (`0xFFFF` on Winsock2).
+pub const SOL_SOCKET: i32 = 0xFFFF;
+
+/| Allow local address reuse (`0x0004`).
+pub const SO_REUSEADDR: i32 = 0x0004;
+
+/| Enable periodic TCP keep-alive probes (`0x0008`).
+pub const SO_KEEPALIVE: i32 = 0x0008;
+
+/| Retrieve and clear pending asynchronous socket error (`0x1007`).
+pub const SO_ERROR: i32 = 0x1007;
+
+/| Inherit listener context onto an `AcceptEx` socket (`0x700B`).
+pub const SO_UPDATE_ACCEPT_CONTEXT: i32 = 0x700B;
+
+/| Finalize local/peer context after `ConnectEx` succeeds (`0x7010`).
+pub const SO_UPDATE_CONNECT_CONTEXT: i32 = 0x7010;
+
+/| Prevent port hijacking by other processes on Windows (`-5`).
+pub const SO_EXCLUSIVEADDRUSE: i32 = -5;
+
+/| Disable Nagle packet coalescing (`0x0001`).
+pub const TCP_NODELAY: i32 = 0x0001;
+
+/| Restrict `AF_INET6` socket to IPv6 traffic only when non-zero (`27`).
+pub const IPV6_V6ONLY: i32 = 27;
+
+/| Peek at incoming socket data without consuming it (`0x02`).
+pub const MSG_PEEK: i32 = 0x02;
+
+/| `shutdown` disable receives (`0`).
+pub const SD_RECEIVE: i32 = 0;
+
+/| `shutdown` disable sends (`1`).
+pub const SD_SEND: i32 = 1;
+
+/| `shutdown` disable both receives and sends (`2`).
+pub const SD_BOTH: i32 = 2;
+
+/| `ioctlsocket` non-blocking mode toggle command (`0x8004_667E` as signed `i32`).
+pub const FIONBIO: i32 = -2_147_195_266;
+
+/| `SetFileCompletionNotificationModes` elide IOCP packet on synchronous success (`0x01`).
+pub const FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: u8 = 0x01;
+
+/| `SetFileCompletionNotificationModes` elide event signaling on completion (`0x02`).
+pub const FILE_SKIP_SET_EVENT_ON_HANDLE: u8 = 0x02;
+
+/| `WSAIoctl` opcode querying `ConnectEx` / `AcceptEx` function pointers (`0xC800_0006`).
+pub const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0006;
+
+/| `WSAIoctl` opcode suppressing spurious ICMP port-unreachable `WSAECONNRESET` on UDP (`0x9800_000C`).
+pub const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+
+/| Microsoft Winsock2 `ConnectEx` extension GUID (`25a207b9-ddf3-4660-8ee9-76e58c74063e`).
+pub const WSAID_CONNECTEX: Win32Guid = Win32Guid {
+    data1: 0x25A2_07B9,
+    data2: 0xDDF3,
+    data3: 0x4660,
+    data4: [0x8E, 0xE9, 0x76, 0xE5, 0x8C, 0x74, 0x06, 0x3E],
+};
+
+/| Microsoft Winsock2 `AcceptEx` extension GUID (`b5367df1-cbac-11cf-95ca-00805f48a192`).
+pub const WSAID_ACCEPTEX: Win32Guid = Win32Guid {
+    data1: 0xB536_7DF1,
+    data2: 0xCBAC,
+    data3: 0x11CF,
+    data4: [0x95, 0xCA, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92],
+};
+
+/| `WSAPoll` composite readable input/output mask (`POLLRDNORM | POLLRDBAND = 0x0300`).
+pub const WSAPOLL_IN: i16 = 0x0300;
+
+/| `WSAPoll` writable input/output mask (`POLLWRNORM = 0x0010`).
+pub const WSAPOLL_OUT: i16 = 0x0010;
+
+/| `WSAPoll` output-only error bit (`POLLERR = 0x0001`; never set in `events`!).
+pub const WSAPOLL_ERR: i16 = 0x0001;
+
+/| `WSAPoll` output-only hangup bit (`POLLHUP = 0x0002`; never set in `events`!).
+pub const WSAPOLL_HUP: i16 = 0x0002;
+
+/| `WSAPoll` output-only invalid-socket bit (`POLLNVAL = 0x0004`).
+pub const WSAPOLL_NVAL: i16 = 0x0004;
+
+/| Winsock2 `WSA_IO_PENDING` overlapped operation in progress (`997`).
+pub const WSA_IO_PENDING: i32 = 997;
+
+/| Winsock2 `WSAEINTR` interrupted blocking call (`10_004`).
+pub const WSAEINTR: i32 = 10_004;
+
+/| Winsock2 `WSAEBADF` invalid descriptor (`10_009`).
+pub const WSAEBADF: i32 = 10_009;
+
+/| Winsock2 `WSAEACCES` permission denied (`10_013`).
+pub const WSAEACCES: i32 = 10_013;
+
+/| Winsock2 `WSAEFAULT` bad buffer pointer (`10_014`).
+pub const WSAEFAULT: i32 = 10_014;
+
+/| Winsock2 `WSAEINVAL` invalid argument (`10_022`).
+pub const WSAEINVAL: i32 = 10_022;
+
+/| Winsock2 `WSAEMFILE` too many open sockets (`10_024`).
+pub const WSAEMFILE: i32 = 10_024;
+
+/| Winsock2 `WSAEWOULDBLOCK` non-blocking operation cannot complete immediately (`10_035`).
+pub const WSAEWOULDBLOCK: i32 = 10_035;
+
+/| Winsock2 `WSAEINPROGRESS` blocking operation in progress (`10_036`).
+pub const WSAEINPROGRESS: i32 = 10_036;
+
+/| Winsock2 `WSAEALREADY` non-blocking operation already in progress (`10_037`).
+pub const WSAEALREADY: i32 = 10_037;
+
+/| Winsock2 `WSAENOTSOCK` handle is not a socket (`10_038`).
+pub const WSAENOTSOCK: i32 = 10_038;
+
+/| Winsock2 `WSAEMSGSIZE` datagram exceeds buffer or MTU (`10_040`).
+pub const WSAEMSGSIZE: i32 = 10_040;
+
+/| Winsock2 `WSAEOPNOTSUPP` operation not supported on socket (`10_045`).
+pub const WSAEOPNOTSUPP: i32 = 10_045;
+
+/| Winsock2 `WSAEAFNOSUPPORT` address family not supported (`10_047`).
+pub const WSAEAFNOSUPPORT: i32 = 10_047;
+
+/| Winsock2 `WSAEADDRINUSE` local address already in use (`10_048`).
+pub const WSAEADDRINUSE: i32 = 10_048;
+
+/| Winsock2 `WSAEADDRNOTAVAIL` requested local address unavailable (`10_049`).
+pub const WSAEADDRNOTAVAIL: i32 = 10_049;
+
+/| Winsock2 `WSAENETDOWN` network subsystem down (`10_050`).
+pub const WSAENETDOWN: i32 = 10_050;
+
+/| Winsock2 `WSAENETUNREACH` network unreachable (`10_051`).
+pub const WSAENETUNREACH: i32 = 10_051;
+
+/| Winsock2 `WSAECONNABORTED` connection aborted locally (`10_053`).
+pub const WSAECONNABORTED: i32 = 10_053;
+
+/| Winsock2 `WSAECONNRESET` connection reset by remote peer (`10_054`).
+pub const WSAECONNRESET: i32 = 10_054;
+
+/| Winsock2 `WSAENOBUFS` no buffer space available (`10_055`).
+pub const WSAENOBUFS: i32 = 10_055;
+
+/| Winsock2 `WSAEISCONN` socket is already connected (`10_056`).
+pub const WSAEISCONN: i32 = 10_056;
+
+/| Winsock2 `WSAENOTCONN` socket is not connected (`10_057`).
+pub const WSAENOTCONN: i32 = 10_057;
+
+/| Winsock2 `WSAETIMEDOUT` connection or transmission timed out (`10_060`).
+pub const WSAETIMEDOUT: i32 = 10_060;
+
+/| Winsock2 `WSAECONNREFUSED` connection actively refused (`10_061`).
+pub const WSAECONNREFUSED: i32 = 10_061;
+
+/| Winsock2 `WSAEHOSTUNREACH` no route to host (`10_065`).
+pub const WSAEHOSTUNREACH: i32 = 10_065;
+
+/| Winsock2 `WSANOTINITIALISED` `WSAStartup` not yet called (`10_093`, enables zero-global lazy init).
+pub const WSANOTINITIALISED: i32 = 10_093;
 
 // ------------------------------------- PUBLIC API --------------------------------------
 /| Returns the hosted `main` `argc` count captured at startup.
@@ -720,7 +1103,7 @@ pub extern "C" fn win32_set_last_error(err_code: u32);
 @link(name: "GetStdHandle")
 pub extern "C" fn win32_get_std_handle(std_handle_id: u32) -> *mut opaque;
 
-/| Win32 `CreateFileW(...)` UTF-16 file/directory handle open prototype (`kernel32`).
+/| Win32 `CreateFileW(…)` UTF-16 file/directory handle open prototype (`kernel32`).
 @link(name: "CreateFileW")
 pub extern "C" fn win32_create_file_w(
     file_name_ptr: *u16,
@@ -840,7 +1223,7 @@ pub extern "C" fn win32_move_file_ex_w(
     move_flags: u32,
 ) -> i32;
 
-/| Win32 `ReplaceFileW(...)` legacy replacement fallback prototype (`kernel32`).
+/| Win32 `ReplaceFileW(…)` legacy replacement fallback prototype (`kernel32`).
 @link(name: "ReplaceFileW")
 pub extern "C" fn win32_replace_file_w(
     replaced_file_ptr: *u16,
@@ -874,7 +1257,7 @@ pub extern "C" fn win32_create_hard_link_w(
     security_attrs: *mut opaque,
 ) -> i32;
 
-/| Win32 `DeviceIoControl(...)` filesystem control prototype (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`).
+/| Win32 `DeviceIoControl(…)` filesystem control prototype (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`).
 @link(name: "DeviceIoControl")
 pub extern "C" fn win32_device_io_control(
     device_handle: *mut opaque,
@@ -887,7 +1270,7 @@ pub extern "C" fn win32_device_io_control(
     overlapped_ptr: *mut Win32Overlapped,
 ) -> i32;
 
-/| Win32 `FindFirstFileExW(...)` batched directory enumeration start prototype (`kernel32`).
+/| Win32 `FindFirstFileExW(…)` batched directory enumeration start prototype (`kernel32`).
 @link(name: "FindFirstFileExW")
 pub extern "C" fn win32_find_first_file_ex_w(
     pattern_ptr: *u16,
@@ -909,7 +1292,7 @@ pub extern "C" fn win32_find_next_file_w(
 @link(name: "FindClose")
 pub extern "C" fn win32_find_close(find_handle: *mut opaque) -> i32;
 
-/| Win32 `CreateFileMappingW(...)` section object creation prototype (`kernel32`).
+/| Win32 `CreateFileMappingW(…)` section object creation prototype (`kernel32`).
 @link(name: "CreateFileMappingW")
 pub extern "C" fn win32_create_file_mapping_w(
     file_handle: *mut opaque,
@@ -934,7 +1317,7 @@ pub extern "C" fn win32_map_view_of_file(
 @link(name: "UnmapViewOfFile")
 pub extern "C" fn win32_unmap_view_of_file(base_addr: *opaque) -> i32;
 
-/| Win32 `LockFileEx(...)` byte-range / whole-file lock acquisition prototype (`kernel32`).
+/| Win32 `LockFileEx(…)` byte-range / whole-file lock acquisition prototype (`kernel32`).
 @link(name: "LockFileEx")
 pub extern "C" fn win32_lock_file_ex(
     file_handle: *mut opaque,
@@ -945,7 +1328,7 @@ pub extern "C" fn win32_lock_file_ex(
     overlapped_ptr: *mut Win32Overlapped,
 ) -> i32;
 
-/| Win32 `UnlockFileEx(...)` byte-range / whole-file lock release prototype (`kernel32`).
+/| Win32 `UnlockFileEx(…)` byte-range / whole-file lock release prototype (`kernel32`).
 @link(name: "UnlockFileEx")
 pub extern "C" fn win32_unlock_file_ex(
     file_handle: *mut opaque,
@@ -955,7 +1338,7 @@ pub extern "C" fn win32_unlock_file_ex(
     overlapped_ptr: *mut Win32Overlapped,
 ) -> i32;
 
-/| Win32 `ReadDirectoryChangesW(...)` recursive directory watcher prototype (`kernel32`).
+/| Win32 `ReadDirectoryChangesW(…)` recursive directory watcher prototype (`kernel32`).
 @link(name: "ReadDirectoryChangesW")
 pub extern "C" fn win32_read_directory_changes_w(
     dir_handle: *mut opaque,
@@ -1112,7 +1495,7 @@ pub extern "C" fn win32_get_handle_information(
     flags_out: *mut u32,
 ) -> i32;
 
-/| Win32 `SearchPathW(...)` explicit executable resolution without implicit CWD ambiguity.
+/| Win32 `SearchPathW(…)` explicit executable resolution without implicit CWD ambiguity.
 @link(name: "SearchPathW")
 pub extern "C" fn win32_search_path_w(
     search_dirs_ptr: *u16,
@@ -1123,7 +1506,7 @@ pub extern "C" fn win32_search_path_w(
     file_part_out: *mut *mut u16,
 ) -> u32;
 
-/| Win32 `InitializeProcThreadAttributeList(...)` `STARTUPINFOEXW` attribute initializer.
+/| Win32 `InitializeProcThreadAttributeList(…)` `STARTUPINFOEXW` attribute initializer.
 @link(name: "InitializeProcThreadAttributeList")
 pub extern "C" fn win32_initialize_proc_thread_attribute_list(
     attr_list_out: *mut opaque,
@@ -1132,7 +1515,7 @@ pub extern "C" fn win32_initialize_proc_thread_attribute_list(
     size_inout: *mut usize,
 ) -> i32;
 
-/| Win32 `UpdateProcThreadAttribute(...)` handle-inheritance allowlist attachment prototype.
+/| Win32 `UpdateProcThreadAttribute(…)` handle-inheritance allowlist attachment prototype.
 @link(name: "UpdateProcThreadAttribute")
 pub extern "C" fn win32_update_proc_thread_attribute(
     attr_list_ptr: *mut opaque,
@@ -1148,7 +1531,7 @@ pub extern "C" fn win32_update_proc_thread_attribute(
 @link(name: "DeleteProcThreadAttributeList")
 pub extern "C" fn win32_delete_proc_thread_attribute_list(attr_list_ptr: *mut opaque);
 
-/| Win32 `CreateProcessW(...)` child process creation prototype (`lpApplicationName` pinned!).
+/| Win32 `CreateProcessW(…)` child process creation prototype (`lpApplicationName` pinned!).
 @link(name: "CreateProcessW")
 pub extern "C" fn win32_create_process_w(
     application_name_ptr: *u16,
@@ -1178,7 +1561,7 @@ pub extern "C" fn win32_terminate_process(process_handle: *mut opaque, exit_code
 @link(name: "ExitProcess")
 pub extern "C" fn win32_exit_process(exit_code: u32) -> never;
 
-/| Native NT `NtCreateFile(...)` handle-relative open prototype (`ntdll.dll`).
+/| Native NT `NtCreateFile(…)` handle-relative open prototype (`ntdll.dll`).
 @link(name: "NtCreateFile") @link_lib("ntdll")
 pub extern "C" fn nt_create_file(
     file_handle_out: *mut *mut opaque,
@@ -1208,7 +1591,7 @@ pub extern "C" fn win32_reg_open_key_ex_w(
     key_out: *mut *mut opaque,
 ) -> i32;
 
-/| Registry `RegQueryValueExW(...)` value read prototype (`advapi32.dll`).
+/| Registry `RegQueryValueExW(…)` value read prototype (`advapi32.dll`).
 @link(name: "RegQueryValueExW") @link_lib("advapi32")
 pub extern "C" fn win32_reg_query_value_ex_w(
     hkey: *mut opaque,
@@ -1222,6 +1605,285 @@ pub extern "C" fn win32_reg_query_value_ex_w(
 /| Registry `RegCloseKey(hkey)` key close prototype (`advapi32.dll`).
 @link(name: "RegCloseKey") @link_lib("advapi32")
 pub extern "C" fn win32_reg_close_key(hkey: *mut opaque) -> i32;
+
+/| CNG `BCryptGenRandom(alg_handle, buf_out, buf_bytes, flags)` CSPRNG prototype (`bcrypt.dll`).
+@link(name: "BCryptGenRandom") @link_lib("bcrypt")
+pub extern "C" fn win32_bcrypt_gen_random(
+    alg_handle: *mut opaque,
+    buf_out: *mut u8,
+    buf_bytes: u32,
+    flags: u32,
+) -> i32;
+
+/| Win32 `WaitOnAddress(addr, cmp_addr, addr_bytes, timeout_ms)` 4-byte futex park prototype.
+@link(name: "WaitOnAddress") @link_lib("api-ms-win-core-synch-l1-2-0")
+pub extern "C" fn win32_wait_on_address(
+    addr: *opaque,
+    cmp_addr: *opaque,
+    addr_bytes: usize,
+    timeout_ms: u32,
+) -> i32;
+
+/| Win32 `WakeByAddressSingle(addr)` single-waiter futex wake prototype.
+@link(name: "WakeByAddressSingle") @link_lib("api-ms-win-core-synch-l1-2-0")
+pub extern "C" fn win32_wake_by_address_single(addr: *opaque);
+
+/| Win32 `WakeByAddressAll(addr)` broadcast futex wake prototype.
+@link(name: "WakeByAddressAll") @link_lib("api-ms-win-core-synch-l1-2-0")
+pub extern "C" fn win32_wake_by_address_all(addr: *opaque);
+
+/| Win32 `CreateThread(…)` worker OS thread creation prototype (`kernel32`).
+@link(name: "CreateThread")
+pub extern "C" fn win32_create_thread(
+    thread_attrs: *Win32SecurityAttributes,
+    stack_size: usize,
+    start_fn: Win32ThreadStartFn,
+    param_ptr: *mut opaque,
+    creation_flags: u32,
+    thread_id_out: *mut u32,
+) -> *mut opaque;
+
+/| Win32 `SwitchToThread()` scheduler timeslice yield prototype (`kernel32`).
+@link(name: "SwitchToThread")
+pub extern "C" fn win32_switch_to_thread() -> i32;
+
+/| Win32 `GetSystemInfo(sys_info_out)` logical processor topology query prototype (`kernel32`).
+@link(name: "GetSystemInfo")
+pub extern "C" fn win32_get_system_info(sys_info_out: *mut Win32SystemInfo);
+
+/| Win32 `CreateIoCompletionPort(…)` IOCP creation and handle association prototype (`kernel32`).
+@link(name: "CreateIoCompletionPort")
+pub extern "C" fn win32_create_io_completion_port(
+    file_handle: *mut opaque,
+    existing_port: *mut opaque,
+    completion_key: usize,
+    concurrent_threads: u32,
+) -> *mut opaque;
+
+/| Win32 `GetQueuedCompletionStatusEx(…)` batched IOCP completion dequeue prototype (`kernel32`).
+@link(name: "GetQueuedCompletionStatusEx")
+pub extern "C" fn win32_get_queued_completion_status_ex(
+    completion_port: *mut opaque,
+    entries_out: *mut Win32OverlappedEntry,
+    entry_cap: u32,
+    num_removed_out: *mut u32,
+    timeout_ms: u32,
+    alertable: i32,
+) -> i32;
+
+/| Win32 `PostQueuedCompletionStatus(…)` cross-thread IOCP wakeup notification prototype (`kernel32`).
+@link(name: "PostQueuedCompletionStatus")
+pub extern "C" fn win32_post_queued_completion_status(
+    completion_port: *mut opaque,
+    bytes_transferred: u32,
+    completion_key: usize,
+    overlapped_ptr: *mut Win32Overlapped,
+) -> i32;
+
+/| Win32 `SetFileCompletionNotificationModes(file_handle, mode_flags)` synchronous-completion elision prototype.
+@link(name: "SetFileCompletionNotificationModes")
+pub extern "C" fn win32_set_file_completion_notification_modes(
+    file_handle: *mut opaque,
+    mode_flags: u8,
+) -> i32;
+
+/| Winsock2 `WSAStartup(version_req, wsa_data_out)` subsystem initialization prototype (`ws2_32.dll`).
+@link(name: "WSAStartup") @link_lib("ws2_32")
+pub extern "C" fn win32_wsa_startup(version_req: u16, wsa_data_out: *mut Win32WsaData) -> i32;
+
+/| Winsock2 `WSACleanup()` subsystem reference decrement prototype (`ws2_32.dll`).
+@link(name: "WSACleanup") @link_lib("ws2_32")
+pub extern "C" fn win32_wsa_cleanup() -> i32;
+
+/| Winsock2 `WSAGetLastError()` thread-local socket error query prototype (`ws2_32.dll`).
+@link(name: "WSAGetLastError") @link_lib("ws2_32")
+pub extern "C" fn win32_wsa_get_last_error() -> i32;
+
+/| Winsock2 `WSASocketW(…)` overlapped/non-inheritable socket creation prototype (`ws2_32.dll`).
+@link(name: "WSASocketW") @link_lib("ws2_32")
+pub extern "C" fn win32_wsa_socket_w(
+    af_family: i32,
+    sock_type: i32,
+    protocol: i32,
+    proto_info_ptr: *opaque,
+    group_id: u32,
+    flags: u32,
+) -> usize;
+
+/| Winsock2 `closesocket(sock_handle)` socket release prototype (`ws2_32.dll`).
+@link(name: "closesocket") @link_lib("ws2_32")
+pub extern "C" fn win32_closesocket(sock_handle: usize) -> i32;
+
+/| Winsock2 `ioctlsocket(sock_handle, cmd_code, argp_inout)` `FIONBIO` control prototype (`ws2_32.dll`).
+@link(name: "ioctlsocket") @link_lib("ws2_32")
+pub extern "C" fn win32_ioctlsocket(sock_handle: usize, cmd_code: i32, argp_inout: *mut u32) -> i32;
+
+/| Winsock2 `bind(sock_handle, addr_ptr, addr_len)` local address binding prototype (`ws2_32.dll`).
+@link(name: "bind") @link_lib("ws2_32")
+pub extern "C" fn win32_bind(sock_handle: usize, addr_ptr: *opaque, addr_len: i32) -> i32;
+
+/| Winsock2 `listen(sock_handle, backlog)` passive TCP listener setup prototype (`ws2_32.dll`).
+@link(name: "listen") @link_lib("ws2_32")
+pub extern "C" fn win32_listen(sock_handle: usize, backlog: i32) -> i32;
+
+/| Winsock2 `accept(sock_handle, addr_out, addr_len_inout)` incoming connection accept prototype (`ws2_32.dll`).
+@link(name: "accept") @link_lib("ws2_32")
+pub extern "C" fn win32_accept(
+    sock_handle: usize,
+    addr_out: *mut opaque,
+    addr_len_inout: *mut i32,
+) -> usize;
+
+/| Winsock2 `connect(sock_handle, addr_ptr, addr_len)` remote endpoint connection prototype (`ws2_32.dll`).
+@link(name: "connect") @link_lib("ws2_32")
+pub extern "C" fn win32_connect(sock_handle: usize, addr_ptr: *opaque, addr_len: i32) -> i32;
+
+/| Winsock2 `recv(sock_handle, buf_out, buf_len, flags)` stream/datagram receive prototype (`ws2_32.dll`).
+@link(name: "recv") @link_lib("ws2_32")
+pub extern "C" fn win32_recv(sock_handle: usize, buf_out: *mut u8, buf_len: i32, flags: i32) -> i32;
+
+/| Winsock2 `send(sock_handle, buf_ptr, buf_len, flags)` stream/datagram transmit prototype (`ws2_32.dll`).
+@link(name: "send") @link_lib("ws2_32")
+pub extern "C" fn win32_send(sock_handle: usize, buf_ptr: *u8, buf_len: i32, flags: i32) -> i32;
+
+/| Winsock2 `recvfrom(…)` datagram receive with source address prototype (`ws2_32.dll`).
+@link(name: "recvfrom") @link_lib("ws2_32")
+pub extern "C" fn win32_recvfrom(
+    sock_handle: usize,
+    buf_out: *mut u8,
+    buf_len: i32,
+    flags: i32,
+    src_addr_out: *mut opaque,
+    addr_len_inout: *mut i32,
+) -> i32;
+
+/| Winsock2 `sendto(…)` datagram transmit to target address prototype (`ws2_32.dll`).
+@link(name: "sendto") @link_lib("ws2_32")
+pub extern "C" fn win32_sendto(
+    sock_handle: usize,
+    buf_ptr: *u8,
+    buf_len: i32,
+    flags: i32,
+    dest_addr_ptr: *opaque,
+    addr_len: i32,
+) -> i32;
+
+/| Winsock2 `setsockopt(…)` socket option configuration prototype (`ws2_32.dll`).
+@link(name: "setsockopt") @link_lib("ws2_32")
+pub extern "C" fn win32_setsockopt(
+    sock_handle: usize,
+    level: i32,
+    opt_name: i32,
+    opt_val_ptr: *opaque,
+    opt_len: i32,
+) -> i32;
+
+/| Winsock2 `getsockopt(…)` socket option query prototype (`ws2_32.dll`).
+@link(name: "getsockopt") @link_lib("ws2_32")
+pub extern "C" fn win32_getsockopt(
+    sock_handle: usize,
+    level: i32,
+    opt_name: i32,
+    opt_val_out: *mut opaque,
+    opt_len_inout: *mut i32,
+) -> i32;
+
+/| Winsock2 `getsockname(sock_handle, addr_out, addr_len_inout)` bound local address query (`ws2_32.dll`).
+@link(name: "getsockname") @link_lib("ws2_32")
+pub extern "C" fn win32_getsockname(
+    sock_handle: usize,
+    addr_out: *mut opaque,
+    addr_len_inout: *mut i32,
+) -> i32;
+
+/| Winsock2 `getpeername(sock_handle, addr_out, addr_len_inout)` connected peer address query (`ws2_32.dll`).
+@link(name: "getpeername") @link_lib("ws2_32")
+pub extern "C" fn win32_getpeername(
+    sock_handle: usize,
+    addr_out: *mut opaque,
+    addr_len_inout: *mut i32,
+) -> i32;
+
+/| Winsock2 `shutdown(sock_handle, how)` half-duplex socket close prototype (`ws2_32.dll`).
+@link(name: "shutdown") @link_lib("ws2_32")
+pub extern "C" fn win32_shutdown(sock_handle: usize, how: i32) -> i32;
+
+/| Winsock2 `WSAIoctl(…)` extension-pointer and `SIO_UDP_CONNRESET` control prototype (`ws2_32.dll`).
+@link(name: "WSAIoctl") @link_lib("ws2_32")
+pub extern "C" fn win32_wsa_ioctl(
+    sock_handle: usize,
+    io_control_code: u32,
+    in_buf_ptr: *opaque,
+    in_buf_bytes: u32,
+    out_buf_ptr: *mut opaque,
+    out_buf_bytes: u32,
+    bytes_returned_out: *mut u32,
+    overlapped_ptr: *mut Win32Overlapped,
+    completion_routine: *mut opaque,
+) -> i32;
+
+/| Winsock2 `WSARecv(…)` overlapped scatter receive prototype (`ws2_32.dll`).
+@link(name: "WSARecv") @link_lib("ws2_32")
+pub extern "C" fn win32_wsa_recv(
+    sock_handle: usize,
+    buffers_ptr: *mut Win32WsaBuf,
+    buffer_count: u32,
+    bytes_recvd_out: *mut u32,
+    flags_inout: *mut u32,
+    overlapped_ptr: *mut Win32Overlapped,
+    completion_routine: *mut opaque,
+) -> i32;
+
+/| Winsock2 `WSASend(…)` overlapped gather send prototype (`ws2_32.dll`).
+@link(name: "WSASend") @link_lib("ws2_32")
+pub extern "C" fn win32_wsa_send(
+    sock_handle: usize,
+    buffers_ptr: *Win32WsaBuf,
+    buffer_count: u32,
+    bytes_sent_out: *mut u32,
+    send_flags: u32,
+    overlapped_ptr: *mut Win32Overlapped,
+    completion_routine: *mut opaque,
+) -> i32;
+
+/| Winsock2 `WSAPoll(fd_array_ptr, fd_count, timeout_ms)` readiness multiplexer prototype (`ws2_32.dll`).
+@link(name: "WSAPoll") @link_lib("ws2_32")
+pub extern "C" fn win32_wsa_poll(
+    fd_array_ptr: *mut Win32WsaPollFd,
+    fd_count: u32,
+    timeout_ms: i32,
+) -> i32;
+
+/| Microsoft `AcceptEx(…)` overlapped connection acceptance prototype (`mswsock.dll`).
+@link(name: "AcceptEx") @link_lib("mswsock")
+pub extern "C" fn win32_accept_ex(
+    listen_sock: usize,
+    accept_sock: usize,
+    output_buf_out: *mut u8,
+    recv_data_len: u32,
+    local_addr_len: u32,
+    remote_addr_len: u32,
+    bytes_received_out: *mut u32,
+    overlapped_ptr: *mut Win32Overlapped,
+) -> i32;
+
+/| CryptoAPI `CertOpenSystemStoreW(prov_zero, subsystem_protocol_w)` root store open prototype (`crypt32.dll`).
+@link(name: "CertOpenSystemStoreW") @link_lib("crypt32")
+pub extern "C" fn win32_cert_open_system_store_w(
+    prov_zero: usize,
+    subsystem_protocol_w: *u16,
+) -> *mut opaque;
+
+/| CryptoAPI `CertEnumCertificatesInStore(cert_store, prev_cert_ctx)` certificate iterator (`crypt32.dll`).
+@link(name: "CertEnumCertificatesInStore") @link_lib("crypt32")
+pub extern "C" fn win32_cert_enum_certificates_in_store(
+    cert_store: *mut opaque,
+    prev_cert_ctx: *Win32CertContext,
+) -> *Win32CertContext;
+
+/| CryptoAPI `CertCloseStore(cert_store, flags)` certificate store release prototype (`crypt32.dll`).
+@link(name: "CertCloseStore") @link_lib("crypt32")
+pub extern "C" fn win32_cert_close_store(cert_store: *mut opaque, flags: u32) -> i32;
 
 /| Safe wrapper writing `text` to standard output in binary mode (`fd = 1`).
 @inline @no_alloc

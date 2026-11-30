@@ -4397,6 +4397,11 @@ pub const SymbolTable = struct {
         return cur;
     }
 
+    /// Canonical `STD-03` entry point unwrapping up to `16` `.use_alias_sym` re-export hops.
+    pub inline fn unwrapUseAlias(self: *const SymbolTable, sym_idx: SymbolIndex) SymbolIndex {
+        return self.unwrapAliasSymbolIdx(sym_idx);
+    }
+
     /// Applies extracted item-header `@allow(…)` and `@deprecated`/`@fix_inline` metadata to `sym_idx` and `owned_scope`.
     pub fn applyItemHeaderLintAndDeprecation(
         self: *SymbolTable,
@@ -5101,7 +5106,9 @@ pub const SymbolTable = struct {
                 sym_idx,
             );
             try self.type_to_symbol.put(self.allocator, entry.type_id.toU32(), sym_idx);
-            if (!member_scope.isNone() and entry.type_id.toU32() < self.prim_inherent_scopes.len) {
+            if (!member_scope.isNone() and !entry.type_id.isError() and
+                entry.type_id.toU32() < self.prim_inherent_scopes.len)
+            {
                 self.prim_inherent_scopes[entry.type_id.toU32()] = member_scope;
             }
         }
@@ -5723,7 +5730,7 @@ pub const SymbolTable = struct {
 
     /// Returns the inherent member `ScopeId` registered for a static `TypeId` (`0..63`), or `.none`.
     pub inline fn getBuiltinTypeMemberScope(self: *const SymbolTable, type_id: TypeId) ScopeId {
-        if (type_id.toU32() < self.prim_inherent_scopes.len) {
+        if (!type_id.isError() and type_id.toU32() < self.prim_inherent_scopes.len) {
             const cached = self.prim_inherent_scopes[type_id.toU32()];
             if (!cached.isNone()) return cached;
         }
@@ -5747,34 +5754,41 @@ pub const SymbolTable = struct {
         else
             self.cx_root_scope;
         if (!root_scope.isNone()) {
-            const mod_sym_idx = self.lookupInScopeDirect(root_scope, submod_id, NamespaceMask.VALUE_ONLY);
+            const mod_sym_idx = self.unwrapAliasSymbolIdx(
+                self.lookupInScopeDirect(root_scope, submod_id, NamespaceMask.VALUE_ONLY),
+            );
             if (!mod_sym_idx.isNone()) {
-                const mod_rec = self.getSymbol(mod_sym_idx);
-                const resolved_mod = if (mod_rec.kind == .use_alias_sym and !mod_rec.target_symbol.isNone())
-                    self.getSymbol(mod_rec.target_symbol)
-                else
-                    mod_rec;
+                const resolved_mod = self.getSymbol(mod_sym_idx);
                 if (!resolved_mod.target_scope.isNone()) {
                     const found = self.lookupInScopeDirect(
                         resolved_mod.target_scope,
                         type_sym_id,
                         NamespaceMask.TYPE_ONLY,
                     );
-                    if (!found.isNone()) return found;
+                    if (!found.isNone()) return self.unwrapAliasSymbolIdx(found);
                 }
             }
         }
         if (!self.prelude_scope.isNone()) {
             if (interner.lookup("core")) |core_id| {
-                const core_idx = self.lookupInScopeDirect(self.prelude_scope, core_id, NamespaceMask.VALUE_ONLY);
+                const core_idx = self.unwrapAliasSymbolIdx(
+                    self.lookupInScopeDirect(self.prelude_scope, core_id, NamespaceMask.VALUE_ONLY),
+                );
                 if (!core_idx.isNone()) {
                     const core_scope = self.getSymbol(core_idx).target_scope;
                     if (!core_scope.isNone()) {
-                        const sub_idx = self.lookupInScopeDirect(core_scope, submod_id, NamespaceMask.VALUE_ONLY);
+                        const sub_idx = self.unwrapAliasSymbolIdx(
+                            self.lookupInScopeDirect(core_scope, submod_id, NamespaceMask.VALUE_ONLY),
+                        );
                         if (!sub_idx.isNone()) {
                             const sub_scope = self.getSymbol(sub_idx).target_scope;
                             if (!sub_scope.isNone()) {
-                                return self.lookupInScopeDirect(sub_scope, type_sym_id, NamespaceMask.TYPE_ONLY);
+                                const found_core = self.lookupInScopeDirect(
+                                    sub_scope,
+                                    type_sym_id,
+                                    NamespaceMask.TYPE_ONLY,
+                                );
+                                return self.unwrapAliasSymbolIdx(found_core);
                             }
                         }
                     }
@@ -5791,7 +5805,9 @@ pub const SymbolTable = struct {
         submod_name: []const u8,
         type_name: []const u8,
     ) ?TypeId {
-        const found_idx = self.lookupCxSubmoduleSymbol(interner, submod_name, type_name);
+        const found_idx = self.unwrapAliasSymbolIdx(
+            self.lookupCxSubmoduleSymbol(interner, submod_name, type_name),
+        );
         if (found_idx.isNone()) return null;
         const found_sym = self.getSymbol(found_idx).*;
         if (found_sym.kind == .struct_sym and !found_sym.type_id.isError()) {
@@ -5825,8 +5841,9 @@ pub const SymbolTable = struct {
                     const cx_idx = self.lookupInScopeDirect(self.cx_prelude_scope, name, mask);
                     if (!cx_idx.isNone()) {
                         const cx_sym = self.getSymbol(cx_idx);
-                        const unwrapped_cx = if (cx_sym.kind == .use_alias_sym and !cx_sym.target_symbol.isNone())
-                            self.getSymbol(cx_sym.target_symbol)
+                        const unwrapped_cx_idx = self.unwrapAliasSymbolIdx(cx_idx);
+                        const unwrapped_cx = if (!unwrapped_cx_idx.isNone())
+                            self.getSymbol(unwrapped_cx_idx)
                         else
                             cx_sym;
                         if (cx_sym.visibility == .public and
@@ -11497,7 +11514,46 @@ fn resolveImplTargetScope(
                     );
                 } else sym_table.lookupLexical(enclosing_scope, target_sym_id, NamespaceMask.TYPE_ONLY);
                 switch (lookup) {
-                    .found => |sym_idx| {
+                    .found => |raw_sym_idx| {
+                        var sym_idx = raw_sym_idx;
+                        const raw_sym = sym_table.getSymbol(raw_sym_idx).*;
+                        if (raw_sym.has_cfg_attr and !raw_sym.scope_id.isNone()) {
+                            const impl_cfg_env = sym_table.resolveCfgEnvForFile(file_id);
+                            const is_impl_active = if (!item_cst.isNone())
+                                (evaluateCstNodeCfgWithEnv(
+                                    &impl_cfg_env,
+                                    file_id,
+                                    source,
+                                    token_buffer,
+                                    cst_arena,
+                                    item_cst,
+                                    null,
+                                ) catch true)
+                            else
+                                true;
+                            const target_cfg_env = sym_table.resolveCfgEnvForFile(raw_sym.decl_span.file_id);
+                            for (sym_table.getScopeMembers(raw_sym.scope_id)) |cand_idx| {
+                                const cand = sym_table.getSymbol(cand_idx).*;
+                                if (cand.name != raw_sym.name or cand.namespace != .type_ns) continue;
+                                const is_cand_active = if (cand.has_cfg_attr and !cand.cst_node.isNone() and
+                                    cand.decl_span.file_id == file_id)
+                                    (evaluateCstNodeCfgWithEnv(
+                                        &target_cfg_env,
+                                        file_id,
+                                        source,
+                                        token_buffer,
+                                        cst_arena,
+                                        cand.cst_node,
+                                        null,
+                                    ) catch true)
+                                else
+                                    !cand.flags.is_cfg_disabled;
+                                if (is_cand_active == is_impl_active) {
+                                    sym_idx = cand_idx;
+                                    break;
+                                }
+                            }
+                        }
                         const sym = sym_table.getSymbol(sym_idx).*;
                         const chosen_scope = if (!sym.target_scope.isNone())
                             sym.target_scope
@@ -11512,7 +11568,7 @@ fn resolveImplTargetScope(
                             sym_table.getSymbolMut(sym_idx).target_scope = created_scope;
                             break :blk_mk_scope created_scope;
                         };
-                        if (sym.type_id.toU32() < sym_table.prim_inherent_scopes.len) {
+                        if (!sym.type_id.isError() and sym.type_id.toU32() < sym_table.prim_inherent_scopes.len) {
                             sym_table.prim_inherent_scopes[sym.type_id.toU32()] = chosen_scope;
                         }
                         if (!sym.type_id.isError()) {
@@ -15425,6 +15481,7 @@ pub fn emitPackageUnusedVisibilityWarningsForFile(
             }
         }
         if (pkg_inactive_cfg_idents.contains(sym.name)) continue;
+        if (sym.visibility == .pub_pkg and sym_table.isCoreKernelFile(target_file_id)) continue;
         if (hasUsedOrWasmExportAttrInCst(target_source, target_token_buffer, target_cst_arena, sym.cst_node)) continue;
 
         const req_vis = req_vis_map.get(sym_idx.asInt()) orelse sym.visibility;

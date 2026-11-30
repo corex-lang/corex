@@ -106,6 +106,20 @@ const ClosureThunkSpec = struct {
     is_three_word: bool,
 };
 
+/// Synthesized `TaskGroup.for_each_chunk_mut` callback adapter descriptor (`_cx_chunk_thunk_<thunk_idx>`).
+const ChunkThunkSpec = struct {
+    /// Zero-based index into `CModuleEmitter.chunk_thunks`.
+    thunk_idx: u32,
+    /// Callable `TypeId` (`.closure_ty` or `.fn_ty`).
+    callable_ty: TypeId,
+    /// Mutable slice `TypeId` (`&mut [Elem]`).
+    slice_ref_ty: TypeId,
+    /// Slice element `TypeId` (`Elem`).
+    elem_ty: TypeId,
+    /// Return `TypeId` (`unit` or `unit!E`).
+    ret_ty: TypeId,
+};
+
 /// Evaluated C expression or addressable lvalue produced by `MirPlace` projection lowering.
 const LoweredPlaceC = union(enum) {
     /// Addressable C99 lvalue expression of `pointee_ty` (may be taken by `&(…)` or assigned).
@@ -235,6 +249,10 @@ const CModuleEmitter = struct {
     res_err_check_set: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Deterministic ordered list of `Result` `TypeId`s for `_cx_is_err_ty_<id>` emission.
     ordered_res_err_types: std.ArrayListUnmanaged(TypeId) = .empty,
+    /// Synthesized `for_each_chunk_mut` callback adapters.
+    chunk_thunks: std.ArrayListUnmanaged(ChunkThunkSpec) = .empty,
+    /// Map `(body_idx << 32 | inst_idx) -> chunk_thunk_idx`.
+    chunk_thunk_map: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// `true` while emitting an `@export`, `@wasm_export`, or `extern "C"` C-ABI function body.
     is_in_c_abi_body: bool = false,
     /// `true` when `@tls_scratch_ptr()` is referenced (`64 B` zero-initialized TLS).
@@ -280,6 +298,8 @@ const CModuleEmitter = struct {
         }
         self.res_err_check_set.deinit(self.allocator);
         self.ordered_res_err_types.deinit(self.allocator);
+        self.chunk_thunks.deinit(self.allocator);
+        self.chunk_thunk_map.deinit(self.allocator);
         self.resolver.deinit();
         self.out.deinit(self.allocator);
         self.discovered_type_set.deinit(self.allocator);
@@ -2902,6 +2922,36 @@ fn indexModuleEntities(emitter: *CModuleEmitter) !void {
                             try maybeRegisterResultErrCheckType(emitter, out_ty);
                         }
                     }
+                } else if (ikind == .async_for_each_chunk) {
+                    const ch_args = body_ptr.extra_args.items[inst.operands.lhs .. inst.operands.lhs + inst.operands.rhs];
+                    if (ch_args.len >= 4) {
+                        try maybeRegisterResultErrCheckType(emitter, inst.type_id);
+                        const slice_ref_ty = emitter.input.pool.unwrapUnderlyingType(
+                            body_ptr.getInst(MirValueId.fromInt(ch_args[1])).type_id,
+                        );
+                        const slice_inner = emitter.input.pool.getSliceRefInner(slice_ref_ty) orelse slice_ref_ty;
+                        const elem_ty = emitter.input.pool.unwrapUnderlyingType(
+                            TypeId.fromInt(emitter.input.pool.getNode(slice_inner).lhs),
+                        );
+                        const callable_ty = emitter.input.pool.unwrapUnderlyingType(
+                            body_ptr.getInst(MirValueId.fromInt(ch_args[3])).type_id,
+                        );
+                        try discoverTypeRecursive(emitter, slice_ref_ty, 0);
+                        try discoverTypeRecursive(emitter, elem_ty, 0);
+                        try discoverTypeRecursive(emitter, callable_ty, 0);
+                        const key: u64 = (@as(u64, b_idx) << 32) | @as(u64, @intCast(inst_raw));
+                        if (!emitter.chunk_thunk_map.contains(key)) {
+                            const c_idx: u32 = @intCast(emitter.chunk_thunks.items.len);
+                            try emitter.chunk_thunks.append(emitter.allocator, .{
+                                .thunk_idx = c_idx,
+                                .callable_ty = callable_ty,
+                                .slice_ref_ty = slice_ref_ty,
+                                .elem_ty = elem_ty,
+                                .ret_ty = emitter.input.pool.unwrapUnderlyingType(inst.type_id),
+                            });
+                            try emitter.chunk_thunk_map.put(emitter.allocator, key, c_idx);
+                        }
+                    }
                 }
             }
         }
@@ -3750,13 +3800,14 @@ fn emitSoaSlabHelperDefsC(emitter: *CModuleEmitter) !void {
     }
 }
 
-/// Emits the C99 stackless coroutine handle, FIFO `TaskGroup` scheduler, and `ReactorVTable` yield seam (`DR-08`).
+/// Emits the C99 stackless coroutine handle, thread-safe `TaskGroup` worker pool, and `ReactorVTable` seam (`DR-08`, `STD-03`).
 fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
     const ctx_stride = emitter.ctx_slot_stride_bytes;
     const ctx_bytes = 10 * ctx_stride;
+    const is_oracle_fifo: u8 = @intFromBool(emitter.input.is_oracle_trace_enabled);
     try emitter.print(
-        "#define _CX_CTX_STRIDE {d}u\n#define _CX_CTX_BYTES {d}u\n",
-        .{ ctx_stride, ctx_bytes },
+        "#define _CX_CTX_STRIDE {d}u\n#define _CX_CTX_BYTES {d}u\n#define _CX_ORACLE_FIFO {d}u\n",
+        .{ ctx_stride, ctx_bytes, is_oracle_fifo },
     );
     try emitter.writeAll(
         \\typedef struct _cx_fut_raw_s {
@@ -3766,15 +3817,21 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\    uintptr_t _out_sz;
         \\} _cx_fut_raw_t;
         \\typedef uint8_t (*_cx_err_chk_fn_t)(const void *);
+        \\typedef uint8_t (*_cx_chunk_cb_fn_t)(void *, size_t, uint8_t *, size_t, void *);
         \\struct _cx_task_group_s;
+        \\struct _cx_exec_state_s;
         \\typedef struct _cx_task_node_s {
         \\    struct _cx_task_group_s *group;
+        \\    struct _cx_exec_state_s *owner_exec;
+        \\    struct _cx_exec_state_s *waiter_exec;
         \\    _cx_fut_raw_t fut;
         \\    uint8_t *res_buf;
         \\    size_t res_sz;
         \\    _cx_err_chk_fn_t err_chk;
         \\    uint8_t ctx_buf[_CX_CTX_BYTES];
         \\    uintptr_t join_waiter;
+        \\    uint32_t sched_state;
+        \\    uint32_t wlock;
         \\    uint8_t is_completed;
         \\    uint8_t is_canceled;
         \\    uint8_t is_parked_on_join;
@@ -3783,12 +3840,66 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\    _cx_task_node_t **tasks;
         \\    size_t len;
         \\    size_t cap;
+        \\    uint64_t cancel_flag;
+        \\    struct _cx_exec_state_s *parent_exec;
+        \\    uint32_t active_worker_runs;
+        \\    uint32_t lock;
         \\    uint8_t is_canceled;
         \\    uint8_t is_exited;
         \\} _cx_task_group_t;
+        \\typedef struct _cx_timeout_state_s {
+        \\    _cx_fut_raw_t inner_fut;
+        \\    uint64_t dur_ns;
+        \\    uint64_t deadline_ns;
+        \\    int64_t timer_tok;
+        \\    size_t ok_sz;
+        \\    size_t pay_off;
+        \\    uintptr_t waiter_item;
+        \\    struct _cx_exec_state_s *waiter_exec;
+        \\    struct _cx_timeout_state_s *next_to;
+        \\    uint8_t has_tag;
+        \\    uint8_t has_started;
+        \\    uint8_t is_done;
+        \\} _cx_timeout_state_t;
+        \\typedef struct _cx_exec_state_s {
+        \\    uintptr_t *inbox;
+        \\    size_t inbox_len;
+        \\    size_t inbox_cap;
+        \\    uint32_t inbox_lock;
+        \\    uint32_t wake_seq;
+        \\    uint32_t root_sched_state;
+        \\    void *win_wake_ev;
+        \\    _cx_timeout_state_t *timeout_head;
+        \\    struct _cx_exec_state_s *prev_exec;
+        \\    uint8_t has_waker;
+        \\} _cx_exec_state_t;
+        \\typedef struct _cx_chunk_job_s {
+        \\    _cx_task_group_t *group;
+        \\    uint8_t *base_ptr;
+        \\    size_t total_len;
+        \\    size_t elem_stride;
+        \\    size_t chunk_sz;
+        \\    size_t num_chunks;
+        \\    size_t next_chunk;
+        \\    uint32_t active_workers;
+        \\    uint32_t err_lock;
+        \\    uint8_t has_err;
+        \\    void *clos_ptr;
+        \\    _cx_chunk_cb_fn_t cb_fn;
+        \\    void *err_out;
+        \\    uint8_t ctx_buf[_CX_CTX_BYTES];
+        \\} _cx_chunk_job_t;
         \\static size_t _cx_coro_frame_size(uint32_t _b_idx);
         \\static size_t _cx_coro_frame_align(uint32_t _b_idx);
         \\static uint32_t _cx_coro_poll_dispatch(uint32_t _b_idx, uint8_t *_frame, void *_out_ptr, uint32_t _action, uint8_t *_parked_out);
+        \\static inline void _cx_spin_lock(uint32_t *_lk) {
+        \\    while (__atomic_exchange_n(_lk, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        \\        while (__atomic_load_n(_lk, __ATOMIC_RELAXED) != 0u) {}
+        \\    }
+        \\}
+        \\static inline void _cx_spin_unlock(uint32_t *_lk) {
+        \\    __atomic_store_n(_lk, 0u, __ATOMIC_RELEASE);
+        \\}
         \\
     );
     if (emitter.cfg.target.isFreestanding()) {
@@ -3831,12 +3942,191 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
             \\
         );
     }
+
+    // Emit OS-specific monotonic clock, futex/event park/wake, and thread-spawn shims:
+    if (emitter.cfg.target.isWasm() or emitter.cfg.target.isFreestanding()) {
+        if (emitter.cfg.target.os == .wasi) {
+            try emitter.writeAll(
+                \\__attribute__((import_module("wasi_snapshot_preview1"), import_name("clock_time_get")))
+                \\uint16_t _cx_wasi_clock_time_get(uint32_t _id, uint64_t _prec, uint64_t *_out);
+                \\static uint64_t _cx_host_mono_ns(void) {
+                \\    uint64_t _ns = 0u;
+                \\    (void)_cx_wasi_clock_time_get(1u, 0u, &_ns);
+                \\    return _ns;
+                \\}
+                \\
+            );
+        } else {
+            try emitter.writeAll(
+                \\static uint64_t _cx_freestanding_mono_ctr = 0u;
+                \\static uint64_t _cx_host_mono_ns(void) {
+                \\    _cx_freestanding_mono_ctr += 1000u;
+                \\    return _cx_freestanding_mono_ctr;
+                \\}
+                \\
+            );
+        }
+        try emitter.writeAll(
+            \\#define _CX_HAS_OS_THREADS 0
+            \\static inline void _cx_os_futex_wake(uint32_t *_addr, void **_ev_slot) { (void)_addr; (void)_ev_slot; }
+            \\static inline void _cx_os_futex_wait(uint32_t *_addr, uint32_t _exp, uint64_t _timeout_ns, void **_ev_slot) {
+            \\    (void)_addr; (void)_exp; (void)_timeout_ns; (void)_ev_slot;
+            \\}
+            \\static inline void _cx_os_futex_destroy(void **_ev_slot) { (void)_ev_slot; }
+            \\
+        );
+    } else if (emitter.cfg.target.isWindows()) {
+        try emitter.writeAll(
+            \\#define _CX_HAS_OS_THREADS 1
+            \\extern int32_t __stdcall _cx_osw_qpc(int64_t *) __asm__("QueryPerformanceCounter");
+            \\extern int32_t __stdcall _cx_osw_qpf(int64_t *) __asm__("QueryPerformanceFrequency");
+            \\extern void *__stdcall _cx_osw_create_ev(void *, int32_t, int32_t, const uint16_t *) __asm__("CreateEventW");
+            \\extern int32_t __stdcall _cx_osw_set_ev(void *) __asm__("SetEvent");
+            \\extern uint32_t __stdcall _cx_osw_wait_obj(void *, uint32_t) __asm__("WaitForSingleObject");
+            \\extern int32_t __stdcall _cx_osw_close_h(void *) __asm__("CloseHandle");
+            \\typedef uint32_t (__stdcall *_cx_osw_th_fn_t)(void *);
+            \\extern void *__stdcall _cx_osw_create_th(void *, size_t, _cx_osw_th_fn_t, void *, uint32_t, uint32_t *) __asm__("CreateThread");
+            \\extern void __stdcall _cx_osw_get_sysinfo(void *) __asm__("GetSystemInfo");
+            \\static uint64_t _cx_host_mono_ns(void) {
+            \\    int64_t _cnt = 0, _frq = 0;
+            \\    (void)_cx_osw_qpc(&_cnt);
+            \\    (void)_cx_osw_qpf(&_frq);
+            \\    if (_cnt <= 0 || _frq <= 0) return 0u;
+            \\    uint64_t _q = (uint64_t)_cnt / (uint64_t)_frq;
+            \\    uint64_t _r = (uint64_t)_cnt % (uint64_t)_frq;
+            \\    return _q * 1000000000ull + (_r * 1000000000ull) / (uint64_t)_frq;
+            \\}
+            \\static void *_cx_win_ensure_ev(void **_ev_slot) {
+            \\    void *_ev = __atomic_load_n(_ev_slot, __ATOMIC_ACQUIRE);
+            \\    if (_ev != NULL) return _ev;
+            \\    void *_nev = _cx_osw_create_ev(NULL, 0, 0, NULL);
+            \\    if (_nev == NULL) return NULL;
+            \\    void *_expected = NULL;
+            \\    if (!__atomic_compare_exchange_n(_ev_slot, &_expected, _nev, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            \\        (void)_cx_osw_close_h(_nev);
+            \\        return _expected;
+            \\    }
+            \\    return _nev;
+            \\}
+            \\static inline void _cx_os_futex_wake(uint32_t *_addr, void **_ev_slot) {
+            \\    __atomic_fetch_add(_addr, 1u, __ATOMIC_RELEASE);
+            \\    void *_ev = _cx_win_ensure_ev(_ev_slot);
+            \\    if (_ev != NULL) (void)_cx_osw_set_ev(_ev);
+            \\}
+            \\static inline void _cx_os_futex_wait(uint32_t *_addr, uint32_t _exp, uint64_t _timeout_ns, void **_ev_slot) {
+            \\    void *_ev = _cx_win_ensure_ev(_ev_slot);
+            \\    if (__atomic_load_n(_addr, __ATOMIC_ACQUIRE) != _exp) return;
+            \\    uint32_t _ms = 10u;
+            \\    if (_timeout_ns != UINT64_MAX) {
+            \\        uint64_t _m64 = (_timeout_ns + 999999ull) / 1000000ull;
+            \\        if (_m64 == 0u) _m64 = 1u;
+            \\        _ms = _m64 > 50ull ? 50u : (uint32_t)_m64;
+            \\    }
+            \\    if (_ev != NULL) (void)_cx_osw_wait_obj(_ev, _ms);
+            \\}
+            \\static inline void _cx_os_futex_destroy(void **_ev_slot) {
+            \\    void *_ev = __atomic_exchange_n(_ev_slot, NULL, __ATOMIC_ACQ_REL);
+            \\    if (_ev != NULL) (void)_cx_osw_close_h(_ev);
+            \\}
+            \\static uint32_t _cx_os_cpu_count(void) {
+            \\    uint8_t _si[64];
+            \\    memset(_si, 0, sizeof(_si));
+            \\    _cx_osw_get_sysinfo(_si);
+            \\    uint32_t _n = 0u;
+            \\    memcpy(&_n, _si + 8u + 3u * sizeof(void *), 4u);
+            \\    if (_n < 2u) _n = 2u;
+            \\    if (_n > 8u) _n = 8u;
+            \\    return _n;
+            \\}
+            \\
+        );
+    } else if (emitter.cfg.target.isDarwin()) {
+        try emitter.writeAll(
+            \\#define _CX_HAS_OS_THREADS 1
+            \\struct _cx_timespec_s { long tv_sec; long tv_nsec; };
+            \\extern int _cx_osp_clock_gettime(int, struct _cx_timespec_s *) __asm__("_clock_gettime");
+            \\extern int _cx_osp_ulock_wait(uint32_t, void *, uint64_t, uint32_t) __asm__("___ulock_wait");
+            \\extern int _cx_osp_ulock_wake(uint32_t, void *, uint64_t) __asm__("___ulock_wake");
+            \\extern int _cx_osp_pthread_create(uintptr_t *, const void *, void *(*)(void *), void *) __asm__("_pthread_create");
+            \\extern int _cx_osp_pthread_detach(uintptr_t) __asm__("_pthread_detach");
+            \\extern long _cx_osp_sysconf(int) __asm__("_sysconf");
+            \\static uint64_t _cx_host_mono_ns(void) {
+            \\    struct _cx_timespec_s _ts = { 0, 0 };
+            \\    (void)_cx_osp_clock_gettime(6, &_ts);
+            \\    return ((uint64_t)_ts.tv_sec * 1000000000ull) + (uint64_t)_ts.tv_nsec;
+            \\}
+            \\static inline void _cx_os_futex_wake(uint32_t *_addr, void **_ev_slot) {
+            \\    (void)_ev_slot;
+            \\    __atomic_fetch_add(_addr, 1u, __ATOMIC_RELEASE);
+            \\    (void)_cx_osp_ulock_wake(0x101u, _addr, 0u);
+            \\}
+            \\static inline void _cx_os_futex_wait(uint32_t *_addr, uint32_t _exp, uint64_t _timeout_ns, void **_ev_slot) {
+            \\    (void)_ev_slot;
+            \\    if (__atomic_load_n(_addr, __ATOMIC_ACQUIRE) != _exp) return;
+            \\    uint32_t _us = 10000u;
+            \\    if (_timeout_ns != UINT64_MAX) {
+            \\        uint64_t _u64 = (_timeout_ns + 999ull) / 1000ull;
+            \\        if (_u64 == 0u) _u64 = 1u;
+            \\        _us = _u64 > 50000ull ? 50000u : (uint32_t)_u64;
+            \\    }
+            \\    (void)_cx_osp_ulock_wait(1u, _addr, (uint64_t)_exp, _us);
+            \\}
+            \\static inline void _cx_os_futex_destroy(void **_ev_slot) { (void)_ev_slot; }
+            \\static uint32_t _cx_os_cpu_count(void) {
+            \\    long _n = _cx_osp_sysconf(58);
+            \\    if (_n < 2) _n = 2;
+            \\    if (_n > 8) _n = 8;
+            \\    return (uint32_t)_n;
+            \\}
+            \\
+        );
+    } else {
+        const sys_futex_num: u32 = if (emitter.cfg.target.arch == .aarch64) 98 else 202;
+        try emitter.print(
+            \\#define _CX_HAS_OS_THREADS 1
+            \\struct _cx_timespec_s {{ long tv_sec; long tv_nsec; }};
+            \\extern int _cx_osp_clock_gettime(int, struct _cx_timespec_s *) __asm__("clock_gettime");
+            \\extern long _cx_osp_syscall(long, ...) __asm__("syscall");
+            \\extern int _cx_osp_pthread_create(uintptr_t *, const void *, void *(*)(void *), void *) __asm__("pthread_create");
+            \\extern int _cx_osp_pthread_detach(uintptr_t) __asm__("pthread_detach");
+            \\extern long _cx_osp_sysconf(int) __asm__("sysconf");
+            \\static uint64_t _cx_host_mono_ns(void) {{
+            \\    struct _cx_timespec_s _ts = {{ 0, 0 }};
+            \\    (void)_cx_osp_clock_gettime(1, &_ts);
+            \\    return ((uint64_t)_ts.tv_sec * 1000000000ull) + (uint64_t)_ts.tv_nsec;
+            \\}}
+            \\static inline void _cx_os_futex_wake(uint32_t *_addr, void **_ev_slot) {{
+            \\    (void)_ev_slot;
+            \\    __atomic_fetch_add(_addr, 1u, __ATOMIC_RELEASE);
+            \\    (void)_cx_osp_syscall({d}l, _addr, 129, 0x7FFFFFFF, NULL, NULL, 0);
+            \\}}
+            \\static inline void _cx_os_futex_wait(uint32_t *_addr, uint32_t _exp, uint64_t _timeout_ns, void **_ev_slot) {{
+            \\    (void)_ev_slot;
+            \\    if (__atomic_load_n(_addr, __ATOMIC_ACQUIRE) != _exp) return;
+            \\    uint64_t _eff_ns = _timeout_ns == UINT64_MAX ? 10000000ull : (_timeout_ns > 50000000ull ? 50000000ull : _timeout_ns);
+            \\    struct _cx_timespec_s _ts;
+            \\    _ts.tv_sec = (long)(_eff_ns / 1000000000ull);
+            \\    _ts.tv_nsec = (long)(_eff_ns % 1000000000ull);
+            \\    (void)_cx_osp_syscall({d}l, _addr, 128, _exp, &_ts, NULL, 0);
+            \\}}
+            \\static inline void _cx_os_futex_destroy(void **_ev_slot) {{ (void)_ev_slot; }}
+            \\static uint32_t _cx_os_cpu_count(void) {{
+            \\    long _n = _cx_osp_sysconf(84);
+            \\    if (_n < 2) _n = 2;
+            \\    if (_n > 8) _n = 8;
+            \\    return (uint32_t)_n;
+            \\}}
+            \\
+        , .{ sys_futex_num, sys_futex_num });
+    }
+
     try emitter.writeAll(
         \\static CX_THREAD_LOCAL uintptr_t *_cx_exec_q = NULL;
         \\static CX_THREAD_LOCAL size_t _cx_exec_q_len = 0u;
         \\static CX_THREAD_LOCAL size_t _cx_exec_q_cap = 0u;
         \\static CX_THREAD_LOCAL uintptr_t _cx_active_poll_item = 1u;
         \\static CX_THREAD_LOCAL uint8_t _cx_coro_is_canceling = 0u;
+        \\static CX_THREAD_LOCAL _cx_exec_state_t *_cx_tls_exec = NULL;
         \\static void _cx_exec_push(uintptr_t _item) {
         \\    if (_cx_exec_q_len >= _cx_exec_q_cap) {
         \\        size_t _nc = _cx_exec_q_cap == 0u ? 64u : (_cx_exec_q_cap * 2u);
@@ -3847,6 +4137,90 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\    }
         \\    _cx_exec_q[_cx_exec_q_len] = _item;
         \\    _cx_exec_q_len += 1u;
+        \\}
+        \\static void _cx_exec_inbox_push(_cx_exec_state_t *_ex, uintptr_t _item) {
+        \\    if (_ex == NULL) return;
+        \\    _cx_spin_lock(&_ex->inbox_lock);
+        \\    if (_ex->inbox_len >= _ex->inbox_cap) {
+        \\        size_t _nc = _ex->inbox_cap == 0u ? 64u : (_ex->inbox_cap * 2u);
+        \\        uintptr_t *_nb = (uintptr_t *)_cx_async_grow_buf(_ex->inbox, _ex->inbox_cap * sizeof(uintptr_t), _nc * sizeof(uintptr_t));
+        \\        _ex->inbox = _nb;
+        \\        _ex->inbox_cap = _nc;
+        \\    }
+        \\    _ex->inbox[_ex->inbox_len] = _item;
+        \\    _ex->inbox_len += 1u;
+        \\    _cx_spin_unlock(&_ex->inbox_lock);
+        \\    _cx_os_futex_wake(&_ex->wake_seq, &_ex->win_wake_ev);
+        \\}
+        \\static uint8_t _cx_exec_drain_inbox(_cx_exec_state_t *_ex) {
+        \\    if (_ex == NULL) return 0u;
+        \\    uint8_t _any = 0u;
+        \\    _cx_spin_lock(&_ex->inbox_lock);
+        \\    size_t _i = 0u;
+        \\    while (_i < _ex->inbox_len) {
+        \\        _cx_exec_push(_ex->inbox[_i]);
+        \\        _any = 1u;
+        \\        _i += 1u;
+        \\    }
+        \\    _ex->inbox_len = 0u;
+        \\    _cx_spin_unlock(&_ex->inbox_lock);
+        \\    return _any;
+        \\}
+        \\static uint64_t _cx_monotonic_ns(void) {
+        \\    const void *_vt = NULL;
+        \\    void *_rctx = NULL;
+        \\    memcpy(&_vt, &_cx_tls_ctx[8u * _CX_CTX_STRIDE], sizeof(void *));
+        \\    memcpy(&_rctx, &_cx_tls_ctx[9u * _CX_CTX_STRIDE], sizeof(void *));
+        \\    if (_vt != NULL) {
+        \\        typedef uint64_t (*_cx_mono_fn_t)(void *);
+        \\        _cx_mono_fn_t _mfn = NULL;
+        \\        memcpy(&_mfn, _vt, sizeof(_mfn));
+        \\        if (_mfn != NULL) return _mfn(_rctx);
+        \\    }
+        \\    return _cx_host_mono_ns();
+        \\}
+        \\static int64_t _cx_reactor_submit_timer(uint64_t _dur_ns, uint32_t _slot_idx) {
+        \\    const void *_vt = NULL;
+        \\    void *_rctx = NULL;
+        \\    memcpy(&_vt, &_cx_tls_ctx[8u * _CX_CTX_STRIDE], sizeof(void *));
+        \\    memcpy(&_rctx, &_cx_tls_ctx[9u * _CX_CTX_STRIDE], sizeof(void *));
+        \\    if (_vt == NULL) return -1;
+        \\    typedef int64_t (*_cx_sub_fn_t)(void *, const void *);
+        \\    _cx_sub_fn_t _sfn = NULL;
+        \\    memcpy(&_sfn, ((const uint8_t *)_vt) + 3u * sizeof(void *), sizeof(_sfn));
+        \\    if (_sfn == NULL) return -1;
+        \\    struct { uint8_t k; uint8_t f; uint16_t w; int32_t fd; uint64_t ns; void *bp; uint32_t bl; uint32_t si; } _sub;
+        \\    memset(&_sub, 0, sizeof(_sub));
+        \\    _sub.k = 5u; _sub.fd = -1; _sub.ns = _dur_ns; _sub.si = _slot_idx;
+        \\    int64_t _rc = _sfn(_rctx, &_sub);
+        \\    return (_rc == INT64_MIN) ? -1 : _rc;
+        \\}
+        \\static void _cx_reactor_cancel_timer(int64_t _tok) {
+        \\    if (_tok < 0) return;
+        \\    const void *_vt = NULL;
+        \\    void *_rctx = NULL;
+        \\    memcpy(&_vt, &_cx_tls_ctx[8u * _CX_CTX_STRIDE], sizeof(void *));
+        \\    memcpy(&_rctx, &_cx_tls_ctx[9u * _CX_CTX_STRIDE], sizeof(void *));
+        \\    if (_vt == NULL) return;
+        \\    typedef void (*_cx_can_fn_t)(void *, uint32_t, uint16_t);
+        \\    _cx_can_fn_t _cfn = NULL;
+        \\    memcpy(&_cfn, ((const uint8_t *)_vt) + 4u * sizeof(void *), sizeof(_cfn));
+        \\    if (_cfn != NULL) _cfn(_rctx, (uint32_t)((uint64_t)_tok), (uint16_t)(((uint64_t)_tok) >> 32u));
+        \\}
+        \\static uint8_t _cx_reactor_poll_or_park(void) {
+        \\    const void *_vt = NULL;
+        \\    void *_rctx = NULL;
+        \\    memcpy(&_vt, &_cx_tls_ctx[8u * _CX_CTX_STRIDE], sizeof(void *));
+        \\    memcpy(&_rctx, &_cx_tls_ctx[9u * _CX_CTX_STRIDE], sizeof(void *));
+        \\    if (_vt == NULL) return 0u;
+        \\    typedef size_t (*_cx_pop_fn_t)(void *, void *, size_t, uint8_t);
+        \\    _cx_pop_fn_t _pfn = NULL;
+        \\    memcpy(&_pfn, ((const uint8_t *)_vt) + 5u * sizeof(void *), sizeof(_pfn));
+        \\    if (_pfn == NULL) return 0u;
+        \\    uint64_t _cqes[16u * 3u];
+        \\    memset(_cqes, 0, sizeof(_cqes));
+        \\    size_t _n = _pfn(_rctx, _cqes, 16u, 1u);
+        \\    return _n > 0u ? 1u : 0u;
         \\}
         \\static inline void _cx_reactor_notify_yield(uint8_t _reason) {
         \\    const void *_vt = NULL;
@@ -3859,6 +4233,65 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\        memcpy(&_yfn, ((const uint8_t *)_vt) + 6u * sizeof(void *), sizeof(_yfn));
         \\        if (_yfn != NULL) _yfn(_rctx, _reason);
         \\    }
+        \\}
+        \\static void _cx_pool_enqueue(_cx_task_node_t *_tn);
+        \\static uint8_t _cx_pool_try_steal_one(void);
+        \\static void _cx_wake_item(uintptr_t _item, _cx_exec_state_t *_wexec) {
+        \\    if (_item == 0u) return;
+        \\    if ((_item & 1u) != 0u) {
+        \\        _cx_exec_state_t *_ex = (_cx_exec_state_t *)(_item & ~(uintptr_t)1u);
+        \\        if (_ex == NULL) _ex = _wexec;
+        \\        if (_ex == NULL) return;
+        \\        for (;;) {
+        \\            uint32_t _st = __atomic_load_n(&_ex->root_sched_state, __ATOMIC_ACQUIRE);
+        \\            if (_st == 0u) {
+        \\                if (__atomic_compare_exchange_n(&_ex->root_sched_state, &_st, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        \\                    _cx_exec_inbox_push(_ex, 1u);
+        \\                    return;
+        \\                }
+        \\            } else if (_st == 2u) {
+        \\                if (__atomic_compare_exchange_n(&_ex->root_sched_state, &_st, 3u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+        \\            } else {
+        \\                return;
+        \\            }
+        \\        }
+        \\    } else {
+        \\        _cx_task_node_t *_tn = (_cx_task_node_t *)_item;
+        \\        for (;;) {
+        \\            uint32_t _st = __atomic_load_n(&_tn->sched_state, __ATOMIC_ACQUIRE);
+        \\            if (_st == 0u) {
+        \\                if (__atomic_compare_exchange_n(&_tn->sched_state, &_st, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        \\                    __atomic_store_n(&_tn->is_parked_on_join, 0u, __ATOMIC_RELEASE);
+        \\                    if (_tn->owner_exec != NULL) {
+        \\                        _cx_exec_inbox_push(_tn->owner_exec, (uintptr_t)_tn);
+        \\                    } else {
+        \\                        _cx_pool_enqueue(_tn);
+        \\                        if (_tn->group != NULL && _tn->group->parent_exec != NULL) {
+        \\                            _cx_os_futex_wake(&_tn->group->parent_exec->wake_seq, &_tn->group->parent_exec->win_wake_ev);
+        \\                        }
+        \\                    }
+        \\                    return;
+        \\                }
+        \\            } else if (_st == 2u) {
+        \\                if (__atomic_compare_exchange_n(&_tn->sched_state, &_st, 3u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+        \\            } else {
+        \\                return;
+        \\            }
+        \\        }
+        \\    }
+        \\}
+        \\static void _cx_waker_wake_cb(void *_data) {
+        \\    _cx_wake_item((uintptr_t)_data, NULL);
+        \\}
+        \\static void _cx_async_current_waker(void *_out_waker) {
+        \\    uintptr_t _d = _cx_active_poll_item;
+        \\    if (_cx_tls_exec != NULL) __atomic_store_n(&_cx_tls_exec->has_waker, 1u, __ATOMIC_RELEASE);
+        \\    if (_d == 1u && _cx_tls_exec != NULL) {
+        \\        _d = ((uintptr_t)_cx_tls_exec) | 1u;
+        \\    }
+        \\    void *_fn = (void *)(uintptr_t)_cx_waker_wake_cb;
+        \\    memcpy(_out_waker, &_d, sizeof(void *));
+        \\    memcpy(((uint8_t *)_out_waker) + sizeof(void *), &_fn, sizeof(void *));
         \\}
         \\static uint8_t *_cx_coro_alloc(uint32_t _b_idx) {
         \\    size_t _sz = _cx_coro_frame_size(_b_idx);
@@ -3881,6 +4314,29 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\    memcpy(&_delta, _fr + 12u, 2u);
         \\    _cx_async_free(_fr - (size_t)_delta);
         \\}
+        \\static void _cx_unlink_timeout(_cx_timeout_state_t *_ts) {
+        \\    _cx_exec_state_t *_ex = _ts->waiter_exec;
+        \\    if (_ex == NULL) return;
+        \\    _cx_spin_lock(&_ex->inbox_lock);
+        \\    _cx_timeout_state_t **_pp = &_ex->timeout_head;
+        \\    while (*_pp != NULL) {
+        \\        if (*_pp == _ts) { *_pp = _ts->next_to; break; }
+        \\        _pp = &(*_pp)->next_to;
+        \\    }
+        \\    _ts->waiter_exec = NULL;
+        \\    _ts->next_to = NULL;
+        \\    _cx_spin_unlock(&_ex->inbox_lock);
+        \\}
+        \\static void _cx_write_timeout_err(void *_out_ptr, const _cx_timeout_state_t *_ts, uint8_t _code) {
+        \\    if (_out_ptr == NULL) return;
+        \\    uint8_t *_dst = (uint8_t *)_out_ptr;
+        \\    if (_ts->has_tag) {
+        \\        _dst[0] = 1u;
+        \\        _dst[_ts->pay_off] = _code;
+        \\    } else {
+        \\        _dst[0] = _code;
+        \\    }
+        \\}
         \\static void _cx_async_cancel_node(_cx_task_node_t *_tn);
         \\static void _cx_async_fut_cancel(void *_raw_fut) {
         \\    if (_raw_fut == NULL) return;
@@ -3897,6 +4353,18 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\        (void)_cx_coro_poll_dispatch(_b_idx, (uint8_t *)_h, NULL, 1u, NULL);
         \\        _cx_coro_is_canceling = _prev_c;
         \\        _cx_coro_free((uint8_t *)_h);
+        \\    } else if (_k == 5u && _h != NULL) {
+        \\        _cx_timeout_state_t *_ts = (_cx_timeout_state_t *)_h;
+        \\        if (!_ts->is_done) {
+        \\            _ts->is_done = 1u;
+        \\            if (_ts->timer_tok >= 0) {
+        \\                _cx_reactor_cancel_timer(_ts->timer_tok);
+        \\                _ts->timer_tok = -1;
+        \\            }
+        \\            _cx_unlink_timeout(_ts);
+        \\            _cx_async_fut_cancel(&_ts->inner_fut);
+        \\        }
+        \\        _cx_async_free(_ts);
         \\    }
         \\}
         \\static uint32_t _cx_async_fut_poll(void *_raw_fut, void *_out_ptr, uint8_t *_parked_out) {
@@ -3911,17 +4379,114 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\        _f->_kind = 0u;
         \\        return 1u;
         \\    }
+        \\    if (_f->_kind == 6u) {
+        \\        if (_f->_aux == 0u) {
+        \\            _f->_aux = 1u;
+        \\            const uint32_t *_wp = (const uint32_t *)_f->_handle;
+        \\            uint32_t _exp = (uint32_t)_f->_out_sz;
+        \\            if (_wp != NULL && __atomic_load_n(_wp, __ATOMIC_ACQUIRE) == _exp) {
+        \\                if (_parked_out != NULL) *_parked_out = 1u;
+        \\                return 0u;
+        \\            }
+        \\        }
+        \\        _f->_kind = 0u;
+        \\        _f->_handle = NULL;
+        \\        return 1u;
+        \\    }
+        \\    if (_f->_kind == 5u) {
+        \\        _cx_timeout_state_t *_ts = (_cx_timeout_state_t *)_f->_handle;
+        \\        if (_ts == NULL || _ts->is_done) { _f->_kind = 0u; _f->_handle = NULL; return 1u; }
+        \\        const uint64_t *_cflag = NULL;
+        \\        memcpy(&_cflag, &_cx_tls_ctx[7u * _CX_CTX_STRIDE], sizeof(void *));
+        \\        if (_cflag != NULL && __atomic_load_n(_cflag, __ATOMIC_ACQUIRE) != 0u) {
+        \\            _ts->is_done = 1u;
+        \\            if (_ts->timer_tok >= 0) { _cx_reactor_cancel_timer(_ts->timer_tok); _ts->timer_tok = -1; }
+        \\            _cx_unlink_timeout(_ts);
+        \\            _cx_async_fut_cancel(&_ts->inner_fut);
+        \\            _cx_write_timeout_err(_out_ptr, _ts, 2u);
+        \\            _cx_async_free(_ts);
+        \\            _f->_kind = 0u; _f->_handle = NULL;
+        \\            return 1u;
+        \\        }
+        \\        uint8_t _iparked = 0u;
+        \\        void *_ok_dst = (_out_ptr != NULL && _ts->ok_sz > 0u) ? (void *)(((uint8_t *)_out_ptr) + _ts->pay_off) : NULL;
+        \\        if (_cx_async_fut_poll(&_ts->inner_fut, _ok_dst, &_iparked) != 0u) {
+        \\            _ts->is_done = 1u;
+        \\            if (_ts->timer_tok >= 0) { _cx_reactor_cancel_timer(_ts->timer_tok); _ts->timer_tok = -1; }
+        \\            _cx_unlink_timeout(_ts);
+        \\            if (_out_ptr != NULL) {
+        \\                if (_ts->has_tag || _ts->ok_sz == 0u) ((uint8_t *)_out_ptr)[0] = 0u;
+        \\            }
+        \\            _cx_async_free(_ts);
+        \\            _f->_kind = 0u; _f->_handle = NULL;
+        \\            return 1u;
+        \\        }
+        \\        uint64_t _now = _cx_monotonic_ns();
+        \\        if (!_ts->has_started) {
+        \\            _ts->has_started = 1u;
+        \\            _ts->deadline_ns = (_now > UINT64_MAX - _ts->dur_ns) ? UINT64_MAX : (_now + _ts->dur_ns);
+        \\            if (_ts->dur_ns == 0u) {
+        \\                _ts->is_done = 1u;
+        \\                _cx_async_fut_cancel(&_ts->inner_fut);
+        \\                _cx_write_timeout_err(_out_ptr, _ts, 1u);
+        \\                _cx_async_free(_ts);
+        \\                _f->_kind = 0u; _f->_handle = NULL;
+        \\                return 1u;
+        \\            }
+        \\            _ts->timer_tok = _cx_reactor_submit_timer(_ts->dur_ns, 1u);
+        \\            {
+        \\                _cx_exec_state_t *_tex = _cx_tls_exec;
+        \\                if (_tex == NULL && _cx_active_poll_item > 1u && (_cx_active_poll_item & 1u) == 0u) {
+        \\                    _cx_task_node_t *_atn = (_cx_task_node_t *)_cx_active_poll_item;
+        \\                    if (_atn->group != NULL) _tex = _atn->group->parent_exec;
+        \\                }
+        \\                if (_tex != NULL) {
+        \\                    uintptr_t _wi = (_cx_active_poll_item == 1u) ? (((uintptr_t)_tex) | 1u) : _cx_active_poll_item;
+        \\                    _ts->waiter_item = _wi;
+        \\                    _ts->waiter_exec = _tex;
+        \\                    _cx_spin_lock(&_tex->inbox_lock);
+        \\                    _ts->next_to = _tex->timeout_head;
+        \\                    _tex->timeout_head = _ts;
+        \\                    _cx_spin_unlock(&_tex->inbox_lock);
+        \\                    if (_tex != _cx_tls_exec) _cx_os_futex_wake(&_tex->wake_seq, &_tex->win_wake_ev);
+        \\                }
+        \\            }
+        \\        } else if (_now >= _ts->deadline_ns) {
+        \\            _ts->is_done = 1u;
+        \\            if (_ts->timer_tok >= 0) { _cx_reactor_cancel_timer(_ts->timer_tok); _ts->timer_tok = -1; }
+        \\            _cx_unlink_timeout(_ts);
+        \\            _cx_async_fut_cancel(&_ts->inner_fut);
+        \\            _cx_write_timeout_err(_out_ptr, _ts, 1u);
+        \\            _cx_async_free(_ts);
+        \\            _f->_kind = 0u; _f->_handle = NULL;
+        \\            return 1u;
+        \\        }
+        \\        if (_parked_out != NULL) *_parked_out = _iparked;
+        \\        return 0u;
+        \\    }
         \\    if (_f->_kind == 3u) {
         \\        _cx_task_node_t *_tn = (_cx_task_node_t *)_f->_handle;
         \\        if (_tn == NULL) { _f->_kind = 0u; return 1u; }
-        \\        if (_tn->is_completed) {
+        \\        if (__atomic_load_n(&_tn->is_completed, __ATOMIC_ACQUIRE) != 0u) {
         \\            if (_out_ptr != NULL && _tn->res_sz > 0u && _tn->res_buf != NULL) {
         \\                memcpy(_out_ptr, _tn->res_buf, _tn->res_sz);
         \\            }
         \\            _f->_kind = 0u;
         \\            return 1u;
         \\        }
-        \\        _tn->join_waiter = _cx_active_poll_item;
+        \\        _cx_spin_lock(&_tn->wlock);
+        \\        if (__atomic_load_n(&_tn->is_completed, __ATOMIC_ACQUIRE) != 0u) {
+        \\            _cx_spin_unlock(&_tn->wlock);
+        \\            if (_out_ptr != NULL && _tn->res_sz > 0u && _tn->res_buf != NULL) {
+        \\                memcpy(_out_ptr, _tn->res_buf, _tn->res_sz);
+        \\            }
+        \\            _f->_kind = 0u;
+        \\            return 1u;
+        \\        }
+        \\        uintptr_t _wi = (_cx_active_poll_item == 1u && _cx_tls_exec != NULL) ? (((uintptr_t)_cx_tls_exec) | 1u) : _cx_active_poll_item;
+        \\        _tn->join_waiter = _wi;
+        \\        _tn->waiter_exec = _cx_tls_exec;
+        \\        _cx_spin_unlock(&_tn->wlock);
         \\        if (_parked_out != NULL) *_parked_out = 1u;
         \\        return 0u;
         \\    }
@@ -3946,9 +4511,31 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\    }
         \\    return 1u;
         \\}
+        \\static void _cx_notify_join_waiter(_cx_task_node_t *_tn) {
+        \\    _cx_spin_lock(&_tn->wlock);
+        \\    uintptr_t _w = _tn->join_waiter;
+        \\    _cx_exec_state_t *_wex = _tn->waiter_exec;
+        \\    _tn->join_waiter = 0u;
+        \\    _tn->waiter_exec = NULL;
+        \\    _cx_spin_unlock(&_tn->wlock);
+        \\    if (_w != 0u) _cx_wake_item(_w, _wex);
+        \\}
         \\static void _cx_async_group_cancel_all(_cx_task_group_t *_grp) {
         \\    if (_grp == NULL) return;
-        \\    _grp->is_canceled = 1u;
+        \\    __atomic_store_n(&_grp->is_canceled, 1u, __ATOMIC_RELEASE);
+        \\    __atomic_store_n(&_grp->cancel_flag, 1ull, __ATOMIC_RELEASE);
+        \\    if (_grp->parent_exec != NULL && _cx_tls_exec != _grp->parent_exec) {
+        \\        _cx_os_futex_wake(&_grp->parent_exec->wake_seq, &_grp->parent_exec->win_wake_ev);
+        \\        return;
+        \\    }
+        \\    while (__atomic_load_n(&_grp->active_worker_runs, __ATOMIC_ACQUIRE) != 0u) {
+        \\        if (_grp->parent_exec != NULL) {
+        \\            uint32_t _seq = __atomic_load_n(&_grp->parent_exec->wake_seq, __ATOMIC_ACQUIRE);
+        \\            if (__atomic_load_n(&_grp->active_worker_runs, __ATOMIC_ACQUIRE) != 0u) {
+        \\                _cx_os_futex_wait(&_grp->parent_exec->wake_seq, _seq, 1000000ull, &_grp->parent_exec->win_wake_ev);
+        \\            }
+        \\        }
+        \\    }
         \\    size_t _ri = _grp->len;
         \\    while (_ri > 0u) {
         \\        _ri -= 1u;
@@ -3958,9 +4545,15 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\    }
         \\}
         \\static void _cx_async_cancel_node(_cx_task_node_t *_tn) {
-        \\    if (_tn == NULL || _tn->is_completed || _tn->is_canceled) return;
+        \\    if (_tn == NULL) return;
+        \\    if (__atomic_load_n(&_tn->is_completed, __ATOMIC_ACQUIRE) != 0u || _tn->is_canceled) return;
+        \\    if (_tn->owner_exec == NULL && _tn->group != NULL) {
+        \\        while (__atomic_load_n(&_tn->sched_state, __ATOMIC_ACQUIRE) == 2u ||
+        \\               __atomic_load_n(&_tn->sched_state, __ATOMIC_ACQUIRE) == 3u) {}
+        \\    }
+        \\    if (__atomic_exchange_n(&_tn->sched_state, 4u, __ATOMIC_ACQ_REL) == 4u) return;
         \\    _tn->is_canceled = 1u;
-        \\    _tn->is_completed = 1u;
+        \\    __atomic_store_n(&_tn->is_completed, 1u, __ATOMIC_RELEASE);
         \\    uint8_t _sctx[_CX_CTX_BYTES];
         \\    uintptr_t _spoll = _cx_active_poll_item;
         \\    memcpy(_sctx, _cx_tls_ctx, _CX_CTX_BYTES);
@@ -3969,47 +4562,265 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\    _cx_async_fut_cancel(&_tn->fut);
         \\    _cx_active_poll_item = _spoll;
         \\    memcpy(_cx_tls_ctx, _sctx, _CX_CTX_BYTES);
-        \\    if (_tn->join_waiter != 0u) {
-        \\        uintptr_t _w = _tn->join_waiter;
-        \\        _tn->join_waiter = 0u;
-        \\        if (_w != 1u) ((_cx_task_node_t *)_w)->is_parked_on_join = 0u;
-        \\        _cx_exec_push(_w);
-        \\    }
+        \\    _cx_notify_join_waiter(_tn);
         \\}
         \\static void _cx_exec_step_task(_cx_task_node_t *_tn) {
-        \\    if (_tn == NULL || _tn->is_completed) return;
+        \\    if (_tn == NULL || __atomic_load_n(&_tn->is_completed, __ATOMIC_ACQUIRE) != 0u) return;
+        \\    _cx_task_group_t *_grp = _tn->group;
+        \\    if (_grp != NULL && __atomic_load_n(&_grp->is_canceled, __ATOMIC_ACQUIRE) != 0u) return;
+        \\    uint32_t _prev_st = __atomic_exchange_n(&_tn->sched_state, 2u, __ATOMIC_ACQ_REL);
+        \\    if (_prev_st == 4u) return;
+        \\    uint8_t _is_worker = (_tn->owner_exec == NULL) ? 1u : 0u;
+        \\    if (_is_worker && _grp != NULL) {
+        \\        __atomic_fetch_add(&_grp->active_worker_runs, 1u, __ATOMIC_ACQ_REL);
+        \\        if (__atomic_load_n(&_grp->is_canceled, __ATOMIC_ACQUIRE) != 0u) {
+        \\            __atomic_store_n(&_tn->sched_state, 0u, __ATOMIC_RELEASE);
+        \\            if (__atomic_sub_fetch(&_grp->active_worker_runs, 1u, __ATOMIC_ACQ_REL) == 0u && _grp->parent_exec != NULL) {
+        \\                _cx_os_futex_wake(&_grp->parent_exec->wake_seq, &_grp->parent_exec->win_wake_ev);
+        \\            }
+        \\            return;
+        \\        }
+        \\    }
         \\    uint8_t _sctx[_CX_CTX_BYTES];
         \\    uintptr_t _spoll = _cx_active_poll_item;
         \\    memcpy(_sctx, _cx_tls_ctx, _CX_CTX_BYTES);
         \\    memcpy(_cx_tls_ctx, _tn->ctx_buf, _CX_CTX_BYTES);
         \\    _cx_active_poll_item = (uintptr_t)_tn;
-        \\    _tn->is_parked_on_join = 0u;
+        \\    __atomic_store_n(&_tn->is_parked_on_join, 0u, __ATOMIC_RELAXED);
         \\    uint8_t _parked = 0u;
         \\    uint32_t _rdy = _cx_async_fut_poll(&_tn->fut, _tn->res_buf, &_parked);
         \\    memcpy(_tn->ctx_buf, _cx_tls_ctx, _CX_CTX_BYTES);
         \\    _cx_active_poll_item = _spoll;
         \\    memcpy(_cx_tls_ctx, _sctx, _CX_CTX_BYTES);
         \\    if (_rdy == 0u) {
-        \\        _tn->is_parked_on_join = _parked;
-        \\        if (!_parked) _cx_exec_push((uintptr_t)_tn);
-        \\    } else {
-        \\        _tn->is_completed = 1u;
-        \\        if (_tn->err_chk != NULL && _tn->res_buf != NULL && _tn->err_chk(_tn->res_buf) != 0u) {
-        \\            _cx_async_group_cancel_all(_tn->group);
+        \\        uint8_t _requeue = !_parked;
+        \\        if (_parked) {
+        \\            uint32_t _exp_run = 2u;
+        \\            if (__atomic_compare_exchange_n(&_tn->sched_state, &_exp_run, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        \\                __atomic_store_n(&_tn->is_parked_on_join, 1u, __ATOMIC_RELEASE);
+        \\            } else {
+        \\                _requeue = 1u;
+        \\            }
         \\        }
-        \\        if (_tn->join_waiter != 0u) {
-        \\            uintptr_t _w = _tn->join_waiter;
-        \\            _tn->join_waiter = 0u;
-        \\            if (_w != 1u) ((_cx_task_node_t *)_w)->is_parked_on_join = 0u;
-        \\            _cx_exec_push(_w);
+        \\        if (_requeue) {
+        \\            __atomic_store_n(&_tn->sched_state, 1u, __ATOMIC_RELEASE);
+        \\            if (_tn->owner_exec != NULL) {
+        \\                if (_cx_tls_exec == _tn->owner_exec) _cx_exec_push((uintptr_t)_tn);
+        \\                else _cx_exec_inbox_push(_tn->owner_exec, (uintptr_t)_tn);
+        \\            } else {
+        \\                _cx_pool_enqueue(_tn);
+        \\            }
+        \\        }
+        \\    } else {
+        \\        __atomic_store_n(&_tn->sched_state, 4u, __ATOMIC_RELEASE);
+        \\        __atomic_store_n(&_tn->is_completed, 1u, __ATOMIC_RELEASE);
+        \\        if (_tn->err_chk != NULL && _tn->res_buf != NULL && _tn->err_chk(_tn->res_buf) != 0u) {
+        \\            _cx_async_group_cancel_all(_grp);
+        \\        }
+        \\        _cx_notify_join_waiter(_tn);
+        \\        if (_is_worker && _grp != NULL && _grp->parent_exec != NULL) {
+        \\            _cx_os_futex_wake(&_grp->parent_exec->wake_seq, &_grp->parent_exec->win_wake_ev);
+        \\        }
+        \\    }
+        \\    if (_is_worker && _grp != NULL) {
+        \\        if (__atomic_sub_fetch(&_grp->active_worker_runs, 1u, __ATOMIC_ACQ_REL) == 0u && _grp->parent_exec != NULL) {
+        \\            _cx_os_futex_wake(&_grp->parent_exec->wake_seq, &_grp->parent_exec->win_wake_ev);
         \\        }
         \\    }
         \\}
+        \\static uint32_t _cx_pool_init_state = 0u;
+        \\static uint32_t _cx_pool_lock = 0u;
+        \\static _cx_task_node_t **_cx_pool_q = NULL;
+        \\static size_t _cx_pool_head = 0u;
+        \\static size_t _cx_pool_len = 0u;
+        \\#if _CX_HAS_OS_THREADS
+        \\static uint32_t _cx_pool_wake_seq = 0u;
+        \\static void *_cx_pool_win_ev = NULL;
+        \\static size_t _cx_pool_cap = 0u;
+        \\static _cx_chunk_job_t *_cx_pool_chunk_job = NULL;
+        \\#endif
+        \\static void _cx_run_chunk_job_step(_cx_chunk_job_t *_job) {
+        \\    uint8_t _sctx[_CX_CTX_BYTES];
+        \\    memcpy(_sctx, _cx_tls_ctx, _CX_CTX_BYTES);
+        \\    memcpy(_cx_tls_ctx, _job->ctx_buf, _CX_CTX_BYTES);
+        \\    for (;;) {
+        \\        if (__atomic_load_n(&_job->has_err, __ATOMIC_ACQUIRE) != 0u) break;
+        \\        if (_job->group != NULL && __atomic_load_n(&_job->group->is_canceled, __ATOMIC_ACQUIRE) != 0u) break;
+        \\        size_t _ci = __atomic_fetch_add(&_job->next_chunk, 1u, __ATOMIC_RELAXED);
+        \\        if (_ci >= _job->num_chunks) break;
+        \\        size_t _off = _ci * _job->chunk_sz;
+        \\        size_t _rem = _job->total_len - _off;
+        \\        size_t _clen = _rem < _job->chunk_sz ? _rem : _job->chunk_sz;
+        \\        uint8_t *_cptr = _job->base_ptr + (_off * _job->elem_stride);
+        \\        uint64_t _err_tmp[8];
+        \\        if (_job->cb_fn(_job->clos_ptr, _ci, _cptr, _clen, _err_tmp) != 0u) {
+        \\            _cx_spin_lock(&_job->err_lock);
+        \\            if (_job->has_err == 0u) {
+        \\                if (_job->err_out != NULL) memcpy(_job->err_out, _err_tmp, 64u);
+        \\                __atomic_store_n(&_job->has_err, 1u, __ATOMIC_RELEASE);
+        \\            }
+        \\            _cx_spin_unlock(&_job->err_lock);
+        \\            break;
+        \\        }
+        \\    }
+        \\    memcpy(_cx_tls_ctx, _sctx, _CX_CTX_BYTES);
+        \\}
+        \\static uint8_t _cx_pool_try_steal_one(void) {
+        \\    _cx_task_node_t *_tn = NULL;
+        \\    _cx_spin_lock(&_cx_pool_lock);
+        \\    if (_cx_pool_head < _cx_pool_len) {
+        \\        _tn = _cx_pool_q[_cx_pool_head];
+        \\        _cx_pool_head += 1u;
+        \\        if (_cx_pool_head == _cx_pool_len) { _cx_pool_head = 0u; _cx_pool_len = 0u; }
+        \\    }
+        \\    _cx_spin_unlock(&_cx_pool_lock);
+        \\    if (_tn != NULL) {
+        \\        _cx_exec_step_task(_tn);
+        \\        return 1u;
+        \\    }
+        \\    return 0u;
+        \\}
+        \\#if _CX_HAS_OS_THREADS
+        \\
+    );
+    if (emitter.cfg.target.isWindows()) {
+        try emitter.writeAll(
+            \\static uint32_t __stdcall _cx_worker_main(void *_arg) {
+            \\
+        );
+    } else if (!emitter.cfg.target.isWasm() and !emitter.cfg.target.isFreestanding()) {
+        try emitter.writeAll(
+            \\static void *_cx_worker_main(void *_arg) {
+            \\
+        );
+    }
+    if (!emitter.cfg.target.isWasm() and !emitter.cfg.target.isFreestanding()) {
+        try emitter.writeAll(
+            \\    (void)_arg;
+            \\    for (;;) {
+            \\        _cx_chunk_job_t *_cj = __atomic_load_n(&_cx_pool_chunk_job, __ATOMIC_ACQUIRE);
+            \\        if (_cj != NULL && __atomic_load_n(&_cj->next_chunk, __ATOMIC_RELAXED) < _cj->num_chunks &&
+            \\            __atomic_load_n(&_cj->has_err, __ATOMIC_RELAXED) == 0u) {
+            \\            __atomic_fetch_add(&_cj->active_workers, 1u, __ATOMIC_ACQ_REL);
+            \\            if (__atomic_load_n(&_cx_pool_chunk_job, __ATOMIC_ACQUIRE) == _cj) {
+            \\                _cx_run_chunk_job_step(_cj);
+            \\            }
+            \\            __atomic_sub_fetch(&_cj->active_workers, 1u, __ATOMIC_ACQ_REL);
+            \\            continue;
+            \\        }
+            \\        if (_cx_pool_try_steal_one()) continue;
+            \\        uint32_t _seq = __atomic_load_n(&_cx_pool_wake_seq, __ATOMIC_ACQUIRE);
+            \\        _cx_spin_lock(&_cx_pool_lock);
+            \\        uint8_t _has_q = (_cx_pool_head < _cx_pool_len) ? 1u : 0u;
+            \\        _cx_spin_unlock(&_cx_pool_lock);
+            \\        if (_has_q) continue;
+            \\        _cx_os_futex_wait(&_cx_pool_wake_seq, _seq, UINT64_MAX, &_cx_pool_win_ev);
+            \\    }
+            \\
+        );
+        if (emitter.cfg.target.isWindows()) {
+            try emitter.writeAll("    return 0u;\n}\n");
+        } else {
+            try emitter.writeAll("    return NULL;\n}\n");
+        }
+    }
+    try emitter.writeAll(
+        \\static void _cx_ensure_worker_pool(void) {
+        \\    if (__atomic_load_n(&_cx_pool_init_state, __ATOMIC_ACQUIRE) == 2u) return;
+        \\    uint32_t _exp = 0u;
+        \\    if (__atomic_compare_exchange_n(&_cx_pool_init_state, &_exp, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        \\        uint32_t _n = _cx_os_cpu_count();
+        \\        uint32_t _i = 0u;
+        \\        while (_i < _n) {
+        \\
+    );
+    if (emitter.cfg.target.isWindows()) {
+        try emitter.writeAll(
+            \\            void *_th = _cx_osw_create_th(NULL, 0u, _cx_worker_main, NULL, 0u, NULL);
+            \\            if (_th != NULL) (void)_cx_osw_close_h(_th);
+            \\
+        );
+    } else if (!emitter.cfg.target.isWasm() and !emitter.cfg.target.isFreestanding()) {
+        try emitter.writeAll(
+            \\            uintptr_t _th = 0u;
+            \\            if (_cx_osp_pthread_create(&_th, NULL, _cx_worker_main, NULL) == 0) (void)_cx_osp_pthread_detach(_th);
+            \\
+        );
+    }
+    try emitter.writeAll(
+        \\            _i += 1u;
+        \\        }
+        \\        __atomic_store_n(&_cx_pool_init_state, 2u, __ATOMIC_RELEASE);
+        \\    } else {
+        \\        while (__atomic_load_n(&_cx_pool_init_state, __ATOMIC_ACQUIRE) != 2u) {}
+        \\    }
+        \\}
+        \\#endif
+        \\static void _cx_pool_enqueue(_cx_task_node_t *_tn) {
+        \\#if _CX_HAS_OS_THREADS
+        \\    _cx_ensure_worker_pool();
+        \\    _cx_spin_lock(&_cx_pool_lock);
+        \\    if (_cx_pool_len >= _cx_pool_cap) {
+        \\        size_t _nc = _cx_pool_cap == 0u ? 64u : (_cx_pool_cap * 2u);
+        \\        _cx_task_node_t **_nq = (_cx_task_node_t **)_cx_async_grow_buf(
+        \\            _cx_pool_q, _cx_pool_cap * sizeof(_cx_task_node_t *), _nc * sizeof(_cx_task_node_t *));
+        \\        if (_cx_pool_head > 0u && _cx_pool_head < _cx_pool_len) {
+        \\            memmove(_nq, _nq + _cx_pool_head, (_cx_pool_len - _cx_pool_head) * sizeof(_cx_task_node_t *));
+        \\            _cx_pool_len -= _cx_pool_head;
+        \\            _cx_pool_head = 0u;
+        \\        }
+        \\        _cx_pool_q = _nq;
+        \\        _cx_pool_cap = _nc;
+        \\    }
+        \\    _cx_pool_q[_cx_pool_len] = _tn;
+        \\    _cx_pool_len += 1u;
+        \\    _cx_spin_unlock(&_cx_pool_lock);
+        \\    _cx_os_futex_wake(&_cx_pool_wake_seq, &_cx_pool_win_ev);
+        \\#else
+        \\    _cx_exec_push((uintptr_t)_tn);
+        \\#endif
+        \\}
+        \\static uint8_t _cx_exec_check_timeouts(_cx_exec_state_t *_ex, uint64_t *_wait_ns_out) {
+        \\    if (_ex == NULL) { *_wait_ns_out = UINT64_MAX; return 0u; }
+        \\    uint64_t _now = _cx_monotonic_ns();
+        \\    uint64_t _min_wait = UINT64_MAX;
+        \\    uint8_t _woke = 0u;
+        \\    uintptr_t _to_wake[16];
+        \\    size_t _tw_n = 0u;
+        \\    _cx_spin_lock(&_ex->inbox_lock);
+        \\    _cx_timeout_state_t *_cur = _ex->timeout_head;
+        \\    while (_cur != NULL) {
+        \\        if (!_cur->is_done && _cur->has_started) {
+        \\            if (_now >= _cur->deadline_ns) {
+        \\                if (_cur->waiter_item != 0u && _tw_n < 16u) {
+        \\                    _to_wake[_tw_n] = _cur->waiter_item;
+        \\                    _cur->waiter_item = 0u;
+        \\                    _tw_n += 1u;
+        \\                    _woke = 1u;
+        \\                }
+        \\            } else {
+        \\                uint64_t _rem = _cur->deadline_ns - _now;
+        \\                if (_rem < _min_wait) _min_wait = _rem;
+        \\            }
+        \\        }
+        \\        _cur = _cur->next_to;
+        \\    }
+        \\    _cx_spin_unlock(&_ex->inbox_lock);
+        \\    size_t _wi = 0u;
+        \\    while (_wi < _tw_n) {
+        \\        uintptr_t _it = _to_wake[_wi];
+        \\        if (_it != 0u) _cx_wake_item(_it, _ex);
+        \\        _wi += 1u;
+        \\    }
+        \\    *_wait_ns_out = _min_wait;
+        \\    return _woke;
+        \\}
         \\static void *_cx_async_group_enter(void) {
         \\    _cx_task_group_t *_g = (_cx_task_group_t *)_cx_async_zalloc(sizeof(_cx_task_group_t));
+        \\    _g->parent_exec = _cx_tls_exec;
         \\    return (void *)_g;
         \\}
-        \\static void *_cx_async_spawn(void *_grp_ptr, void *_raw_fut, size_t _out_sz, _cx_err_chk_fn_t _echk) {
+        \\static void *_cx_async_spawn(void *_grp_ptr, void *_raw_fut, size_t _out_sz, _cx_err_chk_fn_t _echk, uint32_t _is_local) {
         \\    _cx_task_group_t *_g = (_cx_task_group_t *)_grp_ptr;
         \\    _cx_task_node_t *_tn = (_cx_task_node_t *)_cx_async_zalloc(sizeof(_cx_task_node_t));
         \\    _tn->group = _g;
@@ -4021,8 +4832,10 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\        _tn->res_buf = (uint8_t *)_cx_async_zalloc(_out_sz);
         \\    }
         \\    _tn->err_chk = _echk;
+        \\    _tn->sched_state = 1u;
         \\    memcpy(_tn->ctx_buf, _cx_tls_ctx, _CX_CTX_BYTES);
         \\    if (_g != NULL) {
+        \\        _cx_spin_lock(&_g->lock);
         \\        if (_g->len >= _g->cap) {
         \\            size_t _nc = _g->cap == 0u ? 8u : (_g->cap * 2u);
         \\            if (_nc <= _g->cap || _nc > (((size_t)-1) / sizeof(_cx_task_node_t *))) _cx_rt_trap(0u);
@@ -4033,28 +4846,117 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\        }
         \\        _g->tasks[_g->len] = _tn;
         \\        _g->len += 1u;
+        \\        _cx_spin_unlock(&_g->lock);
         \\    }
+        \\    const void *_vt = NULL;
+        \\    memcpy(&_vt, &_cx_tls_ctx[8u * _CX_CTX_STRIDE], sizeof(void *));
+        \\#if _CX_HAS_OS_THREADS
+        \\    if (_CX_ORACLE_FIFO == 0u && _is_local == 0u && _vt == NULL) {
+        \\        _tn->owner_exec = NULL;
+        \\        _cx_pool_enqueue(_tn);
+        \\        return (void *)_tn;
+        \\    }
+        \\#else
+        \\    (void)_is_local;
+        \\#endif
+        \\    _tn->owner_exec = _cx_tls_exec;
         \\    _cx_exec_push((uintptr_t)_tn);
         \\    return (void *)_tn;
+        \\}
+        \\static void *_cx_async_timeout_make(uint64_t _dur_ns, void *_inner_fut, size_t _ok_sz, size_t _pay_off, uint8_t _has_tag) {
+        \\    _cx_timeout_state_t *_ts = (_cx_timeout_state_t *)_cx_async_zalloc(sizeof(_cx_timeout_state_t));
+        \\    memcpy(&_ts->inner_fut, _inner_fut, sizeof(_cx_fut_raw_t));
+        \\    ((_cx_fut_raw_t *)_inner_fut)->_kind = 0u;
+        \\    ((_cx_fut_raw_t *)_inner_fut)->_handle = NULL;
+        \\    _ts->dur_ns = _dur_ns;
+        \\    _ts->timer_tok = -1;
+        \\    _ts->ok_sz = _ok_sz;
+        \\    _ts->pay_off = _pay_off;
+        \\    _ts->has_tag = _has_tag;
+        \\    return (void *)_ts;
+        \\}
+        \\static uint8_t _cx_async_for_each_chunk(
+        \\    void *_grp_ptr, uint8_t *_base_ptr, size_t _total_len, size_t _elem_stride,
+        \\    size_t _chunk_sz, void *_clos_ptr, _cx_chunk_cb_fn_t _cb_fn, void *_err_out, size_t _err_sz)
+        \\{
+        \\    if (_total_len == 0u) return 0u;
+        \\    _cx_task_group_t *_g = (_cx_task_group_t *)_grp_ptr;
+        \\    size_t _eff_sz = _chunk_sz == 0u ? 1u : _chunk_sz;
+        \\    size_t _num_c = (_total_len + _eff_sz - 1u) / _eff_sz;
+        \\    const void *_vt = NULL;
+        \\    memcpy(&_vt, &_cx_tls_ctx[8u * _CX_CTX_STRIDE], sizeof(void *));
+        \\#if _CX_HAS_OS_THREADS
+        \\    if (_CX_ORACLE_FIFO == 0u && _num_c >= 2u && _vt == NULL) {
+        \\        _cx_ensure_worker_pool();
+        \\        uint64_t _err_buf[8];
+        \\        memset(_err_buf, 0, sizeof(_err_buf));
+        \\        _cx_chunk_job_t _job;
+        \\        memset(&_job, 0, sizeof(_job));
+        \\        _job.group = _g;
+        \\        _job.base_ptr = _base_ptr;
+        \\        _job.total_len = _total_len;
+        \\        _job.elem_stride = _elem_stride;
+        \\        _job.chunk_sz = _eff_sz;
+        \\        _job.num_chunks = _num_c;
+        \\        _job.clos_ptr = _clos_ptr;
+        \\        _job.cb_fn = _cb_fn;
+        \\        _job.err_out = _err_buf;
+        \\        memcpy(_job.ctx_buf, _cx_tls_ctx, _CX_CTX_BYTES);
+        \\        _cx_chunk_job_t *_exp_null = NULL;
+        \\        while (__atomic_compare_exchange_n(&_cx_pool_chunk_job, &_exp_null, &_job, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) == 0) {
+        \\            break;
+        \\        }
+        \\        uint8_t _published = (__atomic_load_n(&_cx_pool_chunk_job, __ATOMIC_ACQUIRE) == &_job) ? 1u : 0u;
+        \\        if (_published) _cx_os_futex_wake(&_cx_pool_wake_seq, &_cx_pool_win_ev);
+        \\        _cx_run_chunk_job_step(&_job);
+        \\        if (_published) {
+        \\            __atomic_store_n(&_cx_pool_chunk_job, NULL, __ATOMIC_RELEASE);
+        \\            while (__atomic_load_n(&_job.active_workers, __ATOMIC_ACQUIRE) != 0u) {}
+        \\        }
+        \\        if (_job.has_err != 0u) {
+        \\            if (_err_out != NULL && _err_sz > 0u) memcpy(_err_out, _err_buf, _err_sz < 64u ? _err_sz : 64u);
+        \\            _cx_async_group_cancel_all(_g);
+        \\            return 1u;
+        \\        }
+        \\        return 0u;
+        \\    }
+        \\#endif
+        \\    size_t _ci = 0u;
+        \\    while (_ci < _num_c) {
+        \\        if (_g != NULL && __atomic_load_n(&_g->is_canceled, __ATOMIC_ACQUIRE) != 0u) break;
+        \\        size_t _off = _ci * _eff_sz;
+        \\        size_t _rem = _total_len - _off;
+        \\        size_t _clen = _rem < _eff_sz ? _rem : _eff_sz;
+        \\        uint64_t _err_buf[8];
+        \\        if (_cb_fn(_clos_ptr, _ci, _base_ptr + (_off * _elem_stride), _clen, _err_buf) != 0u) {
+        \\            if (_err_out != NULL && _err_sz > 0u) memcpy(_err_out, _err_buf, _err_sz < 64u ? _err_sz : 64u);
+        \\            _cx_async_group_cancel_all(_g);
+        \\            return 1u;
+        \\        }
+        \\        _ci += 1u;
+        \\    }
+        \\    return 0u;
         \\}
         \\static void _cx_async_group_exit(void *_grp_ptr, uint8_t _is_err_or_cancel) {
         \\    _cx_task_group_t *_g = (_cx_task_group_t *)_grp_ptr;
         \\    if (_g == NULL || _g->is_exited) return;
-        \\    if (_is_err_or_cancel || _cx_coro_is_canceling || _g->is_canceled) {
+        \\    if (_is_err_or_cancel || _cx_coro_is_canceling || __atomic_load_n(&_g->is_canceled, __ATOMIC_ACQUIRE) != 0u) {
         \\        _cx_async_group_cancel_all(_g);
         \\    } else {
         \\        for (;;) {
+        \\            uint32_t _seq = _cx_tls_exec != NULL ? __atomic_load_n(&_cx_tls_exec->wake_seq, __ATOMIC_ACQUIRE) : 0u;
+        \\            (void)_cx_exec_drain_inbox(_cx_tls_exec);
         \\            uint8_t _pend = 0u;
         \\            uint8_t _prog = 0u;
         \\            size_t _ti = 0u;
         \\            while (_ti < _g->len) {
         \\                _cx_task_node_t *_tn = _g->tasks[_ti];
-        \\                if (!_tn->is_completed) {
+        \\                if (__atomic_load_n(&_tn->is_completed, __ATOMIC_ACQUIRE) == 0u) {
         \\                    _pend = 1u;
-        \\                    if (!_tn->is_parked_on_join) {
+        \\                    if (_tn->owner_exec != NULL && __atomic_load_n(&_tn->is_parked_on_join, __ATOMIC_ACQUIRE) == 0u) {
         \\                        _prog = 1u;
         \\                        _cx_exec_step_task(_tn);
-        \\                        if (_g->is_canceled) {
+        \\                        if (__atomic_load_n(&_g->is_canceled, __ATOMIC_ACQUIRE) != 0u) {
         \\                            _cx_async_group_cancel_all(_g);
         \\                            _pend = 0u;
         \\                            break;
@@ -4064,14 +4966,20 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\                _ti += 1u;
         \\            }
         \\            if (!_pend) break;
+        \\            if (__atomic_load_n(&_g->is_canceled, __ATOMIC_ACQUIRE) != 0u) {
+        \\                _cx_async_group_cancel_all(_g);
+        \\                break;
+        \\            }
         \\            if (!_prog) {
-        \\                uint8_t _stepped_q = 0u;
+        \\                if (_cx_pool_try_steal_one()) continue;
         \\                size_t _qi = 0u;
+        \\                uint8_t _stepped_q = 0u;
         \\                while (_qi < _cx_exec_q_len) {
         \\                    uintptr_t _qit = _cx_exec_q[_qi];
         \\                    if (_qit > 1u && _qit != _cx_active_poll_item) {
         \\                        _cx_task_node_t *_otn = (_cx_task_node_t *)_qit;
-        \\                        if (!_otn->is_completed && !_otn->is_parked_on_join) {
+        \\                        if (__atomic_load_n(&_otn->is_completed, __ATOMIC_ACQUIRE) == 0u &&
+        \\                            __atomic_load_n(&_otn->is_parked_on_join, __ATOMIC_ACQUIRE) == 0u) {
         \\                            _cx_exec_q[_qi] = 0u;
         \\                            _stepped_q = 1u;
         \\                            _cx_exec_step_task(_otn);
@@ -4080,10 +4988,26 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\                    }
         \\                    _qi += 1u;
         \\                }
-        \\                if (!_stepped_q) _cx_rt_trap(0u);
+        \\                if (_stepped_q) continue;
+        \\                uint64_t _wait_ns = UINT64_MAX;
+        \\                if (_cx_exec_check_timeouts(_cx_tls_exec, &_wait_ns)) continue;
+        \\                if (_cx_reactor_poll_or_park()) {
+        \\                    (void)_cx_exec_check_timeouts(_cx_tls_exec, &_wait_ns);
+        \\                    continue;
+        \\                }
+        \\                if (_cx_tls_exec != NULL &&
+        \\                    (_wait_ns != UINT64_MAX ||
+        \\                     __atomic_load_n(&_cx_pool_init_state, __ATOMIC_ACQUIRE) != 0u ||
+        \\                     __atomic_load_n(&_cx_tls_exec->has_waker, __ATOMIC_ACQUIRE) != 0u)) {
+        \\                    uint64_t _eff_w = (_wait_ns == UINT64_MAX) ? 5000000ull : _wait_ns;
+        \\                    _cx_os_futex_wait(&_cx_tls_exec->wake_seq, _seq, _eff_w, &_cx_tls_exec->win_wake_ev);
+        \\                    continue;
+        \\                }
+        \\                _cx_rt_trap(0u);
         \\            }
         \\        }
         \\    }
+        \\    while (__atomic_load_n(&_g->active_worker_runs, __ATOMIC_ACQUIRE) != 0u) {}
         \\    _g->is_exited = 1u;
         \\    {
         \\        size_t _qi = 0u;
@@ -4113,21 +5037,51 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\    memcpy(&_rf, _raw_fut, sizeof(_cx_fut_raw_t));
         \\    ((_cx_fut_raw_t *)_raw_fut)->_kind = 0u;
         \\    ((_cx_fut_raw_t *)_raw_fut)->_handle = NULL;
+        \\    _cx_exec_state_t _exec_st;
+        \\    memset(&_exec_st, 0, sizeof(_exec_st));
+        \\    _exec_st.root_sched_state = 1u;
+        \\    _exec_st.prev_exec = _cx_tls_exec;
+        \\    _cx_tls_exec = &_exec_st;
         \\    size_t _q_base = _cx_exec_q_len;
         \\    uintptr_t _spoll = _cx_active_poll_item;
         \\    uint8_t _base_ctx[_CX_CTX_BYTES];
         \\    uint8_t _root_ctx[_CX_CTX_BYTES];
         \\    memcpy(_base_ctx, _cx_tls_ctx, _CX_CTX_BYTES);
         \\    memcpy(_root_ctx, _cx_tls_ctx, _CX_CTX_BYTES);
-        \\    uint8_t _root_parked = 0u;
         \\    _cx_exec_push(1u);
         \\    size_t _q_head = _q_base;
         \\    for (;;) {
+        \\        (void)_cx_exec_drain_inbox(&_exec_st);
         \\        while (_q_head < _cx_exec_q_len && _cx_exec_q[_q_head] == 0u) {
         \\            _q_head += 1u;
         \\        }
         \\        if (_q_head >= _cx_exec_q_len) {
+        \\            uint32_t _seq = __atomic_load_n(&_exec_st.wake_seq, __ATOMIC_ACQUIRE);
+        \\            if (_cx_exec_drain_inbox(&_exec_st)) continue;
+        \\            uint64_t _wait_ns = UINT64_MAX;
+        \\            if (_cx_exec_check_timeouts(&_exec_st, &_wait_ns)) continue;
+        \\            memcpy(_cx_tls_ctx, _root_ctx, _CX_CTX_BYTES);
+        \\            uint8_t _rprog = _cx_reactor_poll_or_park();
+        \\            memcpy(_cx_tls_ctx, _base_ctx, _CX_CTX_BYTES);
+        \\            if (_rprog) {
+        \\                (void)_cx_exec_drain_inbox(&_exec_st);
+        \\                (void)_cx_exec_check_timeouts(&_exec_st, &_wait_ns);
+        \\                continue;
+        \\            }
+        \\            if (_cx_pool_try_steal_one()) continue;
+        \\#if _CX_HAS_OS_THREADS
+        \\            if (_wait_ns != UINT64_MAX ||
+        \\                __atomic_load_n(&_cx_pool_init_state, __ATOMIC_ACQUIRE) != 0u ||
+        \\                __atomic_load_n(&_exec_st.has_waker, __ATOMIC_ACQUIRE) != 0u) {
+        \\                _cx_os_futex_wait(&_exec_st.wake_seq, _seq, _wait_ns, &_exec_st.win_wake_ev);
+        \\                continue;
+        \\            }
         \\            _cx_rt_trap(0u);
+        \\#else
+        \\            (void)_seq;
+        \\            if (_wait_ns != UINT64_MAX) continue;
+        \\            _cx_rt_trap(0u);
+        \\#endif
         \\        }
         \\        uintptr_t _it = _cx_exec_q[_q_head];
         \\        _cx_exec_q[_q_head] = 0u;
@@ -4137,15 +5091,20 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\            _cx_exec_q_len = _q_base;
         \\        }
         \\        if (_it == 1u) {
+        \\            __atomic_store_n(&_exec_st.root_sched_state, 2u, __ATOMIC_RELEASE);
         \\            memcpy(_cx_tls_ctx, _root_ctx, _CX_CTX_BYTES);
         \\            _cx_active_poll_item = 1u;
-        \\            _root_parked = 0u;
+        \\            uint8_t _root_parked = 0u;
         \\            uint32_t _done = _cx_async_fut_poll(&_rf, _out_ptr, &_root_parked);
         \\            memcpy(_root_ctx, _cx_tls_ctx, _CX_CTX_BYTES);
         \\            memcpy(_cx_tls_ctx, _base_ctx, _CX_CTX_BYTES);
         \\            if (_done != 0u) {
+        \\                __atomic_store_n(&_exec_st.root_sched_state, 4u, __ATOMIC_RELEASE);
         \\                memcpy(_cx_tls_ctx, _root_ctx, _CX_CTX_BYTES);
         \\                _cx_active_poll_item = _spoll;
+        \\                _cx_tls_exec = _exec_st.prev_exec;
+        \\                if (_exec_st.inbox != NULL) _cx_async_free(_exec_st.inbox);
+        \\                _cx_os_futex_destroy(&_exec_st.win_wake_ev);
         \\                _cx_exec_q_len = _q_base;
         \\                if (_q_base == 0u && _cx_exec_q != NULL) {
         \\                    _cx_async_free(_cx_exec_q);
@@ -4154,7 +5113,17 @@ fn emitAsyncRuntimeHelpersC(emitter: *CModuleEmitter) !void {
         \\                }
         \\                return;
         \\            }
-        \\            if (!_root_parked) _cx_exec_push(1u);
+        \\            uint8_t _requeue_root = !_root_parked;
+        \\            if (_root_parked) {
+        \\                uint32_t _exp_r = 2u;
+        \\                if (!__atomic_compare_exchange_n(&_exec_st.root_sched_state, &_exp_r, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        \\                    _requeue_root = 1u;
+        \\                }
+        \\            }
+        \\            if (_requeue_root) {
+        \\                __atomic_store_n(&_exec_st.root_sched_state, 1u, __ATOMIC_RELEASE);
+        \\                _cx_exec_push(1u);
+        \\            }
         \\        } else if (_it != 0u) {
         \\            _cx_exec_step_task((_cx_task_node_t *)_it);
         \\            memcpy(_cx_tls_ctx, _base_ctx, _CX_CTX_BYTES);
@@ -4848,6 +5817,58 @@ fn emitAsyncDispatchTablesC(emitter: *CModuleEmitter) !void {
                 "    return (({s}) == 1u) ? 1u : 0u;\n}}\n",
             .{ res_ty.toU32(), res_c, discr_expr },
         );
+    }
+
+    for (emitter.chunk_thunks.items) |cthunk| {
+        const sl_c = try formatCType(emitter, cthunk.slice_ref_ty);
+        defer emitter.allocator.free(sl_c);
+        const cb_c = try formatCType(emitter, cthunk.callable_ty);
+        defer emitter.allocator.free(cb_c);
+        const is_zst_elem = try isZeroSizedType(emitter, cthunk.elem_ty);
+        const elem_c = if (is_zst_elem)
+            try emitter.allocator.dupe(u8, "uint8_t")
+        else
+            try formatCType(emitter, cthunk.elem_ty);
+        defer emitter.allocator.free(elem_c);
+        const is_clos = emitter.input.pool.getNode(cthunk.callable_ty).tag == .closure_ty;
+        const is_res_ret = !cthunk.ret_ty.isPrimitiveOrSentinel() and
+            emitter.input.pool.getNode(cthunk.ret_ty).tag == .result_ty and
+            !(try isZeroSizedType(emitter, cthunk.ret_ty));
+
+        try emitter.print(
+            "static uint8_t _cx_chunk_thunk_{d}(void *_clos_raw, size_t _cidx, uint8_t *_bptr, size_t _clen, void *_err_out) {{\n" ++
+                "    {s} _sub_sl; memset(&_sub_sl, 0, sizeof(_sub_sl));\n" ++
+                "    _sub_sl.ptr = ({s} *)_bptr; _sub_sl.len = _clen;\n" ++
+                "    {s} *_cbp = ({s} *)_clos_raw;\n",
+            .{ cthunk.thunk_idx, sl_c, elem_c, cb_c, cb_c },
+        );
+        if (is_res_ret) {
+            const ret_c = try formatCType(emitter, cthunk.ret_ty);
+            defer emitter.allocator.free(ret_c);
+            if (is_clos) {
+                try emitter.print(
+                    "    {s} _cres = _cbp->fn_ptr(_cbp->env_ptr, _cidx, _sub_sl);\n",
+                    .{ret_c},
+                );
+            } else {
+                try emitter.print(
+                    "    {s} _cres = (*_cbp)(_cidx, _sub_sl);\n",
+                    .{ret_c},
+                );
+            }
+            try emitter.print(
+                "    if (_cx_is_err_ty_{d}(&_cres) != 0u) {{ if (_err_out != NULL) memcpy(_err_out, &_cres, sizeof(_cres)); return 1u; }}\n" ++
+                    "    (void)_err_out; return 0u;\n}}\n",
+                .{cthunk.ret_ty.toU32()},
+            );
+        } else {
+            if (is_clos) {
+                try emitter.writeAll("    _cbp->fn_ptr(_cbp->env_ptr, _cidx, _sub_sl);\n");
+            } else {
+                try emitter.writeAll("    (*_cbp)(_cidx, _sub_sl);\n");
+            }
+            try emitter.writeAll("    (void)_err_out; return 0u;\n}\n");
+        }
     }
 
     for (emitter.input.bodies, 0..) |*body_ptr, b_idx| {
@@ -8041,11 +9062,17 @@ fn emitMirInstC(
                             true,
                         );
                     } else if (try isZeroSizedType(emitter, lv.pointee_ty)) {
-                        const p_lay = try emitter.resolver.resolveType(lv.pointee_ty);
-                        try emitter.print(
-                            "    _v_{d} = (uint8_t *)((uintptr_t){d}u);\n",
-                            .{ dst_raw, p_lay.alignBytes() },
-                        );
+                        if (try isZeroSizedType(emitter, inst.type_id)) {
+                            try emitter.print("    _v_{d} = 0u;\n", .{dst_raw});
+                        } else {
+                            const dst_c = try formatCType(emitter, inst.type_id);
+                            defer emitter.allocator.free(dst_c);
+                            const p_lay = try emitter.resolver.resolveType(lv.pointee_ty);
+                            try emitter.print(
+                                "    _v_{d} = ({s})((uintptr_t){d}u);\n",
+                                .{ dst_raw, dst_c, p_lay.alignBytes() },
+                            );
+                        }
                     } else {
                         const dst_c = try formatCType(emitter, inst.type_id);
                         defer emitter.allocator.free(dst_c);
@@ -9103,10 +10130,18 @@ fn emitAggregateMakeC(
                     else
                         try std.fmt.allocPrint(emitter.allocator, "_v_{d}._pay", .{dst_raw});
                     defer emitter.allocator.free(pay_access);
-                    if (arg_len == 1 and
-                        emitter.input.pool.unwrapUnderlyingType(body.getInst(MirValueId.fromInt(args[0])).type_id) == var_pay_ty)
-                    {
-                        try emitter.print("    {s} = _v_{d};\n", .{ pay_access, args[0] });
+                    const raw_arg0_ty = body.getInst(MirValueId.fromInt(args[0])).type_id;
+                    const arg0_ty = emitter.input.pool.unwrapUnderlyingType(raw_arg0_ty);
+                    const pay_tag = emitter.input.pool.getTag(var_pay_ty);
+                    const act_tag = emitter.input.pool.getTag(arg0_ty);
+                    const is_single_pay = arg_len == 1 and
+                        (arg0_ty == var_pay_ty or
+                            (pay_tag == .future_ty and act_tag == .future_ty) or
+                            (pay_tag == .closure_ty and act_tag == .closure_ty));
+                    if (is_single_pay) {
+                        const arg0_str = try std.fmt.allocPrint(emitter.allocator, "_v_{d}", .{args[0]});
+                        defer emitter.allocator.free(arg0_str);
+                        try emitTypedValueAssignC(emitter, "    ", pay_access, var_pay_ty, arg0_str, raw_arg0_ty);
                     } else {
                         for (args, 0..) |sub_raw, sub_i| {
                             if (!(try isZeroSizedType(emitter, body.getInst(MirValueId.fromInt(sub_raw)).type_id))) {
@@ -10379,9 +11414,9 @@ fn emitIntrinsicOpC(
                 "NULL";
             try emitter.print(
                 "    {{ void *_gp = NULL; memcpy(&_gp, _v_{d}, sizeof(void *)); " ++
-                    "void *_hp = _cx_async_spawn(_gp, &_v_{d}, {d}u, {s}); " ++
+                    "void *_hp = _cx_async_spawn(_gp, &_v_{d}, {d}u, {s}, (uint32_t)_v_{d}); " ++
                     "memcpy(&_v_{d}, &_hp, sizeof(void *)); }}\n",
-                .{ args[1], args[2], out_lay.size_bytes, err_fn_str, dst_raw },
+                .{ args[1], args[2], out_lay.size_bytes, err_fn_str, args[0], dst_raw },
             );
         },
         .async_join => {
@@ -10400,11 +11435,22 @@ fn emitIntrinsicOpC(
             if (!emitter.has_async_ops or args.len < 1) return;
             const ret_ty = emitter.input.pool.unwrapUnderlyingType(inst.type_id);
             if (args.len >= 2 or ret_ty == .bool_ty) {
-                try emitter.print(
-                    "    {{ void *_gp = NULL; memcpy(&_gp, _v_{d}, sizeof(void *)); " ++
-                        "_v_{d} = (_gp != NULL && ((_cx_task_group_t *)_gp)->is_canceled) ? 1u : 0u; }}\n",
-                    .{ args[0], dst_raw },
-                );
+                const flag_const = if (args.len >= 2) extractConstUsizeFromBody(body, args[1]) else 1;
+                if (flag_const != null and flag_const.? == 2) {
+                    try emitter.print(
+                        "    {{ void *_gp = NULL; memcpy(&_gp, _v_{d}, sizeof(void *)); " ++
+                            "const uint64_t *_fp = (_gp != NULL) ? &((_cx_task_group_t *)_gp)->cancel_flag : NULL; " ++
+                            "memset(&_v_{d}, 0, sizeof(_v_{d})); memcpy(&_v_{d}, &_fp, sizeof(void *)); }}\n",
+                        .{ args[0], dst_raw, dst_raw, dst_raw },
+                    );
+                } else {
+                    try emitter.print(
+                        "    {{ void *_gp = NULL; memcpy(&_gp, _v_{d}, sizeof(void *)); " ++
+                            "_cx_task_group_t *_tg = (_cx_task_group_t *)_gp; " ++
+                            "_v_{d} = (_tg != NULL && __atomic_load_n(&_tg->is_canceled, __ATOMIC_ACQUIRE) != 0u) ? 1u : 0u; }}\n",
+                        .{ args[0], dst_raw },
+                    );
+                }
             } else if (emitter.input.pool.isFutureType(ret_ty)) {
                 try emitter.print(
                     "    {{ void *_hp = NULL; memcpy(&_hp, &_v_{d}, sizeof(void *)); " ++
@@ -10429,6 +11475,107 @@ fn emitIntrinsicOpC(
                 "    memset(&_v_{d}, 0, sizeof(_v_{d})); _v_{d}._kind = 2u; _v_{d}._aux = 0u;\n",
                 .{ dst_raw, dst_raw, dst_raw, dst_raw },
             );
+        },
+        .async_current_waker => {
+            if (!emitter.has_async_ops or (try isZeroSizedType(emitter, inst.type_id))) return;
+            try emitter.print("    _cx_async_current_waker(&_v_{d});\n", .{dst_raw});
+        },
+        .async_park_if_eq => {
+            if (!emitter.has_async_ops or args.len < 2) return;
+            try emitter.print(
+                "    memset(&_v_{d}, 0, sizeof(_v_{d})); _v_{d}._handle = (void *)_v_{d}; " ++
+                    "_v_{d}._kind = 6u; _v_{d}._aux = 0u; _v_{d}._out_sz = (uintptr_t)(uint32_t)_v_{d};\n",
+                .{ dst_raw, dst_raw, dst_raw, args[0], dst_raw, dst_raw, dst_raw, args[1] },
+            );
+        },
+        .async_with_timeout => {
+            if (!emitter.has_async_ops or args.len < 2) return;
+            const fut_ty = emitter.input.pool.unwrapUnderlyingType(inst.type_id);
+            const res_ty = emitter.input.pool.unwrapUnderlyingType(
+                emitter.input.pool.getFutureOutputType(fut_ty) orelse .unit_ty,
+            );
+            const res_lay = try emitter.resolver.resolveType(res_ty);
+            const sum_lay = type_system.computeSumMemoryLayout(
+                emitter.input.pool,
+                emitter.input.sym_table,
+                res_ty,
+                emitter.target_layout,
+            );
+            const inner_fut_ty = emitter.input.pool.unwrapUnderlyingType(
+                body.getInst(MirValueId.fromInt(args[1])).type_id,
+            );
+            const ok_ty = emitter.input.pool.unwrapUnderlyingType(
+                emitter.input.pool.getFutureOutputType(inner_fut_ty) orelse .unit_ty,
+            );
+            const ok_lay = try emitter.resolver.resolveType(ok_ty);
+            const has_tag: u32 = @intFromBool(sum_lay.repr == .explicit_tag and sum_lay.tag_bytes > 0);
+            try emitter.print(
+                "    {{ void *_th = _cx_async_timeout_make((uint64_t)_v_{d}, &_v_{d}, {d}u, {d}u, {d}u); " ++
+                    "memset(&_v_{d}, 0, sizeof(_v_{d})); _v_{d}._handle = _th; " ++
+                    "_v_{d}._kind = 5u; _v_{d}._out_sz = {d}u; }}\n",
+                .{
+                    args[0],
+                    args[1],
+                    ok_lay.size_bytes,
+                    sum_lay.payload_offset,
+                    has_tag,
+                    dst_raw,
+                    dst_raw,
+                    dst_raw,
+                    dst_raw,
+                    dst_raw,
+                    res_lay.size_bytes,
+                },
+            );
+        },
+        .async_for_each_chunk => {
+            if (!emitter.has_async_ops or args.len < 4) return;
+            const body_idx: u32 = @intCast(
+                (@intFromPtr(body) - @intFromPtr(emitter.input.bodies.ptr)) / @sizeOf(MirBody),
+            );
+            const key: u64 = (@as(u64, body_idx) << 32) | @as(u64, dst_raw);
+            const c_idx = emitter.chunk_thunk_map.get(key) orelse return;
+            const cthunk = emitter.chunk_thunks.items[c_idx];
+            const elem_lay = try emitter.resolver.resolveType(cthunk.elem_ty);
+            const ret_lay = try emitter.resolver.resolveType(cthunk.ret_ty);
+            const is_res_ret = !cthunk.ret_ty.isPrimitiveOrSentinel() and
+                emitter.input.pool.getNode(cthunk.ret_ty).tag == .result_ty and
+                !(try isZeroSizedType(emitter, cthunk.ret_ty));
+            if (is_res_ret) {
+                try emitter.print(
+                    "    {{ void *_gp = NULL; memcpy(&_gp, _v_{d}, sizeof(void *)); memset(&_v_{d}, 0, sizeof(_v_{d})); " ++
+                        "(void)_cx_async_for_each_chunk(_gp, (uint8_t *)_v_{d}.ptr, (size_t)_v_{d}.len, {d}u, " ++
+                        "(size_t)_v_{d}, &_v_{d}, _cx_chunk_thunk_{d}, &_v_{d}, {d}u); }}\n",
+                    .{
+                        args[0],
+                        dst_raw,
+                        dst_raw,
+                        args[1],
+                        args[1],
+                        elem_lay.size_bytes,
+                        args[2],
+                        args[3],
+                        c_idx,
+                        dst_raw,
+                        ret_lay.size_bytes,
+                    },
+                );
+            } else {
+                try emitter.print(
+                    "    {{ void *_gp = NULL; memcpy(&_gp, _v_{d}, sizeof(void *)); " ++
+                        "(void)_cx_async_for_each_chunk(_gp, (uint8_t *)_v_{d}.ptr, (size_t)_v_{d}.len, {d}u, " ++
+                        "(size_t)_v_{d}, &_v_{d}, _cx_chunk_thunk_{d}, NULL, 0u); }}\n",
+                    .{
+                        args[0],
+                        args[1],
+                        args[1],
+                        elem_lay.size_bytes,
+                        args[2],
+                        args[3],
+                        c_idx,
+                    },
+                );
+            }
         },
         .async_block_on => {
             if (!emitter.has_async_ops or args.len < 1) return;
@@ -10493,8 +11640,13 @@ fn emitIntrinsicOpC(
         .simd_gt_s8,
         .simd_lt_s8,
         .simd_swizzle,
+        .simd_rotl,
+        .simd_rotr,
+        .simd_shl,
         .simd_shl_u8,
+        .simd_shr,
         .simd_shr_u8,
+        .simd_shuffle,
         .simd_bitmask,
         => try emitStd01IntrinsicOpC(emitter, body, dst_raw, ikind, inst, args),
     }
@@ -11709,6 +12861,106 @@ fn emitStd01IntrinsicOpC(
                     tmp_id, tmp_id, tmp_id, tmp_id,  args[0], tmp_id, args[1],
                     tmp_id, tmp_id, tmp_id, tmp_id,  tmp_id,  tmp_id, tmp_id,
                     tmp_id, tmp_id, tmp_id, dst_raw, tmp_id,
+                },
+            );
+        },
+        .simd_rotl, .simd_rotr, .simd_shl, .simd_shr => {
+            if (args.len < 2) return;
+            const vec_ty = emitter.input.pool.unwrapUnderlyingType(inst.type_id);
+            const vec_node = emitter.input.pool.getNode(vec_ty);
+            if (vec_node.tag != .array_ty) return;
+            const lane_ty = emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(vec_node.lhs));
+            const lane_count: usize = vec_node.rhs;
+            const lane_lay = try emitter.resolver.resolveType(lane_ty);
+            const lane_bits: u16 = @intCast(lane_lay.size_bytes * 8);
+            const u_lane_c = resolveUnsignedCTypeForBits(lane_bits);
+            const is_signed_lane = lane_ty == .i8_ty or lane_ty == .i16_ty or
+                lane_ty == .i32_ty or lane_ty == .i64_ty or lane_ty == .isize_ty;
+            const s_lane_c = try formatCType(emitter, lane_ty);
+            defer emitter.allocator.free(s_lane_c);
+            const tmp_id = emitter.nextTempId();
+            try emitter.print(
+                "    {{ uint32_t _sh_{d} = (uint32_t)_v_{d}; size_t _si_{d} = 0u;\n" ++
+                    "      while (_si_{d} < {d}u) {{\n" ++
+                    "          {s} _ul_{d} = ({s})_v_{d}._elems[_si_{d}];\n",
+                .{ tmp_id, args[1], tmp_id, tmp_id, lane_count, u_lane_c, tmp_id, u_lane_c, args[0], tmp_id },
+            );
+            switch (kind) {
+                .simd_shl => {
+                    try emitter.print(
+                        "          _v_{d}._elems[_si_{d}] = ({s})((_sh_{d} >= {d}u) ? ({s})0u : ({s})(_ul_{d} << _sh_{d}));\n",
+                        .{ dst_raw, tmp_id, s_lane_c, tmp_id, lane_bits, u_lane_c, u_lane_c, tmp_id, tmp_id },
+                    );
+                },
+                .simd_shr => {
+                    if (is_signed_lane) {
+                        try emitter.print(
+                            "          {s} _sl_{d} = _v_{d}._elems[_si_{d}];\n" ++
+                                "          {s} _sf_{d} = (_sl_{d} < 0) ? ({s})-1 : ({s})0;\n" ++
+                                "          _v_{d}._elems[_si_{d}] = (_sh_{d} >= {d}u) ? _sf_{d} : ({s})(_sl_{d} >> _sh_{d});\n",
+                            .{
+                                s_lane_c, tmp_id, args[0],   tmp_id,
+                                s_lane_c, tmp_id, tmp_id,    s_lane_c, s_lane_c,
+                                dst_raw,  tmp_id, tmp_id,    lane_bits,
+                                tmp_id,   s_lane_c, tmp_id,  tmp_id,
+                            },
+                        );
+                    } else {
+                        try emitter.print(
+                            "          _v_{d}._elems[_si_{d}] = ({s})((_sh_{d} >= {d}u) ? ({s})0u : ({s})(_ul_{d} >> _sh_{d}));\n",
+                            .{ dst_raw, tmp_id, s_lane_c, tmp_id, lane_bits, u_lane_c, u_lane_c, tmp_id, tmp_id },
+                        );
+                    }
+                },
+                .simd_rotl => {
+                    try emitter.print(
+                        "          uint32_t _rt_{d} = _sh_{d} & {d}u;\n" ++
+                            "          {s} _rl_{d} = ({s})((_ul_{d} << _rt_{d}) | (_ul_{d} >> ({d}u - _rt_{d})));\n" ++
+                            "          _v_{d}._elems[_si_{d}] = ({s})((_rt_{d} == 0u) ? _ul_{d} : _rl_{d});\n",
+                        .{
+                            tmp_id,   tmp_id,   lane_bits - 1,
+                            u_lane_c, tmp_id,   u_lane_c, tmp_id, tmp_id, tmp_id, lane_bits, tmp_id,
+                            dst_raw,  tmp_id,   s_lane_c, tmp_id, tmp_id, tmp_id,
+                        },
+                    );
+                },
+                .simd_rotr => {
+                    try emitter.print(
+                        "          uint32_t _rt_{d} = _sh_{d} & {d}u;\n" ++
+                            "          {s} _rr_{d} = ({s})((_ul_{d} >> _rt_{d}) | (_ul_{d} << ({d}u - _rt_{d})));\n" ++
+                            "          _v_{d}._elems[_si_{d}] = ({s})((_rt_{d} == 0u) ? _ul_{d} : _rr_{d});\n",
+                        .{
+                            tmp_id,   tmp_id,   lane_bits - 1,
+                            u_lane_c, tmp_id,   u_lane_c, tmp_id, tmp_id, tmp_id, lane_bits, tmp_id,
+                            dst_raw,  tmp_id,   s_lane_c, tmp_id, tmp_id, tmp_id,
+                        },
+                    );
+                },
+                else => unreachable,
+            }
+            try emitter.print("          _si_{d} += 1u;\n      }} }}\n", .{tmp_id});
+        },
+        .simd_shuffle => {
+            if (args.len < 2) return;
+            const vec_ty = emitter.input.pool.unwrapUnderlyingType(inst.type_id);
+            const vec_node = emitter.input.pool.getNode(vec_ty);
+            if (vec_node.tag != .array_ty) return;
+            const lane_count: usize = vec_node.rhs;
+            const vec_c = try formatCType(emitter, vec_ty);
+            defer emitter.allocator.free(vec_c);
+            const mask_ty = body.getInst(MirValueId.fromInt(args[1])).type_id;
+            const mask_c = try formatCType(emitter, mask_ty);
+            defer emitter.allocator.free(mask_c);
+            const tmp_id = emitter.nextTempId();
+            try emitter.print(
+                "    {{ {s} _sv_{d} = _v_{d}; {s} _sm_{d} = _v_{d}; size_t _si_{d} = 0u;\n" ++
+                    "      while (_si_{d} < {d}u) {{\n" ++
+                    "          _v_{d}._elems[_si_{d}] = _sv_{d}._elems[((size_t)_sm_{d}._elems[_si_{d}]) & {d}u];\n" ++
+                    "          _si_{d} += 1u;\n      }} }}\n",
+                .{
+                    vec_c,   tmp_id, args[0], mask_c, tmp_id, args[1], tmp_id,
+                    tmp_id,  lane_count, dst_raw, tmp_id, tmp_id, tmp_id, tmp_id,
+                    lane_count - 1, tmp_id,
                 },
             );
         },

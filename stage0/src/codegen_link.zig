@@ -324,12 +324,24 @@ const DIRECT_LIB_EXT_MAP = std.StaticStringMap(void).initComptime(.{
     .{ ".tbd", {} },
     .{ ".wasm", {} },
 });
+/// SDK-less `.def` specification for Windows 8+ 4-byte futex exports (`API-MS-Win-Core-Synch-l1-2-0.dll`).
+const WIN_SYNCH_APISET_DEF =
+    "LIBRARY \"API-MS-Win-Core-Synch-l1-2-0.dll\"\n" ++
+    "EXPORTS\n" ++
+    "    WaitOnAddress\n" ++
+    "    WakeByAddressSingle\n" ++
+    "    WakeByAddressAll\n";
 /// Monotonic scratch sequence counter isolating concurrent `linkCrossTarget` staging directories.
 var next_link_scratch_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(1);
 
 // -------------------------------------- INTERNALS --------------------------------------
 
 // --------------- Object Symbol Table Extraction ---------------
+
+/// Returns `true` when `lib_name` names the SDK-less synthesized Win32 futex API-set import library.
+inline fn isSynthesizedWinSynchApiSetLib(lib_name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(lib_name, "api-ms-win-core-synch-l1-2-0");
+}
 
 /// Aligns `val` upward to the next multiple of `align_to` (`align_to` must be a power of two).
 inline fn alignUpUsize(val: usize, align_to: usize) usize {
@@ -1349,6 +1361,7 @@ fn populateEmbeddedWasmLldArgs(
     for (options.object_paths) |obj_p| try appendSentineledZ(allocator, owned_z, obj_p);
     for (options.extra_libs) |lib_item| {
         if (lib_item.len == 0 or std.mem.endsWith(u8, lib_item, ".def")) continue;
+        if (isSynthesizedWinSynchApiSetLib(lib_item)) continue;
         if (isDirectLibraryPathArg(lib_item)) {
             try appendSentineledZ(allocator, owned_z, lib_item);
         } else {
@@ -1394,6 +1407,7 @@ fn populateEmbeddedCoffLldArgs(
     for (generated_implibs) |imp_p| try appendSentineledZ(allocator, owned_z, imp_p);
     for (options.extra_libs) |lib_item| {
         if (lib_item.len == 0 or std.mem.endsWith(u8, lib_item, ".def")) continue;
+        if (isSynthesizedWinSynchApiSetLib(lib_item)) continue;
         if (isDirectLibraryPathArg(lib_item)) {
             try appendSentineledZ(allocator, owned_z, lib_item);
         } else {
@@ -2009,6 +2023,7 @@ pub fn buildZigCcLinkArgs(
     }
     for (options.extra_libs) |lib_item| {
         if (lib_item.len == 0 or std.mem.endsWith(u8, lib_item, ".def")) continue;
+        if (isSynthesizedWinSynchApiSetLib(lib_item)) continue;
         if (isDirectLibraryPathArg(lib_item)) {
             try appendOwnedArg(allocator, &argv, lib_item);
         } else {
@@ -2093,10 +2108,18 @@ pub fn linkCrossTarget(
             try synthOneDef(io, allocator, scratch_dir, def_p, def_idx, coff_machine, &generated_implibs);
             def_idx += 1;
         }
+        var has_synch_apiset = false;
         for (options.extra_libs) |extra_item| {
             if (std.mem.endsWith(u8, extra_item, ".def")) {
                 try synthOneDef(io, allocator, scratch_dir, extra_item, def_idx, coff_machine, &generated_implibs);
                 def_idx += 1;
+            } else if (!has_synch_apiset and isSynthesizedWinSynchApiSetLib(extra_item)) {
+                has_synch_apiset = true;
+                const synch_lib_path = std.fmt.allocPrint(allocator, "{s}/cx_synch_l1_2_0.lib", .{scratch_dir}) catch
+                    return error.OutOfMemory;
+                errdefer allocator.free(synch_lib_path);
+                try writeCoffShortImportLibrary(io, allocator, WIN_SYNCH_APISET_DEF, synch_lib_path, coff_machine);
+                generated_implibs.append(allocator, synch_lib_path) catch return error.OutOfMemory;
             }
         }
     }

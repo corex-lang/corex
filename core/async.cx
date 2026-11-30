@@ -17,8 +17,17 @@ pub enum Poll[T] {
     Pending,
 }
 
+/| Failure reason returned when `with_timeout` terminates before its inner `Future[T]` completes (`STD-03`).
+@derive(Copy, Equatable, Debug)
+pub enum TimeoutError: u8 {
+    /| Deadline expired before the inner `Future[T]` produced `.Ready(_)` (`1`).
+    Elapsed = 1,
+    /| Enclosing `context.cancel_token` signaled cancellation before completion (`2`).
+    Canceled = 2,
+}
+
 /| C-ABI wakeup handle notified by a reactor or completion source when a suspended task becomes runnable.
-@repr(C)
+@repr(C) @derive(Copy)
 pub struct Waker {
     /| Opaque wakeup target state pointer passed to `wake_fn`.
     pub data: *mut opaque,
@@ -218,6 +227,30 @@ pub const SIM_OP_ENV_OP: u8 = 23;
 /| Simulated `cx.process` child spawn, wait, kill, or exit (`IoOpKind.proc_op = 24`).
 pub const SIM_OP_PROC_OP: u8 = 24;
 
+/| Simulated socket creation (`IoOpKind.net_socket = 25`).
+pub const SIM_OP_NET_SOCKET: u8 = 25;
+
+/| Simulated socket address bind (`IoOpKind.net_bind = 26`).
+pub const SIM_OP_NET_BIND: u8 = 26;
+
+/| Simulated TCP listener backlog setup (`IoOpKind.net_listen = 27`).
+pub const SIM_OP_NET_LISTEN: u8 = 27;
+
+/| Simulated datagram `recvfrom` (`IoOpKind.net_recvfrom = 28`).
+pub const SIM_OP_NET_RECVFROM: u8 = 28;
+
+/| Simulated datagram `sendto` (`IoOpKind.net_sendto = 29`).
+pub const SIM_OP_NET_SENDTO: u8 = 29;
+
+/| Simulated socket option query or update (`IoOpKind.net_sockopt = 30`).
+pub const SIM_OP_NET_SOCKOPT: u8 = 30;
+
+/| Simulated hostname resolution (`IoOpKind.net_resolve = 31`).
+pub const SIM_OP_NET_RESOLVE: u8 = 31;
+
+/| Simulated futex wait or wake (`IoOpKind.futex_op = 32`).
+pub const SIM_OP_FUTEX: u8 = 32;
+
 // ------------------------------------- PUBLIC API --------------------------------------
 impl[T] Poll[T] {
     /| Returns `true` if `self` is `.Ready(_)`.
@@ -343,6 +376,21 @@ pub fn block_on[T](fut: own Future[T]) -> T {
 }
 
 /| Enters a structured concurrency nursery that joins or cancels all spawned child tasks before returning.
-pub async fn task_group[R](scope_fn: |&mut TaskGroup[never]| -> R) -> R {
+pub async fn task_group[R = unit, E = never](scope_fn: |&mut TaskGroup[E]| -> R) -> R {
     task_group(scope_fn).await
+}
+
+/| Polls `fut` until completion, `dur_nanos` elapses (`.Err(.Elapsed)`), or `context.cancel_token` cancels (`.Err(.Canceled)`).
+pub async fn with_timeout[T](dur_nanos: u64, fut: own Future[T], /) -> T!TimeoutError {
+    with_timeout(dur_nanos, own fut).await
+}
+
+/| Snapshots the C-ABI `Waker` capable of rescheduling the currently polled task onto its owning executor.
+pub fn current_waker() -> Waker {
+    current_waker()
+}
+
+/| Suspends the current task without re-enqueuing when `*word == expected`, awaiting an explicit `Waker.wake()`.
+pub async fn park_if_eq(word: *u32, expected: u32, /) {
+    park_if_eq(word, expected).await;
 }

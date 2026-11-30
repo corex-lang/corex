@@ -48,7 +48,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   **`corex fmt`:** Automatically sorts parameter doc entries inside `/|` to match the exact parameter declaration order in the signature.
     -   **`corex check` (`W0xxx`):** Emits a warning (with Jaro–Winkler typo suggestion) if a `/|` parameter entry names a non-existent parameter or duplicates an entry.
 -   **Real Call-Site Evidence:**
-    -   Immediately applicable across `380+` multi-parameter `pub fn` and method items in `core/*.cx`, `stdlib/cx/{mem,col,str,math}.cx`, and `stdlib/cx/{io,path,fs,time,env,process}.cx` (`+129` new multi-parameter `pub fn` items in `Phase 11.2a` alone: `io.cx` `40`, `path.cx` `29`, `fs.cx` `24`, `time.cx` `20`, `process.cx` `14`, `env.cx` `2`), plus upcoming `Phase 11.2b`–`11.3` stdlib APIs.
+    -   Immediately applicable across `496+` multi-parameter `pub fn` and method items in `core/*.cx`, `stdlib/cx/{mem,col,str,math}.cx`, `stdlib/cx/{io,path,fs,time,env,process}.cx`, and `stdlib/cx/{crypto,sync,async,net,http}.cx` (`+129` in `Phase 11.2a` and `+116` in `Phase 11.2b`: `crypto.cx` `39`, `core/simd.cx` `29`, `net.cx` `20`, `http.cx` `13`, `async.cx` `10`, `sync.cx` `3`, `core/async.cx` `2`), plus upcoming `Phase 11.3` stdlib APIs.
 
 ### `SW-002` – Structured `/|` Return Value & `T!E` Error-Variant Docstring Syntax with Hover & Error-Set Validation
 
@@ -76,7 +76,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   **`corex fmt`:** Canonically orders `/|` sections (`Summary` → `Parameters` → `Returns` → `Errors`) and sorts error entries to match `enum E`'s variant declaration order.
     -   **`corex check` (`W0xxx`):** Warns if a `/|` error marker is attached to a non-fallible function or names a variant absent from `E`.
 -   **Real Call-Site Evidence:**
-    -   Immediately applicable across `185+` fallible `T!E` / `T?` functions in `stdlib/cx/{mem,col,str,math,io,path,fs,time,env,process}.cx` (`+105` fallible `pub fn` items added in `Phase 11.2a`: `io.cx` `39`, `fs.cx` `36`, `process.cx` `11`, `time.cx` `7`, `path.cx` `6`, `env.cx` `6`), and critical for `Phase 11.2b` (`NetError`, `TlsError`, `HttpError`).
+    -   Immediately applicable across `280+` fallible `T!E` / `T?` functions across `stdlib/cx/` (`+105` in `Phase 11.2a` and `+95` in `Phase 11.2b` across `AddrParseError`, `TlsError`, `CryptoError`, `HttpError`, `TimeoutError`, `ChannelError`, and `IoError`: `net.cx` `40`, `crypto.cx` `31`, `http.cx` `15`, `async.cx` `8`, `core/async.cx` `1`).
 
 ### `SW-003` – Multi-Target `impl` Blocks Over Closed `|` Type Unions (`impl Trait for T1 | T2 | …`)
 
@@ -109,8 +109,9 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   **Grammar & Coherence Soundness:** `100%` unambiguous (`|` is not valid inside a single concrete `Type` outside `[]` bounds, whereas `[u8, …]` collides with slices and `(u8, …)` collides with tuples). Because the union is a closed finite list of concrete types, Pass-1 / Sema simply expands and coherence-checks each concrete `(Trait, Type_k)` pair individually – avoiding open-ended blanket-`impl` solver conflicts while preserving zero-cost monomorphization.
     -   **`corex lsp`:** Hover, go-to-definition, and find-references map all `K` expanded symbols cleanly back to the shared `impl` method span.
 -   **Real Call-Site Evidence:**
-    -   `stdlib/cx/mod.cx:346-440` (`12` scalar `impl Hash` blocks collapsible into `2–3` blocks, saving ~70 LOC),
+    -   `stdlib/cx/mod.cx:372-490` (`12` scalar `impl Hash` blocks collapsible into `2–3` blocks, saving ~70 LOC),
     -   `stdlib/cx/str.cx:3661-3744` (`Display` / `Debug` / `Hash` forwarding shared across `String | CowStr`),
+    -   `stdlib/cx/crypto.cx:182-343` (`5` `@secret` key wrappers `Key16 | Key32 | Ed25519SigningKey | X25519Secret | P256Secret` sharing identical `zeroize(&mut self.bytes)` `AutoDrop` bodies) and `core/simd.cx:64-326` (`7` SIMD vector wrapper families),
     -   Upcoming `Phase 11.3` `stdlib/cx/serde.cx` (`Serialize` & `Deserialize` across `14` primitive scalar types, saving `25+` repeated `impl` blocks).
 
 ### `SW-005` – Civil Calendar, Timezone & Zero-Allocation Date/Time Formatting in `cx.time`
@@ -226,7 +227,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (inherent `[T]` methods + bidirectional empty-array-ref coercion `&[] -> &[T]`).
 -   **Real Call-Site Evidence:**
-    -   `22` duplicate helper definitions, `383` call sites, and `84` `@slice_from_raw_parts` sites across `stdlib/cx/path.cx:347-411` (`157` calls), `stdlib/cx/env.cx:241-309` (`95` calls), `stdlib/cx/fs.cx:717-760` (`80` calls), `stdlib/cx/process.cx:416-429` (`45` calls), `stdlib/cx/time.cx:284-305` (`6` calls), and `stdlib/cx/io.cx` (`13` raw slice sites).
+    -   `34` duplicate helper definitions, `720` call sites, and `100` `@slice_from_raw_parts` sites across `STD-02` + `STD-03`: `stdlib/cx/net.cx:630-722` (`292` calls), `stdlib/cx/path.cx:347-411` (`157` calls), `stdlib/cx/env.cx:241-309` (`95` calls), `stdlib/cx/fs.cx:717-760` (`80` calls), `stdlib/cx/http.cx:411-498` (`45` calls), `stdlib/cx/process.cx:416-429` (`45` calls), `stdlib/cx/time.cx:284-305` (`6` calls), and `stdlib/cx/io.cx` (`13` raw slice sites).
 
 ### `SW-010` – Canonical Null Raw-Pointer Constructor (`.null` / `(*T).null()`) vs. `@default_init[*T]()`
 
@@ -247,7 +248,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`TokenKind.kw_null` / contextual inherent member on `.raw_ptr_ty` only).
 -   **Real Call-Site Evidence:**
-    -   `155` `@default_init[*…]()` call sites across `STD-02`: `stdlib/cx/fs.cx` (`87`), `stdlib/cx/process.cx` (`30`), `stdlib/cx/env.cx` (`24`), `stdlib/cx/io.cx` (`9`), `core/async.cx` (`3`), `stdlib/cx/time.cx` (`1`), and `core/sys/linux.cx` (`1`).
+    -   `181` `@default_init[*…]()` call sites across `STD-02` + `STD-03`: `stdlib/cx/fs.cx` (`87`), `stdlib/cx/process.cx` (`30`), `stdlib/cx/env.cx` (`24`), `stdlib/cx/net.cx` (`17`), `stdlib/cx/io.cx` (`9`), `core/async.cx` (`6`), `stdlib/cx/sync.cx` (`3`), `stdlib/cx/async.cx` (`2`), `stdlib/cx/crypto.cx` (`1`), `stdlib/cx/time.cx` (`1`), and `core/sys/linux.cx` (`1`).
 
 ### `SW-011` – `@cfg(key != "value")` Inequality Predicate Support
 
@@ -267,7 +268,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (reuses `TokenKind.bang_eq` `!=` in `@cfg` evaluator and `corex.toml` target predicates).
 -   **Real Call-Site Evidence:**
-    -   `77` `@cfg(not (target.os == "…"))` sites across `stdlib/cx/fs.cx` (`41`), `stdlib/cx/process.cx` (`12`), `stdlib/cx/io.cx` (`7`), `core/sys/linux.cx` (`7`), `stdlib/cx/path.cx` (`5`), `core/sys/macos.cx` (`4`), and `stdlib/cx/env.cx` (`1`).
+    -   `90` `@cfg(not (target.os == "…"))` sites across `stdlib/cx/fs.cx` (`41`), `stdlib/cx/process.cx` (`12`), `core/sys/linux.cx` (`11`), `stdlib/cx/io.cx` (`7`), `stdlib/cx/path.cx` (`5`), `core/sys/macos.cx` (`4`), `stdlib/cx/net.cx` (`2`), `stdlib/cx/env.cx` (`1`), and `core/sys/*.cx` (`7`).
 
 ### `SW-012` – `@linear` Obligation Discharge Along `errdefer` + `?` Early-Return Paths
 
@@ -296,7 +297,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`MIR` `errdefer` cleanup CFG edge + `mir_sast.zig` `@linear` Completeness Law).
 -   **Real Call-Site Evidence:**
-    -   Hit across `stdlib/cx/fs.cx` (`write_atomic` / `StagedAtomicFile` staging flows), `tests/unit/phase11_std02_gates_test.zig:643-703`, and `tests/unit/phase10_lsp_test.zig:4009-4014` (`15+` sites).
+    -   Hit across `stdlib/cx/fs.cx` (`write_atomic` / `StagedAtomicFile` staging flows), `stdlib/cx/http.cx:1294-1297, 2616, 2848, 2936, 3008` (`Response?` + `defer` close slots), `stdlib/cx/net.cx:3898, 6651, 6707, 7501` (raw-socket `defer` close guards), `tests/unit/phase11_std02_gates_test.zig:643-703`, and `tests/unit/phase10_lsp_test.zig:4009-4014` (`24+` sites).
 
 ### `SW-013` – Static `.data.rel.ro` Promotion for `&CONST_VTABLE` Globals & Typed Optional `fn` Slots on `ReactorVTable`
 
@@ -308,7 +309,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`hir.zig` `isRelocationFreeValueType` / `const_rodata_map` relocation support + `core/async.cx` field typing).
 -   **Real Call-Site Evidence:**
-    -   `84` `ReactorVTable` cast/shadow sites across `stdlib/cx/{io,time,env,fs,process}.cx` plus stream vtable dispatch in `stdlib/cx/io.cx` and `stdlib/cx/fs.cx`.
+    -   `104` `ReactorVTable` cast/shadow sites across `stdlib/cx/{io,time,env,fs,process,sync,async,net,crypto}.cx` (`4` additional private shadow structs in `STD-03`: `FutexReactorSlots`, `SimTypedReactorVTable`, `NetReactorSlots`, `RngReactorSlots`) plus stream vtable dispatch in `stdlib/cx/io.cx` and `stdlib/cx/fs.cx`.
 
 ### `SW-014` – Fat-Arrow Single-Expression Function Bodies (`fn sig => expr;`) Replacing `= expr;`
 
@@ -333,7 +334,203 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   **`TokenKind` Delta:** `0` (reuses `TokenKind.fat_arrow` `=>`; `100%` `LL(1)` unambiguous after `(…)` / `-> ReturnType` / `where …`).
     -   **Zero-Legacy Migration:** Parser recovery + `MachineApplicable` `SuggestedFix` on legacy `= expr;` function bodies, `corex fmt` normalization, `corex upgrade` AST rule, and `#declarations` TextMate synchronization in `../vscode-ext-corex/syntaxes/corex.tmLanguage.json`.
 -   **Real Call-Site Evidence:**
-    -   `211+` single-expression function and method definitions across `stdlib/cx/io.cx` (`46`), `stdlib/cx/fs.cx` (`38`, e.g., `10390-10483`), `core/atomic.cx` (`19`), `stdlib/cx/time.cx` (`19`, e.g., `780`), `stdlib/cx/math.cx` (`14`, e.g., `302-309`), `stdlib/cx/str.cx` (`14`), `stdlib/cx/env.cx` (`14`), `stdlib/cx/mem.cx` (`13`), `stdlib/cx/mod.cx` (`12`, e.g., `314-334`), `stdlib/cx/path.cx` (`10`), `stdlib/cx/col.cx` (`8`), `core/panic.cx` (`2`), and `stdlib/cx/process.cx` (`2`).
+    -   `256+` single-expression function and method definitions across `stdlib/cx/io.cx` (`46`), `stdlib/cx/fs.cx` (`38`, e.g., `10390-10483`), `core/atomic.cx` (`19`), `stdlib/cx/time.cx` (`19`, e.g., `780`), `stdlib/cx/async.cx` (`17`, e.g., `785, 789, 1449`), `stdlib/cx/http.cx` (`16`, e.g., `426, 501, 2129`), `stdlib/cx/math.cx` (`14`, e.g., `302-309`), `stdlib/cx/str.cx` (`14`), `stdlib/cx/env.cx` (`14`), `stdlib/cx/mem.cx` (`13`), `stdlib/cx/mod.cx` (`12`, e.g., `329-349`), `stdlib/cx/sync.cx` (`11`, e.g., `649, 704, 771`), `stdlib/cx/path.cx` (`10`), `stdlib/cx/col.cx` (`8`), `core/panic.cx` (`2`), `stdlib/cx/process.cx` (`2`), and `stdlib/cx/net.cx` (`1`).
+
+### `SW-015` – Inherent `Option[T].take(&mut self) -> T?` & `Option[T].replace(&mut self, val: own T) -> T?` for Non-`Copy` / `@linear` Slots
+
+-   **Category:** `Stdlib Ergonomics`
+-   **Problem & Friction:**
+    -   Extracting or replacing a non-`Copy` or `@linear` resource (`PooledConn`, `ActiveConn`, `Response`) stored inside `&mut T?` or a cancellation-safe `var slot: T?` currently requires declaring a temporary `.None` local and performing a parallel tuple swap `(slot, tmp) = (tmp, slot);`.
+-   **Candidate CoreX Design(s):**
+    -   Provide built-in MVS inherent methods `take(&mut self) -> T?` and `replace(&mut self, val: own T, /) -> T?` directly on `T?` for all `T` (including `@linear` resources):
+
+        ```cx
+        // Before (stdlib/cx/http.cx:959-963, 1019-1022, 1068-1072, 2721-2726, 2875-2880, 2986-2991, 3093-3098):
+        var done_opt: Response? = .None;
+        (resp_slot, done_opt) = (done_opt, resp_slot);
+        if done_opt is .Some(done_resp) {
+            done_resp.finish_into_pool(&mut self.*).await;
+        }
+
+        // After (100% safe MVS inherent method on `T?`):
+        if resp_slot.take() is .Some(done_resp) {
+            done_resp.finish_into_pool(&mut self.*).await;
+        }
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (inherent `Option[T]` methods lowered directly to MIR place swap with `.None` / `.Some(own val)`).
+-   **Real Call-Site Evidence:**
+    -   `7` tuple-swap extraction/replacement sites in `stdlib/cx/http.cx:960, 1021, 1069, 2722, 2876, 2987, 3094`.
+
+### `SW-016` – Fixed-Size Arrays of Non-`Copy` / `@linear` Optionals (`[T?; N]` `[.None; N]` Init & Element-Wise Consumption)
+
+-   **Category:** `Syntax Refinement` / `SAST Ergonomics`
+-   **Problem & Friction:**
+    -   Fixed-capacity zero-heap tables of `@linear` optionals (such as `Client`'s 8-slot keep-alive connection pool in `stdlib/cx/http.cx:280-300, 967-1121`) cannot currently write `[.None; 8]` when `T` is non-`Copy` (`PooledConn?`) or consume `own [PooledConn?; 8]` in a loop, forcing manual `slot0..slot7` struct fields and 8-way `match` dispatch.
+-   **Candidate CoreX Design(s):**
+    -   Allow `[.None; N]` repeat array initialization whenever the repeated expression is a payloadless `const`-evaluatable enum/option variant (even when `T` is non-`Copy` / `@linear`), and allow `for elem in own fixed_array` to discharge `@linear` element obligations statically:
+
+        ```cx
+        // Before (155 lines across PoolSlots8 { slot0..slot7 } in stdlib/cx/http.cx:280-300, 967-1121):
+        struct PoolSlots8 { slot0: PooledConn?, /* … slot1..slot6 … */ slot7: PooledConn?, next_seq: u64 }
+
+        // After (zero boilerplate):
+        struct PoolSlots8 { slots: [PooledConn?; 8] = [.None; 8], next_seq: u64 = 1 }
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`TypeChecker` repeat-array check + `MIR` SAST fixed-array `own` loop discharge).
+-   **Real Call-Site Evidence:**
+    -   `stdlib/cx/http.cx:280-300, 967-1121` (`PoolSlots8`, saving `~125` LOC).
+
+### `SW-017` – Fixed-Size Slice-to-Array Projection & Endian Word Helpers (`slice.chunk_at[N]` / `read_le_u64`)
+
+-   **Category:** `Stdlib Ergonomics` / `Syntax Refinement`
+-   **Problem & Friction:**
+    -   `@from_le_bytes` and `@from_be_bytes` take fixed-size `[u8; N]` arrays by value, whereas binary protocol and cryptographic parsers operate on `&[u8]` slices at runtime offsets `off`. Authors currently spell out 4- or 8-element array literals `[buf[off], buf[off + 1], …, buf[off + 7]]` or per-module `read_u32_le` / `read_u64_be` helpers.
+-   **Candidate CoreX Design(s):**
+    -   Provide `@no_alloc @no_panic` inherent `[u8]` / `cx.mem` endian word readers (`read_le_u16`, `read_le_u32`, `read_le_u64`, `read_be_u16`, `read_be_u32`, `read_be_u64` returning `T?` or Pentagon-checked `T`) alongside `slice.first_chunk[const N: usize]() -> (&[T; N])?`:
+
+        ```cx
+        // Before (stdlib/cx/crypto.cx:4494-4497, 4668-4679, 4935-4982; stdlib/cx/http.cx:3028-3040):
+        let word = @from_le_bytes[u64]([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+
+        // After:
+        let word = b.read_le_u64(0_usize);
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`cx.mem` / inherent `[u8]` helpers lowered to single unaligned load + `bswap` on mismatched endianness).
+-   **Real Call-Site Evidence:**
+    -   `45+` sites across `stdlib/cx/crypto.cx:1366-1376, 1709, 4494-4497, 4592-4597, 4668-4679, 4935-4982`, `stdlib/cx/net.cx` (DNS/TLS big-endian framing), and `stdlib/cx/http.cx:3028-3040`.
+
+### `SW-018` – `@simd_store_unaligned(dst_ptr, vec_val)` Intrinsic Symmetric to `@simd_load_unaligned`
+
+-   **Category:** `Stdlib Ergonomics`
+-   **Problem & Friction:**
+    -   `core.simd` exposes `@simd_load_unaligned[T, N](ptr)` (`align 1` vector load), whereas `Simd[T, N].store_unaligned` (`core/simd.cx:198-204`) currently falls back to `@ptr_copy_nonoverlapping` across byte pointers because there is no symmetric `@simd_store_unaligned(dst_ptr, vec_val)` intrinsic emitting `store <N x T> %v, ptr %p, align 1`.
+-   **Candidate CoreX Design(s):**
+    -   Add `@simd_store_unaligned[T, N](dst: *mut T, vec: [T; N])` in `INTRINSIC_NAME_MAP` lowering directly to `align 1` LLVM vector store, `memcpy` in Tier A C99, and byte-exact write in `MirVm`.
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`1` intrinsic catalog entry).
+-   **Real Call-Site Evidence:**
+    -   `core/simd.cx:198-204` (`Simd.store_unaligned`) and `stdlib/cx/crypto.cx` (`BLAKE3` / `SHA-256` / `ChaCha20` block writes).
+
+### `SW-019` – Non-`@linear` Rest Pattern (`..`) in `@linear` Struct Destructuring & `with` Struct-Literal Disambiguation
+
+-   **Category:** `Syntax Refinement`
+-   **Problem & Friction:**
+    -   Destructuring `own self` inside a `@linear` terminal consumer (`let Self { inner, record_buf, .. } = own self;`) currently requires listing every scalar/non-`@linear` field as `field: _` when `..` is rejected on `@linear` structs (`14` scalar wildcard lines repeated twice in `TlsClientStream.{close_notify, close_abort}` at `stdlib/cx/net.cx:8115-8132, 8161-8178`).
+    -   Separately, `with context.slot = Struct { a: 1 } { body }` requires parentheses `(Struct { a: 1 })` (`stdlib/cx/async.cx:1404-1407`, `2` sites) because header struct-literal gating matches `if` / `while` headers even after `=`.
+-   **Candidate CoreX Design(s):**
+    -   Permit `..` in `@linear` struct destructuring patterns whenever every omitted field is non-`@linear` (`Copy` or `AutoDrop`, emitting normal `ElaborateDrops` for omitted `AutoDrop` fields while still rejecting `E0304` if any omitted field carries a `@linear` obligation), and allow unparenthesized struct literals on the RHS of `with context.<slot> = …` when followed by `{ body }`.
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`TypeChecker` pattern rest check + `Parser.parseWithExpr` lookahead).
+-   **Real Call-Site Evidence:**
+    -   `stdlib/cx/net.cx:8115-8132, 8161-8178` (`28` wildcard lines across `TlsClientStream.{close_notify, close_abort}`) and `stdlib/cx/async.cx:1404-1407` (`2` `with` sites).
+
+### `SW-020` – Region-Free Error Provenance on Pointer-Free `Result` Error Types (`E0306` Precision)
+
+-   **Category:** `Syntax Refinement` / `SAST Ergonomics`
+-   **Problem & Friction:**
+    -   Passing a local borrow (`raw_buf.as_slice()`) into `fn parse(buf: &[u8]) -> BorrowedView!HttpError` conservatively merges `raw_buf`'s region provenance into the entire `Result` value, forcing `stdlib/cx/http.cx:429-447` to define an identity `match` helper (`clone_http_err`) called `7` times so returning `.Err(err)` does not trigger `E0306` even though `HttpError` is `Copy` and contains zero references or pointers.
+-   **Candidate CoreX Design(s):**
+    -   In `mir_sast.zig` Pass 3 (`computeProvenance`), strip borrow/region provenance whenever downcasting or extracting a variant payload whose concrete type `E` satisfies `!hasProvenanceCarrier(E)` and `!isContextAllocCarrier(E)`.
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`mir_sast.zig` downcast provenance transfer refinement).
+-   **Real Call-Site Evidence:**
+    -   `stdlib/cx/http.cx:429-447` + `7` `clone_http_err` call sites (`1296, 2711, 2772, 2802, 2824, 2889, 2904`).
+
+### `SW-021` – Typed `MemoryOrder` / Contextual `.Acquire`..`.SeqCst` Arguments in `@atomic_*` Intrinsics
+
+-   **Category:** `Syntax Refinement`
+-   **Problem & Friction:**
+    -   `@atomic_load`, `@atomic_store`, `@atomic_rmw_*`, and `@atomic_fence` currently take raw `order: u8` (`0_u8..5_u8`), forcing `core/` and `stdlib/cx/` synchronization primitives to pass magic integer codes (`2_u8` for `Acquire`, `3_u8` for `Release`, `5_u8` for `SeqCst`).
+-   **Candidate CoreX Design(s):**
+    -   Accept `core.atomic.MemoryOrder` (and contextual dot-shorthand `.Relaxed`, `.Consume`, `.Acquire`, `.Release`, `.AcqRel`, `.SeqCst`) directly on `@atomic_*` ordering operands:
+
+        ```cx
+        // Before (stdlib/cx/sync.cx:314..689; stdlib/cx/crypto.cx:161, 173, 178):
+        _ = @atomic_rmw_xchg(base.add(i), 0_u8, 3_u8);
+        @atomic_fence(5_u8);
+
+        // After:
+        _ = @atomic_rmw_xchg(base.add(i), 0_u8, .Release);
+        @atomic_fence(.SeqCst);
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`type_system.zig` contextual enum resolution on `@atomic_*` ordering parameters).
+-   **Real Call-Site Evidence:**
+    -   `19` raw `u8` ordering sites across `stdlib/cx/sync.cx` (`11`: `314, 327, 331, 377, 403, 416, 445, 454, 499, 509, 689`), `stdlib/cx/crypto.cx` (`3`: `161, 173, 178`), `core/async.cx` (`3`: `319, 341, 349`), and `stdlib/cx/async.cx` (`2`: `532, 1931`).
+
+### `SW-022` – Structural Pointee Equality (`==` / `!=`) on `&T` & `Option[&T]` When `T: Equatable`
+
+-   **Category:** `Syntax Refinement` / `Stdlib Ergonomics`
+-   **Problem & Friction:**
+    -   Lookup methods returning borrowed optional references (`HashMap.get(&self, &key) -> (&V)?`, `Slice.first(&self) -> (&T)?`) tempt authors to write `map.get(&k) == .Some(&20_u32)`, which currently compares reference addresses rather than pointee values (`&V` vs. temporary stack `&20_u32`), requiring an explicit `if map.get(&k) is .Some(val_ref) and val_ref.* == 20_u32`.
+-   **Candidate CoreX Design(s):**
+    -   Implement `Equatable` on `&T` / `&mut T` by delegating to pointee structural equality (`a.* == b.*`) whenever `T: Equatable` (reserving `@ptr_eq(a, b)` or `(a as *T) == (b as *T)` for explicit address identity), so `(&V)? == .Some(&expected)` compares values by default:
+
+        ```cx
+        // Before:
+        if map.get(&"beta") is .Some(val_ref) and val_ref.* == 20_u32 { … }
+
+        // After (structural pointee equality, matching Rust PartialEq for &T):
+        if map.get(&"beta") == .Some(&20_u32) { … }
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (HIR/MIR `bin_op` `.eq`/`.ne` deref lowering on `&T` + `Option[&T]` / `Result[&T, E]` structural equality).
+-   **Real Call-Site Evidence:**
+    -   Hit directly during `STD-03` `HashMap` Wyhash v4.3 verification (`tests/unit/phase11_std03_gates_test.zig:888-899`, `4` sites) and applicable across all `HashMap.get`, `BTreeMap.get`, and slice accessor call sites.
+
+### `SW-023` – Auto-Borrow Fixed-Array Range Slicing (`arr[a..b]`) & `[u8; N] == b"…"` Byte-Literal Equality
+
+-   **Category:** `Syntax Refinement`
+-   **Problem & Friction:**
+    -   Range-slicing a fixed-size stack array `arr: [u8; N]` into a shared `&[u8]` view currently requires parenthesized explicit borrow `(&arr)[a..b]` (avoiding `&mut [u8]` mutation marking on `var arr` or lvalue borrow diagnostics on `let arr`), and comparing a `[u8; N]` stack buffer against a byte-string literal `b"ACK!"` (`&[u8; N]`) requires trailing dereference `buf == b"ACK!".*`.
+-   **Candidate CoreX Design(s):**
+    -   Auto-borrow `arr[a..b]` as `&[T]` whenever the consuming context expects `&[T]` (only borrowing `&mut [T]` when mutable slice access is requested), and permit symmetric `[u8; N] == &[u8; N]` / `&[u8] == b"…"` byte-literal equality:
+
+        ```cx
+        // Before:
+        assert((&rx_buf)[0..n] == "PING".as_bytes());
+        assert(ack_buf == b"ACK!".*);
+
+        // After:
+        assert(rx_buf[0..n] == b"PING");
+        assert(ack_buf == b"ACK!");
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`TypeChecker` bidirectional slice-expected propagation on `.range_index` + byte-string `==` coercion).
+-   **Real Call-Site Evidence:**
+    -   `17+` sites in `tests/unit/phase11_std03_gates_test.zig:760, 1875, 2472, 2558, 2583, 2595, 2824` plus byte-protocol parsers across `stdlib/cx/{net,http,crypto}.cx`.
+
+### `SW-024` – Inherent `Option.take(&mut self) -> T?` Compatible with `@linear` Cleanup Slots
+
+-   **Category:** `Stdlib Ergonomics` / `SAST Ergonomics`
+-   **Problem & Friction:**
+    -   Guarding a `@linear` handle (`Response`, `TlsClientStream`) across `.await` points via an `Option[T]` `defer` slot currently requires a 3-line tuple-swap pattern (`var done_opt: Response? = .None; (resp_slot, done_opt) = (done_opt, resp_slot); match done_opt { … }`) to extract the `@linear` payload while leaving `.None` in place.
+-   **Candidate CoreX Design(s):**
+    -   Provide a built-in `@no_alloc @no_panic @no_block` inherent method `Option[T].take(&mut self) -> T?` that atomically replaces `*self` with `.None` and returns the prior `T?` (supported for all ownership tiers including `@linear`):
+
+        ```cx
+        // Before (stdlib/cx/http.cx:2988-2993, 3082-3087):
+        var done_opt: Response? = .None;
+        (resp_slot, done_opt) = (done_opt, resp_slot);
+        if done_opt is .Some(done_resp) { done_resp.finish_into_pool(&mut self.*).await; }
+
+        // After:
+        if resp_slot.take() is .Some(done_resp) { done_resp.finish_into_pool(&mut self.*).await; }
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`1` built-in inherent `Option[T]` method lowered to MIR swap-with-`.None`).
+-   **Real Call-Site Evidence:**
+    -   `6+` sites across `stdlib/cx/http.cx:2988-2993, 3082-3087` and `tests/unit/phase11_std03_gates_test.zig:2466-2471, 2818-2823`, complementing `SW-012`.
 
 ---
 

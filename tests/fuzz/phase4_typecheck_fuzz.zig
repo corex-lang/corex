@@ -163,9 +163,11 @@ const PHASE4_SEED_ITEMS = [_][]const u8{
         "    return acc_sum + tail_bonus + (found_idx as i32);\n" ++
         "}\n",
     "pub fn check_with_cancel_token() -> usize {\n" ++
-        "    let local_tok = CancelToken { _handle: 7 };\n" ++
+        "    let local_flag: u64 = 7;\n" ++
+        "    let local_tok = CancelToken { flag_ptr: &raw local_flag };\n" ++
         "    return with context.cancel_token = local_tok {\n" ++
-        "        context.cancel_token._handle\n" ++
+        "        let fp = context.cancel_token.flag_ptr;\n" ++
+        "        if fp.is_null() => 0_usize else unsafe { fp.* as usize }\n" ++
         "    };\n" ++
         "}\n",
     "pub fn project_soa(items: #soa [Vec2]) -> f32 {\n" ++
@@ -244,9 +246,11 @@ const PHASE4_BODY_VARIANTS = [_][]const u8{
         "        if item_val > 6 { break :find_gt item_val + (item_idx as i32); }\n" ++
         "    } orelse 1;\n" ++
         "    return .Ok(loop_acc + hit_val);\n",
-    "    let active_tok = CancelToken { _handle: 11 };\n" ++
+    "    let active_flag: u64 = 11;\n" ++
+        "    let active_tok = CancelToken { flag_ptr: &raw active_flag };\n" ++
         "    let tok_bonus: i32 = with context.cancel_token = active_tok {\n" ++
-        "        context.cancel_token._handle as i32\n" ++
+        "        let fp = context.cancel_token.flag_ptr;\n" ++
+        "        if fp.is_null() => 0 else unsafe { fp.* as i32 }\n" ++
         "    };\n" ++
         "    return .Ok(scale_step(input_val) + tok_bonus);\n",
     "    var left_v: i32 = input_val + (b'A' as i32);\n" ++

@@ -1,8 +1,8 @@
 /# WebAssembly System Interface (`wasm32-wasi` Preview 1) Descriptors (`core.sys.wasi`)
 /#
 /# Defines `@repr(C)` WASI Preview 1 scatter/gather, metadata, directory-stream, preopen, and poll
-/# descriptors alongside canonical error, rights, open-flag, and clock constants and all 31
-/# `wasi_snapshot_preview1` `extern "C"` host-import prototypes needed by `cx.{io,path,fs,time,env,process}`.
+/# descriptors alongside canonical error, rights, open-flag, socket, and clock constants and all 38
+/# `wasi_snapshot_preview1` `extern "C"` host-import prototypes needed by `cx.*` bootstrap modules.
 /#
 /# Both `-ofmt=c` and `LLVM` emit `import_module("wasi_snapshot_preview1")` for every symbol listed
 /# in `codegen_abi.WASI_PREVIEW1_IMPORT_SET`; safe stream and exit helpers delegate to `@sys_*`.
@@ -178,6 +178,27 @@ pub const WASI_EVENTTYPE_FD_READ: u8 = 1;
 /| WASI `EVENTTYPE_FD_WRITE` subscription tag (`2`).
 pub const WASI_EVENTTYPE_FD_WRITE: u8 = 2;
 
+/| WASI `SUBCLOCKFLAGS_SUBSCRIPTION_CLOCK_ABSTIME` absolute-deadline flag (`0x0001`).
+pub const WASI_SUBCLOCKFLAGS_ABSTIME: u16 = 0x0001;
+
+/| WASI `EVENTRWFLAGS_FD_READWRITE_HANGUP` peer closed stream flag (`0x0001`).
+pub const WASI_EVENTRWFLAGS_FD_READWRITE_HANGUP: u16 = 0x0001;
+
+/| WASI `RIFLAGS_RECV_PEEK` non-consuming socket receive flag (`0x0001`).
+pub const WASI_RIFLAGS_RECV_PEEK: u16 = 0x0001;
+
+/| WASI `RIFLAGS_RECV_WAITALL` block-until-filled socket receive flag (`0x0002`).
+pub const WASI_RIFLAGS_RECV_WAITALL: u16 = 0x0002;
+
+/| WASI `ROFLAGS_RECV_DATA_TRUNCATED` datagram truncation output flag (`0x0001`).
+pub const WASI_ROFLAGS_RECV_DATA_TRUNCATED: u16 = 0x0001;
+
+/| WASI `SDFLAGS_RD` shutdown further socket receives (`0x01`).
+pub const WASI_SDFLAGS_RD: u8 = 0x01;
+
+/| WASI `SDFLAGS_WR` shutdown further socket sends (`0x02`).
+pub const WASI_SDFLAGS_WR: u8 = 0x02;
+
 /| WASI `FILETYPE_UNKNOWN` (`0`).
 pub const WASI_FILETYPE_UNKNOWN: u8 = 0;
 
@@ -259,6 +280,12 @@ pub const WASI_RIGHTS_FD_FILESTAT_GET: u64 = 1_u64 << 21;
 /| WASI `RIGHTS_FD_FILESTAT_SET_SIZE` (`1 << 22`).
 pub const WASI_RIGHTS_FD_FILESTAT_SET_SIZE: u64 = 1_u64 << 22;
 
+/| WASI `RIGHTS_SOCK_SHUTDOWN` (`1 << 26`).
+pub const WASI_RIGHTS_SOCK_SHUTDOWN: u64 = 1_u64 << 26;
+
+/| WASI `RIGHTS_SOCK_ACCEPT` (`1 << 27`).
+pub const WASI_RIGHTS_SOCK_ACCEPT: u64 = 1_u64 << 27;
+
 /| WASI full Preview 1 capability mask (`0x1FFF_FFFF`).
 pub const WASI_RIGHTS_ALL: u64 = 0x1FFF_FFFF;
 
@@ -268,8 +295,20 @@ pub const WASI_ERRNO_SUCCESS: u16 = 0;
 /| WASI `ERRNO_ACCES` permission denied (`2`).
 pub const WASI_ERRNO_ACCES: u16 = 2;
 
+/| WASI `ERRNO_ADDRINUSE` local address already in use (`3`).
+pub const WASI_ERRNO_ADDRINUSE: u16 = 3;
+
+/| WASI `ERRNO_ADDRNOTAVAIL` requested address unavailable (`4`).
+pub const WASI_ERRNO_ADDRNOTAVAIL: u16 = 4;
+
+/| WASI `ERRNO_AFNOSUPPORT` address family not supported (`5`).
+pub const WASI_ERRNO_AFNOSUPPORT: u16 = 5;
+
 /| WASI `ERRNO_AGAIN` would block (`6`).
 pub const WASI_ERRNO_AGAIN: u16 = 6;
+
+/| WASI `ERRNO_ALREADY` connection attempt already in progress (`7`).
+pub const WASI_ERRNO_ALREADY: u16 = 7;
 
 /| WASI `ERRNO_BADF` invalid file descriptor (`8`).
 pub const WASI_ERRNO_BADF: u16 = 8;
@@ -277,8 +316,26 @@ pub const WASI_ERRNO_BADF: u16 = 8;
 /| WASI `ERRNO_BUSY` resource busy (`10`).
 pub const WASI_ERRNO_BUSY: u16 = 10;
 
+/| WASI `ERRNO_CANCELED` asynchronous operation canceled (`11`).
+pub const WASI_ERRNO_CANCELED: u16 = 11;
+
+/| WASI `ERRNO_CONNABORTED` connection aborted (`13`).
+pub const WASI_ERRNO_CONNABORTED: u16 = 13;
+
+/| WASI `ERRNO_CONNREFUSED` connection actively refused (`14`).
+pub const WASI_ERRNO_CONNREFUSED: u16 = 14;
+
+/| WASI `ERRNO_CONNRESET` connection reset by peer (`15`).
+pub const WASI_ERRNO_CONNRESET: u16 = 15;
+
 /| WASI `ERRNO_EXIST` file already exists (`20`).
 pub const WASI_ERRNO_EXIST: u16 = 20;
+
+/| WASI `ERRNO_HOSTUNREACH` destination host unreachable (`23`).
+pub const WASI_ERRNO_HOSTUNREACH: u16 = 23;
+
+/| WASI `ERRNO_INPROGRESS` non-blocking operation in progress (`26`).
+pub const WASI_ERRNO_INPROGRESS: u16 = 26;
 
 /| WASI `ERRNO_INTR` interrupted syscall (`27`).
 pub const WASI_ERRNO_INTR: u16 = 27;
@@ -289,14 +346,29 @@ pub const WASI_ERRNO_INVAL: u16 = 28;
 /| WASI `ERRNO_IO` I/O failure (`29`).
 pub const WASI_ERRNO_IO: u16 = 29;
 
+/| WASI `ERRNO_ISCONN` socket is already connected (`30`).
+pub const WASI_ERRNO_ISCONN: u16 = 30;
+
 /| WASI `ERRNO_ISDIR` target is a directory (`31`).
 pub const WASI_ERRNO_ISDIR: u16 = 31;
 
 /| WASI `ERRNO_LOOP` symlink loop (`32`).
 pub const WASI_ERRNO_LOOP: u16 = 32;
 
+/| WASI `ERRNO_MSGSIZE` datagram message too large (`35`).
+pub const WASI_ERRNO_MSGSIZE: u16 = 35;
+
 /| WASI `ERRNO_NAMETOOLONG` filename too long (`37`).
 pub const WASI_ERRNO_NAMETOOLONG: u16 = 37;
+
+/| WASI `ERRNO_NETDOWN` network interface down (`38`).
+pub const WASI_ERRNO_NETDOWN: u16 = 38;
+
+/| WASI `ERRNO_NETUNREACH` network unreachable (`40`).
+pub const WASI_ERRNO_NETUNREACH: u16 = 40;
+
+/| WASI `ERRNO_NOBUFS` insufficient socket buffer space (`42`).
+pub const WASI_ERRNO_NOBUFS: u16 = 42;
 
 /| WASI `ERRNO_NOENT` no such file or directory (`44`).
 pub const WASI_ERRNO_NOENT: u16 = 44;
@@ -310,11 +382,17 @@ pub const WASI_ERRNO_NOSPC: u16 = 51;
 /| WASI `ERRNO_NOSYS` unsupported operation (`52`).
 pub const WASI_ERRNO_NOSYS: u16 = 52;
 
+/| WASI `ERRNO_NOTCONN` socket is not connected (`53`).
+pub const WASI_ERRNO_NOTCONN: u16 = 53;
+
 /| WASI `ERRNO_NOTDIR` not a directory (`54`).
 pub const WASI_ERRNO_NOTDIR: u16 = 54;
 
 /| WASI `ERRNO_NOTEMPTY` directory not empty (`55`).
 pub const WASI_ERRNO_NOTEMPTY: u16 = 55;
+
+/| WASI `ERRNO_NOTSOCK` descriptor is not a socket (`57`).
+pub const WASI_ERRNO_NOTSOCK: u16 = 57;
 
 /| WASI `ERRNO_PERM` operation not permitted (`63`).
 pub const WASI_ERRNO_PERM: u16 = 63;
@@ -462,7 +540,7 @@ pub extern "C" fn wasi_path_filestat_get(
     stat_out: *mut WasiFilestat,
 ) -> u16;
 
-/| WASI Preview 1 `path_link(...)` hardlink creation import prototype.
+/| WASI Preview 1 `path_link(…)` hardlink creation import prototype.
 @link(name: "path_link")
 pub extern "C" fn wasi_path_link(
     old_dir_fd: i32,
@@ -474,7 +552,7 @@ pub extern "C" fn wasi_path_link(
     new_path_len: usize,
 ) -> u16;
 
-/| WASI Preview 1 `path_open(...)` capability-confined file/directory open import prototype.
+/| WASI Preview 1 `path_open(…)` capability-confined file/directory open import prototype.
 @link(name: "path_open")
 pub extern "C" fn wasi_path_open(
     dir_fd: i32,
@@ -536,6 +614,47 @@ pub extern "C" fn wasi_poll_oneoff(
     nsubscriptions: usize,
     nevents_out: *mut usize,
 ) -> u16;
+
+/| WASI Preview 1 `random_get(buf_out, buf_len)` host CSPRNG import prototype.
+@link(name: "random_get")
+pub extern "C" fn wasi_random_get(buf_out: *mut u8, buf_len: usize) -> u16;
+
+/| WASI Preview 1 `sched_yield()` cooperative scheduler yield import prototype.
+@link(name: "sched_yield")
+pub extern "C" fn wasi_sched_yield() -> u16;
+
+/| WASI Preview 1 `fd_fdstat_set_flags(file_desc, fd_flags)` non-blocking toggle import prototype.
+@link(name: "fd_fdstat_set_flags")
+pub extern "C" fn wasi_fd_fdstat_set_flags(file_desc: i32, fd_flags: u16) -> u16;
+
+/| WASI Preview 1 `sock_accept(listen_fd, fd_flags, conn_fd_out)` preopened listener accept prototype.
+@link(name: "sock_accept")
+pub extern "C" fn wasi_sock_accept(listen_fd: i32, fd_flags: u16, conn_fd_out: *mut i32) -> u16;
+
+/| WASI Preview 1 `sock_recv(…)` scatter socket receive import prototype.
+@link(name: "sock_recv")
+pub extern "C" fn wasi_sock_recv(
+    sock_fd: i32,
+    ri_data_ptr: *WasiIovec,
+    ri_data_len: usize,
+    ri_flags: u16,
+    ro_datalen_out: *mut usize,
+    ro_flags_out: *mut u16,
+) -> u16;
+
+/| WASI Preview 1 `sock_send(…)` gather socket send import prototype.
+@link(name: "sock_send")
+pub extern "C" fn wasi_sock_send(
+    sock_fd: i32,
+    si_data_ptr: *WasiCiovec,
+    si_data_len: usize,
+    si_flags: u16,
+    so_datalen_out: *mut usize,
+) -> u16;
+
+/| WASI Preview 1 `sock_shutdown(sock_fd, sd_flags)` socket half-close import prototype.
+@link(name: "sock_shutdown")
+pub extern "C" fn wasi_sock_shutdown(sock_fd: i32, sd_flags: u8) -> u16;
 
 /| WASI Preview 1 `proc_exit(exit_code)` import prototype.
 @link(name: "proc_exit")

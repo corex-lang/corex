@@ -890,6 +890,14 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
 
     // [2] Fallible `T!E` sibling cancellation LIFO `defer` + scoped `with context.cancel_token` / `context.logger`:
     const fallible_and_ctx_src =
+        "fn make_tok(flag_ref: &u64) -> CancelToken {\n" ++
+        "    CancelToken { flag_ptr: &raw (flag_ref.*) }\n" ++
+        "}\n" ++
+        "fn read_tok_val(tok: CancelToken) -> i32 {\n" ++
+        "    let fp = tok.flag_ptr;\n" ++
+        "    if fp.is_null() { return 0; }\n" ++
+        "    unsafe { fp.* as i32 }\n" ++
+        "}\n" ++
         "pub async fn fallible_stage(is_err: bool) -> i32!i32 {\n" ++
         "    if is_err {\n" ++
         "        return .Err(5);\n" ++
@@ -899,27 +907,29 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
         "    cx.async.yield_now().await;\n" ++
         "    cx.async.yield_now().await;\n" ++
         "    @drop_trace(399);\n" ++
-        "    return .Ok(50);\n" ++
+        "    .Ok(50)\n" ++
         "}\n\n" ++
         "pub async fn main() -> i32 {\n" ++
         "    let ctx_sum: i32 = cx.async.task_group(|grp| {\n" ++
         "        let task_left = grp.spawn(own async {\n" ++
-        "            let tok_a = CancelToken { _handle: 10_usize };\n" ++
+        "            let flag_a = 10_u64;\n" ++
+        "            let tok_a = make_tok(&flag_a);\n" ++
         "            let log_a = Logger { _handle: 4_usize };\n" ++
         "            with context.cancel_token = tok_a {\n" ++
         "                with context.logger = log_a {\n" ++
         "                    cx.async.yield_now().await;\n" ++
-        "                    (context.cancel_token._handle as i32) + (context.logger._handle as i32)\n" ++
+        "                    read_tok_val(context.cancel_token) + (context.logger._handle as i32)\n" ++
         "                }\n" ++
         "            }\n" ++
         "        });\n" ++
         "        let task_right = grp.spawn(own async {\n" ++
-        "            let tok_b = CancelToken { _handle: 20_usize };\n" ++
+        "            let flag_b = 20_u64;\n" ++
+        "            let tok_b = make_tok(&flag_b);\n" ++
         "            let log_b = Logger { _handle: 3_usize };\n" ++
         "            with context.cancel_token = tok_b {\n" ++
         "                with context.logger = log_b {\n" ++
         "                    cx.async.yield_now().await;\n" ++
-        "                    (context.cancel_token._handle as i32) + (context.logger._handle as i32)\n" ++
+        "                    read_tok_val(context.cancel_token) + (context.logger._handle as i32)\n" ++
         "                }\n" ++
         "            }\n" ++
         "        });\n" ++

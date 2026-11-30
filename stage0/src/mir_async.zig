@@ -305,10 +305,6 @@ pub const ASYNC_INLINE_FRAME_CAP_BYTES: u32 = 16_384;
 pub const CORO_HEADER_BYTES: u32 = 16;
 /// Canonical 10-slot `Context` count (`ContextFieldLayout.CANONICAL_FIELDS.len`).
 pub const CORO_CTX_SLOT_COUNT: u32 = type_system.ContextFieldLayout.CANONICAL_FIELDS.len;
-/// First async `MirIntrinsicKind` backing integer (`async_future_make = 44`).
-const FIRST_ASYNC_INTRINSIC: u16 = @backingInt(MirIntrinsicKind.async_future_make);
-/// Last async `MirIntrinsicKind` backing integer (`async_block_on = 51`).
-const LAST_ASYNC_INTRINSIC: u16 = @backingInt(MirIntrinsicKind.async_block_on);
 /// Maximum call-chain depth when tracing `Future` returns through synchronous forwarding wrappers.
 const MAX_SYNC_WRAPPER_DEPTH: u8 = 8;
 
@@ -725,9 +721,18 @@ fn traceAwaitedValueToAsyncCallees(
                 }
             },
             .intrinsic_op => {
-                if (@as(MirIntrinsicKind, @fromBackingInt(inst.aux_u16)) == .async_future_make) {
+                const ikind: MirIntrinsicKind = @fromBackingInt(inst.aux_u16);
+                if (ikind == .async_future_make) {
                     if (resolveAsyncFutureMakeTarget(cur_body, callee_map, inst)) |target_b_idx| {
                         try appendUniqueAsyncCallee(allocator, bodies, callee_list, seen_callees, target_b_idx);
+                    }
+                } else if (ikind == .async_with_timeout and
+                    inst.operands.rhs >= 2 and
+                    inst.operands.lhs + 1 < cur_body.extra_args.items.len)
+                {
+                    const inner_fut = cur_body.extra_args.items[inst.operands.lhs + 1];
+                    if (inner_fut < cur_body.insts.len) {
+                        try worklist.append(allocator, inner_fut);
                     }
                 }
             },
@@ -1520,7 +1525,7 @@ pub fn demoteCrossSuspendSsaValues(
     body.block_insts = new_block_insts;
 }
 
-/// Returns `true` if `body` is `is_async` or invokes any async intrinsic (`44..51`) or `.coro_suspend`.
+/// Returns `true` if `body` is `is_async` or invokes any async intrinsic or `.coro_suspend`.
 pub fn hasBodyAsyncOperations(body: *const MirBody) bool {
     if (body.is_async) return true;
     for (body.blocks.items) |blk_rec| {
@@ -1528,8 +1533,7 @@ pub fn hasBodyAsyncOperations(body: *const MirBody) bool {
         for (0..blk_rec.inst_len) |inst_k| {
             const inst = body.insts.get(body.block_insts.items[blk_rec.inst_start + inst_k].asInt());
             if (inst.op == .intrinsic_op and
-                inst.aux_u16 >= FIRST_ASYNC_INTRINSIC and
-                inst.aux_u16 <= LAST_ASYNC_INTRINSIC)
+                @as(MirIntrinsicKind, @fromBackingInt(inst.aux_u16)).isAsyncRuntimeOp())
             {
                 return true;
             }
@@ -2033,7 +2037,10 @@ pub fn analyzeAsyncModule(
                         .start_byte = 0,
                         .end_byte = 0,
                     };
-                    const sym_idx = bodies[body_i].symbol_index;
+                    var sym_idx = bodies[body_i].symbol_index;
+                    if (sym_idx.isNone() and !bodies[body_i].def_id.isNone()) {
+                        sym_idx = sym_table.def_to_symbol.get(bodies[body_i].def_id.asInt()) orelse .none;
+                    }
                     if (!sym_idx.isNone() and sym_idx.asInt() < sym_table.symbols.items.len) {
                         span = sym_table.getSymbol(sym_idx).decl_span;
                     }

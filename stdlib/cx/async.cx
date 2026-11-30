@@ -1,0 +1,3443 @@
+/# Structured Async Runtime, Deterministic `SimReactor`, and Zero-Heap Channels (`cx.async`)
+/#
+/# Re-exports `core.async` coroutine, nursery, and cancellation primitives alongside `Duration`-ergonomic
+/# `sleep` and `with_timeout`, `bounded_worker_count`, 64-byte `InFlightOpSlot` / `CompletionReaper` DMA
+/# quarantine (`Fix-08B`), deterministic `SimReactor`, and zero-heap `Mutex`, `Semaphore`, `Notify`, and `Channel[T]`.
+/#
+/# Intrusive waiter queues obey the Two-Sided Waiter Lifetime Law (`Critiques C-01 & C-05`): notifiers
+/# complete payload/state handoff and copy `Waker` prior to spinlock release, while waiter `defer` guards
+/# always re-acquire the spinlock before coroutine frame exit to unlink or forward raced grants/items.
+
+pub use core.async.{
+    ASYNC_INLINE_CAP_BYTES,
+    CancelSource,
+    CancelToken,
+    IoSubmission,
+    Poll,
+    Reactor,
+    ReactorCtx,
+    ReactorVTable,
+    SIM_OP_ACCEPT,
+    SIM_OP_CLOSE,
+    SIM_OP_CONNECT,
+    SIM_OP_ENV_OP,
+    SIM_OP_FS_CLOSE,
+    SIM_OP_FS_DIR_OP,
+    SIM_OP_FS_LOCK,
+    SIM_OP_FS_MATERIALIZE,
+    SIM_OP_FS_MMAP,
+    SIM_OP_FS_OPEN,
+    SIM_OP_FS_OP_BENEATH,
+    SIM_OP_FS_RENAME_ATOMIC,
+    SIM_OP_FS_RESOLVE,
+    SIM_OP_FS_RW,
+    SIM_OP_FS_SEEK,
+    SIM_OP_FS_STAT,
+    SIM_OP_FS_SYNC,
+    SIM_OP_FS_WATCH_POLL,
+    SIM_OP_FUTEX,
+    SIM_OP_NET_BIND,
+    SIM_OP_NET_LISTEN,
+    SIM_OP_NET_RECVFROM,
+    SIM_OP_NET_RESOLVE,
+    SIM_OP_NET_SENDTO,
+    SIM_OP_NET_SOCKET,
+    SIM_OP_NET_SOCKOPT,
+    SIM_OP_NOP,
+    SIM_OP_PROC_OP,
+    SIM_OP_READ,
+    SIM_OP_SLEEP_NS,
+    SIM_OP_STDIO_RW,
+    SIM_OP_TIMER,
+    SIM_OP_WRITE,
+    SIM_UNHANDLED_SENTINEL,
+    TASK_HEADER_BYTES_64,
+    TaskGroup,
+    TaskHandle,
+    TaskHeader,
+    TimeoutError,
+    Waker,
+    YieldNow,
+    block_on,
+    task_group,
+    yield_now,
+};
+
+use core.atomic.{AtomicBool, AtomicU32, AtomicUsize};
+use cx.col.Vec;
+use cx.math.widening_mul_u64;
+use cx.mem.{AllocatorHandle, Arena, Layout};
+use cx.sync.hardware_concurrency;
+use cx.time.Duration;
+
+// ---------------------------------------- TYPES ----------------------------------------
+// ------------- DMA Quarantine & CompletionReaper --------------
+/| Lifecycle state of a 64-byte proactor `InFlightOpSlot` (`stage0/src/sim_seam.zig` `0..3` parity).
+@derive(Copy, Equatable, Debug)
+pub enum SlotState: u8 {
+    /| Slot is unoccupied and available for submission (`0`).
+    Idle = 0,
+    /| Kernel proactor or simulated DMA operation is currently active (`1`).
+    InFlight = 1,
+    /| Caller canceled while kernel DMA remained active; slot is quarantined until CQE arrival (`2`).
+    CanceledQuarantined = 2,
+    /| Kernel CQE arrived before cancellation and awaits caller `reap()` (`3`).
+    CompletedUnreaped = 3,
+}
+
+/| Outcome returned by `CompletionReaper.cancel_or_quarantine` (`stage0/src/sim_seam.zig` `0..3` parity).
+@derive(Copy, Equatable, Debug)
+pub enum ReaperAction: u8 {
+    /| Completed unreaped slot was retired immediately back to `Idle` (`0`).
+    Reclaimed = 0,
+    /| Active `InFlight` slot transitioned to `CanceledQuarantined` awaiting kernel CQE (`1`).
+    Quarantined = 1,
+    /| Slot was already `Idle` for the matching generation (`2`).
+    AlreadyIdle = 2,
+    /| Slot index was out of range or generation did not match (`3`).
+    InvalidGeneration = 3,
+}
+
+/| Orphan OS or `SimReactor` descriptor cleanup policy for `CanceledQuarantined` slots (`Fix-08B`).
+@derive(Copy, Equatable, Debug)
+pub enum ResourceCleanupKind: u8 {
+    /| Operation produces no orphan descriptor on late completion (`0`).
+    NoResource = 0,
+    /| Late CQE `result_code >= 0` carries an orphan socket descriptor to close (`1`).
+    CloseSocket = 1,
+    /| Late CQE `result_code >= 0` carries an orphan file/directory descriptor to close (`2`).
+    CloseFd = 2,
+    /| Slot `fd_slot >= 0` carries a pre-allocated socket handle (e.g., `AcceptEx`) to close (`3`).
+    CloseSlotSocket = 3,
+    /| Slot `fd_slot >= 0` carries an owned file descriptor to close (`4`).
+    CloseSlotFd = 4,
+}
+
+/| Exact 64-byte (`1` cache line) proactor DMA tracking slot on 64-bit targets (`Fix-08B`).
+@cfg(target.ptr_width == 64) @repr(C, align: 64)
+pub struct InFlightOpSlot {
+    /| Low 8 bits encode `SlotState`; upper 24 bits hold reserved slot flags.
+    pub state: AtomicU32,
+    /| Monotonic ABA generation counter incremented on each `submit`.
+    pub generation: AtomicU32,
+    /| Kernel or `SimReactor` completion result (`bytes` or negative errno).
+    pub result_code: i64,
+    /| Registered DMA buffer base address (`0` when bufferless or retired).
+    pub buf_ptr: usize,
+    /| Registered DMA buffer byte length (`0` when bufferless).
+    pub buf_len: u32,
+    /| Associated file descriptor or virtual handle (`-1` when unused).
+    pub fd_slot: i32,
+    /| Task wakeup handle notified when `InFlight` transitions to `CompletedUnreaped`.
+    pub waker: Waker,
+    /| Submitted `SIM_OP_*` operation opcode.
+    pub op_kind: u8,
+    /| Orphan descriptor cleanup policy executed if a canceled slot produces a live handle.
+    pub cleanup_kind: ResourceCleanupKind,
+    /| Trailing cache-line pad rounding `InFlightOpSlot` to exact `64` bytes.
+    _pad_tail: [u8; 14] = [0; 14],
+}
+
+/| Exact 64-byte (`1` cache line) proactor DMA tracking slot on 32-bit `wasm32` targets (`Fix-08B`).
+@cfg(target.ptr_width == 32) @repr(C, align: 64)
+pub struct InFlightOpSlot {
+    /| Low 8 bits encode `SlotState`; upper 24 bits hold reserved slot flags.
+    pub state: AtomicU32,
+    /| Monotonic ABA generation counter incremented on each `submit`.
+    pub generation: AtomicU32,
+    /| Kernel or `SimReactor` completion result (`bytes` or negative errno).
+    pub result_code: i64,
+    /| Registered DMA buffer base address (`0` when bufferless or retired).
+    pub buf_ptr: usize,
+    /| Registered DMA buffer byte length (`0` when bufferless).
+    pub buf_len: u32,
+    /| Associated file descriptor or virtual handle (`-1` when unused).
+    pub fd_slot: i32,
+    /| Task wakeup handle notified when `InFlight` transitions to `CompletedUnreaped`.
+    pub waker: Waker,
+    /| Submitted `SIM_OP_*` operation opcode.
+    pub op_kind: u8,
+    /| Orphan descriptor cleanup policy executed if a canceled slot produces a live handle.
+    pub cleanup_kind: ResourceCleanupKind,
+    /| Trailing cache-line pad rounding `InFlightOpSlot` to exact `64` bytes on 32-bit targets.
+    _pad_tail: [u8; 26] = [0; 26],
+}
+
+/| Bounded proactor slot table enforcing `Fix-08B` DMA buffer quarantine across task cancellation.
+pub struct CompletionReaper {
+    /| Contiguous `64 B`-aligned slot table (lazily populated on first `submit` when `new()`).
+    slots: Vec[InFlightOpSlot],
+    /| Maximum slot capacity configured for lazy initialization.
+    max_slots: u32,
+    /| Count of slots currently in `SlotState.InFlight`.
+    in_flight: u32,
+    /| Count of slots currently in `SlotState.CanceledQuarantined`.
+    quarantined: u32,
+    /| Count of slots currently in `SlotState.CompletedUnreaped`.
+    completed_unreaped: u32,
+}
+
+// ------------------ Deterministic SimReactor ------------------
+/| C-ABI completion queue entry written by `ReactorVTable.poll_or_park` (`16 B`).
+@repr(C) @derive(Copy, Equatable, Debug)
+pub struct SimCqe {
+    /| Packed `(generation << 32) | slot_index` completion correlation token.
+    pub user_data: u64,
+    /| Completion byte count or negative errno result.
+    pub result: i32,
+    /| Proactor completion flags (`0` by default).
+    pub flags: u32,
+}
+
+/| Typed 8-word C-ABI dispatch table ABI-identical to `ReactorVTable` (`DR-18` §2.1).
+@repr(C)
+struct SimTypedReactorVTable {
+    /| Slot `0`: virtual monotonic nanosecond clock hook.
+    monotonic_ns: (extern "C" fn(*mut opaque) -> u64)?,
+    /| Slot `1`: virtual Unix-epoch wall clock hook.
+    wall_epoch_ns: (extern "C" fn(*mut opaque) -> i64)?,
+    /| Slot `2`: deterministic `WyRand` entropy byte-fill hook.
+    fill_rng: (extern "C" fn(*mut opaque, *mut u8, usize) -> i32)?,
+    /| Slot `3`: simulated timer, sleep, futex, and loopback I/O submission hook.
+    submit_io: (extern "C" fn(*mut opaque, *IoSubmission) -> i64)?,
+    /| Slot `4`: virtual timer and `CompletionReaper` cancellation hook.
+    cancel_io: (extern "C" fn(*mut opaque, u32, u16))?,
+    /| Slot `5`: CQE drain and zero-latency virtual clock jump hook.
+    poll_or_park: (extern "C" fn(*mut opaque, *mut SimCqe, usize, bool) -> usize)?,
+    /| Slot `6`: cooperative task yield notification hook.
+    yield_task: (extern "C" fn(*mut opaque, u8))?,
+    /| Slot `7`: deterministic `BUGGIFY` fault-injection hook (`prob_ppm` in `0..=1_000_000`).
+    buggify_gate: (extern "C" fn(*mut opaque, u64, u32) -> bool)?,
+}
+
+/| Binary min-heap entry representing a pending virtual timer inside `SimReactor`.
+@repr(C) @derive(Copy)
+struct SimTimerEntry {
+    /| Monotonic nanosecond deadline at which this timer fires.
+    deadline_ns: u64,
+    /| Monotonic insertion sequence preserving deterministic FIFO order on equal deadlines.
+    seq: u64,
+    /| Assigned timer identifier (`>= SIM_TIMER_ID_BASE`).
+    timer_id: u32,
+    /| 16-bit generation tag paired with `timer_id` in `cancel_io`.
+    generation: u16,
+    /| `true` once `cancel_io` has invalidated this timer entry.
+    is_canceled: bool,
+    /| Reserved alignment byte.
+    _pad: u8 = 0,
+}
+
+/| Simulated in-memory unidirectional/paired loopback endpoint inside `SimReactor`.
+struct SimLoopbackEndpoint {
+    /| Unread byte queue written by the peer endpoint.
+    rx_bytes: Vec[u8],
+    /| Read cursor offset into `rx_bytes`.
+    read_pos: usize,
+    /| Paired peer descriptor index (`-1` when unconnected).
+    peer_fd: i32,
+    /| `true` once `SIM_OP_CLOSE` has been issued on this endpoint.
+    is_closed: bool,
+}
+
+/| Pure-`.cx` deterministic virtual-clock, `WyRand` PRNG, loopback-I/O, and `BUGGIFY` simulation reactor.
+pub struct SimReactor {
+    /| Embedded 8-word C-ABI dispatch vtable referenced by `as_reactor()`.
+    vtable: SimTypedReactorVTable,
+    /| Current `WyRand` 64-bit state advanced deterministically from `seed`.
+    prng_state: u64,
+    /| Virtual monotonic clock in nanoseconds (starts at `1_000_000_000` = `1s`).
+    virtual_mono_ns: u64,
+    /| Virtual Unix-epoch wall clock in nanoseconds (starts at `2026-01-01T00:00:00Z`).
+    virtual_wall_ns: u64,
+    /| Monotonic sequence counter breaking ties in the timer min-heap.
+    next_timer_seq: u64,
+    /| Monotonic counter of cooperative `yield_task` notifications observed.
+    yield_count: u64,
+    /| Next timer identifier offset (`0..0x3FFF_FFFF`, shifted by `SIM_TIMER_ID_BASE`).
+    next_timer_offset: u32,
+    /| Rolling 16-bit timer generation counter (`>= 1`).
+    next_timer_gen: u16,
+    /| Binary min-heap of active virtual timers ordered by `(deadline_ns, seq)`.
+    timers: Vec[SimTimerEntry],
+    /| Ready `SimCqe` completions queued for the next `poll_or_park` drain.
+    ready_cqes: Vec[SimCqe],
+    /| Simulated socket/pipe endpoints indexed by virtual descriptor `fd`.
+    endpoints: Vec[SimLoopbackEndpoint],
+    /| Embedded `CompletionReaper` tracking simulated in-flight DMA slots and cancellations.
+    reaper_state: CompletionReaper,
+}
+
+// ------------ Intrusive Async Sync & Channel Types ------------
+/| Error returned by `Channel.send` when the channel closes or the caller task is canceled.
+@derive(Copy, Equatable, Debug)
+pub enum SendError[T] {
+    /| Channel was closed via `close()`; returns unconsumed payload `T`.
+    Closed(T),
+    /| Enclosing `context.cancel_token` canceled before send completed; returns unconsumed `T`.
+    Canceled(T),
+}
+
+/| Error returned by `Channel.recv` when closed & drained or when the caller task is canceled.
+@derive(Copy, Equatable, Debug)
+pub enum RecvError: u8 {
+    /| Channel is closed and all buffered items have been drained (`1`).
+    Closed = 1,
+    /| Enclosing `context.cancel_token` signaled cancellation before an item arrived (`2`).
+    Canceled = 2,
+}
+
+/| Immediate non-suspending failure reason returned by `Channel.try_send`.
+@derive(Copy, Equatable, Debug)
+pub enum TrySendError[T] {
+    /| Ring buffer is full (or rendezvous `capacity == 0` has no parked receiver); returns `T`.
+    Full(T),
+    /| Channel was closed via `close()`; returns `T`.
+    Closed(T),
+}
+
+/| Immediate non-suspending failure reason returned by `Channel.try_recv`.
+@derive(Copy, Equatable, Debug)
+pub enum TryRecvError: u8 {
+    /| No buffered item or waiting rendezvous sender is currently available (`1`).
+    Empty = 1,
+    /| Channel is closed and empty (`2`).
+    Closed = 2,
+}
+
+/| Coroutine-frame-pinned intrusive doubly-linked waiter node (`0` heap allocations per wait, `Critique C-01`).
+@repr(C)
+struct WaiterNode {
+    /| Address of next waiter toward the FIFO tail (`0` at tail or when unlinked).
+    next_addr: usize,
+    /| Address of previous waiter toward the FIFO head (`0` at head or when unlinked).
+    prev_addr: usize,
+    /| Snapshot of the parked task's `Waker` copied prior to spinlock release.
+    waker: Waker,
+    /| Broadcast generation observed when enqueued (used by `Notify.notify_waiters`).
+    observed_gen: u64,
+    /| Atomic state word (`0 = WAITER_WAITING`, `1 = WAITER_NOTIFIED`, `2 = WAITER_CANCELED`).
+    state: AtomicU32,
+    /| Wakeup flavor tag (`NOTIFY_KIND_ONE` vs `NOTIFY_KIND_BROADCAST` for `Notify` baton recovery).
+    wake_kind: u32,
+}
+
+/| Interior-mutable state of `cx.async.Mutex` guarded by `queue_lock`.
+@repr(C)
+struct AsyncMutexInner {
+    /| Short-hold TTAS spinlock protecting `is_locked_flag`, `wait_head_addr`, and `wait_tail_addr`.
+    queue_lock: AtomicBool,
+    /| `true` while held by an active owner or in-flight baton handoff.
+    is_locked_flag: bool,
+    /| Address of FIFO intrusive `WaiterNode` head (`0` when empty).
+    wait_head_addr: usize,
+    /| Address of FIFO intrusive `WaiterNode` tail (`0` when empty).
+    wait_tail_addr: usize,
+}
+
+/| Zero-heap task-parking mutual exclusion lock with FIFO intrusive waiter handoff (`Critique C-01`).
+@repr(C)
+pub struct Mutex {
+    /| Backing interior-mutable queue and lock flag state.
+    inner: AsyncMutexInner,
+}
+
+/| Interior-mutable state of `cx.async.Semaphore` guarded by `queue_lock`.
+@repr(C)
+struct SemaphoreInner {
+    /| Short-hold TTAS spinlock protecting `permits`, `wait_head_addr`, and `wait_tail_addr`.
+    queue_lock: AtomicBool,
+    /| Available unacquired permits (`0` whenever `wait_head_addr != 0`).
+    permits: AtomicU32,
+    /| Address of FIFO intrusive `WaiterNode` head (`0` when empty).
+    wait_head_addr: usize,
+    /| Address of FIFO intrusive `WaiterNode` tail (`0` when empty).
+    wait_tail_addr: usize,
+}
+
+/| Zero-heap counting semaphore for bounded concurrency and cooperative resource gating (`STD-03`).
+@repr(C)
+pub struct Semaphore {
+    /| Backing interior-mutable permit count and waiter queue.
+    inner: SemaphoreInner,
+}
+
+/| Interior-mutable state of `cx.async.Notify` guarded by `queue_lock`.
+@repr(C)
+struct NotifyInner {
+    /| Short-hold TTAS spinlock protecting `has_permit`, `broadcast_gen`, `wait_head_addr`, and `wait_tail_addr`.
+    queue_lock: AtomicBool,
+    /| Stored single-waiter permit set by `notify_one()` when no waiter was queued.
+    has_permit: bool,
+    /| Monotonic generation incremented on every `notify_waiters()` broadcast.
+    broadcast_gen: u64,
+    /| Address of FIFO intrusive `WaiterNode` head (`0` when empty).
+    wait_head_addr: usize,
+    /| Address of FIFO intrusive `WaiterNode` tail (`0` when empty).
+    wait_tail_addr: usize,
+}
+
+/| Zero-heap single-permit and broadcast task notification primitive (`STD-03`, `Critique C-01`).
+@repr(C)
+pub struct Notify {
+    /| Backing interior-mutable notification state and waiter queue.
+    inner: NotifyInner,
+}
+
+/| Coroutine-frame-pinned typed channel waiter carrying an inline `T?` handoff slot (`Critique C-05`).
+@repr(C)
+struct ChanWaiter[T] {
+    /| Address of next waiter toward the send or recv FIFO tail (`0` when unlinked).
+    next_addr: usize,
+    /| Address of previous waiter toward the send or recv FIFO head (`0` when unlinked).
+    prev_addr: usize,
+    /| Snapshot of the parked sender or receiver task's `Waker`.
+    waker: Waker,
+    /| Inline payload transfer slot (`.Some(item)` on parked sender or woken receiver).
+    slot: T?,
+    /| Atomic state word (`0 = CHAN_WAIT_PENDING`, `1 = CHAN_WAIT_HANDOFF`, `2 = CHAN_WAIT_CLOSED`).
+    state: AtomicU32,
+}
+
+/| Interior-mutable ring buffer and dual FIFO waiter queues backing `Channel[T]`.
+@repr(C)
+struct ChannelInner[T] {
+    /| Short-hold TTAS spinlock protecting ring indices, closure state, and waiter queues.
+    queue_lock: AtomicBool,
+    /| Atomic closed flag readable lock-free via `Acquire` and mutated under `queue_lock`.
+    is_closed_flag: AtomicBool,
+    /| Contiguous ring buffer address (`@align_of[T]()` when `cap == 0` or ZST).
+    buf_addr: usize,
+    /| Ring buffer capacity (`0` selects zero-buffer rendezvous mode).
+    cap: usize,
+    /| Ring buffer read cursor in `0..cap`.
+    head_idx: usize,
+    /| Number of buffered items currently stored in `buf_addr` (`0` when `cap == 0`).
+    elem_len: AtomicUsize,
+    /| Overflow FIFO queue holding raced handoff items recovered from canceled receivers (`Critique C-05`).
+    requeued: Vec[T],
+    /| Atomic count of items currently stored in `requeued` for lock-free `len()` / `is_empty()` queries.
+    requeued_len: AtomicUsize,
+    /| Backing allocator handle (`context.allocator` or `Arena`) used to release `buf_addr` on drop.
+    alloc: AllocatorHandle,
+    /| Address of parked sender FIFO head (`0` when empty).
+    send_head_addr: usize,
+    /| Address of parked sender FIFO tail (`0` when empty).
+    send_tail_addr: usize,
+    /| Address of parked receiver FIFO head (`0` when empty).
+    recv_head_addr: usize,
+    /| Address of parked receiver FIFO tail (`0` when empty).
+    recv_tail_addr: usize,
+}
+
+/| Bounded MPMC ring-buffer and `capacity == 0` rendezvous channel (`STD-03` §1.3, `Critique C-05`).
+@repr(C)
+pub struct Channel[T] {
+    /| Backing interior-mutable ring buffer and intrusive sender/receiver waiter queues.
+    inner: ChannelInner[T],
+}
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| Default `CompletionReaper` table capacity when constructed via `CompletionReaper.new()` (`64` slots).
+const DEFAULT_REAPER_CAPACITY: u32 = 64;
+
+/| Low 8-bit `SlotState` mask inside `InFlightOpSlot.state`.
+const SLOT_STATE_MASK: u32 = 0xFF_u32;
+
+/| Maximum default worker count returned by `bounded_worker_count()` (`STD-03` §2.2).
+const MAX_BOUNDED_WORKERS: u32 = 8;
+
+/| Initial virtual monotonic timestamp on `SimReactor.new` (`1_000_000_000 ns` = `1s`).
+const SIM_INITIAL_MONO_NS: u64 = 1_000_000_000_u64;
+
+/| Initial virtual wall-clock timestamp on `SimReactor.new` (`2026-01-01T00:00:00Z` in ns).
+const SIM_INITIAL_WALL_NS: u64 = 1_767_225_600_000_000_000_u64;
+
+/| Base offset distinguishing `SimReactor` virtual timer IDs from `CompletionReaper` DMA slot indices.
+const SIM_TIMER_ID_BASE: u32 = 0x4000_0000_u32;
+
+/| Wyhash v4.3 `P0` stream increment constant for `SimReactor` `WyRand` (`0x2D35_8DCC_AA6C_78A5`).
+const SIM_WYRAND_INC: u64 = 0x2D35_8DCC_AA6C_78A5_u64;
+
+/| Wyhash v4.3 `P1` XOR mixer constant for `SimReactor` `WyRand` (`0x8BB8_4B93_962E_ACC9`).
+const SIM_WYRAND_MIX: u64 = 0x8BB8_4B93_962E_ACC9_u64;
+
+/| `SIM_OP_FUTEX` timed-wait sub-flag matching `cx.sync.futex.wait_timeout` (`1`).
+const SIM_FUTEX_FLAG_WAIT_TIMEOUT: u8 = 1;
+
+/| Simulated POSIX `-EAGAIN` (`-11`) returned on non-blocking empty loopback read.
+const SIM_ERR_AGAIN: i64 = -11_i64;
+
+/| Simulated POSIX `-EBADF` (`-9`) returned on invalid or closed loopback descriptor.
+const SIM_ERR_BADF: i64 = -9_i64;
+
+/| Simulated POSIX `-EPIPE` (`-32`) returned when writing to a loopback pipe whose peer closed.
+const SIM_ERR_PIPE: i64 = -32_i64;
+
+/| Intrusive `WaiterNode` state while still linked in a wait queue (`0`).
+const WAITER_WAITING: u32 = 0;
+
+/| Intrusive `WaiterNode` state after a notifier unlinked the node and granted wakeup (`1`).
+const WAITER_NOTIFIED: u32 = 1;
+
+/| Intrusive `WaiterNode` state after cancellation unlinked the node before wakeup (`2`).
+const WAITER_CANCELED: u32 = 2;
+
+/| `Notify` wakeup tag indicating a single-consumer `notify_one()` baton (`1`).
+const NOTIFY_KIND_ONE: u32 = 1;
+
+/| `Notify` wakeup tag indicating a `notify_waiters()` broadcast (`2`).
+const NOTIFY_KIND_BROADCAST: u32 = 2;
+
+/| `ChanWaiter` state while queued awaiting handoff or closure (`0`).
+const CHAN_WAIT_PENDING: u32 = 0;
+
+/| `ChanWaiter` state after payload transfer completed under `queue_lock` (`1`).
+const CHAN_WAIT_HANDOFF: u32 = 1;
+
+/| `ChanWaiter` state after `Channel.close()` unlinked and woke the waiter (`2`).
+const CHAN_WAIT_CLOSED: u32 = 2;
+
+comptime {
+    @compile_assert(
+        @size_of[InFlightOpSlot]() == 64_usize,
+        "InFlightOpSlot must occupy exactly 64 bytes (1 cache line)",
+    );
+    @compile_assert(
+        @size_of[SimTypedReactorVTable]() == @size_of[ReactorVTable](),
+        "SimTypedReactorVTable must match ReactorVTable byte size",
+    );
+}
+
+// -------------------------------------- INTERNALS --------------------------------------
+// ----------------- Spinlock & Pointer Helpers -----------------
+/| Returns a well-aligned non-null sentinel pointer `@align_of[T]()` for empty or ZST channel buffers.
+fn dangling_slot_ptr[T]() -> *mut T {
+    @align_of[T]() as *mut T
+}
+
+/| Acquires short-hold TTAS spinlock `flag_ptr` (`ns`-scale critical sections; never held across `.await` or `wake()`).
+@std_cap_boundary(clears: [unsafe_op])
+fn spin_acquire(flag_ptr: *AtomicBool, /) {
+    if flag_ptr.is_null() {
+        return;
+    }
+    let flag_ref: &AtomicBool = unsafe {
+        &flag_ptr.*
+    };
+    loop {
+        if not flag_ref.swap(true, order: .Acquire) {
+            return;
+        }
+        while flag_ref.load(order: .Relaxed) {
+            unsafe {
+                @atomic_fence(0_u8);
+            }
+        }
+    }
+}
+
+/| Releases short-hold TTAS spinlock `flag_ptr` with `Release` ordering.
+@std_cap_boundary(clears: [unsafe_op])
+fn spin_release(flag_ptr: *AtomicBool, /) {
+    if flag_ptr.is_null() {
+        return;
+    }
+    unsafe {
+        (&flag_ptr.*).store(false, order: .Release);
+    }
+}
+
+/| Extracts and clears `&mut T?` in $O(1)$, returning the owned payload or `.None`.
+fn take_opt_slot[T](opt_ref: &mut T?, /) -> T? {
+    var empty_opt: T? = .None;
+    core.mem.swap(opt_ref, &mut empty_opt);
+    empty_opt
+}
+
+/| Unending cooperative park future raced inside `sleep(dur)` against `core.async.with_timeout`.
+async fn park_until_canceled() {
+    let sentinel_word: u32 = 1;
+    loop {
+        if context.cancel_token.is_canceled() {
+            return;
+        }
+        core.async.park_if_eq(&raw sentinel_word, 1_u32).await;
+    }
+}
+
+// --------------- Intrusive WaiterNode Queue Ops ---------------
+/| Constructs an unlinked `WaiterNode` in `WAITER_WAITING` state carrying `initial_waker`.
+fn make_waiting_node(initial_waker: Waker, observed_gen: u64, /) -> WaiterNode {
+    WaiterNode {
+        next_addr: 0_usize,
+        prev_addr: 0_usize,
+        waker: initial_waker,
+        observed_gen,
+        state: AtomicU32.new(WAITER_WAITING),
+        wake_kind: 0_u32,
+    }
+}
+
+/| Appends `node_addr` (`*mut WaiterNode` as `usize`) at the tail of `(head_addr, tail_addr)` under `queue_lock`.
+unsafe fn waiter_push_back(
+    head_addr: &mut usize,
+    tail_addr: &mut usize,
+    node_addr: usize,
+    /,
+) {
+    let node_ptr = node_addr as *mut WaiterNode;
+    if node_ptr.is_null() {
+        return;
+    }
+    let prev_tail_addr: usize = tail_addr.*;
+    let prev_tail = prev_tail_addr as *mut WaiterNode;
+    node_ptr.*.next_addr = 0_usize;
+    node_ptr.*.prev_addr = prev_tail_addr;
+    if prev_tail.is_null() {
+        head_addr.* = node_addr;
+    } else {
+        prev_tail.*.next_addr = node_addr;
+    }
+    tail_addr.* = node_addr;
+}
+
+/| Pops and unlinks the FIFO head from `(head_addr, tail_addr)` while caller holds `queue_lock`.
+unsafe fn waiter_pop_front(
+    head_addr: &mut usize,
+    tail_addr: &mut usize,
+    /,
+) -> *mut WaiterNode {
+    let head_ptr = (head_addr.*) as *mut WaiterNode;
+    if head_ptr.is_null() {
+        return head_ptr;
+    }
+    let next_addr: usize = head_ptr.*.next_addr;
+    let next_ptr = next_addr as *mut WaiterNode;
+    head_addr.* = next_addr;
+    if next_ptr.is_null() {
+        tail_addr.* = 0_usize;
+    } else {
+        next_ptr.*.prev_addr = 0_usize;
+    }
+    head_ptr.*.next_addr = 0_usize;
+    head_ptr.*.prev_addr = 0_usize;
+    head_ptr
+}
+
+/| Unlinks `node_addr` (`*mut WaiterNode` as `usize`) from `(head_addr, tail_addr)` in $O(1)$ under `queue_lock`.
+unsafe fn waiter_unlink(
+    head_addr: &mut usize,
+    tail_addr: &mut usize,
+    node_addr: usize,
+    /,
+) {
+    let node_ptr = node_addr as *mut WaiterNode;
+    if node_ptr.is_null() {
+        return;
+    }
+    let prev_addr: usize = node_ptr.*.prev_addr;
+    let next_addr: usize = node_ptr.*.next_addr;
+    let prev_ptr = prev_addr as *mut WaiterNode;
+    let next_ptr = next_addr as *mut WaiterNode;
+    if prev_ptr.is_null() {
+        if head_addr.* == node_addr {
+            head_addr.* = next_addr;
+        }
+    } else {
+        prev_ptr.*.next_addr = next_addr;
+    }
+    if next_ptr.is_null() {
+        if tail_addr.* == node_addr {
+            tail_addr.* = prev_addr;
+        }
+    } else {
+        next_ptr.*.prev_addr = prev_addr;
+    }
+    node_ptr.*.next_addr = 0_usize;
+    node_ptr.*.prev_addr = 0_usize;
+}
+
+// --------------- Intrusive ChanWaiter Queue Ops ---------------
+/| Appends `node_addr` (`*mut ChanWaiter[T]` as `usize`) at the tail of `(head_addr, tail_addr)` under `queue_lock`.
+unsafe fn chan_waiter_push_back[T](
+    head_addr: &mut usize,
+    tail_addr: &mut usize,
+    node_addr: usize,
+    /,
+) {
+    let node_ptr = node_addr as *mut ChanWaiter[T];
+    if node_ptr.is_null() {
+        return;
+    }
+    let prev_tail_addr: usize = tail_addr.*;
+    let prev_tail = prev_tail_addr as *mut ChanWaiter[T];
+    node_ptr.*.next_addr = 0_usize;
+    node_ptr.*.prev_addr = prev_tail_addr;
+    if prev_tail.is_null() {
+        head_addr.* = node_addr;
+    } else {
+        prev_tail.*.next_addr = node_addr;
+    }
+    tail_addr.* = node_addr;
+}
+
+/| Pops and unlinks the FIFO head from typed `(head_addr, tail_addr)` while caller holds `queue_lock`.
+unsafe fn chan_waiter_pop_front[T](
+    head_addr: &mut usize,
+    tail_addr: &mut usize,
+    /,
+) -> *mut ChanWaiter[T] {
+    let head_ptr = (head_addr.*) as *mut ChanWaiter[T];
+    if head_ptr.is_null() {
+        return head_ptr;
+    }
+    let next_addr: usize = head_ptr.*.next_addr;
+    let next_ptr = next_addr as *mut ChanWaiter[T];
+    head_addr.* = next_addr;
+    if next_ptr.is_null() {
+        tail_addr.* = 0_usize;
+    } else {
+        next_ptr.*.prev_addr = 0_usize;
+    }
+    head_ptr.*.next_addr = 0_usize;
+    head_ptr.*.prev_addr = 0_usize;
+    head_ptr
+}
+
+/| Unlinks `node_addr` (`*mut ChanWaiter[T]` as `usize`) from `(head_addr, tail_addr)` in $O(1)$ under `queue_lock`.
+unsafe fn chan_waiter_unlink[T](
+    head_addr: &mut usize,
+    tail_addr: &mut usize,
+    node_addr: usize,
+    /,
+) {
+    let node_ptr = node_addr as *mut ChanWaiter[T];
+    if node_ptr.is_null() {
+        return;
+    }
+    let prev_addr: usize = node_ptr.*.prev_addr;
+    let next_addr: usize = node_ptr.*.next_addr;
+    let prev_ptr = prev_addr as *mut ChanWaiter[T];
+    let next_ptr = next_addr as *mut ChanWaiter[T];
+    if prev_ptr.is_null() {
+        if head_addr.* == node_addr {
+            head_addr.* = next_addr;
+        }
+    } else {
+        prev_ptr.*.next_addr = next_addr;
+    }
+    if next_ptr.is_null() {
+        if tail_addr.* == node_addr {
+            tail_addr.* = prev_addr;
+        }
+    } else {
+        next_ptr.*.prev_addr = prev_addr;
+    }
+    node_ptr.*.next_addr = 0_usize;
+    node_ptr.*.prev_addr = 0_usize;
+}
+
+// --------------- Host CPU Count for Worker Cap ----------------
+/| Queries online logical CPU count via `cx.sync.hardware_concurrency()`, clamped to `1..=8`.
+fn query_online_cpus() -> u32 {
+    let count: u32 = hardware_concurrency();
+    if count <= 1_u32 => 1_u32
+        else if count > MAX_BOUNDED_WORKERS => MAX_BOUNDED_WORKERS
+        else count
+}
+
+// ------------------- Reaper Orphan Cleanup --------------------
+/| Infers the default `ResourceCleanupKind` for descriptor-producing `SIM_OP_*` opcodes.
+fn default_cleanup_for_op(op_kind: u8, /) -> ResourceCleanupKind {
+    match op_kind {
+        SIM_OP_ACCEPT | SIM_OP_NET_SOCKET => .CloseSocket,
+        SIM_OP_FS_OPEN => .CloseFd,
+        _ => .NoResource,
+    }
+}
+
+/| Closes an orphaned Linux file or socket descriptor produced by a canceled proactor slot.
+@cfg(target.os == "linux")
+fn host_close_orphan_handle(raw_handle: i64, is_socket: bool, /) {
+    _ = is_socket;
+    if raw_handle < 0_i64 {
+        return;
+    }
+    unsafe {
+        _ = core.sys.linux.linux_close(raw_handle as i32);
+    }
+}
+
+/| Closes an orphaned macOS file or socket descriptor produced by a canceled proactor slot.
+@cfg(target.os == "macos")
+fn host_close_orphan_handle(raw_handle: i64, is_socket: bool, /) {
+    _ = is_socket;
+    if raw_handle < 0_i64 {
+        return;
+    }
+    unsafe {
+        _ = core.sys.macos.darwin_close(raw_handle as i32);
+    }
+}
+
+/| Closes an orphaned Win32 `HANDLE` or Winsock `SOCKET` produced by a canceled proactor slot.
+@cfg(target.os == "windows")
+fn host_close_orphan_handle(raw_handle: i64, is_socket: bool, /) {
+    if raw_handle < 0_i64 {
+        return;
+    }
+    let raw_word = raw_handle as usize;
+    if is_socket {
+        unsafe {
+            _ = core.sys.windows.win32_closesocket(raw_word);
+        }
+    } else {
+        unsafe {
+            _ = core.sys.windows.win32_close_handle(raw_word as *mut opaque);
+        }
+    }
+}
+
+/| Closes an orphaned WASI descriptor produced by a canceled proactor slot.
+@cfg(target.os == "wasi")
+fn host_close_orphan_handle(raw_handle: i64, is_socket: bool, /) {
+    _ = is_socket;
+    if raw_handle < 0_i64 {
+        return;
+    }
+    unsafe {
+        _ = core.sys.wasi.wasi_fd_close(raw_handle as i32);
+    }
+}
+
+/| No-op orphan descriptor cleanup on freestanding targets.
+@cfg(target.os == "freestanding")
+fn host_close_orphan_handle(raw_handle: i64, is_socket: bool, /) {
+    _ = raw_handle;
+    _ = is_socket;
+}
+
+/| Closes any orphaned OS or `SimReactor` handle produced by a canceled proactor slot (`Fix-08B`).
+@std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync, indirect_opaque])
+fn close_quarantined_orphan(
+    cleanup_kind: ResourceCleanupKind,
+    result_code: i64,
+    slot_fd: i32,
+    /,
+) {
+    var target_handle = -1_i64;
+    var is_socket = false;
+    match cleanup_kind {
+        .NoResource => return,
+        .CloseSocket => {
+            if result_code < 0_i64 {
+                return;
+            }
+            target_handle = result_code;
+            is_socket = true;
+        },
+        .CloseFd => {
+            if result_code < 0_i64 {
+                return;
+            }
+            target_handle = result_code;
+        },
+        .CloseSlotSocket => {
+            if slot_fd < 0 {
+                return;
+            }
+            target_handle = slot_fd as i64;
+            is_socket = true;
+        },
+        .CloseSlotFd => {
+            if slot_fd < 0 {
+                return;
+            }
+            target_handle = slot_fd as i64;
+        },
+    }
+    let vt_ptr = context.reactor.vtable as *SimTypedReactorVTable;
+    if not vt_ptr.is_null() {
+        let submit_opt = unsafe {
+            vt_ptr.*.submit_io
+        };
+        if submit_opt is .Some(submit_cb) {
+            var sub = IoSubmission {
+                kind: if is_socket => SIM_OP_CLOSE else SIM_OP_FS_CLOSE,
+                flags: 0_u8,
+                worker_id: 0_u16,
+                fd_or_handle: (target_handle & 0x7FFF_FFFF_i64) as i32,
+                offset_or_ns: 0_u64,
+                buf_ptr: @default_init[*mut u8](),
+                buf_len: 0_u32,
+                slot_index: 0_u32,
+            };
+            if unsafe {
+                submit_cb(context.reactor_ctx.state, &raw mut sub)
+            }
+                != SIM_UNHANDLED_SENTINEL {
+                return;
+            }
+        }
+    }
+    host_close_orphan_handle(target_handle, is_socket);
+}
+
+// ------------- SimReactor Min-Heap & C-ABI Hooks --------------
+/| Returns `true` if `lhs` orders strictly before `rhs` in `SimReactor`'s timer min-heap.
+fn is_timer_earlier(lhs: &SimTimerEntry, rhs: &SimTimerEntry, /) -> bool {
+    if lhs.deadline_ns != rhs.deadline_ns {
+        return lhs.deadline_ns < rhs.deadline_ns;
+    }
+    lhs.seq < rhs.seq
+}
+
+/| Advances `*state` by one 64-bit `WyRand` step and returns the mixed pseudo-random output word.
+fn wyrand_step(state: &mut u64, /) -> u64 {
+    state.* = state.* +% SIM_WYRAND_INC;
+    let (lo, hi) = widening_mul_u64(state.*, state.* ^ SIM_WYRAND_MIX);
+    lo ^ hi
+}
+
+/| C-ABI `ReactorVTable.monotonic_ns` (`slot 0`) returning `SimReactor.virtual_mono_ns`.
+extern "C" fn sim_cb_monotonic_ns(ctx_raw: *mut opaque) -> u64 {
+    let sim_ptr = ctx_raw as *SimReactor;
+    if sim_ptr.is_null() {
+        return 0_u64;
+    }
+    unsafe {
+        sim_ptr.*.virtual_mono_ns
+    }
+}
+
+/| C-ABI `ReactorVTable.wall_epoch_ns` (`slot 1`) returning `SimReactor.virtual_wall_ns as i64`.
+extern "C" fn sim_cb_wall_epoch_ns(ctx_raw: *mut opaque) -> i64 {
+    let sim_ptr = ctx_raw as *SimReactor;
+    if sim_ptr.is_null() {
+        return 0_i64;
+    }
+    unsafe {
+        sim_ptr.*.virtual_wall_ns as i64
+    }
+}
+
+/| C-ABI `ReactorVTable.fill_rng` (`slot 2`) filling `out_ptr[0..out_len]` deterministically from `prng_state`.
+extern "C" fn sim_cb_fill_rng(ctx_raw: *mut opaque, out_ptr: *mut u8, out_len: usize) -> i32 {
+    let sim_ptr = ctx_raw as *mut SimReactor;
+    if sim_ptr.is_null() {
+        return -1;
+    }
+    if out_len == 0_usize {
+        return 0;
+    }
+    if out_ptr.is_null() {
+        return -1;
+    }
+    let sim_ref: &mut SimReactor = unsafe {
+        &mut sim_ptr.*
+    };
+    var offset: usize = 0;
+    while offset < out_len {
+        let word_bytes: [u8; 8] = @to_le_bytes(sim_ref.next_u64());
+        var lane: usize = 0;
+        while lane < 8_usize and (offset +% lane) < out_len {
+            let dst_byte_ptr: *mut u8 = unsafe {
+                out_ptr.add(offset +% lane)
+            };
+            if not dst_byte_ptr.is_null() {
+                unsafe {
+                    dst_byte_ptr.* = word_bytes[lane];
+                }
+            }
+            lane += 1_usize;
+        }
+        offset = offset +% lane;
+    }
+    0
+}
+
+/| C-ABI `ReactorVTable.submit_io` (`slot 3`) dispatching timers, sleeps, futexes, and loopback pipes.
+extern "C" fn sim_cb_submit_io(ctx_raw: *mut opaque, sub_ptr: *IoSubmission) -> i64 {
+    let sim_ptr = ctx_raw as *mut SimReactor;
+    if sim_ptr.is_null() {
+        return SIM_UNHANDLED_SENTINEL;
+    }
+    if sub_ptr.is_null() {
+        return SIM_UNHANDLED_SENTINEL;
+    }
+    let sim_ref: &mut SimReactor = unsafe {
+        &mut sim_ptr.*
+    };
+    let sub_val: IoSubmission = unsafe {
+        sub_ptr.*
+    };
+    sim_ref.handle_submit_io(&sub_val)
+}
+
+/| C-ABI `ReactorVTable.cancel_io` (`slot 4`) canceling a virtual timer or quarantining a `CompletionReaper` slot.
+extern "C" fn sim_cb_cancel_io(ctx_raw: *mut opaque, slot_idx: u32, generation: u16) {
+    let sim_ptr = ctx_raw as *mut SimReactor;
+    if sim_ptr.is_null() {
+        return;
+    }
+    let sim_ref: &mut SimReactor = unsafe {
+        &mut sim_ptr.*
+    };
+    sim_ref.handle_cancel_io(slot_idx, generation);
+}
+
+/| C-ABI `ReactorVTable.poll_or_park` (`slot 5`) draining ready CQEs or jumping virtual time to earliest timer.
+extern "C" fn sim_cb_poll_or_park(
+    ctx_raw: *mut opaque,
+    cqes_ptr: *mut SimCqe,
+    cqes_cap: usize,
+    is_blocking: bool,
+) -> usize {
+    let sim_ptr = ctx_raw as *mut SimReactor;
+    if sim_ptr.is_null() {
+        return 0_usize;
+    }
+    let sim_ref: &mut SimReactor = unsafe {
+        &mut sim_ptr.*
+    };
+    sim_ref.handle_poll_or_park(cqes_ptr, cqes_cap, is_blocking)
+}
+
+/| C-ABI `ReactorVTable.yield_task` (`slot 6`) recording cooperative reschedule events.
+extern "C" fn sim_cb_yield_task(ctx_raw: *mut opaque, reason_tag: u8) {
+    _ = reason_tag;
+    let sim_ptr = ctx_raw as *mut SimReactor;
+    if sim_ptr.is_null() {
+        return;
+    }
+    unsafe {
+        sim_ptr.*.yield_count = sim_ptr.*.yield_count +% 1_u64;
+    }
+}
+
+/| C-ABI `ReactorVTable.buggify_gate` (`slot 7`) evaluating deterministic fault injection (`prob_ppm` in `0..=1_000_000`).
+extern "C" fn sim_cb_buggify_gate(ctx_raw: *mut opaque, site_hash: u64, prob_ppm: u32) -> bool {
+    let sim_ptr = ctx_raw as *mut SimReactor;
+    if sim_ptr.is_null() {
+        return false;
+    }
+    if prob_ppm == 0_u32 {
+        return false;
+    }
+    if prob_ppm >= 1_000_000_u32 {
+        return true;
+    }
+    let sim_ref: &mut SimReactor = unsafe {
+        &mut sim_ptr.*
+    };
+    let mixed: u64 = sim_ref.next_u64() ^ site_hash;
+    (mixed % 1_000_000_u64) < (prob_ppm as u64)
+}
+
+// ------------- Mutex / Semaphore / Notify Helpers -------------
+/| Cleans up an unconsumed `Mutex` waiter on frame exit, forwarding any raced lock baton (`Critique C-01`).
+@std_cap_boundary(clears: [unsafe_op])
+fn mutex_cleanup_aborted_waiter(inner_addr: usize, waiter_addr: usize, /) -> Waker {
+    let inner_ptr = inner_addr as *mut AsyncMutexInner;
+    let waiter_ptr = waiter_addr as *mut WaiterNode;
+    if inner_ptr.is_null() {
+        return Waker.noop();
+    }
+    if waiter_ptr.is_null() {
+        return Waker.noop();
+    }
+    let inner_ref: &mut AsyncMutexInner = unsafe {
+        &mut inner_ptr.*
+    };
+    spin_acquire(&raw inner_ref.queue_lock);
+    let observed_state: u32 = unsafe {
+        waiter_ptr.*.state.load(order: .Acquire)
+    };
+    if observed_state == WAITER_WAITING {
+        unsafe {
+            waiter_unlink(&mut inner_ref.wait_head_addr, &mut inner_ref.wait_tail_addr, waiter_addr);
+            waiter_ptr.*.state.store(WAITER_CANCELED, order: .Release);
+        }
+        spin_release(&raw inner_ref.queue_lock);
+        return Waker.noop();
+    }
+    if observed_state == WAITER_NOTIFIED {
+        let next_waiter: *mut WaiterNode = unsafe {
+            waiter_pop_front(&mut inner_ref.wait_head_addr, &mut inner_ref.wait_tail_addr)
+        };
+        if not next_waiter.is_null() {
+            let next_waker: Waker = unsafe {
+                next_waiter.*.waker
+            };
+            unsafe {
+                next_waiter.*.state.store(WAITER_NOTIFIED, order: .Release);
+            }
+            spin_release(&raw inner_ref.queue_lock);
+            return next_waker;
+        }
+        inner_ref.is_locked_flag = false;
+    }
+    spin_release(&raw inner_ref.queue_lock);
+    Waker.noop()
+}
+
+/| Cleans up an unconsumed `Semaphore` waiter on frame exit, forwarding or restoring raced permits (`Critique C-01`).
+@std_cap_boundary(clears: [unsafe_op])
+fn semaphore_cleanup_aborted_waiter(inner_addr: usize, waiter_addr: usize, /) -> Waker {
+    let inner_ptr = inner_addr as *mut SemaphoreInner;
+    let waiter_ptr = waiter_addr as *mut WaiterNode;
+    if inner_ptr.is_null() {
+        return Waker.noop();
+    }
+    if waiter_ptr.is_null() {
+        return Waker.noop();
+    }
+    let inner_ref: &mut SemaphoreInner = unsafe {
+        &mut inner_ptr.*
+    };
+    spin_acquire(&raw inner_ref.queue_lock);
+    let observed_state: u32 = unsafe {
+        waiter_ptr.*.state.load(order: .Acquire)
+    };
+    if observed_state == WAITER_WAITING {
+        unsafe {
+            waiter_unlink(&mut inner_ref.wait_head_addr, &mut inner_ref.wait_tail_addr, waiter_addr);
+            waiter_ptr.*.state.store(WAITER_CANCELED, order: .Release);
+        }
+        spin_release(&raw inner_ref.queue_lock);
+        return Waker.noop();
+    }
+    if observed_state == WAITER_NOTIFIED {
+        let next_waiter: *mut WaiterNode = unsafe {
+            waiter_pop_front(&mut inner_ref.wait_head_addr, &mut inner_ref.wait_tail_addr)
+        };
+        if not next_waiter.is_null() {
+            let next_waker: Waker = unsafe {
+                next_waiter.*.waker
+            };
+            unsafe {
+                next_waiter.*.state.store(WAITER_NOTIFIED, order: .Release);
+            }
+            spin_release(&raw inner_ref.queue_lock);
+            return next_waker;
+        }
+        let cur_permits: u32 = inner_ref.permits.load(order: .Relaxed);
+        inner_ref.permits.store(cur_permits +| 1_u32, order: .Release);
+    }
+    spin_release(&raw inner_ref.queue_lock);
+    Waker.noop()
+}
+
+/| Delivers one `NOTIFY_KIND_ONE` permit, draining any pre-broadcast waiters outside `queue_lock` first.
+@std_cap_boundary(clears: [unsafe_op])
+fn notify_deliver_one_permit(inner_ref: &mut NotifyInner, /) {
+    loop {
+        spin_acquire(&raw inner_ref.queue_lock);
+        let popped: *mut WaiterNode = unsafe {
+            waiter_pop_front(&mut inner_ref.wait_head_addr, &mut inner_ref.wait_tail_addr)
+        };
+        if popped.is_null() {
+            inner_ref.has_permit = true;
+            spin_release(&raw inner_ref.queue_lock);
+            return;
+        }
+        let waiter_gen: u64 = unsafe {
+            popped.*.observed_gen
+        };
+        let to_wake: Waker = unsafe {
+            popped.*.waker
+        };
+        if waiter_gen < inner_ref.broadcast_gen {
+            unsafe {
+                popped.*.wake_kind = NOTIFY_KIND_BROADCAST;
+                popped.*.state.store(WAITER_NOTIFIED, order: .Release);
+            }
+            spin_release(&raw inner_ref.queue_lock);
+            to_wake.wake();
+            continue;
+        }
+        unsafe {
+            popped.*.wake_kind = NOTIFY_KIND_ONE;
+            popped.*.state.store(WAITER_NOTIFIED, order: .Release);
+        }
+        spin_release(&raw inner_ref.queue_lock);
+        to_wake.wake();
+        return;
+    }
+}
+
+/| Cleans up an unconsumed `Notify` waiter on frame exit, forwarding raced `notify_one` batons (`Critique C-01`).
+@std_cap_boundary(clears: [unsafe_op])
+fn notify_cleanup_aborted_waiter(inner_addr: usize, waiter_addr: usize, /) {
+    let inner_ptr = inner_addr as *mut NotifyInner;
+    let waiter_ptr = waiter_addr as *mut WaiterNode;
+    if inner_ptr.is_null() {
+        return;
+    }
+    if waiter_ptr.is_null() {
+        return;
+    }
+    let inner_ref: &mut NotifyInner = unsafe {
+        &mut inner_ptr.*
+    };
+    spin_acquire(&raw inner_ref.queue_lock);
+    let observed_state: u32 = unsafe {
+        waiter_ptr.*.state.load(order: .Acquire)
+    };
+    if observed_state == WAITER_WAITING {
+        unsafe {
+            waiter_unlink(&mut inner_ref.wait_head_addr, &mut inner_ref.wait_tail_addr, waiter_addr);
+            waiter_ptr.*.state.store(WAITER_CANCELED, order: .Release);
+        }
+        spin_release(&raw inner_ref.queue_lock);
+        return;
+    }
+    let kind: u32 = unsafe {
+        waiter_ptr.*.wake_kind
+    };
+    spin_release(&raw inner_ref.queue_lock);
+    if observed_state == WAITER_NOTIFIED and kind == NOTIFY_KIND_ONE {
+        notify_deliver_one_permit(inner_ref);
+    }
+}
+
+// ---------------- Channel[T] Ring & Queue Ops -----------------
+/| Writes `item` at physical ring index `phys_idx` while caller holds `queue_lock`.
+unsafe fn chan_ring_write[T](buf_addr: usize, phys_idx: usize, item: own T, /) {
+    let buf_ptr = buf_addr as *mut T;
+    if @size_of[T]() != 0_usize and not buf_ptr.is_null() {
+        @ptr_write(buf_ptr.add(phys_idx), own item);
+    } else {
+        @forget(own item);
+    }
+}
+
+/| Reads and moves `T` out of physical ring index `phys_idx` while caller holds `queue_lock`.
+unsafe fn chan_ring_read[T](buf_addr: usize, phys_idx: usize, /) -> T {
+    let buf_ptr = buf_addr as *mut T;
+    if @size_of[T]() == 0_usize or buf_ptr.is_null() {
+        return @ptr_read(dangling_slot_ptr[T]() as *T);
+    }
+    @ptr_read(buf_ptr.add(phys_idx) as *T)
+}
+
+/| Unlinks an aborted `Channel.send` waiter under `queue_lock` before its stack frame exits (`Critique C-05`).
+@std_cap_boundary(clears: [unsafe_op])
+fn chan_cleanup_aborted_sender[T](inner_addr: usize, waiter_addr: usize, /) {
+    let inner_ptr = inner_addr as *mut ChannelInner[T];
+    let waiter_ptr = waiter_addr as *mut ChanWaiter[T];
+    if inner_ptr.is_null() {
+        return;
+    }
+    if waiter_ptr.is_null() {
+        return;
+    }
+    let inner_ref: &mut ChannelInner[T] = unsafe {
+        &mut inner_ptr.*
+    };
+    spin_acquire(&raw inner_ref.queue_lock);
+    let cur_state: u32 = unsafe {
+        waiter_ptr.*.state.load(order: .Acquire)
+    };
+    if cur_state == CHAN_WAIT_PENDING {
+        unsafe {
+            chan_waiter_unlink(
+                &mut inner_ref.send_head_addr,
+                &mut inner_ref.send_tail_addr,
+                waiter_addr,
+            );
+            waiter_ptr.*.state.store(CHAN_WAIT_CLOSED, order: .Release);
+        }
+    }
+    spin_release(&raw inner_ref.queue_lock);
+}
+
+/| Unlinks an aborted `Channel.recv` waiter and forwards or re-buffers any raced `T` handoff (`Critique C-05`).
+@std_cap_boundary(clears: [unsafe_op])
+fn chan_cleanup_aborted_receiver[T](inner_addr: usize, waiter_addr: usize, /) -> Waker {
+    let inner_ptr = inner_addr as *mut ChannelInner[T];
+    let waiter_ptr = waiter_addr as *mut ChanWaiter[T];
+    if inner_ptr.is_null() {
+        return Waker.noop();
+    }
+    if waiter_ptr.is_null() {
+        return Waker.noop();
+    }
+    let inner_ref: &mut ChannelInner[T] = unsafe {
+        &mut inner_ptr.*
+    };
+    spin_acquire(&raw inner_ref.queue_lock);
+    let cur_state: u32 = unsafe {
+        waiter_ptr.*.state.load(order: .Acquire)
+    };
+    if cur_state == CHAN_WAIT_PENDING {
+        unsafe {
+            chan_waiter_unlink(
+                &mut inner_ref.recv_head_addr,
+                &mut inner_ref.recv_tail_addr,
+                waiter_addr,
+            );
+            waiter_ptr.*.state.store(CHAN_WAIT_CLOSED, order: .Release);
+        }
+        spin_release(&raw inner_ref.queue_lock);
+        return Waker.noop();
+    }
+    if cur_state == CHAN_WAIT_HANDOFF {
+        let taken_opt: T? = unsafe {
+            take_opt_slot(&mut waiter_ptr.*.slot)
+        };
+        if taken_opt is .Some(raced_item) {
+            let next_rx: *mut ChanWaiter[T] = unsafe {
+                chan_waiter_pop_front(&mut inner_ref.recv_head_addr, &mut inner_ref.recv_tail_addr)
+            };
+            if not next_rx.is_null() {
+                let rx_waker: Waker = unsafe {
+                    next_rx.*.waker
+                };
+                unsafe {
+                    next_rx.*.slot = .Some(own raced_item);
+                    next_rx.*.state.store(CHAN_WAIT_HANDOFF, order: .Release);
+                }
+                spin_release(&raw inner_ref.queue_lock);
+                return rx_waker;
+            }
+            let cur_len: usize = inner_ref.elem_len.load(order: .Relaxed);
+            if inner_ref.cap > 0_usize and cur_len < inner_ref.cap and inner_ref.requeued.is_empty() {
+                let new_head: usize = if inner_ref.head_idx == 0_usize => inner_ref.cap -% 1_usize
+                    else inner_ref.head_idx -% 1_usize;
+                inner_ref.head_idx = new_head;
+                unsafe {
+                    chan_ring_write(inner_ref.buf_addr, new_head, own raced_item);
+                }
+                inner_ref.elem_len.store(cur_len +% 1_usize, order: .Release);
+                spin_release(&raw inner_ref.queue_lock);
+                return Waker.noop();
+            }
+            inner_ref.requeued.push(own raced_item);
+            inner_ref.requeued_len.store(inner_ref.requeued.len(), order: .Release);
+            spin_release(&raw inner_ref.queue_lock);
+            return Waker.noop();
+        }
+    }
+    spin_release(&raw inner_ref.queue_lock);
+    Waker.noop()
+}
+
+// ------------------------------------- PUBLIC API --------------------------------------
+// ----------- Top-Level Timers & Worker Pool Sizing ------------
+/| Suspends the current task for `dur` via `context.reactor` (`0` real-time delay under `SimReactor`).
+@no_alloc @no_panic
+pub async fn sleep(dur: Duration, /) {
+    if context.cancel_token.is_canceled() {
+        return;
+    }
+    if dur.is_zero() {
+        yield_now().await;
+        return;
+    }
+    core.async.with_timeout(dur.as_nanos(), park_until_canceled()).await catch {};
+}
+
+/| Polls `fut` until completion, `dur` elapses (`.Err(.Elapsed)`), or `context.cancel_token` cancels (`.Err(.Canceled)`).
+pub async fn with_timeout[T](dur: Duration, fut: own Future[T], /) -> T!TimeoutError {
+    core.async.with_timeout(dur.as_nanos(), own fut).await
+}
+
+/| Returns the bounded default worker thread count (`hardware_concurrency()` clamped into `1..=8`, `STD-03` §2.2).
+@std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
+@no_alloc @no_panic @no_block
+pub fn bounded_worker_count() -> u32 {
+    query_online_cpus()
+}
+
+/| Runs `body` with a deterministic `SimReactor` installed in `context.reactor` and `context.reactor_ctx`.
+pub fn with_sim_reactor[R](seed: u64, body: || -> R, /) -> R {
+    var reactor = SimReactor.new(seed);
+    let reactor_handle = Reactor { vtable: (&raw reactor.vtable) as *ReactorVTable };
+    let reactor_ctx = ReactorCtx { state: (&raw mut reactor) as *mut opaque };
+    with context.reactor = reactor_handle {
+        with context.reactor_ctx = reactor_ctx {
+            body()
+        }
+    }
+}
+
+// ------------- InFlightOpSlot & CompletionReaper --------------
+impl InFlightOpSlot {
+    /| Constructs a zeroed `Idle` 64-byte proactor DMA slot.
+    @no_alloc @no_panic @no_block
+    pub fn idle() -> InFlightOpSlot {
+        InFlightOpSlot {
+            state: AtomicU32.new(SlotState.Idle as u32),
+            generation: AtomicU32.new(0_u32),
+            result_code: 0_i64,
+            buf_ptr: 0_usize,
+            buf_len: 0_u32,
+            fd_slot: -1,
+            waker: Waker.noop(),
+            op_kind: SIM_OP_NOP,
+            cleanup_kind: .NoResource,
+            ..
+        }
+    }
+
+    /| Returns the current `SlotState` stored in the low 8 bits of `self.state`.
+    @no_alloc @no_panic @no_block
+    pub fn slot_state(&self) -> SlotState {
+        match self.state.load(order: .Acquire) & SLOT_STATE_MASK {
+            1_u32 => .InFlight,
+            2_u32 => .CanceledQuarantined,
+            3_u32 => .CompletedUnreaped,
+            _ => .Idle,
+        }
+    }
+}
+
+impl AutoDrop for InFlightOpSlot {
+    /| Preserves cache-line-pinned move-only semantics on `InFlightOpSlot`.
+    @no_alloc @no_panic
+    pub fn drop(&mut self) {
+        _ = self;
+    }
+}
+
+impl Default for InFlightOpSlot {
+    /| Returns an `Idle` 64-byte `InFlightOpSlot`.
+    @no_alloc @no_panic
+    pub fn default() -> InFlightOpSlot = InFlightOpSlot.idle();
+}
+
+impl CompletionReaper {
+    /| Constructs a `CompletionReaper` configured for `64` slots (lazily allocated on first `submit`).
+    @no_alloc @no_panic @no_block
+    pub fn new() -> CompletionReaper {
+        CompletionReaper {
+            slots: Vec[InFlightOpSlot].new(),
+            max_slots: DEFAULT_REAPER_CAPACITY,
+            in_flight: 0_u32,
+            quarantined: 0_u32,
+            completed_unreaped: 0_u32,
+        }
+    }
+
+    /| Pre-allocates `capacity` 64-byte `InFlightOpSlot` entries from `context.allocator`.
+    pub fn with_capacity(capacity: u32, /) -> CompletionReaper {
+        var slots = Vec[InFlightOpSlot].with_capacity(capacity as usize);
+        var idx: u32 = 0;
+        while idx < capacity {
+            slots.push(InFlightOpSlot.idle());
+            idx += 1_u32;
+        }
+        CompletionReaper {
+            slots: own slots,
+            max_slots: capacity,
+            in_flight: 0_u32,
+            quarantined: 0_u32,
+            completed_unreaped: 0_u32,
+        }
+    }
+
+    /| Pre-allocates `capacity` (`default: 64`) 64-byte `InFlightOpSlot` entries inside `arena`.
+    pub fn in_arena(arena: &mut Arena, /, capacity: u32 = 64) -> CompletionReaper {
+        var slots = Vec[InFlightOpSlot].in_arena(arena, capacity as usize);
+        var idx: u32 = 0;
+        while idx < capacity {
+            slots.push(InFlightOpSlot.idle());
+            idx += 1_u32;
+        }
+        CompletionReaper {
+            slots: own slots,
+            max_slots: capacity,
+            in_flight: 0_u32,
+            quarantined: 0_u32,
+            completed_unreaped: 0_u32,
+        }
+    }
+
+    /| Registers an `InFlight` DMA operation, returning `(slot_idx, generation)` or `.None` when full.
+    pub fn submit(
+        &mut self,
+        op_kind: u8,
+        fd_or_handle: i32,
+        buf_ptr: usize,
+        buf_len: u32,
+        waker: Waker,
+        /,
+        *,
+        cleanup: ResourceCleanupKind? = .None,
+    ) -> (u32, u32)? {
+        if self.slots.is_empty() and self.max_slots > 0_u32 {
+            self.slots.reserve(self.max_slots as usize);
+            var init_idx: u32 = 0;
+            while init_idx < self.max_slots {
+                self.slots.push(InFlightOpSlot.idle());
+                init_idx += 1_u32;
+            }
+        }
+        let slot_slice: &mut [InFlightOpSlot] = self.slots.as_mut_slice();
+        var i: usize = 0;
+        while i < slot_slice.len() {
+            if slot_slice[i].slot_state() == .Idle {
+                let prev_gen: u32 = slot_slice[i].generation.load(order: .Relaxed);
+                let raw_next_gen: u32 = prev_gen +% 1_u32;
+                let next_gen: u32 = if raw_next_gen == 0_u32 => 1_u32 else raw_next_gen;
+                slot_slice[i].generation.store(next_gen, order: .Relaxed);
+                slot_slice[i].result_code = 0_i64;
+                slot_slice[i].buf_ptr = buf_ptr;
+                slot_slice[i].buf_len = buf_len;
+                slot_slice[i].fd_slot = fd_or_handle;
+                slot_slice[i].waker = waker;
+                slot_slice[i].op_kind = op_kind;
+                slot_slice[i].cleanup_kind = cleanup orelse default_cleanup_for_op(op_kind);
+                slot_slice[i].state.store(SlotState.InFlight as u32, order: .Release);
+                self.in_flight = self.in_flight +| 1_u32;
+                return .Some((i as u32, next_gen));
+            }
+            i += 1_usize;
+        }
+        .None
+    }
+
+    /| Quarantines an `InFlight` slot on task cancellation or reclaims a `CompletedUnreaped` slot (`Fix-08B`).
+    @no_alloc @no_panic @no_block
+    pub fn cancel_or_quarantine(&mut self, slot_idx: u32, generation: u32, /) -> ReaperAction {
+        let slot_slice: &mut [InFlightOpSlot] = self.slots.as_mut_slice();
+        let idx = slot_idx as usize;
+        if idx >= slot_slice.len() or generation == 0_u32 {
+            return .InvalidGeneration;
+        }
+        if slot_slice[idx].generation.load(order: .Acquire) != generation {
+            return .InvalidGeneration;
+        }
+        match slot_slice[idx].slot_state() {
+            .Idle => .AlreadyIdle,
+            .InFlight => {
+                slot_slice[idx].waker = Waker.noop();
+                slot_slice[idx].state.store(SlotState.CanceledQuarantined as u32, order: .Release);
+                self.in_flight = self.in_flight -| 1_u32;
+                self.quarantined = self.quarantined +| 1_u32;
+                .Quarantined
+            },
+            .CanceledQuarantined => .Quarantined,
+            .CompletedUnreaped => {
+                let cleanup_kind: ResourceCleanupKind = slot_slice[idx].cleanup_kind;
+                let completed_code: i64 = slot_slice[idx].result_code;
+                let slot_fd: i32 = slot_slice[idx].fd_slot;
+                slot_slice[idx].waker = Waker.noop();
+                slot_slice[idx].buf_ptr = 0_usize;
+                slot_slice[idx].buf_len = 0_u32;
+                slot_slice[idx].fd_slot = -1;
+                slot_slice[idx].result_code = 0_i64;
+                slot_slice[idx].cleanup_kind = .NoResource;
+                slot_slice[idx].state.store(SlotState.Idle as u32, order: .Release);
+                self.completed_unreaped = self.completed_unreaped -| 1_u32;
+                close_quarantined_orphan(cleanup_kind, completed_code, slot_fd);
+                .Reclaimed
+            },
+        }
+    }
+
+    /| Retires a kernel CQE (`InFlight -> CompletedUnreaped` + wake, or `CanceledQuarantined -> Idle`).
+    pub fn complete_from_kernel(
+        &mut self,
+        slot_idx: u32,
+        generation: u32,
+        result_code: i64,
+        /,
+    ) -> bool {
+        let slot_slice: &mut [InFlightOpSlot] = self.slots.as_mut_slice();
+        let idx = slot_idx as usize;
+        if idx >= slot_slice.len() or generation == 0_u32 {
+            return false;
+        }
+        if slot_slice[idx].generation.load(order: .Acquire) != generation {
+            return false;
+        }
+        match slot_slice[idx].slot_state() {
+            .InFlight => {
+                let to_wake: Waker = slot_slice[idx].waker;
+                slot_slice[idx].waker = Waker.noop();
+                slot_slice[idx].result_code = result_code;
+                slot_slice[idx].state.store(SlotState.CompletedUnreaped as u32, order: .Release);
+                self.in_flight = self.in_flight -| 1_u32;
+                self.completed_unreaped = self.completed_unreaped +| 1_u32;
+                to_wake.wake();
+                true
+            },
+            .CanceledQuarantined => {
+                let cleanup_kind: ResourceCleanupKind = slot_slice[idx].cleanup_kind;
+                let slot_fd: i32 = slot_slice[idx].fd_slot;
+                slot_slice[idx].waker = Waker.noop();
+                slot_slice[idx].buf_ptr = 0_usize;
+                slot_slice[idx].buf_len = 0_u32;
+                slot_slice[idx].fd_slot = -1;
+                slot_slice[idx].result_code = 0_i64;
+                slot_slice[idx].cleanup_kind = .NoResource;
+                slot_slice[idx].state.store(SlotState.Idle as u32, order: .Release);
+                self.quarantined = self.quarantined -| 1_u32;
+                close_quarantined_orphan(cleanup_kind, result_code, slot_fd);
+                true
+            },
+            _ => false,
+        }
+    }
+
+    /| Reaps the `result_code` of a `CompletedUnreaped` slot and recycles it to `Idle`.
+    @no_alloc @no_panic @no_block
+    pub fn reap(&mut self, slot_idx: u32, generation: u32, /) -> i64? {
+        let slot_slice: &mut [InFlightOpSlot] = self.slots.as_mut_slice();
+        let idx = slot_idx as usize;
+        if idx >= slot_slice.len() or generation == 0_u32 {
+            return .None;
+        }
+        if slot_slice[idx].generation.load(order: .Acquire) != generation {
+            return .None;
+        }
+        if slot_slice[idx].slot_state() != .CompletedUnreaped {
+            return .None;
+        }
+        let code: i64 = slot_slice[idx].result_code;
+        slot_slice[idx].waker = Waker.noop();
+        slot_slice[idx].buf_ptr = 0_usize;
+        slot_slice[idx].buf_len = 0_u32;
+        slot_slice[idx].fd_slot = -1;
+        slot_slice[idx].result_code = 0_i64;
+        slot_slice[idx].cleanup_kind = .NoResource;
+        slot_slice[idx].state.store(SlotState.Idle as u32, order: .Release);
+        self.completed_unreaped = self.completed_unreaped -| 1_u32;
+        .Some(code)
+    }
+
+    /| Returns the number of `CanceledQuarantined` slots still awaiting kernel CQE retirement.
+    @no_alloc @no_panic @no_block
+    pub fn quarantined_count(&self) -> u32 = self.quarantined;
+
+    /| Returns the number of active `InFlight` proactor operations.
+    @no_alloc @no_panic @no_block
+    pub fn in_flight_count(&self) -> u32 = self.in_flight;
+
+    /| Returns `true` while any `InFlight`, `CanceledQuarantined`, or `CompletedUnreaped` slot remains active.
+    @no_alloc @no_panic @no_block
+    pub fn has_unreaped_ops(&self) -> bool {
+        self.in_flight != 0_u32 or self.quarantined != 0_u32 or self.completed_unreaped != 0_u32
+    }
+}
+
+impl Default for CompletionReaper {
+    /| Returns an empty lazy-allocated `CompletionReaper`.
+    @no_alloc @no_panic
+    pub fn default() -> CompletionReaper = CompletionReaper.new();
+}
+
+// ------------------------- SimReactor -------------------------
+impl SimReactor {
+    /| Constructs a deterministic `SimReactor` seeded with `seed` (`0` heap allocations until first timer/pipe/DMA op).
+    @no_alloc @no_panic @no_block
+    pub fn new(seed: u64, /) -> SimReactor {
+        SimReactor {
+            vtable: SimTypedReactorVTable {
+                monotonic_ns: .Some(sim_cb_monotonic_ns),
+                wall_epoch_ns: .Some(sim_cb_wall_epoch_ns),
+                fill_rng: .Some(sim_cb_fill_rng),
+                submit_io: .Some(sim_cb_submit_io),
+                cancel_io: .Some(sim_cb_cancel_io),
+                poll_or_park: .Some(sim_cb_poll_or_park),
+                yield_task: .Some(sim_cb_yield_task),
+                buggify_gate: .Some(sim_cb_buggify_gate),
+            },
+            prng_state: seed ^ 0x9E37_79B9_7F4A_7C15_u64,
+            virtual_mono_ns: SIM_INITIAL_MONO_NS,
+            virtual_wall_ns: SIM_INITIAL_WALL_NS,
+            next_timer_seq: 0_u64,
+            yield_count: 0_u64,
+            next_timer_offset: 0_u32,
+            next_timer_gen: 1_u16,
+            timers: Vec[SimTimerEntry].new(),
+            ready_cqes: Vec[SimCqe].new(),
+            endpoints: Vec[SimLoopbackEndpoint].new(),
+            reaper_state: CompletionReaper.new(),
+        }
+    }
+
+    /| Borrows the `Reactor` vtable capability handle for `with context.reactor = sim.as_reactor()`.
+    @inline @no_alloc @no_panic @no_block
+    pub fn as_reactor(&self) -> Reactor {
+        Reactor { vtable: (&raw self.vtable) as *ReactorVTable }
+    }
+
+    /| Borrows the `ReactorCtx` state capability handle for `with context.reactor_ctx = sim.as_reactor_ctx()`.
+    @inline @no_alloc @no_panic @no_block
+    pub fn as_reactor_ctx(&mut self) -> ReactorCtx {
+        ReactorCtx { state: (&raw mut self.*) as *mut opaque }
+    }
+
+    /| Returns the current virtual monotonic timestamp in nanoseconds.
+    @no_alloc @no_panic @no_block
+    pub fn monotonic_ns(&self) -> u64 = self.virtual_mono_ns;
+
+    /| Returns the current virtual Unix-epoch wall timestamp in nanoseconds.
+    @no_alloc @no_panic @no_block
+    pub fn wall_epoch_ns(&self) -> u64 = self.virtual_wall_ns;
+
+    /| Returns the number of cooperative `yield_task` notifications observed by `self`.
+    @no_alloc @no_panic @no_block
+    pub fn observed_yields(&self) -> u64 = self.yield_count;
+
+    /| Borrows the embedded `CompletionReaper` for DMA quarantine inspection.
+    @no_alloc @no_panic @no_block
+    pub fn as_reaper(&self) -> &CompletionReaper = &self.reaper_state;
+
+    /| Mutably borrows the embedded `CompletionReaper` for simulated kernel CQE injection.
+    @no_alloc @no_panic @no_block
+    pub fn as_mut_reaper(&mut self) -> &mut CompletionReaper = &mut self.reaper_state;
+
+    /| Generates the next deterministic 64-bit `WyRand` word from `self.prng_state`.
+    @inline @no_alloc @no_panic @no_block
+    pub fn next_u64(&mut self) -> u64 {
+        wyrand_step(&mut self.prng_state)
+    }
+
+    /| Fills `out` deterministically from `self.prng_state`.
+    @no_alloc @no_panic @no_block
+    pub fn fill_rng(&mut self, out: &mut [u8], /) {
+        var offset: usize = 0;
+        while offset < out.len() {
+            let word_bytes: [u8; 8] = @to_le_bytes(self.next_u64());
+            var lane: usize = 0;
+            while lane < 8_usize {
+                let out_idx: usize = offset +% lane;
+                if out_idx >= out.len() {
+                    break;
+                }
+                out[out_idx] = word_bytes[lane];
+                lane += 1_usize;
+            }
+            offset = offset +% lane;
+        }
+    }
+
+    /| Evaluates a deterministic `BUGGIFY` fault-injection gate with probability `prob_permille / 1000`.
+    @no_alloc @no_panic @no_block
+    pub fn buggify_gate(&mut self, site_hash: u64, prob_permille: u32, /) -> bool {
+        if prob_permille == 0_u32 {
+            return false;
+        }
+        if prob_permille >= 1_000_u32 {
+            return true;
+        }
+        let sample: u64 = (self.next_u64() ^ site_hash) % 1_000_u64;
+        sample < (prob_permille as u64)
+    }
+
+    /| Deterministically shuffles `task_ids` in place (Fisher–Yates) using `self.prng_state` (`DR-18` §2.2).
+    @no_alloc @no_panic @no_block
+    pub fn permute_ready_order(&mut self, task_ids: &mut [u32], /) {
+        if task_ids.len() <= 1_usize {
+            return;
+        }
+        var i: usize = task_ids.len() -% 1_usize;
+        while i > 0_usize {
+            let pick = (self.next_u64() % ((i +% 1_usize) as u64)) as usize;
+            if pick != i and i < task_ids.len() and pick < task_ids.len() {
+                let saved_id: u32 = task_ids[i];
+                task_ids[i] = task_ids[pick];
+                task_ids[pick] = saved_id;
+            }
+            i = i -% 1_usize;
+        }
+    }
+
+    /| Opens a connected pair of simulated full-duplex loopback descriptors `(fd_a, fd_b)`.
+    pub fn open_loopback_pair(&mut self) -> (i32, i32) {
+        let fd_a = self.endpoints.len() as i32;
+        let fd_b: i32 = fd_a + 1;
+        self.endpoints.push(
+            SimLoopbackEndpoint {
+                rx_bytes: Vec[u8].new(),
+                read_pos: 0_usize,
+                peer_fd: fd_b,
+                is_closed: false,
+            },
+        );
+        self.endpoints.push(
+            SimLoopbackEndpoint {
+                rx_bytes: Vec[u8].new(),
+                read_pos: 0_usize,
+                peer_fd: fd_a,
+                is_closed: false,
+            },
+        );
+        (fd_a, fd_b)
+    }
+
+    /| Enqueues a `SimCqe` to be returned on the next `poll_or_park` drain.
+    pub fn push_cqe(&mut self, user_data: u64, result: i32, flags: u32 = 0, /) {
+        self.ready_cqes.push(
+            SimCqe {
+                user_data,
+                result,
+                flags,
+            },
+        );
+    }
+
+    /| Advances virtual monotonic and wall clocks forward to `target_mono_ns` when strictly ahead.
+    @no_alloc @no_panic @no_block
+    pub fn advance_to(&mut self, target_mono_ns: u64, /) {
+        if target_mono_ns > self.virtual_mono_ns {
+            let delta_ns: u64 = target_mono_ns -% self.virtual_mono_ns;
+            self.virtual_mono_ns = target_mono_ns;
+            self.virtual_wall_ns = self.virtual_wall_ns +| delta_ns;
+        }
+    }
+
+    /| Inserts `entry` into the binary timer min-heap in $O(\log N)$ comparisons.
+    fn timer_heap_push(&mut self, entry: SimTimerEntry, /) {
+        self.timers.push(entry);
+        let heap_slice: &mut [SimTimerEntry] = self.timers.as_mut_slice();
+        var child_idx: usize = heap_slice.len() -% 1_usize;
+        while child_idx > 0_usize {
+            let parent_idx: usize = (child_idx -% 1_usize) >> 1_usize;
+            if child_idx >= heap_slice.len() {
+                break;
+            }
+            if parent_idx >= heap_slice.len() {
+                break;
+            }
+            if not is_timer_earlier(&heap_slice[child_idx], &heap_slice[parent_idx]) {
+                break;
+            }
+            let saved_entry: SimTimerEntry = heap_slice[child_idx];
+            heap_slice[child_idx] = heap_slice[parent_idx];
+            heap_slice[parent_idx] = saved_entry;
+            child_idx = parent_idx;
+        }
+    }
+
+    /| Pops the earliest `SimTimerEntry` from the binary min-heap in $O(\log N)$ comparisons.
+    fn timer_heap_pop(&mut self) -> SimTimerEntry? {
+        if self.timers.is_empty() {
+            return .None;
+        }
+        let removed: SimTimerEntry = self.timers.swap_remove(0_usize);
+        if self.timers.len() > 1_usize {
+            let heap_slice: &mut [SimTimerEntry] = self.timers.as_mut_slice();
+            var root_idx: usize = 0;
+            loop {
+                let left_idx: usize = (root_idx << 1_usize) +% 1_usize;
+                if left_idx >= heap_slice.len() {
+                    break;
+                }
+                let right_idx: usize = left_idx +% 1_usize;
+                var smallest_idx: usize = left_idx;
+                if right_idx < heap_slice.len()
+                    and is_timer_earlier(&heap_slice[right_idx], &heap_slice[left_idx]) {
+                    smallest_idx = right_idx;
+                }
+                if root_idx >= heap_slice.len() {
+                    break;
+                }
+                if smallest_idx >= heap_slice.len() {
+                    break;
+                }
+                if not is_timer_earlier(&heap_slice[smallest_idx], &heap_slice[root_idx]) {
+                    break;
+                }
+                let saved_entry: SimTimerEntry = heap_slice[root_idx];
+                heap_slice[root_idx] = heap_slice[smallest_idx];
+                heap_slice[smallest_idx] = saved_entry;
+                root_idx = smallest_idx;
+            }
+        }
+        .Some(removed)
+    }
+
+    /| Handles `ReactorVTable.submit_io` for timers, sleeps, futexes, and simulated loopback pipes.
+    fn handle_submit_io(&mut self, sub: &IoSubmission, /) -> i64 {
+        match sub.kind {
+            SIM_OP_NOP => 0_i64,
+            SIM_OP_SLEEP_NS => {
+                self.virtual_mono_ns = self.virtual_mono_ns +| sub.offset_or_ns;
+                self.virtual_wall_ns = self.virtual_wall_ns +| sub.offset_or_ns;
+                0_i64
+            },
+            SIM_OP_TIMER => {
+                let timer_id: u32 = SIM_TIMER_ID_BASE | (self.next_timer_offset & 0x3FFF_FFFF_u32);
+                self.next_timer_offset = (self.next_timer_offset +% 1_u32) & 0x3FFF_FFFF_u32;
+                let timer_gen: u16 = self.next_timer_gen;
+                let raw_next_gen: u16 = timer_gen +% 1_u16;
+                self.next_timer_gen = if raw_next_gen == 0_u16 => 1_u16 else raw_next_gen;
+                let seq: u64 = self.next_timer_seq;
+                self.next_timer_seq = seq +% 1_u64;
+                self.timer_heap_push(
+                    SimTimerEntry {
+                        deadline_ns: self.virtual_mono_ns +| sub.offset_or_ns,
+                        seq,
+                        timer_id,
+                        generation: timer_gen,
+                        is_canceled: false,
+                        ..
+                    },
+                );
+                (((timer_gen as u64) << 32_u64) | (timer_id as u64)) as i64
+            },
+            SIM_OP_FUTEX => {
+                if sub.flags == SIM_FUTEX_FLAG_WAIT_TIMEOUT {
+                    let word_ptr = sub.buf_ptr as *u32;
+                    if not word_ptr.is_null() {
+                        let cur_val: u32 = unsafe {
+                            @atomic_load(word_ptr, 2_u8)
+                        };
+                        if cur_val != sub.slot_index {
+                            return 0_i64;
+                        }
+                    }
+                    self.virtual_mono_ns = self.virtual_mono_ns +| sub.offset_or_ns;
+                    self.virtual_wall_ns = self.virtual_wall_ns +| sub.offset_or_ns;
+                    return -1_i64;
+                }
+                0_i64
+            },
+            SIM_OP_NET_SOCKET => {
+                let fd_idx = self.endpoints.len() as i32;
+                self.endpoints.push(
+                    SimLoopbackEndpoint {
+                        rx_bytes: Vec[u8].new(),
+                        read_pos: 0_usize,
+                        peer_fd: -1,
+                        is_closed: false,
+                    },
+                );
+                fd_idx as i64
+            },
+            SIM_OP_NET_BIND | SIM_OP_NET_LISTEN | SIM_OP_NET_SOCKOPT => 0_i64,
+            SIM_OP_CONNECT => {
+                let client_fd: i32 = sub.fd_or_handle;
+                let server_fd = sub.slot_index as i32;
+                if client_fd < 0 {
+                    return SIM_ERR_BADF;
+                }
+                if server_fd < 0 {
+                    return SIM_ERR_BADF;
+                }
+                let client_idx = client_fd as usize;
+                let server_idx = server_fd as usize;
+                let ep_slice: &mut [SimLoopbackEndpoint] = self.endpoints.as_mut_slice();
+                if client_idx >= ep_slice.len() {
+                    return SIM_ERR_BADF;
+                }
+                if server_idx >= ep_slice.len() {
+                    return SIM_ERR_BADF;
+                }
+                ep_slice[client_idx].peer_fd = server_fd;
+                ep_slice[server_idx].peer_fd = client_fd;
+                0_i64
+            },
+            SIM_OP_READ | SIM_OP_NET_RECVFROM => self.sim_pipe_read(
+                sub.fd_or_handle,
+                sub.buf_ptr,
+                sub.buf_len,
+            ),
+            SIM_OP_WRITE | SIM_OP_NET_SENDTO => self.sim_pipe_write(
+                sub.fd_or_handle,
+                sub.buf_ptr as *u8,
+                sub.buf_len,
+            ),
+            SIM_OP_CLOSE | SIM_OP_FS_CLOSE => self.sim_pipe_close(sub.fd_or_handle),
+            _ => SIM_UNHANDLED_SENTINEL,
+        }
+    }
+
+    /| Reads up to `buf_len` bytes from simulated loopback endpoint `fd_idx`.
+    @std_cap_boundary(clears: [unsafe_op])
+    fn sim_pipe_read(&mut self, fd_idx: i32, dst_ptr: *mut u8, buf_len: u32, /) -> i64 {
+        if fd_idx < 0 {
+            return SIM_ERR_BADF;
+        }
+        let idx = fd_idx as usize;
+        let ep_slice: &mut [SimLoopbackEndpoint] = self.endpoints.as_mut_slice();
+        if idx >= ep_slice.len() {
+            return SIM_ERR_BADF;
+        }
+        if ep_slice[idx].is_closed {
+            return SIM_ERR_BADF;
+        }
+        let total_buffered: usize = ep_slice[idx].rx_bytes.len();
+        let read_cursor: usize = ep_slice[idx].read_pos;
+        if buf_len == 0_u32 {
+            if read_cursor < total_buffered {
+                return 0_i64;
+            }
+            let peer_fd: i32 = ep_slice[idx].peer_fd;
+            if peer_fd < 0 {
+                return -1_i64;
+            }
+            let peer_idx = peer_fd as usize;
+            if peer_idx >= ep_slice.len() or ep_slice[peer_idx].is_closed {
+                return -1_i64;
+            }
+            return 0_i64;
+        }
+        if read_cursor < total_buffered {
+            let avail: usize = total_buffered -% read_cursor;
+            let req = buf_len as usize;
+            let copy_count: usize = if avail < req => avail else req;
+            if not dst_ptr.is_null() and idx < ep_slice.len() {
+                let src_slice: &[u8] = ep_slice[idx].rx_bytes.as_slice();
+                var k: usize = 0;
+                while k < copy_count {
+                    let src_idx: usize = read_cursor +% k;
+                    if src_idx >= src_slice.len() {
+                        break;
+                    }
+                    let out_byte_ptr: *mut u8 = unsafe {
+                        dst_ptr.add(k)
+                    };
+                    if not out_byte_ptr.is_null() {
+                        unsafe {
+                            out_byte_ptr.* = src_slice[src_idx];
+                        }
+                    }
+                    k += 1_usize;
+                }
+            }
+            let next_pos: usize = read_cursor +% copy_count;
+            if idx < ep_slice.len() {
+                if next_pos >= total_buffered {
+                    ep_slice[idx].rx_bytes.clear();
+                }
+                if idx < ep_slice.len() {
+                    ep_slice[idx].read_pos = if next_pos >= total_buffered => 0_usize else next_pos;
+                }
+            }
+            return copy_count as i64;
+        }
+        if idx >= ep_slice.len() {
+            return SIM_ERR_BADF;
+        }
+        let peer_fd: i32 = ep_slice[idx].peer_fd;
+        if peer_fd < 0 {
+            return 0_i64;
+        }
+        let peer_idx = peer_fd as usize;
+        if peer_idx >= ep_slice.len() {
+            return 0_i64;
+        }
+        if ep_slice[peer_idx].is_closed {
+            return 0_i64;  // EOF when peer is closed and buffer is drained.
+        }
+        SIM_ERR_AGAIN
+    }
+
+    /| Writes `buf_len` bytes from `src_ptr` into the paired peer of simulated endpoint `fd_idx`.
+    @std_cap_boundary(clears: [unsafe_op])
+    fn sim_pipe_write(&mut self, fd_idx: i32, src_ptr: *u8, buf_len: u32, /) -> i64 {
+        if fd_idx < 0 {
+            return SIM_ERR_BADF;
+        }
+        let idx = fd_idx as usize;
+        let ep_slice: &mut [SimLoopbackEndpoint] = self.endpoints.as_mut_slice();
+        if idx >= ep_slice.len() {
+            return SIM_ERR_BADF;
+        }
+        if ep_slice[idx].is_closed {
+            return SIM_ERR_BADF;
+        }
+        let peer_fd: i32 = ep_slice[idx].peer_fd;
+        if peer_fd < 0 {
+            return SIM_ERR_PIPE;
+        }
+        let peer_idx = peer_fd as usize;
+        if peer_idx >= ep_slice.len() {
+            return SIM_ERR_PIPE;
+        }
+        if ep_slice[peer_idx].is_closed {
+            return SIM_ERR_PIPE;
+        }
+        if buf_len == 0_u32 {
+            return 0_i64;
+        }
+        if src_ptr.is_null() {
+            return SIM_ERR_BADF;
+        }
+        let peer_rx: &mut Vec[u8] = &mut ep_slice[peer_idx].rx_bytes;
+        let count = buf_len as usize;
+        peer_rx.reserve(count);
+        var k: usize = 0;
+        while k < count {
+            let in_byte_ptr: *u8 = unsafe {
+                src_ptr.add(k)
+            };
+            if not in_byte_ptr.is_null() {
+                let byte_val: u8 = unsafe {
+                    in_byte_ptr.*
+                };
+                peer_rx.push(byte_val);
+            }
+            k += 1_usize;
+        }
+        buf_len as i64
+    }
+
+    /| Marks simulated loopback endpoint `fd_idx` closed.
+    fn sim_pipe_close(&mut self, fd_idx: i32, /) -> i64 {
+        if fd_idx < 0 {
+            return SIM_ERR_BADF;
+        }
+        let idx = fd_idx as usize;
+        let ep_slice: &mut [SimLoopbackEndpoint] = self.endpoints.as_mut_slice();
+        if idx >= ep_slice.len() {
+            return SIM_ERR_BADF;
+        }
+        if ep_slice[idx].is_closed {
+            return SIM_ERR_BADF;
+        }
+        ep_slice[idx].is_closed = true;
+        0_i64
+    }
+
+    /| Cancels a pending `SIM_OP_TIMER` or forwards cancellation to `self.reaper_state`.
+    fn handle_cancel_io(&mut self, slot_idx: u32, generation: u16, /) {
+        if (slot_idx & SIM_TIMER_ID_BASE) != 0_u32 {
+            let heap_slice: &mut [SimTimerEntry] = self.timers.as_mut_slice();
+            var i: usize = 0;
+            while i < heap_slice.len() {
+                if heap_slice[i].timer_id == slot_idx and heap_slice[i].generation == generation {
+                    heap_slice[i].is_canceled = true;
+                    return;
+                }
+                i += 1_usize;
+            }
+            return;
+        }
+        _ = self.reaper_state.cancel_or_quarantine(slot_idx, generation as u32);
+    }
+
+    /| Drains ready `SimCqe` entries or advances virtual time to the earliest non-canceled timer deadline.
+    @std_cap_boundary(clears: [unsafe_op])
+    fn handle_poll_or_park(
+        &mut self,
+        cqes_ptr: *mut SimCqe,
+        cqes_cap: usize,
+        is_blocking: bool,
+        /,
+    ) -> usize {
+        var emitted: usize = 0;
+        let max_emit: usize = if cqes_cap == 0_usize => 1_usize else cqes_cap;
+        while emitted < max_emit and not self.ready_cqes.is_empty() {
+            let cqe: SimCqe = self.ready_cqes.remove(0_usize);
+            if not cqes_ptr.is_null() and emitted < cqes_cap {
+                let slot_ptr: *mut SimCqe = unsafe {
+                    cqes_ptr.add(emitted)
+                };
+                if not slot_ptr.is_null() {
+                    unsafe {
+                        slot_ptr.* = cqe;
+                    }
+                }
+            }
+            emitted += 1_usize;
+        }
+        if emitted > 0_usize {
+            return emitted;
+        }
+
+        // Discard canceled timers at the top of the min-heap and fire due timers (`<= virtual_mono_ns`):
+        loop {
+            let timer_slice: &[SimTimerEntry] = self.timers.as_slice();
+            if timer_slice.is_empty() {
+                break;
+            }
+            let top_entry: SimTimerEntry = timer_slice[0_usize];
+            if top_entry.is_canceled {
+                _ = self.timer_heap_pop();
+                continue;
+            }
+            if top_entry.deadline_ns <= self.virtual_mono_ns {
+                _ = self.timer_heap_pop();
+                if not cqes_ptr.is_null() and emitted < cqes_cap {
+                    let slot_ptr: *mut SimCqe = unsafe {
+                        cqes_ptr.add(emitted)
+                    };
+                    if not slot_ptr.is_null() {
+                        unsafe {
+                            slot_ptr.* = SimCqe {
+                                user_data: ((top_entry.generation as u64) << 32_u64)
+                                    | (top_entry.timer_id as u64),
+                                result: 0,
+                                flags: 0_u32,
+                            };
+                        }
+                    }
+                }
+                emitted += 1_usize;
+                if emitted >= max_emit {
+                    return emitted;
+                }
+                continue;
+            }
+            if not is_blocking or emitted > 0_usize {
+                break;
+            }
+            // Instant zero-latency virtual clock jump to earliest pending timer deadline:
+            self.advance_to(top_entry.deadline_ns);
+        }
+        emitted
+    }
+}
+
+// --------------------------- Mutex ----------------------------
+impl Mutex {
+    /| Constructs an unlocked zero-heap asynchronous `Mutex`.
+    @no_alloc @no_panic @no_block
+    pub fn new() -> Mutex {
+        Mutex {
+            inner: AsyncMutexInner {
+                queue_lock: AtomicBool.new(false),
+                is_locked_flag: false,
+                wait_head_addr: 0_usize,
+                wait_tail_addr: 0_usize,
+            },
+        }
+    }
+
+    /| Attempts to acquire `self` immediately without suspending, returning `true` on success.
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @no_block
+    pub fn try_lock(&self) -> bool {
+        let inner_ptr = (&raw self.inner) as *mut AsyncMutexInner;
+        if inner_ptr.is_null() {
+            return false;
+        }
+        let inner_ref: &mut AsyncMutexInner = unsafe {
+            &mut inner_ptr.*
+        };
+        spin_acquire(&raw inner_ref.queue_lock);
+        if not inner_ref.is_locked_flag {
+            inner_ref.is_locked_flag = true;
+            spin_release(&raw inner_ref.queue_lock);
+            return true;
+        }
+        spin_release(&raw inner_ref.queue_lock);
+        false
+    }
+
+    /| Acquires `self` cooperatively in FIFO order, returning `false` if `context.cancel_token` cancels.
+    @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic]) @no_alloc @no_panic
+    pub async fn lock(&self) -> bool {
+        if context.cancel_token.is_canceled() {
+            return false;
+        }
+        let inner_addr = (&raw self.inner) as usize;
+        if inner_addr == 0_usize {
+            return false;
+        }
+        var waiter: WaiterNode = make_waiting_node(core.async.current_waker(), 0_u64);
+        var is_registered = false;
+        {
+            let inner_ptr = inner_addr as *mut AsyncMutexInner;
+            if not inner_ptr.is_null() {
+                let inner_ref: &mut AsyncMutexInner = unsafe {
+                    &mut inner_ptr.*
+                };
+                spin_acquire(&raw inner_ref.queue_lock);
+                if not inner_ref.is_locked_flag {
+                    inner_ref.is_locked_flag = true;
+                    spin_release(&raw inner_ref.queue_lock);
+                    return true;
+                }
+                unsafe {
+                    waiter_push_back(
+                        &mut inner_ref.wait_head_addr,
+                        &mut inner_ref.wait_tail_addr,
+                        (&raw mut waiter) as usize,
+                    );
+                }
+                is_registered = true;
+                spin_release(&raw inner_ref.queue_lock);
+            }
+        }
+
+        var has_claimed_grant = false;
+        defer {
+            if is_registered and not has_claimed_grant {
+                let baton_waker: Waker = mutex_cleanup_aborted_waiter(
+                    inner_addr,
+                    (&raw mut waiter) as usize,
+                );
+                baton_waker.wake();
+            }
+        }
+
+        loop {
+            if waiter.state.load(order: .Acquire) == WAITER_NOTIFIED {
+                if context.cancel_token.is_canceled() {
+                    return false;
+                }
+                has_claimed_grant = true;
+                return true;
+            }
+            if context.cancel_token.is_canceled() {
+                return false;
+            }
+            {
+                let inner_ptr = inner_addr as *mut AsyncMutexInner;
+                if not inner_ptr.is_null() {
+                    let inner_ref: &mut AsyncMutexInner = unsafe {
+                        &mut inner_ptr.*
+                    };
+                    spin_acquire(&raw inner_ref.queue_lock);
+                    if waiter.state.load(order: .Acquire) == WAITER_WAITING {
+                        waiter.waker = core.async.current_waker();
+                    }
+                    spin_release(&raw inner_ref.queue_lock);
+                }
+            }
+            core.async.park_if_eq((&raw waiter.state) as *u32, WAITER_WAITING).await;
+        }
+    }
+
+    /| Releases `self` and hands the lock baton directly to the next FIFO waiter if queued (`Critique C-01`).
+    @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
+    @no_alloc @no_panic @no_block
+    pub fn unlock(&self) {
+        let inner_ptr = (&raw self.inner) as *mut AsyncMutexInner;
+        if inner_ptr.is_null() {
+            return;
+        }
+        let inner_ref: &mut AsyncMutexInner = unsafe {
+            &mut inner_ptr.*
+        };
+        spin_acquire(&raw inner_ref.queue_lock);
+        let next_waiter: *mut WaiterNode = unsafe {
+            waiter_pop_front(&mut inner_ref.wait_head_addr, &mut inner_ref.wait_tail_addr)
+        };
+        if not next_waiter.is_null() {
+            let to_wake: Waker = unsafe {
+                next_waiter.*.waker
+            };
+            unsafe {
+                next_waiter.*.state.store(WAITER_NOTIFIED, order: .Release);
+            }
+            spin_release(&raw inner_ref.queue_lock);
+            to_wake.wake();
+            return;
+        }
+        inner_ref.is_locked_flag = false;
+        spin_release(&raw inner_ref.queue_lock);
+    }
+
+    /| Acquires `self`, runs `body()`, and guarantees `self.unlock()`, returning `.None` if canceled before lock.
+    pub async fn with_lock[R](&self, body: || -> R, /) -> R? {
+        if not self.lock().await {
+            return .None;
+        }
+        defer self.unlock();
+        .Some(body())
+    }
+}
+
+impl AutoDrop for Mutex {
+    /| Preserves move-only address identity for intrusive waiter queue heads.
+    @no_alloc @no_panic
+    pub fn drop(&mut self) {
+        _ = self;
+    }
+}
+
+impl Default for Mutex {
+    /| Returns an unlocked asynchronous `Mutex`.
+    @no_alloc @no_panic
+    pub fn default() -> Mutex = Mutex.new();
+}
+
+// ------------------------- Semaphore --------------------------
+impl Semaphore {
+    /| Constructs a zero-heap `Semaphore` initialized with `permits` available tokens.
+    @no_alloc @no_panic @no_block
+    pub fn new(permits: u32, /) -> Semaphore {
+        Semaphore {
+            inner: SemaphoreInner {
+                queue_lock: AtomicBool.new(false),
+                permits: AtomicU32.new(permits),
+                wait_head_addr: 0_usize,
+                wait_tail_addr: 0_usize,
+            },
+        }
+    }
+
+    /| Returns the number of currently unacquired permits.
+    @no_alloc @no_panic @no_block
+    pub fn available_permits(&self) -> u32 = self.inner.permits.load(order: .Acquire);
+
+    /| Attempts to acquire `1` permit immediately without suspending.
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @no_block
+    pub fn try_acquire(&self) -> bool {
+        let inner_ptr = (&raw self.inner) as *mut SemaphoreInner;
+        if inner_ptr.is_null() {
+            return false;
+        }
+        let inner_ref: &mut SemaphoreInner = unsafe {
+            &mut inner_ptr.*
+        };
+        spin_acquire(&raw inner_ref.queue_lock);
+        let cur_permits: u32 = inner_ref.permits.load(order: .Relaxed);
+        if cur_permits > 0_u32 and inner_ref.wait_head_addr == 0_usize {
+            inner_ref.permits.store(cur_permits -% 1_u32, order: .Release);
+            spin_release(&raw inner_ref.queue_lock);
+            return true;
+        }
+        spin_release(&raw inner_ref.queue_lock);
+        false
+    }
+
+    /| Acquires `1` permit cooperatively in FIFO order, returning `false` if `context.cancel_token` cancels.
+    @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic]) @no_alloc @no_panic
+    pub async fn acquire(&self) -> bool {
+        if context.cancel_token.is_canceled() {
+            return false;
+        }
+        let inner_addr = (&raw self.inner) as usize;
+        if inner_addr == 0_usize {
+            return false;
+        }
+        var waiter: WaiterNode = make_waiting_node(core.async.current_waker(), 0_u64);
+        var is_registered = false;
+        {
+            let inner_ptr = inner_addr as *mut SemaphoreInner;
+            if not inner_ptr.is_null() {
+                let inner_ref: &mut SemaphoreInner = unsafe {
+                    &mut inner_ptr.*
+                };
+                spin_acquire(&raw inner_ref.queue_lock);
+                let cur_permits: u32 = inner_ref.permits.load(order: .Relaxed);
+                if cur_permits > 0_u32 and inner_ref.wait_head_addr == 0_usize {
+                    inner_ref.permits.store(cur_permits -% 1_u32, order: .Release);
+                    spin_release(&raw inner_ref.queue_lock);
+                    return true;
+                }
+                unsafe {
+                    waiter_push_back(
+                        &mut inner_ref.wait_head_addr,
+                        &mut inner_ref.wait_tail_addr,
+                        (&raw mut waiter) as usize,
+                    );
+                }
+                is_registered = true;
+                spin_release(&raw inner_ref.queue_lock);
+            }
+        }
+
+        var has_claimed_grant = false;
+        defer {
+            if is_registered and not has_claimed_grant {
+                let baton_waker: Waker = semaphore_cleanup_aborted_waiter(
+                    inner_addr,
+                    (&raw mut waiter) as usize,
+                );
+                baton_waker.wake();
+            }
+        }
+
+        loop {
+            if waiter.state.load(order: .Acquire) == WAITER_NOTIFIED {
+                if context.cancel_token.is_canceled() {
+                    return false;
+                }
+                has_claimed_grant = true;
+                return true;
+            }
+            if context.cancel_token.is_canceled() {
+                return false;
+            }
+            {
+                let inner_ptr = inner_addr as *mut SemaphoreInner;
+                if not inner_ptr.is_null() {
+                    let inner_ref: &mut SemaphoreInner = unsafe {
+                        &mut inner_ptr.*
+                    };
+                    spin_acquire(&raw inner_ref.queue_lock);
+                    if waiter.state.load(order: .Acquire) == WAITER_WAITING {
+                        waiter.waker = core.async.current_waker();
+                    }
+                    spin_release(&raw inner_ref.queue_lock);
+                }
+            }
+            core.async.park_if_eq((&raw waiter.state) as *u32, WAITER_WAITING).await;
+        }
+    }
+
+    /| Releases `count` (`default: 1`) permits, waking FIFO waiters one-by-one outside `queue_lock`.
+    @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
+    @no_alloc @no_panic @no_block
+    pub fn release(&self, count: u32 = 1, /) {
+        if count == 0_u32 {
+            return;
+        }
+        let inner_ptr = (&raw self.inner) as *mut SemaphoreInner;
+        if inner_ptr.is_null() {
+            return;
+        }
+        let inner_ref: &mut SemaphoreInner = unsafe {
+            &mut inner_ptr.*
+        };
+        var remaining: u32 = count;
+        while remaining > 0_u32 {
+            spin_acquire(&raw inner_ref.queue_lock);
+            let next_waiter: *mut WaiterNode = unsafe {
+                waiter_pop_front(&mut inner_ref.wait_head_addr, &mut inner_ref.wait_tail_addr)
+            };
+            if not next_waiter.is_null() {
+                let to_wake: Waker = unsafe {
+                    next_waiter.*.waker
+                };
+                unsafe {
+                    next_waiter.*.state.store(WAITER_NOTIFIED, order: .Release);
+                }
+                spin_release(&raw inner_ref.queue_lock);
+                to_wake.wake();
+                remaining -= 1_u32;
+            } else {
+                let cur_permits: u32 = inner_ref.permits.load(order: .Relaxed);
+                inner_ref.permits.store(cur_permits +| remaining, order: .Release);
+                spin_release(&raw inner_ref.queue_lock);
+                return;
+            }
+        }
+    }
+}
+
+impl AutoDrop for Semaphore {
+    /| Preserves move-only address identity for intrusive waiter queue heads.
+    @no_alloc @no_panic
+    pub fn drop(&mut self) {
+        _ = self;
+    }
+}
+
+// --------------------------- Notify ---------------------------
+impl Notify {
+    /| Constructs an unnotified zero-heap `Notify` synchronization primitive.
+    @no_alloc @no_panic @no_block
+    pub fn new() -> Notify {
+        Notify {
+            inner: NotifyInner {
+                queue_lock: AtomicBool.new(false),
+                has_permit: false,
+                broadcast_gen: 0_u64,
+                wait_head_addr: 0_usize,
+                wait_tail_addr: 0_usize,
+            },
+        }
+    }
+
+    /| Wakes one queued post-broadcast FIFO waiter, or stores a single permit when none is parked.
+    @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
+    @no_alloc @no_panic @no_block
+    pub fn notify_one(&self) {
+        let inner_ptr = (&raw self.inner) as *mut NotifyInner;
+        if inner_ptr.is_null() {
+            return;
+        }
+        let inner_ref: &mut NotifyInner = unsafe {
+            &mut inner_ptr.*
+        };
+        notify_deliver_one_permit(inner_ref);
+    }
+
+    /| Advances the broadcast generation and wakes all waiters currently queued on `self` (without storing a permit).
+    @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
+    @no_alloc @no_panic @no_block
+    pub fn notify_waiters(&self) {
+        let inner_ptr = (&raw self.inner) as *mut NotifyInner;
+        if inner_ptr.is_null() {
+            return;
+        }
+        let inner_ref: &mut NotifyInner = unsafe {
+            &mut inner_ptr.*
+        };
+        spin_acquire(&raw inner_ref.queue_lock);
+        let target_gen: u64 = inner_ref.broadcast_gen +% 1_u64;
+        inner_ref.broadcast_gen = target_gen;
+        spin_release(&raw inner_ref.queue_lock);
+
+        loop {
+            spin_acquire(&raw inner_ref.queue_lock);
+            let head_ptr = inner_ref.wait_head_addr as *mut WaiterNode;
+            if head_ptr.is_null() {
+                spin_release(&raw inner_ref.queue_lock);
+                return;
+            }
+            let waiter_gen: u64 = unsafe {
+                head_ptr.*.observed_gen
+            };
+            if waiter_gen >= target_gen {
+                spin_release(&raw inner_ref.queue_lock);
+                return;
+            }
+            let popped: *mut WaiterNode = unsafe {
+                waiter_pop_front(&mut inner_ref.wait_head_addr, &mut inner_ref.wait_tail_addr)
+            };
+            if popped.is_null() {
+                spin_release(&raw inner_ref.queue_lock);
+                return;
+            }
+            let to_wake: Waker = unsafe {
+                popped.*.waker
+            };
+            unsafe {
+                popped.*.wake_kind = NOTIFY_KIND_BROADCAST;
+                popped.*.state.store(WAITER_NOTIFIED, order: .Release);
+            }
+            spin_release(&raw inner_ref.queue_lock);
+            to_wake.wake();
+        }
+    }
+
+    /| Suspends until woken by `notify_one()` or `notify_waiters()`, returning `false` if canceled.
+    @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic]) @no_alloc @no_panic
+    pub async fn notified(&self) -> bool {
+        if context.cancel_token.is_canceled() {
+            return false;
+        }
+        let inner_addr = (&raw self.inner) as usize;
+        if inner_addr == 0_usize {
+            return false;
+        }
+        var waiter: WaiterNode = make_waiting_node(core.async.current_waker(), 0_u64);
+        var is_registered = false;
+        {
+            let inner_ptr = inner_addr as *mut NotifyInner;
+            if not inner_ptr.is_null() {
+                let inner_ref: &mut NotifyInner = unsafe {
+                    &mut inner_ptr.*
+                };
+                spin_acquire(&raw inner_ref.queue_lock);
+                if inner_ref.has_permit {
+                    inner_ref.has_permit = false;
+                    spin_release(&raw inner_ref.queue_lock);
+                    return true;
+                }
+                waiter.observed_gen = inner_ref.broadcast_gen;
+                unsafe {
+                    waiter_push_back(
+                        &mut inner_ref.wait_head_addr,
+                        &mut inner_ref.wait_tail_addr,
+                        (&raw mut waiter) as usize,
+                    );
+                }
+                is_registered = true;
+                spin_release(&raw inner_ref.queue_lock);
+            }
+        }
+
+        var has_claimed_grant = false;
+        defer {
+            if is_registered and not has_claimed_grant {
+                notify_cleanup_aborted_waiter(inner_addr, (&raw mut waiter) as usize);
+            }
+        }
+
+        loop {
+            if waiter.state.load(order: .Acquire) == WAITER_NOTIFIED {
+                if context.cancel_token.is_canceled() {
+                    return false;
+                }
+                has_claimed_grant = true;
+                return true;
+            }
+            if context.cancel_token.is_canceled() {
+                return false;
+            }
+            {
+                let inner_ptr = inner_addr as *mut NotifyInner;
+                if not inner_ptr.is_null() {
+                    let inner_ref: &mut NotifyInner = unsafe {
+                        &mut inner_ptr.*
+                    };
+                    spin_acquire(&raw inner_ref.queue_lock);
+                    if waiter.state.load(order: .Acquire) == WAITER_WAITING {
+                        waiter.waker = core.async.current_waker();
+                    }
+                    spin_release(&raw inner_ref.queue_lock);
+                }
+            }
+            core.async.park_if_eq((&raw waiter.state) as *u32, WAITER_WAITING).await;
+        }
+    }
+}
+
+impl AutoDrop for Notify {
+    /| Preserves move-only address identity for intrusive waiter queue heads.
+    @no_alloc @no_panic
+    pub fn drop(&mut self) {
+        _ = self;
+    }
+}
+
+impl Default for Notify {
+    /| Returns an unnotified `Notify`.
+    @no_alloc @no_panic
+    pub fn default() -> Notify = Notify.new();
+}
+
+// ------------------------- Channel[T] -------------------------
+impl[T] Channel[T] {
+    /| Allocates a bounded `Channel[T]` of `capacity` (`0` selects zero-allocation rendezvous handoff).
+    @std_cap_boundary(clears: [unsafe_op])
+    pub fn with_capacity(capacity: usize, /) -> Channel[T] {
+        Self.new_with_allocator(context.allocator, capacity)
+    }
+
+    /| Allocates a bounded `Channel[T]` of `capacity` backed by `arena` (`0` selects rendezvous handoff).
+    @std_cap_boundary(clears: [unsafe_op])
+    pub fn in_arena(arena: &mut Arena, capacity: usize, /) -> Channel[T] {
+        Self.new_with_allocator(arena.as_handle(), capacity)
+    }
+
+    /| Internal constructor allocating the `[T; capacity]` ring buffer when `capacity > 0` and `@size_of[T]() > 0`.
+    @std_cap_boundary(clears: [unsafe_op])
+    fn new_with_allocator(alloc: AllocatorHandle, capacity: usize, /) -> Channel[T] {
+        let elem_stride: usize = @size_of[T]();
+        var buf_addr: usize = @align_of[T]();
+        if capacity > 0_usize and elem_stride > 0_usize {
+            if capacity > (isize.MAX as usize) / elem_stride {
+                panic("Channel.with_capacity byte size overflow");
+            }
+            let ring_layout = Layout {
+                size: capacity *% elem_stride,
+                alignment: @align_of[T](),
+            };
+            let raw_mem: *mut u8 = alloc.alloc(ring_layout) catch {
+                panic("Channel.with_capacity out of memory");
+            };
+            buf_addr = raw_mem as usize;
+        }
+        Channel[T] {
+            inner: ChannelInner[T] {
+                queue_lock: AtomicBool.new(false),
+                is_closed_flag: AtomicBool.new(false),
+                buf_addr,
+                cap: capacity,
+                head_idx: 0_usize,
+                elem_len: AtomicUsize.new(0_usize),
+                requeued: Vec[T].new(),
+                requeued_len: AtomicUsize.new(0_usize),
+                alloc,
+                send_head_addr: 0_usize,
+                send_tail_addr: 0_usize,
+                recv_head_addr: 0_usize,
+                recv_tail_addr: 0_usize,
+            },
+        }
+    }
+
+    /| Returns the configured ring buffer capacity (`0` for rendezvous channels).
+    @no_alloc @no_panic @no_block
+    pub fn capacity(&self) -> usize = self.inner.cap;
+
+    /| Returns the approximate number of buffered items currently stored in `self`.
+    @no_alloc @no_panic @no_block
+    pub fn len(&self) -> usize {
+        self.inner.requeued_len.load(order: .Acquire) +| self.inner.elem_len.load(order: .Acquire)
+    }
+
+    /| Returns `true` when `self` currently holds zero buffered items.
+    @no_alloc @no_panic @no_block
+    pub fn is_empty(&self) -> bool = self.len() == 0_usize;
+
+    /| Returns `true` once `close()` has been invoked on `self`.
+    @no_alloc @no_panic @no_block
+    pub fn is_closed(&self) -> bool = self.inner.is_closed_flag.load(order: .Acquire);
+
+    /| Attempts to send `item` without suspending, handing off to a parked receiver or ring slot.
+    @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
+    @no_alloc @no_panic @no_block
+    pub fn try_send(&self, item: own T, /) -> unit!TrySendError[T] {
+        let inner_ptr = (&raw self.inner) as *mut ChannelInner[T];
+        if inner_ptr.is_null() {
+            return .Err(.Closed(own item));
+        }
+        let inner_ref: &mut ChannelInner[T] = unsafe {
+            &mut inner_ptr.*
+        };
+        spin_acquire(&raw inner_ref.queue_lock);
+        if inner_ref.is_closed_flag.load(order: .Relaxed) {
+            spin_release(&raw inner_ref.queue_lock);
+            return .Err(.Closed(own item));
+        }
+        let rx_waiter: *mut ChanWaiter[T] = unsafe {
+            chan_waiter_pop_front(&mut inner_ref.recv_head_addr, &mut inner_ref.recv_tail_addr)
+        };
+        if not rx_waiter.is_null() {
+            let rx_waker: Waker = unsafe {
+                rx_waiter.*.waker
+            };
+            unsafe {
+                rx_waiter.*.slot = .Some(own item);
+                rx_waiter.*.state.store(CHAN_WAIT_HANDOFF, order: .Release);
+            }
+            spin_release(&raw inner_ref.queue_lock);
+            rx_waker.wake();
+            return .Ok(());
+        }
+        let cur_len: usize = inner_ref.elem_len.load(order: .Relaxed);
+        if cur_len < inner_ref.cap {
+            let write_idx: usize = (inner_ref.head_idx +% cur_len) % inner_ref.cap;
+            unsafe {
+                chan_ring_write(inner_ref.buf_addr, write_idx, own item);
+            }
+            inner_ref.elem_len.store(cur_len +% 1_usize, order: .Release);
+            spin_release(&raw inner_ref.queue_lock);
+            return .Ok(());
+        }
+        spin_release(&raw inner_ref.queue_lock);
+        .Err(.Full(own item))
+    }
+
+    /| Attempts to receive an item without suspending from the ring buffer or a parked sender.
+    @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
+    @no_alloc @no_panic @no_block
+    pub fn try_recv(&self) -> T!TryRecvError {
+        let inner_ptr = (&raw self.inner) as *mut ChannelInner[T];
+        if inner_ptr.is_null() {
+            return .Err(.Closed);
+        }
+        let inner_ref: &mut ChannelInner[T] = unsafe {
+            &mut inner_ptr.*
+        };
+        spin_acquire(&raw inner_ref.queue_lock);
+        if not inner_ref.requeued.is_empty() {
+            let requeued_item: T = inner_ref.requeued.remove(0_usize);
+            inner_ref.requeued_len.store(inner_ref.requeued.len(), order: .Release);
+            spin_release(&raw inner_ref.queue_lock);
+            return .Ok(own requeued_item);
+        }
+        let cur_len: usize = inner_ref.elem_len.load(order: .Relaxed);
+        if cur_len > 0_usize {
+            let read_idx: usize = inner_ref.head_idx;
+            let out_item: T = unsafe {
+                chan_ring_read(inner_ref.buf_addr, read_idx)
+            };
+            inner_ref.head_idx = (read_idx +% 1_usize) % inner_ref.cap;
+            let len_after_pop: usize = cur_len -% 1_usize;
+            let tx_waiter: *mut ChanWaiter[T] = unsafe {
+                chan_waiter_pop_front(&mut inner_ref.send_head_addr, &mut inner_ref.send_tail_addr)
+            };
+            if not tx_waiter.is_null() {
+                let tx_opt: T? = unsafe {
+                    take_opt_slot(&mut tx_waiter.*.slot)
+                };
+                if tx_opt is .Some(pushed_item) {
+                    let tail_idx: usize = (inner_ref.head_idx +% len_after_pop) % inner_ref.cap;
+                    unsafe {
+                        chan_ring_write(inner_ref.buf_addr, tail_idx, own pushed_item);
+                    }
+                    inner_ref.elem_len.store(cur_len, order: .Release);
+                } else {
+                    inner_ref.elem_len.store(len_after_pop, order: .Release);
+                }
+                let tx_waker: Waker = unsafe {
+                    tx_waiter.*.waker
+                };
+                unsafe {
+                    tx_waiter.*.state.store(CHAN_WAIT_HANDOFF, order: .Release);
+                }
+                spin_release(&raw inner_ref.queue_lock);
+                tx_waker.wake();
+                return .Ok(own out_item);
+            }
+            inner_ref.elem_len.store(len_after_pop, order: .Release);
+            spin_release(&raw inner_ref.queue_lock);
+            return .Ok(own out_item);
+        }
+
+        // `cur_len == 0`; check for a parked rendezvous (`cap == 0`) sender:
+        let tx_waiter: *mut ChanWaiter[T] = unsafe {
+            chan_waiter_pop_front(&mut inner_ref.send_head_addr, &mut inner_ref.send_tail_addr)
+        };
+        if not tx_waiter.is_null() {
+            let tx_opt: T? = unsafe {
+                take_opt_slot(&mut tx_waiter.*.slot)
+            };
+            let tx_waker: Waker = unsafe {
+                tx_waiter.*.waker
+            };
+            unsafe {
+                tx_waiter.*.state.store(CHAN_WAIT_HANDOFF, order: .Release);
+            }
+            spin_release(&raw inner_ref.queue_lock);
+            tx_waker.wake();
+            if tx_opt is .Some(direct_item) {
+                return .Ok(own direct_item);
+            }
+        }
+        if inner_ref.is_closed_flag.load(order: .Relaxed) {
+            spin_release(&raw inner_ref.queue_lock);
+            return .Err(.Closed);
+        }
+        spin_release(&raw inner_ref.queue_lock);
+        .Err(.Empty)
+    }
+
+    /| Sends `item`, suspending in a zero-heap `ChanWaiter[T]` when full or awaiting a rendezvous receiver.
+    @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic]) @no_alloc @no_panic
+    pub async fn send(&self, item: own T, /) -> unit!SendError[T] {
+        if context.cancel_token.is_canceled() {
+            return .Err(.Canceled(own item));
+        }
+        let inner_addr = (&raw self.inner) as usize;
+        if inner_addr == 0_usize {
+            return .Err(.Closed(own item));
+        }
+        var waiter = ChanWaiter[T] {
+            next_addr: 0_usize,
+            prev_addr: 0_usize,
+            waker: core.async.current_waker(),
+            slot: .None,
+            state: AtomicU32.new(CHAN_WAIT_PENDING),
+        };
+        var is_settled = false;
+        {
+            let inner_ptr = inner_addr as *mut ChannelInner[T];
+            if inner_ptr.is_null() {
+                return .Err(.Closed(own item));
+            }
+            let inner_ref: &mut ChannelInner[T] = unsafe {
+                &mut inner_ptr.*
+            };
+            spin_acquire(&raw inner_ref.queue_lock);
+            if inner_ref.is_closed_flag.load(order: .Relaxed) {
+                spin_release(&raw inner_ref.queue_lock);
+                return .Err(.Closed(own item));
+            }
+            let rx_waiter: *mut ChanWaiter[T] = unsafe {
+                chan_waiter_pop_front(&mut inner_ref.recv_head_addr, &mut inner_ref.recv_tail_addr)
+            };
+            if not rx_waiter.is_null() {
+                let rx_waker: Waker = unsafe {
+                    rx_waiter.*.waker
+                };
+                unsafe {
+                    rx_waiter.*.slot = .Some(own item);
+                    rx_waiter.*.state.store(CHAN_WAIT_HANDOFF, order: .Release);
+                }
+                spin_release(&raw inner_ref.queue_lock);
+                rx_waker.wake();
+                return .Ok(());
+            }
+            let cur_len: usize = inner_ref.elem_len.load(order: .Relaxed);
+            if cur_len < inner_ref.cap {
+                let write_idx: usize = (inner_ref.head_idx +% cur_len) % inner_ref.cap;
+                unsafe {
+                    chan_ring_write(inner_ref.buf_addr, write_idx, own item);
+                }
+                inner_ref.elem_len.store(cur_len +% 1_usize, order: .Release);
+                spin_release(&raw inner_ref.queue_lock);
+                return .Ok(());
+            }
+            waiter.slot = .Some(own item);
+            unsafe {
+                chan_waiter_push_back(
+                    &mut inner_ref.send_head_addr,
+                    &mut inner_ref.send_tail_addr,
+                    (&raw mut waiter) as usize,
+                );
+            }
+            spin_release(&raw inner_ref.queue_lock);
+        }
+
+        defer {
+            if not is_settled {
+                chan_cleanup_aborted_sender[T](inner_addr, (&raw mut waiter) as usize);
+            }
+        }
+
+        loop {
+            let cur_state: u32 = waiter.state.load(order: .Acquire);
+            if cur_state == CHAN_WAIT_HANDOFF {
+                is_settled = true;
+                return .Ok(());
+            }
+            if cur_state == CHAN_WAIT_CLOSED {
+                is_settled = true;
+                if take_opt_slot(&mut waiter.slot) is .Some(unconsumed) {
+                    return .Err(.Closed(own unconsumed));
+                }
+                return .Ok(());
+            }
+            if context.cancel_token.is_canceled() {
+                let inner_ptr = inner_addr as *mut ChannelInner[T];
+                if not inner_ptr.is_null() {
+                    let inner_ref: &mut ChannelInner[T] = unsafe {
+                        &mut inner_ptr.*
+                    };
+                    spin_acquire(&raw inner_ref.queue_lock);
+                    let locked_state: u32 = waiter.state.load(order: .Acquire);
+                    if locked_state == CHAN_WAIT_HANDOFF {
+                        is_settled = true;
+                        spin_release(&raw inner_ref.queue_lock);
+                        return .Ok(());
+                    }
+                    if locked_state == CHAN_WAIT_PENDING {
+                        unsafe {
+                            chan_waiter_unlink(
+                                &mut inner_ref.send_head_addr,
+                                &mut inner_ref.send_tail_addr,
+                                (&raw mut waiter) as usize,
+                            );
+                        }
+                        waiter.state.store(CHAN_WAIT_CLOSED, order: .Release);
+                    }
+                    let recovered_opt: T? = take_opt_slot(&mut waiter.slot);
+                    is_settled = true;
+                    spin_release(&raw inner_ref.queue_lock);
+                    if recovered_opt is .Some(recovered) {
+                        if locked_state == CHAN_WAIT_CLOSED {
+                            return .Err(.Closed(own recovered));
+                        }
+                        return .Err(.Canceled(own recovered));
+                    }
+                }
+                return .Ok(());
+            }
+            {
+                let inner_ptr = inner_addr as *mut ChannelInner[T];
+                if not inner_ptr.is_null() {
+                    let inner_ref: &mut ChannelInner[T] = unsafe {
+                        &mut inner_ptr.*
+                    };
+                    spin_acquire(&raw inner_ref.queue_lock);
+                    if waiter.state.load(order: .Acquire) == CHAN_WAIT_PENDING {
+                        waiter.waker = core.async.current_waker();
+                    }
+                    spin_release(&raw inner_ref.queue_lock);
+                }
+            }
+            core.async.park_if_eq((&raw waiter.state) as *u32, CHAN_WAIT_PENDING).await;
+        }
+    }
+
+    /| Receives the next item in FIFO order, suspending in a zero-heap `ChanWaiter[T]` when empty.
+    @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic]) @no_alloc @no_panic
+    pub async fn recv(&self) -> T!RecvError {
+        if context.cancel_token.is_canceled() {
+            return .Err(.Canceled);
+        }
+        let inner_addr = (&raw self.inner) as usize;
+        if inner_addr == 0_usize {
+            return .Err(.Closed);
+        }
+        var waiter = ChanWaiter[T] {
+            next_addr: 0_usize,
+            prev_addr: 0_usize,
+            waker: core.async.current_waker(),
+            slot: .None,
+            state: AtomicU32.new(CHAN_WAIT_PENDING),
+        };
+        var is_settled = false;
+        {
+            let inner_ptr = inner_addr as *mut ChannelInner[T];
+            if inner_ptr.is_null() {
+                return .Err(.Closed);
+            }
+            let inner_ref: &mut ChannelInner[T] = unsafe {
+                &mut inner_ptr.*
+            };
+            spin_acquire(&raw inner_ref.queue_lock);
+            if not inner_ref.requeued.is_empty() {
+                let requeued_item: T = inner_ref.requeued.remove(0_usize);
+                inner_ref.requeued_len.store(inner_ref.requeued.len(), order: .Release);
+                spin_release(&raw inner_ref.queue_lock);
+                return .Ok(own requeued_item);
+            }
+            let cur_len: usize = inner_ref.elem_len.load(order: .Relaxed);
+            if cur_len > 0_usize {
+                let read_idx: usize = inner_ref.head_idx;
+                let out_item: T = unsafe {
+                    chan_ring_read(inner_ref.buf_addr, read_idx)
+                };
+                inner_ref.head_idx = (read_idx +% 1_usize) % inner_ref.cap;
+                let len_after_pop: usize = cur_len -% 1_usize;
+                let tx_waiter: *mut ChanWaiter[T] = unsafe {
+                    chan_waiter_pop_front(
+                        &mut inner_ref.send_head_addr,
+                        &mut inner_ref.send_tail_addr,
+                    )
+                };
+                if not tx_waiter.is_null() {
+                    let tx_opt: T? = unsafe {
+                        take_opt_slot(&mut tx_waiter.*.slot)
+                    };
+                    if tx_opt is .Some(pushed_item) {
+                        let tail_idx: usize = (inner_ref.head_idx +% len_after_pop) % inner_ref.cap;
+                        unsafe {
+                            chan_ring_write(inner_ref.buf_addr, tail_idx, own pushed_item);
+                        }
+                        inner_ref.elem_len.store(cur_len, order: .Release);
+                    } else {
+                        inner_ref.elem_len.store(len_after_pop, order: .Release);
+                    }
+                    let tx_waker: Waker = unsafe {
+                        tx_waiter.*.waker
+                    };
+                    unsafe {
+                        tx_waiter.*.state.store(CHAN_WAIT_HANDOFF, order: .Release);
+                    }
+                    spin_release(&raw inner_ref.queue_lock);
+                    tx_waker.wake();
+                    return .Ok(own out_item);
+                }
+                inner_ref.elem_len.store(len_after_pop, order: .Release);
+                spin_release(&raw inner_ref.queue_lock);
+                return .Ok(own out_item);
+            }
+
+            let tx_waiter: *mut ChanWaiter[T] = unsafe {
+                chan_waiter_pop_front(&mut inner_ref.send_head_addr, &mut inner_ref.send_tail_addr)
+            };
+            if not tx_waiter.is_null() {
+                let tx_opt: T? = unsafe {
+                    take_opt_slot(&mut tx_waiter.*.slot)
+                };
+                let tx_waker: Waker = unsafe {
+                    tx_waiter.*.waker
+                };
+                unsafe {
+                    tx_waiter.*.state.store(CHAN_WAIT_HANDOFF, order: .Release);
+                }
+                spin_release(&raw inner_ref.queue_lock);
+                tx_waker.wake();
+                if tx_opt is .Some(direct_item) {
+                    return .Ok(own direct_item);
+                }
+            }
+            if inner_ref.is_closed_flag.load(order: .Relaxed) {
+                spin_release(&raw inner_ref.queue_lock);
+                return .Err(.Closed);
+            }
+            unsafe {
+                chan_waiter_push_back(
+                    &mut inner_ref.recv_head_addr,
+                    &mut inner_ref.recv_tail_addr,
+                    (&raw mut waiter) as usize,
+                );
+            }
+            spin_release(&raw inner_ref.queue_lock);
+        }
+
+        defer {
+            if not is_settled {
+                let fwd_waker: Waker = chan_cleanup_aborted_receiver[T](
+                    inner_addr,
+                    (&raw mut waiter) as usize,
+                );
+                fwd_waker.wake();
+            }
+        }
+
+        loop {
+            let cur_state: u32 = waiter.state.load(order: .Acquire);
+            if cur_state == CHAN_WAIT_HANDOFF {
+                is_settled = true;
+                if take_opt_slot(&mut waiter.slot) is .Some(received_item) {
+                    return .Ok(own received_item);
+                }
+                return .Err(.Closed);
+            }
+            if cur_state == CHAN_WAIT_CLOSED {
+                is_settled = true;
+                return .Err(.Closed);
+            }
+            if context.cancel_token.is_canceled() {
+                let inner_ptr = inner_addr as *mut ChannelInner[T];
+                if not inner_ptr.is_null() {
+                    let inner_ref: &mut ChannelInner[T] = unsafe {
+                        &mut inner_ptr.*
+                    };
+                    spin_acquire(&raw inner_ref.queue_lock);
+                    let locked_state: u32 = waiter.state.load(order: .Acquire);
+                    if locked_state == CHAN_WAIT_HANDOFF {
+                        let received_opt: T? = take_opt_slot(&mut waiter.slot);
+                        is_settled = true;
+                        spin_release(&raw inner_ref.queue_lock);
+                        if received_opt is .Some(received_item) {
+                            return .Ok(own received_item);
+                        }
+                        return .Err(.Closed);
+                    }
+                    if locked_state == CHAN_WAIT_PENDING {
+                        unsafe {
+                            chan_waiter_unlink(
+                                &mut inner_ref.recv_head_addr,
+                                &mut inner_ref.recv_tail_addr,
+                                (&raw mut waiter) as usize,
+                            );
+                        }
+                        waiter.state.store(CHAN_WAIT_CLOSED, order: .Release);
+                    }
+                    is_settled = true;
+                    spin_release(&raw inner_ref.queue_lock);
+                    if locked_state == CHAN_WAIT_CLOSED {
+                        return .Err(.Closed);
+                    }
+                }
+                return .Err(.Canceled);
+            }
+            {
+                let inner_ptr = inner_addr as *mut ChannelInner[T];
+                if not inner_ptr.is_null() {
+                    let inner_ref: &mut ChannelInner[T] = unsafe {
+                        &mut inner_ptr.*
+                    };
+                    spin_acquire(&raw inner_ref.queue_lock);
+                    if waiter.state.load(order: .Acquire) == CHAN_WAIT_PENDING {
+                        waiter.waker = core.async.current_waker();
+                    }
+                    spin_release(&raw inner_ref.queue_lock);
+                }
+            }
+            core.async.park_if_eq((&raw waiter.state) as *u32, CHAN_WAIT_PENDING).await;
+        }
+    }
+
+    /| Closes `self` idempotently and wakes all parked senders and receivers with `CHAN_WAIT_CLOSED`.
+    @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
+    @no_alloc @no_panic @no_block
+    pub fn close(&self) {
+        let inner_ptr = (&raw self.inner) as *mut ChannelInner[T];
+        if inner_ptr.is_null() {
+            return;
+        }
+        let inner_ref: &mut ChannelInner[T] = unsafe {
+            &mut inner_ptr.*
+        };
+        spin_acquire(&raw inner_ref.queue_lock);
+        inner_ref.is_closed_flag.store(true, order: .Release);
+        spin_release(&raw inner_ref.queue_lock);
+
+        loop {
+            spin_acquire(&raw inner_ref.queue_lock);
+            let tx_waiter: *mut ChanWaiter[T] = unsafe {
+                chan_waiter_pop_front(&mut inner_ref.send_head_addr, &mut inner_ref.send_tail_addr)
+            };
+            if not tx_waiter.is_null() {
+                let tx_waker: Waker = unsafe {
+                    tx_waiter.*.waker
+                };
+                unsafe {
+                    tx_waiter.*.state.store(CHAN_WAIT_CLOSED, order: .Release);
+                }
+                spin_release(&raw inner_ref.queue_lock);
+                tx_waker.wake();
+                continue;
+            }
+            let rx_waiter: *mut ChanWaiter[T] = unsafe {
+                chan_waiter_pop_front(&mut inner_ref.recv_head_addr, &mut inner_ref.recv_tail_addr)
+            };
+            if not rx_waiter.is_null() {
+                let rx_waker: Waker = unsafe {
+                    rx_waiter.*.waker
+                };
+                unsafe {
+                    rx_waiter.*.state.store(CHAN_WAIT_CLOSED, order: .Release);
+                }
+                spin_release(&raw inner_ref.queue_lock);
+                rx_waker.wake();
+                continue;
+            }
+            spin_release(&raw inner_ref.queue_lock);
+            return;
+        }
+    }
+}
+
+impl[T] AutoDrop for Channel[T] {
+    /| Drops any remaining buffered `T` items and releases the backing ring allocation.
+    @std_cap_boundary(clears: [unsafe_op, alloc, may_panic]) @no_alloc @no_panic
+    pub fn drop(&mut self) {
+        self.inner.requeued.clear();
+        self.inner.requeued_len.store(0_usize, order: .Release);
+        let count: usize = self.inner.elem_len.load(order: .Acquire);
+        let ring_cap: usize = self.inner.cap;
+        let ring_ptr = self.inner.buf_addr as *mut T;
+        if count > 0_usize and ring_cap > 0_usize and not ring_ptr.is_null() {
+            comptime if not @implements[T, TrivialDrop]() {
+                var i: usize = 0;
+                while i < count {
+                    let phys_idx: usize = (self.inner.head_idx +% i) % ring_cap;
+                    if @size_of[T]() == 0_usize {
+                        unsafe {
+                            @drop_in_place(ring_ptr);
+                        }
+                    } else {
+                        let elem_ptr: *mut T = unsafe {
+                            ring_ptr.add(phys_idx)
+                        };
+                        if not elem_ptr.is_null() {
+                            unsafe {
+                                @drop_in_place(elem_ptr);
+                            }
+                        }
+                    }
+                    i += 1_usize;
+                }
+            }
+            self.inner.elem_len.store(0_usize, order: .Release);
+        }
+        let elem_stride: usize = @size_of[T]();
+        if ring_cap > 0_usize and elem_stride > 0_usize {
+            let ring_layout = Layout {
+                size: ring_cap *% elem_stride,
+                alignment: @align_of[T](),
+            };
+            self.inner.alloc.dealloc(self.inner.buf_addr as *mut u8, ring_layout);
+            self.inner.buf_addr = @align_of[T]();
+            self.inner.cap = 0_usize;
+        }
+    }
+}
+
+// ---------------------------------------- TESTS ----------------------------------------
+test "InFlightOpSlot 64-byte layout and CompletionReaper quarantine lifecycle" {
+    assert(@size_of[InFlightOpSlot]() == 64_usize);
+    assert(not @implements[InFlightOpSlot, TrivialDrop]());
+    assert(not @implements[Mutex, TrivialDrop]());
+    assert(not @implements[Semaphore, TrivialDrop]());
+    assert(not @implements[Notify, TrivialDrop]());
+    assert(bounded_worker_count() >= 1_u32 and bounded_worker_count() <= 8_u32);
+
+    var reaper = CompletionReaper.with_capacity(4);
+    assert(not reaper.has_unreaped_ops());
+    let (slot_a, gen_a) = reaper.submit(SIM_OP_READ, 3, 0x1000_usize, 512, Waker.noop())
+        orelse return;
+    assert(reaper.in_flight_count() == 1_u32);
+    assert(reaper.has_unreaped_ops());
+
+    // Cancel while kernel DMA is still in flight -> `CanceledQuarantined`:
+    assert(reaper.cancel_or_quarantine(slot_a, gen_a) == .Quarantined);
+    assert(reaper.in_flight_count() == 0_u32);
+    assert(reaper.quarantined_count() == 1_u32);
+    assert(reaper.has_unreaped_ops());
+
+    // Kernel CQE arrives later -> transitions directly `CanceledQuarantined -> Idle`:
+    assert(reaper.complete_from_kernel(slot_a, gen_a, 512));
+    assert(reaper.quarantined_count() == 0_u32);
+    assert(not reaper.has_unreaped_ops());
+    assert(reaper.cancel_or_quarantine(slot_a, gen_a) == .AlreadyIdle);
+
+    // Normal completion path (`InFlight -> CompletedUnreaped -> Idle`):
+    let (slot_b, gen_b) = reaper.submit(SIM_OP_WRITE, 4, 0x2000_usize, 64, Waker.noop())
+        orelse return;
+    assert(reaper.cancel_or_quarantine(slot_b, 999_u32) == .InvalidGeneration);
+    assert(reaper.complete_from_kernel(slot_b, gen_b, 64));
+    assert(reaper.reap(slot_b, gen_b) == .Some(64_i64));
+    assert(not reaper.has_unreaped_ops());
+
+    // Orphan `SIM_OP_ACCEPT` socket handle closed on quarantined CQE + `sim_pipe_read` 0-byte EOF probe:
+    var sim = SimReactor.new(0x1234_5678_u64);
+    let (fd_a, fd_b) = sim.open_loopback_pair();
+    let null_buf = @default_init[*mut u8]();
+    assert(sim.sim_pipe_read(fd_a, null_buf, 0_u32) == 0_i64);
+    let msg_byte = 0x5A_u8;
+    assert(sim.sim_pipe_write(fd_b, &raw msg_byte, 1_u32) == 1_i64);
+    assert(sim.sim_pipe_close(fd_b) == 0_i64);
+    assert(sim.sim_pipe_read(fd_a, null_buf, 0_u32) == 0_i64);
+    var rx_byte = 0_u8;
+    assert(sim.sim_pipe_read(fd_a, &raw mut rx_byte, 1_u32) == 1_i64);
+    assert(rx_byte == 0x5A_u8);
+    assert(sim.sim_pipe_read(fd_a, null_buf, 0_u32) == -1_i64);
+
+    let (orphan_fd, _) = sim.open_loopback_pair();
+    with context.reactor = sim.as_reactor() {
+        with context.reactor_ctx = sim.as_reactor_ctx() {
+            let (slot_c, gen_c) = reaper.submit(SIM_OP_ACCEPT, -1, 0_usize, 0_u32, Waker.noop())
+                orelse return;
+            assert(reaper.cancel_or_quarantine(slot_c, gen_c) == .Quarantined);
+            assert(reaper.complete_from_kernel(slot_c, gen_c, orphan_fd as i64));
+        }
+    }
+    assert(sim.sim_pipe_read(orphan_fd, null_buf, 0_u32) == SIM_ERR_BADF);
+}
+
+test "Channel requeued handoff cancellation and Notify broadcast permit preservation" {
+    with_sim_reactor(
+        0x5EED_CAFE_u64,
+        || {
+            block_on(
+                async {
+                    // [1] Rendezvous (`cap == 0`) receiver handoff canceled -> recovered via `requeued` in FIFO order:
+                    let rdv_ch = Channel[i32].with_capacity(0_usize);
+                    var rx_waiter = ChanWaiter[i32] {
+                        next_addr: 0_usize,
+                        prev_addr: 0_usize,
+                        waker: Waker.noop(),
+                        slot: .Some(77_i32),
+                        state: AtomicU32.new(CHAN_WAIT_HANDOFF),
+                    };
+                    _ = chan_cleanup_aborted_receiver[i32](
+                        (&raw rdv_ch.inner) as usize,
+                        (&raw mut rx_waiter) as usize,
+                    );
+                    assert(rdv_ch.len() == 1_usize and not rdv_ch.is_empty());
+                    assert(rdv_ch.try_recv() == .Ok(77_i32));
+                    assert(rdv_ch.is_empty());
+
+                    // [2] Full ring (`cap == 1`) receiver handoff canceled -> `requeued` popped before newer ring item:
+                    let ring_ch = Channel[i32].with_capacity(1_usize);
+                    assert(ring_ch.try_send(20_i32) == .Ok(()));
+                    var ring_rx = ChanWaiter[i32] {
+                        next_addr: 0_usize,
+                        prev_addr: 0_usize,
+                        waker: Waker.noop(),
+                        slot: .Some(10_i32),
+                        state: AtomicU32.new(CHAN_WAIT_HANDOFF),
+                    };
+                    _ = chan_cleanup_aborted_receiver[i32](
+                        (&raw ring_ch.inner) as usize,
+                        (&raw mut ring_rx) as usize,
+                    );
+                    assert(ring_ch.len() == 2_usize);
+                    assert(ring_ch.try_recv() == .Ok(10_i32));
+                    assert(ring_ch.try_recv() == .Ok(20_i32));
+                    assert(ring_ch.is_empty());
+
+                    // [3] Non-full ring (`cap == 2`, `len == 1`) prepends canceled handoff directly at ring head (`0` alloc):
+                    let prepend_ch = Channel[i32].with_capacity(2_usize);
+                    assert(prepend_ch.try_send(200_i32) == .Ok(()));
+                    var prepend_rx = ChanWaiter[i32] {
+                        next_addr: 0_usize,
+                        prev_addr: 0_usize,
+                        waker: Waker.noop(),
+                        slot: .Some(100_i32),
+                        state: AtomicU32.new(CHAN_WAIT_HANDOFF),
+                    };
+                    _ = chan_cleanup_aborted_receiver[i32](
+                        (&raw prepend_ch.inner) as usize,
+                        (&raw mut prepend_rx) as usize,
+                    );
+                    assert(prepend_ch.len() == 2_usize);
+                    assert(prepend_ch.try_recv() == .Ok(100_i32));
+                    assert(prepend_ch.try_recv() == .Ok(200_i32));
+
+                    // [4] `Notify` `notify_waiters()` + `notify_one()` wakes parked waiter AND preserves `has_permit`:
+                    let note = Notify.new();
+                    let note_ref: &Notify = &note;
+                    assert(
+                        task_group(|grp| {
+                            let first_h = grp.spawn_local(
+                                own async {
+                                    note_ref.notified().await
+                                },
+                            );
+                            yield_now().await;
+                            note_ref.notify_waiters();
+                            note_ref.notify_one();
+                            let did_first_wake: bool = first_h.join().await;
+                            did_first_wake and note_ref.notified().await
+                        }).await,
+                    );
+                },
+            );
+        },
+    );
+}

@@ -1012,9 +1012,12 @@ test "test_query_db_incremental_builtin_nominal_struct_lit_typed_fingerprint_par
 
     const rev1_src =
         "pub fn with_cancel(val: i64) -> i64 {\n" ++
-        "    let active_tok = CancelToken { _handle: 11 };\n" ++
+        "    let active_flag: u64 = 11;\n" ++
+        "    let active_tok = CancelToken { flag_ptr: &raw active_flag };\n" ++
         "    return with context.cancel_token = active_tok {\n" ++
-        "        val + (context.cancel_token._handle as i64)\n" ++
+        "        let fp = context.cancel_token.flag_ptr;\n" ++
+        "        let tv: i64 = if fp.is_null() => 0_i64 else unsafe { fp.* as i64 };\n" ++
+        "        val + tv\n" ++
         "    };\n" ++
         "}\n";
 
@@ -1022,9 +1025,12 @@ test "test_query_db_incremental_builtin_nominal_struct_lit_typed_fingerprint_par
     const rev2_src =
         "pub const EXTRA_CONST: i64 = 5;\n" ++
         "pub fn with_cancel(val: i64) -> i64 {\n" ++
-        "    let active_tok = CancelToken { _handle: 11 };\n" ++
+        "    let active_flag: u64 = 11;\n" ++
+        "    let active_tok = CancelToken { flag_ptr: &raw active_flag };\n" ++
         "    return with context.cancel_token = active_tok {\n" ++
-        "        val + (context.cancel_token._handle as i64)\n" ++
+        "        let fp = context.cancel_token.flag_ptr;\n" ++
+        "        let tv: i64 = if fp.is_null() => 0_i64 else unsafe { fp.* as i64 };\n" ++
+        "        val + tv\n" ++
         "    };\n" ++
         "}\n";
 
@@ -1230,4 +1236,44 @@ test "test_query_db_dr22_cxi_public_interface_firewall_positional_erasure_and_te
     db.setIncludeTests(false);
     const tree_prod = try db.extractItemTree(file_id);
     try std.testing.expectEqual(@as(usize, 2), tree_prod.entries.len);
+}
+
+// ------------ Wyhash v4.3 KATs & Streaming Parity -------------
+
+test "test_query_db_wyhash_v43_kats_and_streaming_equivalence" {
+    const WyhashV43 = corex.query_db.WyhashV43;
+    try std.testing.expectEqual(@as(u64, 0x9322_8A4D_E0EE_C5A2), WyhashV43.hash(0, ""));
+    try std.testing.expectEqual(@as(u64, 0xC5BA_C3DB_1787_13C4), WyhashV43.hash(1, "a"));
+    try std.testing.expectEqual(@as(u64, 0xA97F_2F7B_1D9B_3314), WyhashV43.hash(2, "abc"));
+    try std.testing.expectEqual(@as(u64, 0x786D_1F1D_F380_1DF4), WyhashV43.hash(3, "message digest"));
+    try std.testing.expectEqual(
+        @as(u64, 0xB9E7_34F1_17CF_AF70),
+        WyhashV43.hash(5, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"),
+    );
+
+    const fp_abc = Fingerprint128.hashBytes("abc");
+    try std.testing.expectEqual(@as(u64, 0x989B_4A20_9C10_11C9), fp_abc.low);
+    try std.testing.expectEqual(WyhashV43.hash(Fingerprint128.SEED_HIGH, "abc"), fp_abc.high);
+
+    var sample: [257]u8 = undefined;
+    for (&sample, 0..) |*byte_slot, i| {
+        byte_slot.* = @intCast((i * 29 + 7) % 251);
+    }
+    for ([_]usize{ 0, 1, 3, 4, 8, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 96, 97, 144, 257 }) |len| {
+        const expected_lo = WyhashV43.hash(0, sample[0..len]);
+        const expected_hi = WyhashV43.hash(Fingerprint128.SEED_HIGH, sample[0..len]);
+        for ([_]usize{ 1, 7, 19, 48, 64 }) |chunk_sz| {
+            var stream_lo = WyhashV43.init(0);
+            var stream_hi = WyhashV43.init(Fingerprint128.SEED_HIGH);
+            var pos: usize = 0;
+            while (pos < len) {
+                const step = @min(chunk_sz, len - pos);
+                stream_lo.update(sample[pos .. pos + step]);
+                stream_hi.update(sample[pos .. pos + step]);
+                pos += step;
+            }
+            try std.testing.expectEqual(expected_lo, stream_lo.final());
+            try std.testing.expectEqual(expected_hi, stream_hi.final());
+        }
+    }
 }

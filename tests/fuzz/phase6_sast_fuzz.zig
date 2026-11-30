@@ -320,8 +320,9 @@ const INCREMENTAL_CALLER_VARIANTS = [_][]const u8{
         "    return SCALE_FACTOR;\n",
     "    let opt_in: i64? = if (probe_idx & 1) == 0 => .Some(input_val) else .None;\n" ++
         "    let resolved_in: i64 = opt_in orelse SCALE_FACTOR;\n" ++
-        "    return with context.cancel_token = (CancelToken { _handle: probe_idx & 15 }) {\n" ++
-        "        leaf_helper(resolved_in + (context.cancel_token._handle as i64))\n" ++
+        "    let tok_flag: u64 = (probe_idx & 15) as u64;\n" ++
+        "    return with context.cancel_token = (CancelToken { flag_ptr: &raw tok_flag }) {\n" ++
+        "        leaf_helper(resolved_in + (if context.cancel_token.flag_ptr.is_null() => 0_i64 else 1_i64))\n" ++
         "    };\n",
 };
 

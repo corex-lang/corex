@@ -107,6 +107,170 @@ pub const Durability = enum(u2) {
     }
 };
 
+/// Exact `Wyhash` v4.3 (`wyhash_final_version_4_3`) one-shot and streaming hasher (`STD-03` §2.1.5).
+pub const WyhashV43 = struct {
+    /// Running 64-bit lane state (`seed ^ wyMix(seed ^ P0, P1)`).
+    seed: u64,
+    /// Secondary 48-byte stripe accumulator.
+    see1: u64,
+    /// Tertiary 48-byte stripe accumulator.
+    see2: u64,
+    /// Total bytes fed into `update` so far.
+    total_len: u64 = 0,
+    /// Last 16 bytes preceding `tail_buf` (required when `total_len > 16` and `tail_len < 16`).
+    prev16: [16]u8 = @splat(0),
+    /// Buffered unprocessed tail (`0..48` bytes; kept `>= 1` whenever `total_len > 0`).
+    tail_buf: [48]u8 = @splat(0),
+    /// Valid byte count in `tail_buf` (`0..48`).
+    tail_len: u8 = 0,
+
+    /// Primary `Wyhash` v4.3 secret constant `P0`.
+    pub const P0: u64 = 0x2D35_8DCC_AA6C_78A5;
+    /// Secondary `Wyhash` v4.3 secret constant `P1`.
+    pub const P1: u64 = 0x8BB8_4B93_962E_ACC9;
+    /// Tertiary `Wyhash` v4.3 secret constant `P2`.
+    pub const P2: u64 = 0x4B33_A62E_D433_D4A3;
+    /// Quaternary `Wyhash` v4.3 secret constant `P3`.
+    pub const P3: u64 = 0x4D5A_2DA5_1DE1_AA47;
+
+    inline fn wyMix(lhs: u64, rhs: u64) u64 {
+        const prod: u128 = @as(u128, lhs) * @as(u128, rhs);
+        return @as(u64, @truncate(prod)) ^ @as(u64, @truncate(prod >> 64));
+    }
+
+    inline fn readU32Le(bytes: []const u8, off: usize) u64 {
+        return @as(u64, std.mem.readInt(u32, bytes[off..][0..4], .little));
+    }
+
+    inline fn readU64Le(bytes: []const u8, off: usize) u64 {
+        return std.mem.readInt(u64, bytes[off..][0..8], .little);
+    }
+
+    /// Computes the exact 64-bit `Wyhash` v4.3 digest of `bytes` seeded with `init_seed`.
+    pub fn hash(init_seed: u64, bytes: []const u8) u64 {
+        const len = bytes.len;
+        var cur_seed: u64 = init_seed ^ wyMix(init_seed ^ P0, P1);
+        var a_word: u64 = 0;
+        var b_word: u64 = 0;
+
+        if (len <= 16) {
+            if (len >= 4) {
+                const half_off: usize = (len >> 3) << 2;
+                const tail_off: usize = len - 4;
+                a_word = (readU32Le(bytes, 0) << 32) | readU32Le(bytes, half_off);
+                b_word = (readU32Le(bytes, tail_off) << 32) | readU32Le(bytes, tail_off - half_off);
+            } else if (len > 0) {
+                a_word = (@as(u64, bytes[0]) << 16) | (@as(u64, bytes[len >> 1]) << 8) | @as(u64, bytes[len - 1]);
+            }
+        } else {
+            var rem: usize = len;
+            var off: usize = 0;
+            if (rem > 48) {
+                var see1: u64 = cur_seed;
+                var see2: u64 = cur_seed;
+                while (rem > 48) {
+                    cur_seed = wyMix(readU64Le(bytes, off) ^ P1, readU64Le(bytes, off + 8) ^ cur_seed);
+                    see1 = wyMix(readU64Le(bytes, off + 16) ^ P2, readU64Le(bytes, off + 24) ^ see1);
+                    see2 = wyMix(readU64Le(bytes, off + 32) ^ P3, readU64Le(bytes, off + 40) ^ see2);
+                    off += 48;
+                    rem -= 48;
+                }
+                cur_seed = cur_seed ^ see1 ^ see2;
+            }
+            while (rem > 16) {
+                cur_seed = wyMix(readU64Le(bytes, off) ^ P1, readU64Le(bytes, off + 8) ^ cur_seed);
+                off += 16;
+                rem -= 16;
+            }
+            a_word = readU64Le(bytes, len - 16);
+            b_word = readU64Le(bytes, len - 8);
+        }
+
+        a_word ^= P1;
+        b_word ^= cur_seed;
+        const fin_prod: u128 = @as(u128, a_word) * @as(u128, b_word);
+        const mul_lo: u64 = @truncate(fin_prod);
+        const mul_hi: u64 = @truncate(fin_prod >> 64);
+        return wyMix(mul_lo ^ P0 ^ @as(u64, len), mul_hi ^ P1);
+    }
+
+    /// Initializes a streaming `WyhashV43` state seeded with `init_seed`.
+    pub inline fn init(init_seed: u64) WyhashV43 {
+        const mixed = init_seed ^ wyMix(init_seed ^ P0, P1);
+        return .{ .seed = mixed, .see1 = mixed, .see2 = mixed };
+    }
+
+    inline fn compressStripe48(self: *WyhashV43, blk: *const [48]u8) void {
+        self.seed = wyMix(readU64Le(blk, 0) ^ P1, readU64Le(blk, 8) ^ self.seed);
+        self.see1 = wyMix(readU64Le(blk, 16) ^ P2, readU64Le(blk, 24) ^ self.see1);
+        self.see2 = wyMix(readU64Le(blk, 32) ^ P3, readU64Le(blk, 40) ^ self.see2);
+        @memcpy(&self.prev16, blk[32..48]);
+    }
+
+    /// Appends `bytes` into the streaming `WyhashV43` accumulator (bit-identical to one-shot `hash`).
+    pub fn update(self: *WyhashV43, bytes: []const u8) void {
+        if (bytes.len == 0) return;
+        self.total_len +%= bytes.len;
+        var pos: usize = 0;
+        if (self.tail_len > 0 and @as(usize, self.tail_len) + bytes.len > 48) {
+            const fill = 48 - @as(usize, self.tail_len);
+            @memcpy(self.tail_buf[self.tail_len..48], bytes[0..fill]);
+            self.compressStripe48(&self.tail_buf);
+            self.tail_len = 0;
+            pos = fill;
+        }
+        while (bytes.len - pos > 48) {
+            self.compressStripe48(bytes[pos..][0..48]);
+            pos += 48;
+        }
+        const rem = bytes.len - pos;
+        @memcpy(self.tail_buf[self.tail_len .. @as(usize, self.tail_len) + rem], bytes[pos..]);
+        self.tail_len = @intCast(@as(usize, self.tail_len) + rem);
+    }
+
+    /// Finalizes the streaming `WyhashV43` state into a 64-bit digest.
+    pub fn final(self: *const WyhashV43) u64 {
+        var cur_seed = self.seed;
+        if (self.total_len > 48) {
+            cur_seed = cur_seed ^ self.see1 ^ self.see2;
+        }
+        var a_word: u64 = 0;
+        var b_word: u64 = 0;
+        const tlen: usize = self.tail_len;
+        if (self.total_len <= 16) {
+            const slice = self.tail_buf[0..tlen];
+            if (tlen >= 4) {
+                const half_off: usize = (tlen >> 3) << 2;
+                const tail_off: usize = tlen - 4;
+                a_word = (readU32Le(slice, 0) << 32) | readU32Le(slice, half_off);
+                b_word = (readU32Le(slice, tail_off) << 32) | readU32Le(slice, tail_off - half_off);
+            } else if (tlen > 0) {
+                a_word = (@as(u64, slice[0]) << 16) | (@as(u64, slice[tlen >> 1]) << 8) | @as(u64, slice[tlen - 1]);
+            }
+        } else {
+            var window: [64]u8 = undefined;
+            @memcpy(window[0..16], &self.prev16);
+            @memcpy(window[16 .. 16 + tlen], self.tail_buf[0..tlen]);
+            var rem: usize = tlen;
+            var off: usize = 16;
+            while (rem > 16) {
+                cur_seed = wyMix(readU64Le(&window, off) ^ P1, readU64Le(&window, off + 8) ^ cur_seed);
+                off += 16;
+                rem -= 16;
+            }
+            const end_pos: usize = 16 + tlen;
+            a_word = readU64Le(&window, end_pos - 16);
+            b_word = readU64Le(&window, end_pos - 8);
+        }
+        a_word ^= P1;
+        b_word ^= cur_seed;
+        const fin_prod: u128 = @as(u128, a_word) * @as(u128, b_word);
+        const mul_lo: u64 = @truncate(fin_prod);
+        const mul_hi: u64 = @truncate(fin_prod >> 64);
+        return wyMix(mul_lo ^ P0 ^ self.total_len, mul_hi ^ P1);
+    }
+};
+
 /// 128-bit structural or cryptographic content digest used for $O(1)$ Early Cutoff comparisons.
 pub const Fingerprint128 = extern struct {
     /// Lower 64 bits of the 128-bit digest.
@@ -126,11 +290,11 @@ pub const Fingerprint128 = extern struct {
         return first.low == second.low and first.high == second.high;
     }
 
-    /// Computes a fast 128-bit fingerprint of `bytes` using dual-seeded `std.hash.Wyhash`.
+    /// Computes a fast 128-bit fingerprint of `bytes` using dual-seeded `Wyhash` v4.3.
     pub inline fn hashBytes(bytes: []const u8) Fingerprint128 {
         return .{
-            .low = std.hash.Wyhash.hash(SEED_LOW, bytes),
-            .high = std.hash.Wyhash.hash(SEED_HIGH, bytes),
+            .low = WyhashV43.hash(SEED_LOW, bytes),
+            .high = WyhashV43.hash(SEED_HIGH, bytes),
         };
     }
 
@@ -145,18 +309,18 @@ pub const Fingerprint128 = extern struct {
     }
 };
 
-/// Streaming 128-bit dual-lane `Wyhash` accumulator for position-independent AST/CST hashing.
+/// Streaming 128-bit dual-lane `Wyhash` v4.3 accumulator for position-independent AST/CST hashing.
 pub const StructuralHasher = struct {
-    /// Lower 64-bit streaming `Wyhash` state seeded with `Fingerprint128.SEED_LOW`.
-    low_hasher: std.hash.Wyhash,
-    /// Upper 64-bit streaming `Wyhash` state seeded with `Fingerprint128.SEED_HIGH`.
-    high_hasher: std.hash.Wyhash,
+    /// Lower 64-bit streaming `Wyhash` v4.3 state seeded with `Fingerprint128.SEED_LOW`.
+    low_hasher: WyhashV43,
+    /// Upper 64-bit streaming `Wyhash` v4.3 state seeded with `Fingerprint128.SEED_HIGH`.
+    high_hasher: WyhashV43,
 
     /// Initializes a new streaming 128-bit `StructuralHasher`.
     pub inline fn init() StructuralHasher {
         return .{
-            .low_hasher = std.hash.Wyhash.init(Fingerprint128.SEED_LOW),
-            .high_hasher = std.hash.Wyhash.init(Fingerprint128.SEED_HIGH),
+            .low_hasher = WyhashV43.init(Fingerprint128.SEED_LOW),
+            .high_hasher = WyhashV43.init(Fingerprint128.SEED_HIGH),
         };
     }
 
@@ -1818,11 +1982,32 @@ inline fn isIdentifierTokenKind(kind: TokenKind) bool {
     return kind == .ident or kind == .type_ident or kind == .const_ident;
 }
 
-/// Packs `(owner_def_id, member_ordinal, name)` into a revision-invariant 64-bit `impl`-method SAST summary key.
-inline fn packOwnerMethodSummaryKey(owner_def_id: DefId, sym_rec: symbol_resolver.SymbolRecord) u64 {
-    const low_bits: u64 = @as(u64, sym_rec.name.asInt() & 0x00FF_FFFF) |
-        (@as(u64, sym_rec.member_ordinal & 0xFF) << 24);
-    return (@as(u64, owner_def_id.asInt()) << 32) | low_bits;
+/// Resolves a revision-invariant `SymbolId` identifying the nominal/module container owning `scope_id`.
+fn resolveScopeContainerNameId(sym_table: *const SymbolTable, scope_id: ScopeId) SymbolId {
+    if (scope_id.isNone() or scope_id.asInt() >= sym_table.scope_arena.countScopes()) return .none;
+    const parent = sym_table.scope_arena.getScope(scope_id).parent;
+    if (parent.isNone()) return .none;
+    for (sym_table.getScopeMembers(parent)) |parent_mem_idx| {
+        const parent_mem = sym_table.getSymbol(parent_mem_idx).*;
+        if (parent_mem.target_scope == scope_id and parent_mem.kind != .use_alias_sym) {
+            return parent_mem.name;
+        }
+    }
+    return .none;
+}
+
+/// Packs `(owner_def_id, container_name, member_ordinal, name)` into a revision-invariant 64-bit SAST summary key.
+inline fn packOwnerMethodSummaryKey(
+    sym_table: *const SymbolTable,
+    owner_def_id: DefId,
+    sym_rec: symbol_resolver.SymbolRecord,
+) u64 {
+    var hasher = StructuralHasher.init();
+    hasher.updateU32(owner_def_id.asInt());
+    hasher.updateU32(resolveScopeContainerNameId(sym_table, sym_rec.scope_id).asInt());
+    hasher.updateU16(sym_rec.member_ordinal);
+    hasher.updateU32(sym_rec.name.asInt());
+    return hasher.final().low;
 }
 
 // ---------- Position-Independent Structural Hashers -----------
@@ -2528,8 +2713,8 @@ pub fn computeItemBodyFingerprint(
         cst_arena.countNodes(),
     );
 
-    // For `trait` or `impl` containers, hash any default/member method `.block`, `.subscript_arm`, or `= expr;` bodies:
-    if (root_rec.kind == .trait_item or root_rec.kind == .impl_item) {
+    // For `trait`, `impl`, or inline `mod` containers, hash any member `.block`, `.subscript_arm`, `const`, or `= expr;` bodies:
+    if (root_rec.kind == .trait_item or root_rec.kind == .impl_item or root_rec.kind == .mod_item) {
         var has_any_block = false;
         var cursor: usize = root_idx + 1;
         while (cursor < end_idx) {
@@ -2544,7 +2729,10 @@ pub fn computeItemBodyFingerprint(
                     continue;
                 }
             }
-            if (sub_node.kind == .block or sub_node.kind == .fn_expr_body or sub_node.kind == .subscript_arm) {
+            if (sub_node.kind == .block or sub_node.kind == .fn_expr_body or
+                sub_node.kind == .subscript_arm or
+                (root_rec.kind == .mod_item and sub_node.kind == .const_item))
+            {
                 has_any_block = true;
                 hashPositionIndependentCstSubtree(&hasher, source, token_buffer, cst_arena, sub_id);
                 cursor += sub_step;
@@ -8525,6 +8713,7 @@ pub const CompilerDb = struct {
                 if (nom_gop.found_existing) return;
                 const nom_sym = ctx.db.symbol_table.getSymbol(nom_sym_idx).*;
                 try ctx.enqueueDef(nom_sym.def_id);
+                try ctx.enqueueDef(nom_sym.owner_def_id);
                 if (nom_sym.target_scope.isNone()) return;
                 for (ctx.db.symbol_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
                     const mem_sym = ctx.db.symbol_table.getSymbol(mem_idx).*;
@@ -8600,7 +8789,9 @@ pub const CompilerDb = struct {
                     .trait_ty, .dyn_trait_ty => {
                         const t_sym_idx = SymbolIndex.fromInt(node.rhs);
                         if (!t_sym_idx.isNone() and t_sym_idx.asInt() < ctx.db.symbol_table.countSymbols()) {
-                            try ctx.enqueueDef(ctx.db.symbol_table.getSymbol(t_sym_idx).def_id);
+                            const t_sym = ctx.db.symbol_table.getSymbol(t_sym_idx).*;
+                            try ctx.enqueueDef(t_sym.def_id);
+                            try ctx.enqueueDef(t_sym.owner_def_id);
                         }
                     },
                     .fn_ty, .closure_ty => {
@@ -10616,8 +10807,11 @@ pub const CompilerDb = struct {
                     const cand_sym = self.symbol_table.getSymbol(SymbolIndex.fromInt(cand_raw)).*;
                     if (cand_sym.kind == old_sym.kind and
                         cand_sym.name == old_sym.name and
+                        cand_sym.member_ordinal == old_sym.member_ordinal and
                         cand_sym.def_id == old_sym.def_id and
-                        cand_sym.owner_def_id == old_sym.owner_def_id)
+                        cand_sym.owner_def_id == old_sym.owner_def_id and
+                        resolveScopeContainerNameId(&self.symbol_table, cand_sym.scope_id) ==
+                            resolveScopeContainerNameId(&self.symbol_table, old_sym.scope_id))
                     {
                         try migrations.append(self.allocator, .{
                             .old_idx = old_raw,
@@ -12855,7 +13049,7 @@ pub const CompilerDb = struct {
             const sym_rec = self.symbol_table.getSymbol(sym_idx).*;
             if (sym_rec.def_id.isNone() and !sym_rec.owner_def_id.isNone()) {
                 return self.sast_owner_method_summaries.get(
-                    packOwnerMethodSummaryKey(sym_rec.owner_def_id, sym_rec),
+                    packOwnerMethodSummaryKey(&self.symbol_table, sym_rec.owner_def_id, sym_rec),
                 );
             }
         }
@@ -13352,7 +13546,7 @@ pub const CompilerDb = struct {
                             if (slot_sym_rec.def_id.isNone() and !slot_sym_rec.owner_def_id.isNone()) {
                                 try self.sast_owner_method_summaries.put(
                                     self.allocator,
-                                    packOwnerMethodSummaryKey(slot_sym_rec.owner_def_id, slot_sym_rec),
+                                    packOwnerMethodSummaryKey(&self.symbol_table, slot_sym_rec.owner_def_id, slot_sym_rec),
                                     slot_sum,
                                 );
                             }
@@ -13368,7 +13562,10 @@ pub const CompilerDb = struct {
                                     const cur_sym = self.symbol_table.getSymbol(SymbolIndex.fromInt(cur_raw)).*;
                                     if (cur_sym.kind == stale_sym.kind and
                                         cur_sym.name == stale_sym.name and
-                                        cur_sym.owner_def_id == def_id)
+                                        cur_sym.member_ordinal == stale_sym.member_ordinal and
+                                        cur_sym.owner_def_id == def_id and
+                                        resolveScopeContainerNameId(&self.symbol_table, cur_sym.scope_id) ==
+                                            resolveScopeContainerNameId(&self.symbol_table, stale_sym.scope_id))
                                     {
                                         try self.sast_sym_summaries.put(self.allocator, cur_raw, slot_sum);
                                         break;
@@ -16078,7 +16275,14 @@ pub const CompilerDb = struct {
                 if (self.symbol_table.def_to_symbol.get(entry.def_id.asInt())) |def_sym| {
                     if (!def_sym.isNone() and def_sym.asInt() < sym_total) {
                         const ds = self.symbol_table.getSymbol(def_sym).*;
-                        if (!ds.scope_id.isNone() and ds.scope_id.asInt() < self.symbol_table.scope_arena.countScopes()) {
+                        if (ds.kind == .module_sym and !ds.target_scope.isNone() and
+                            ds.target_scope.asInt() < self.symbol_table.scope_arena.countScopes() and
+                            self.symbol_table.scope_arena.getScope(ds.target_scope).file_id == scan_fid)
+                        {
+                            caller_scope = ds.target_scope;
+                        } else if (!ds.scope_id.isNone() and
+                            ds.scope_id.asInt() < self.symbol_table.scope_arena.countScopes())
+                        {
                             const enc = self.symbol_table.scope_arena.getScope(ds.scope_id).enclosing_module;
                             if (!enc.isNone()) caller_scope = enc;
                         }
@@ -16342,6 +16546,7 @@ pub const CompilerDb = struct {
             def_id: DefId,
             kind: ItemKind,
             cst_node: CstNodeIndex,
+            is_inline_mod: bool = false,
             has_body_errors: bool = false,
             body_origin_start: u32 = 0,
             body_delta: i64 = 0,
@@ -16351,10 +16556,17 @@ pub const CompilerDb = struct {
         var def_snaps = self.allocator.alloc(DefCheckSnap, tree_view.entries.len) catch return error.OutOfMemory;
         defer if (def_snaps.len > 0) self.allocator.free(def_snaps);
         for (tree_view.entries, 0..) |entry, i| {
+            const is_inline_mod = entry.kind == .mod_decl and
+                if (self.parsed_artifacts.getPtr(file_id.asInt())) |pp|
+                    (!entry.ast_node.isNone() and entry.ast_node.asInt() < pp.ast_arena.countNodes() and
+                        pp.ast_arena.getNode(entry.ast_node).rhs.tag == .extra)
+                else
+                    false;
             def_snaps[i] = .{
                 .def_id = entry.def_id,
                 .kind = entry.kind,
                 .cst_node = entry.cst_node,
+                .is_inline_mod = is_inline_mod,
             };
         }
 
@@ -16432,7 +16644,7 @@ pub const CompilerDb = struct {
 
         for (def_snaps) |*snap| {
             const can_run_sast = !has_parse_errs and !snap.has_body_errors and
-                snap.kind != .mod_decl and snap.kind != .use_decl and
+                (snap.kind != .mod_decl or snap.is_inline_mod) and snap.kind != .use_decl and
                 snap.kind != .trait_decl and snap.kind != .type_alias_decl and
                 snap.kind != .extern_static and snap.kind != .ffi_extern_block;
             if (can_run_sast) {

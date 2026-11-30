@@ -787,7 +787,9 @@ test "test_phase75_four_tier_parity_se01_to_se08_and_unreachable_dollar_traps" {
         \\}
         \\
         \\pub fn read_cancel_bonus() -> i32 {
-        \\    return context.cancel_token._handle as i32;
+        \\    let fp = context.cancel_token.flag_ptr;
+        \\    if fp.is_null() { return 0; }
+        \\    return unsafe { fp.* as i32 };
         \\}
         \\
         \\pub fn match_slice_and_at(items: &[i32], opt_num: i32?) -> i32 {
@@ -836,8 +838,10 @@ test "test_phase75_four_tier_parity_se01_to_se08_and_unreachable_dollar_traps" {
         \\    let pat_score: i32 = match_slice_and_at(nested_view, .Some(4));
         \\    let pipe_score: i32 = 5 |> scale_and_offset(delta: 4, factor: 3);
         \\
-        \\    let outer_tok = CancelToken { _handle: 15 };
-        \\    let inner_tok = CancelToken { _handle: 20 };
+        \\    let outer_flag: u64 = 15;
+        \\    let inner_flag: u64 = 20;
+        \\    let outer_tok = CancelToken { flag_ptr: &raw outer_flag };
+        \\    let inner_tok = CancelToken { flag_ptr: &raw inner_flag };
         \\    let outer_ctx: i32 = with context.cancel_token = outer_tok {
         \\        let inner_ctx: i32 = with context.cancel_token = inner_tok {
         \\            read_cancel_bonus()
@@ -1026,7 +1030,9 @@ test "test_regression_four_tier_context_arena_closure_drop_and_dependent_default
         \\
         \\impl CtxDropProbe {
         \\    pub fn drop(&mut self) {
-        \\        @drop_trace(self.marker + (context.cancel_token._handle as i64));
+        \\        let fp = context.cancel_token.flag_ptr;
+        \\        let bonus: i64 = if fp.is_null() => 0_i64 else unsafe { fp.* as i64 };
+        \\        @drop_trace(self.marker + bonus);
         \\    }
         \\}
         \\
@@ -1056,9 +1062,12 @@ test "test_regression_four_tier_context_arena_closure_drop_and_dependent_default
         \\
         \\pub fn run_closure_and_drop_in_with() -> i32 {
         \\    let read_cancel = @local |bonus: i32| -> i32 {
-        \\        return (context.cancel_token._handle as i32) + bonus;
+        \\        let fp = context.cancel_token.flag_ptr;
+        \\        let cur: i32 = if fp.is_null() => 0 else unsafe { fp.* as i32 };
+        \\        return cur + bonus;
         \\    };
-        \\    let active_tok = CancelToken { _handle: 33 };
+        \\    let active_flag: u64 = 33;
+        \\    let active_tok = CancelToken { flag_ptr: &raw active_flag };
         \\    let inner_res: i32 = with context.cancel_token = active_tok {
         \\        let inner_probe = CtxDropProbe { marker: 100 };
         \\        _ = inner_probe.marker;

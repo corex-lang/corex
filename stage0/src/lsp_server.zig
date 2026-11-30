@@ -2065,7 +2065,7 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         "atomic_fence",
         HoverDocSpec{
             .signature = "@atomic_fence(order: u8)",
-            .summary = "Emits a hardware/compiler memory ordering fence (`Acquire = 1`, `Release = 2`, `AcqRel = 3`, `SeqCst = 4`).",
+            .summary = "Emits a hardware/compiler memory ordering fence (`Acquire = 2`, `Release = 3`, `AcqRel = 4`, `SeqCst = 5`).",
         },
     },
     .{
@@ -2370,6 +2370,27 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         },
     },
     .{
+        "simd_rotl",
+        HoverDocSpec{
+            .signature = "@simd_rotl[T, const N: usize](vec: Simd[T, N], bits: u32) -> Simd[T, N]",
+            .summary = "Bitwise rotates each unsigned integer lane of `vec` left by `bits & (T.BITS - 1)`.",
+        },
+    },
+    .{
+        "simd_rotr",
+        HoverDocSpec{
+            .signature = "@simd_rotr[T, const N: usize](vec: Simd[T, N], bits: u32) -> Simd[T, N]",
+            .summary = "Bitwise rotates each unsigned integer lane of `vec` right by `bits & (T.BITS - 1)`.",
+        },
+    },
+    .{
+        "simd_shl",
+        HoverDocSpec{
+            .signature = "@simd_shl[T, const N: usize](vec: Simd[T, N], bits: u32) -> Simd[T, N]",
+            .summary = "Shifts each integer lane of `vec` left by `bits` (`0` when `bits >= T.BITS`).",
+        },
+    },
+    .{
         "simd_shl_u8",
         HoverDocSpec{
             .signature = "@simd_shl_u8(vec: [u8; 16], shift: u32) -> [u8; 16]",
@@ -2377,10 +2398,24 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         },
     },
     .{
+        "simd_shr",
+        HoverDocSpec{
+            .signature = "@simd_shr[T, const N: usize](vec: Simd[T, N], bits: u32) -> Simd[T, N]",
+            .summary = "Shifts each integer lane of `vec` right by `bits` (logical for unsigned, arithmetic for signed).",
+        },
+    },
+    .{
         "simd_shr_u8",
         HoverDocSpec{
             .signature = "@simd_shr_u8(vec: [u8; 16], shift: u32) -> [u8; 16]",
             .summary = "Shifts each of the 16 unsigned byte lanes logically right by `shift` bits.",
+        },
+    },
+    .{
+        "simd_shuffle",
+        HoverDocSpec{
+            .signature = "@simd_shuffle[T, const N: usize](vec: Simd[T, N], mask: [u32; N]) -> Simd[T, N]",
+            .summary = "Permutes lanes of `vec` according to `mask[i] & (N - 1)` across all `N` lanes.",
         },
     },
     .{

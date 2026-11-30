@@ -64,7 +64,8 @@ pub const IoOpKind = enum(u8) {
     nop = 0, read = 1, write = 2, accept = 3, connect = 4, timer = 5, close = 6, stdio_rw = 7, fs_open = 8,
     fs_op_beneath = 9, fs_rw = 10, fs_seek = 11, fs_stat = 12, fs_sync = 13, fs_close = 14, fs_mmap = 15,
     fs_resolve = 16, fs_rename_atomic = 17, fs_materialize = 18, fs_dir_op = 19, fs_lock = 20, fs_watch_poll = 21,
-    sleep_ns = 22, env_op = 23, proc_op = 24,
+    sleep_ns = 22, env_op = 23, proc_op = 24, net_socket = 25, net_bind = 26, net_listen = 27, net_recvfrom = 28,
+    net_sendto = 29, net_sockopt = 30, net_resolve = 31, futex_op = 32,
 };
 // zig fmt: on
 /// C-ABI proactor submission descriptor passed to `ReactorVTable.submit_io`.

@@ -2,19 +2,28 @@
 /#
 /# Defines CoreX's implicitly imported comparison, hashing, lifecycle, and zero-allocation
 /# formatting traits alongside `FmtWriter`, `FmtArg`, `Context`, `assert`, `panic`, and `dbg`,
-/# while mounting `cx.{col, env, fs, io, math, mem, path, process, str, time}` and Stage-1 `core` bridges.
+/# while mounting `cx.{async, col, crypto, env, fs, http, io, math, mem, net, path, process, str, sync, time}`.
 /#
 /# Every prelude descriptor (`Ordering`, `FmtSpec`, `FmtWriter`, `FmtArg`, `SourceLoc`) is an
 /# unboxed `Copy` value with zero pre-`main` static constructors across native and `wasm32` targets.
 
+/| Structured cooperative async runtime, deterministic `SimReactor`, and channels (`cx.async`).
+pub mod async;
+
 /| Contiguous, ring, generational, and SIMD/SWAR SwissTable collections (`cx.col`).
 pub mod col;
+
+/| Cryptographic hashing, signatures, key exchange, AEAD, Merkle proofs, and CSPRNG (`cx.crypto`).
+pub mod crypto;
 
 /| Process arguments, environment variables, working directory, and standard paths (`cx.env`).
 pub mod env;
 
 /| Capability-safe filesystem handles, thresholded `Mmap`, atomic publish, and watchers (`cx.fs`).
 pub mod fs;
+
+/| Zero-allocation `Span16` HTTP/1.1 client, anti-smuggling, and Bao streaming (`cx.http`).
+pub mod http;
 
 /| Zero-copy buffered streaming I/O, scatter-gather slices, and standard streams (`cx.io`).
 pub mod io;
@@ -25,6 +34,9 @@ pub mod math;
 /| Arena, pool, fixed-buffer, OS/Wasm page allocators, and safe wire views (`cx.mem`).
 pub mod mem;
 
+/| Non-blocking TCP/UDP sockets, async DNS, Happy Eyeballs, and pure-`.cx` TLS 1.3 (`cx.net`).
+pub mod net;
+
 /| Cross-platform WTF-8 `Path` views, 24-byte SSO `PathBuf`, and lexical normalization (`cx.path`).
 pub mod path;
 
@@ -34,10 +46,13 @@ pub mod process;
 /| 24-byte SSO `String`, UTF-8/Unicode tries, and zero-allocation formatters (`cx.str`).
 pub mod str;
 
+/| OS-futex blocking synchronization, `Once` gates, and `WaitGroup` barriers (`cx.sync`).
+pub mod sync;
+
 /| Overflow-free monotonic `Instant`, `Duration`, and Unix-epoch `SystemTime` clocks (`cx.time`).
 pub mod time;
 
-pub use core.{async, atomic, ffi, runtime, simd, sys};
+pub use core.{atomic, ffi, runtime, simd, sys};
 
 pub use col.{Map, Set, Vec};
 pub use str.String;

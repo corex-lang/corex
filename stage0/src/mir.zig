@@ -745,6 +745,44 @@ pub const MirIntrinsicKind = enum(u16) {
     simd_shr_u8 = 108,
     /// `@simd_bitmask[V](vec) -> u32` (`extra_args = [vec]`).
     simd_bitmask = 109,
+    /// `@simd_rotl[V](vec, bits) -> V` (`extra_args = [vec, bits]`).
+    simd_rotl = 110,
+    /// `@simd_rotr[V](vec, bits) -> V` (`extra_args = [vec, bits]`).
+    simd_rotr = 111,
+    /// `@simd_shl[V](vec, bits) -> V` (`extra_args = [vec, bits]`).
+    simd_shl = 112,
+    /// `@simd_shr[V](vec, bits) -> V` (`extra_args = [vec, bits]`).
+    simd_shr = 113,
+    /// `@simd_shuffle[V](vec, mask) -> V` (`extra_args = [vec, mask]`).
+    simd_shuffle = 114,
+    /// `with_timeout(dur_ns, fut) -> Future[T!TimeoutError]` (`extra_args = [dur_ns, fut]`).
+    async_with_timeout = 115,
+    /// `TaskGroup.for_each_chunk_mut(group_ref, slice, chunk_size, closure)` (`extra_args = [group_ref, slice, sz, cb]`).
+    async_for_each_chunk = 116,
+    /// `current_waker() -> Waker` (`extra_args = []`).
+    async_current_waker = 117,
+    /// `park_if_eq(word, expected) -> Future[unit]` (`extra_args = [word, expected]`).
+    async_park_if_eq = 118,
+
+    /// Returns `true` when `self` is a structured async / coroutine runtime intrinsic (`DR-08`, `STD-03`).
+    pub inline fn isAsyncRuntimeOp(self: MirIntrinsicKind) bool {
+        return switch (self) {
+            .async_future_make,
+            .async_task_group_enter,
+            .async_spawn,
+            .async_join,
+            .async_cancel,
+            .async_task_group_exit,
+            .async_yield,
+            .async_block_on,
+            .async_with_timeout,
+            .async_for_each_chunk,
+            .async_current_waker,
+            .async_park_if_eq,
+            => true,
+            else => false,
+        };
+    }
 
     /// Returns `true` when `operands.lhs` encodes a `PlaceId` rather than `extra_args` or `TypeId`.
     pub inline fn hasPlaceInLhs(self: MirIntrinsicKind) bool {
@@ -807,6 +845,9 @@ pub const MirIntrinsicKind = enum(u16) {
             .async_cancel,
             .async_task_group_exit,
             .async_block_on,
+            .async_with_timeout,
+            .async_for_each_chunk,
+            .async_park_if_eq,
             .slice_split_at,
             .slice_reverse,
             .soa_vec_with_cap,
@@ -855,6 +896,10 @@ pub const MirIntrinsicKind = enum(u16) {
             .async_task_group_exit,
             .async_yield,
             .async_block_on,
+            .async_with_timeout,
+            .async_for_each_chunk,
+            .async_current_waker,
+            .async_park_if_eq,
             .ctx_next_rng_seed,
             .soa_vec_new,
             .soa_vec_with_cap,
@@ -3174,6 +3219,29 @@ const MirLowerer = struct {
                     if (val_start + val_len <= self.hir_store.extra_data.items.len) {
                         for (self.hir_store.extra_data.items[val_start .. val_start + val_len]) |raw_arg| {
                             self.scanHirSubtreeForPlaces(HirIndex.fromInt(raw_arg));
+                        }
+                    }
+                }
+            },
+            .hir_closure => {
+                if (node.data.lhs < self.hir_store.functions.items.len) {
+                    const fn_meta = self.hir_store.functions.items[node.data.lhs];
+                    for (0..fn_meta.capture_len) |cap_i| {
+                        const pair_off = fn_meta.capture_extra_start + cap_i * 2;
+                        if (pair_off + 1 >= self.hir_store.extra_data.items.len) break;
+                        const outer_slot = self.hir_store.extra_data.items[pair_off];
+                        const inner_slot = self.hir_store.extra_data.items[pair_off + 1];
+                        if (outer_slot < self.hir_store.locals.items.len and
+                            inner_slot < self.hir_store.locals.items.len and
+                            self.hir_store.locals.items[inner_slot].is_ref_capture and
+                            !self.hir_store.locals.items[outer_slot].is_ref_capture)
+                        {
+                            const lid = self.mapHirLocal(outer_slot);
+                            if (!lid.isNone()) {
+                                var fl = self.body.locals.items[lid.asInt()].flags();
+                                fl.is_address_taken = true;
+                                self.body.locals.items[lid.asInt()].setFlags(fl);
+                            }
                         }
                     }
                 }
@@ -7135,6 +7203,34 @@ const MirLowerer = struct {
                     .type_id = node.type_id,
                     .operands = .{ .lhs = args_start, .rhs = @intCast(lowered_vals.items.len) },
                 }, tok),
+                .async_with_timeout => self.ssa.emitInst(self.cur_bb, .{
+                    .op = .intrinsic_op,
+                    .flags = .{ .has_side_effects = true, .is_synthetic = true },
+                    .aux_u16 = @backingInt(MirIntrinsicKind.async_with_timeout),
+                    .type_id = node.type_id,
+                    .operands = .{ .lhs = args_start, .rhs = @intCast(lowered_vals.items.len) },
+                }, tok),
+                .async_for_each_chunk => self.ssa.emitInst(self.cur_bb, .{
+                    .op = .intrinsic_op,
+                    .flags = .{ .has_side_effects = true, .is_synthetic = true },
+                    .aux_u16 = @backingInt(MirIntrinsicKind.async_for_each_chunk),
+                    .type_id = node.type_id,
+                    .operands = .{ .lhs = args_start, .rhs = @intCast(lowered_vals.items.len) },
+                }, tok),
+                .async_current_waker => self.ssa.emitInst(self.cur_bb, .{
+                    .op = .intrinsic_op,
+                    .flags = .{ .is_synthetic = true },
+                    .aux_u16 = @backingInt(MirIntrinsicKind.async_current_waker),
+                    .type_id = node.type_id,
+                    .operands = .{ .lhs = args_start, .rhs = @intCast(lowered_vals.items.len) },
+                }, tok),
+                .async_park_if_eq => self.ssa.emitInst(self.cur_bb, .{
+                    .op = .intrinsic_op,
+                    .flags = .{ .has_side_effects = true, .is_synthetic = true },
+                    .aux_u16 = @backingInt(MirIntrinsicKind.async_park_if_eq),
+                    .type_id = node.type_id,
+                    .operands = .{ .lhs = args_start, .rhs = @intCast(lowered_vals.items.len) },
+                }, tok),
                 .int_min, .int_max, .int_bits => blk_int_meta: {
                     const type_arg_raw = if (type_len >= 1 and extra_base + 2 < self.hir_store.extra_data.items.len)
                         self.hir_store.extra_data.items[extra_base + 2]
@@ -7421,8 +7517,13 @@ const MirLowerer = struct {
             .simd_gt_s8,
             .simd_lt_s8,
             .simd_swizzle,
+            .simd_rotl,
+            .simd_rotr,
+            .simd_shl,
             .simd_shl_u8,
+            .simd_shr,
             .simd_shr_u8,
+            .simd_shuffle,
             .simd_bitmask,
             .sqrt,
             .from_le_bytes,
@@ -7463,8 +7564,13 @@ const MirLowerer = struct {
                     .simd_gt_s8 => .simd_gt_s8,
                     .simd_lt_s8 => .simd_lt_s8,
                     .simd_swizzle => .simd_swizzle,
+                    .simd_rotl => .simd_rotl,
+                    .simd_rotr => .simd_rotr,
+                    .simd_shl => .simd_shl,
                     .simd_shl_u8 => .simd_shl_u8,
+                    .simd_shr => .simd_shr,
                     .simd_shr_u8 => .simd_shr_u8,
+                    .simd_shuffle => .simd_shuffle,
                     .simd_bitmask => .simd_bitmask,
                     .sqrt => .sqrt,
                     .from_le_bytes => .from_le_bytes,
@@ -7757,9 +7863,14 @@ const MirLowerer = struct {
         if (fn_meta.is_local_closure) return true;
         for (0..fn_meta.capture_len) |cap_i| {
             const outer_slot = self.hir_store.extra_data.items[fn_meta.capture_extra_start + cap_i * 2];
+            const inner_slot = self.hir_store.extra_data.items[fn_meta.capture_extra_start + cap_i * 2 + 1];
             if (outer_slot < self.hir_store.locals.items.len) {
                 const cap_ty = self.hir_store.locals.items[outer_slot].type_id;
                 if (self.isPtrOrRefType(cap_ty) or self.hasTypeRegions(cap_ty)) return true;
+            }
+            if (inner_slot < self.hir_store.locals.items.len) {
+                const inner_ty = self.hir_store.locals.items[inner_slot].type_id;
+                if (self.isPtrOrRefType(inner_ty) or self.hasTypeRegions(inner_ty)) return true;
             }
             const outer_lid = self.mapHirLocal(outer_slot);
             if (!outer_lid.isNone() and self.body.locals.items[outer_lid.asInt()].flags().is_local_closure) {
@@ -7785,9 +7896,25 @@ const MirLowerer = struct {
             try cap_vals.append(self.allocator, fn_meta.capture_len);
             for (0..fn_meta.capture_len) |cap_i| {
                 const outer_hir_local = self.hir_store.extra_data.items[fn_meta.capture_extra_start + cap_i * 2];
+                const inner_hir_local = self.hir_store.extra_data.items[fn_meta.capture_extra_start + cap_i * 2 + 1];
                 const lid = self.mapHirLocal(outer_hir_local);
                 if (!lid.isNone()) {
-                    if (self.body.locals.items[lid.asInt()].flags().is_address_taken) {
+                    const is_addr_ref_cap = outer_hir_local < self.hir_store.locals.items.len and
+                        inner_hir_local < self.hir_store.locals.items.len and
+                        self.hir_store.locals.items[inner_hir_local].is_ref_capture and
+                        !self.hir_store.locals.items[outer_hir_local].is_ref_capture;
+                    if (is_addr_ref_cap) {
+                        const inner_ty = self.hir_store.locals.items[inner_hir_local].type_id;
+                        const is_mut_ref = self.pool.getNode(self.pool.unwrapUnderlyingType(inner_ty)).tag == .mut_ref_ty;
+                        const place = try self.makePlace(lid, &.{});
+                        const addr_val = try self.ssa.emitInst(self.cur_bb, .{
+                            .op = .place_addr,
+                            .flags = .{ .is_synthetic = true },
+                            .type_id = inner_ty,
+                            .operands = .{ .lhs = place.asInt(), .rhs = @intFromBool(is_mut_ref) },
+                        }, tok);
+                        try cap_vals.append(self.allocator, addr_val.asInt());
+                    } else if (self.body.locals.items[lid.asInt()].flags().is_address_taken) {
                         const place = try self.makePlace(lid, &.{});
                         const val = try self.loadPlaceValue(
                             place,

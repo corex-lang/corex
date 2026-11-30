@@ -1,8 +1,8 @@
 /# Apple macOS Darwin `libSystem` Constants, Descriptors & C-ABI Prototypes (`core.sys.macos`)
 /#
 /# Declares `@repr(C)` Darwin BSD records (`DarwinStat64` `144B`, `DarwinDirent64Hdr`,
-/# `DarwinKevent64` `48B`, `DarwinMachTimebaseInfo`, `PosixIovec`, `PosixTimespec`, `PosixPollFd`),
-/# macOS `fcntl`/`kqueue`/`clonefileat` constants, and `libSystem.B.dylib` `extern "C"` prototypes.
+/# `DarwinKevent64` `48B`, `DarwinSockaddr*`, `PosixPthreadAttr`, `DarwinMachTimebaseInfo`, `PosixIovec`,
+/# `PosixTimespec`, `PosixPollFd`), XNU `ulock`/`fcntl`/`kqueue`/`socket` constants, and `libSystem` prototypes.
 /#
 /# On `x86_64-apple-darwin`, `stat`/`fstat`/`lstat`/`fstatat` link to `*$INODE64` whereas on
 /# `aarch64-apple-darwin` plain symbols natively address the identical `144`-byte `DarwinStat64` ABI.
@@ -139,6 +139,59 @@ pub struct PosixSpawnAttr {
     pub opaque_ptr: *mut opaque,
 }
 
+/| Darwin BSD IPv4 socket address record (`struct sockaddr_in`, `16` bytes with `sin_len`).
+@repr(C)
+pub struct DarwinSockaddrIn {
+    /| Total byte length of the structure (`16`).
+    pub sin_len: u8 = 16,
+    /| Address family (`AF_INET = 2`).
+    pub sin_family: u8,
+    /| Network byte-order (big-endian) 16-bit port number.
+    pub sin_port: u16,
+    /| Four-octet IPv4 address in network byte order.
+    pub sin_addr: [u8; 4],
+    /| Zero-padded tail matching `sizeof(struct sockaddr)` (`[0; 8]`).
+    pub sin_zero: [u8; 8] = [0; 8],
+}
+
+/| Darwin BSD IPv6 socket address record (`struct sockaddr_in6`, `28` bytes with `sin6_len`).
+@repr(C, align: 4)
+pub struct DarwinSockaddrIn6 {
+    /| Total byte length of the structure (`28`).
+    pub sin6_len: u8 = 28,
+    /| Address family (`AF_INET6 = 30` on Darwin).
+    pub sin6_family: u8,
+    /| Network byte-order (big-endian) 16-bit port number.
+    pub sin6_port: u16,
+    /| IPv6 traffic class and 20-bit flow label.
+    pub sin6_flowinfo: u32,
+    /| Sixteen-octet IPv6 address in network byte order.
+    pub sin6_addr: [u8; 16],
+    /| Zone / interface scope identifier for link-local addresses.
+    pub sin6_scope_id: u32,
+}
+
+/| Darwin BSD protocol-independent socket address storage (`struct sockaddr_storage`, `128` bytes).
+@repr(C, align: 8)
+pub struct DarwinSockaddrStorage {
+    /| Total byte length of the stored socket address.
+    pub ss_len: u8,
+    /| Address family tag (`AF_INET = 2`, `AF_INET6 = 30`).
+    pub ss_family: u8,
+    /| Opaque address payload bytes bringing total size to `128` bytes.
+    pub ss_pad: [u8; 126],
+}
+
+/| Darwin `pthread_attr_t` opaque storage (`64` bytes on 64-bit `libSystem`).
+@repr(C, align: 8)
+pub struct PosixPthreadAttr {
+    /| Opaque ABI storage words (`64` bytes).
+    pub opaque_words: [u64; 8],
+}
+
+/| Darwin `pthread_create` worker entry-point C-ABI function-pointer signature.
+pub type PosixThreadStartFn = extern "C" fn(*mut opaque) -> *mut opaque;
+
 // --------------------------------------- CONSTS ----------------------------------------
 /| Darwin standard input file descriptor (`0`).
 pub const STDIN_FILENO: i32 = 0;
@@ -221,6 +274,21 @@ pub const O_CLOEXEC: i32 = 0x0100_0000;
 /| Reject symlinks across ALL intermediate and terminal path components (`0x2000_0000`).
 pub const O_NOFOLLOW_ANY: i32 = 0x2000_0000;
 
+/| `fcntl` duplicate/query descriptor flags (`1`).
+pub const F_GETFD: i32 = 1;
+
+/| `fcntl` update descriptor flags (`2`).
+pub const F_SETFD: i32 = 2;
+
+/| `fcntl` query open file status flags (`3`).
+pub const F_GETFL: i32 = 3;
+
+/| `fcntl` update open file status flags (`4`).
+pub const F_SETFL: i32 = 4;
+
+/| `fcntl` close-on-exec descriptor bit (`1`).
+pub const FD_CLOEXEC: i32 = 1;
+
 /| `fcntl` query canonical filesystem path of an open descriptor (`50`).
 pub const F_GETPATH: i32 = 50;
 
@@ -229,6 +297,21 @@ pub const F_FULLFSYNC: i32 = 51;
 
 /| `fcntl` APFS write-order barrier without full drive stall (`85`, `DurabilityMode.CrashSafe`).
 pub const F_BARRIERFSYNC: i32 = 85;
+
+/| Darwin `sysconf` `_SC_NPROCESSORS_ONLN` online logical CPU count selector (`58` on Darwin).
+pub const SC_NPROCESSORS_ONLN: i32 = 58;
+
+/| XNU `__ulock_wait` / `__ulock_wake` 32-bit compare-and-wait operation (`1`).
+pub const UL_COMPARE_AND_WAIT: u32 = 1;
+
+/| XNU `__ulock_wake` broadcast wake-all modifier (`0x0000_0100`).
+pub const ULF_WAKE_ALL: u32 = 0x0000_0100;
+
+/| XNU `__ulock_wait` adaptive workqueue contention hint (`0x0001_0000`).
+pub const ULF_WAIT_WORKQ_DATA_CONTENTION: u32 = 0x0001_0000;
+
+/| XNU `__ulock_wait` / `__ulock_wake` return negative `-errno` directly (`0x0100_0000`).
+pub const ULF_NO_ERRNO: u32 = 0x0100_0000;
 
 /| `fcopyfile` copy file data payload flag (`1 << 3`).
 pub const COPYFILE_DATA: u32 = 0x0000_0008;
@@ -278,11 +361,47 @@ pub const EV_DELETE: u16 = 0x0002;
 /| `kqueue` enable event reporting (`0x0004`).
 pub const EV_ENABLE: u16 = 0x0004;
 
+/| `kqueue` disable event reporting without deleting registration (`0x0008`).
+pub const EV_DISABLE: u16 = 0x0008;
+
+/| `kqueue` auto-remove registration after first delivery (`0x0010`).
+pub const EV_ONESHOT: u16 = 0x0010;
+
 /| `kqueue` edge-triggered state reset after retrieval (`0x0020`).
 pub const EV_CLEAR: u16 = 0x0020;
 
+/| `kqueue` per-changelist registration error reported in `data` (`0x4000`).
+pub const EV_ERROR: u16 = 0x4000;
+
+/| `kqueue` filter-specific end-of-file / peer-disconnect condition (`0x8000`).
+pub const EV_EOF: u16 = 0x8000;
+
+/| `kqueue` readable descriptor readiness filter (`-1`).
+pub const EVFILT_READ: i16 = -1;
+
+/| `kqueue` writable descriptor readiness filter (`-2`).
+pub const EVFILT_WRITE: i16 = -2;
+
 /| `kqueue` filesystem vnode filter (`-4`).
 pub const EVFILT_VNODE: i16 = -4;
+
+/| `kqueue` monotonic/interval timer filter (`-7`).
+pub const EVFILT_TIMER: i16 = -7;
+
+/| `kqueue` cross-thread user-triggered wakeup filter (`-10`).
+pub const EVFILT_USER: i16 = -10;
+
+/| `EVFILT_USER` trigger wakeup flag (`0x0100_0000`).
+pub const NOTE_TRIGGER: u32 = 0x0100_0000;
+
+/| `EVFILT_TIMER` interpret `data` in whole seconds (`0x0000_0001`).
+pub const NOTE_SECONDS: u32 = 0x0000_0001;
+
+/| `EVFILT_TIMER` interpret `data` in microseconds (`0x0000_0002`).
+pub const NOTE_USECONDS: u32 = 0x0000_0002;
+
+/| `EVFILT_TIMER` interpret `data` in nanoseconds (`0x0000_0004` in Apple XNU `<sys/event.h>`!).
+pub const NOTE_NSECONDS: u32 = 0x0000_0004;
 
 /| `EVFILT_VNODE` target unlinked (`0x0000_0001`).
 pub const NOTE_DELETE: u32 = 0x0000_0001;
@@ -470,17 +589,68 @@ pub const ERANGE: i32 = 34;
 /| Darwin `EAGAIN` / `EWOULDBLOCK` resource temporarily unavailable (`35`).
 pub const EAGAIN: i32 = 35;
 
+/| Darwin `EWOULDBLOCK` non-blocking socket operation would block (`35`, identical to `EAGAIN`).
+pub const EWOULDBLOCK: i32 = 35;
+
+/| Darwin `EINPROGRESS` non-blocking connection in progress (`36`).
+pub const EINPROGRESS: i32 = 36;
+
+/| Darwin `EALREADY` operation already in progress (`37`).
+pub const EALREADY: i32 = 37;
+
+/| Darwin `ENOTSOCK` socket operation on non-socket (`38`).
+pub const ENOTSOCK: i32 = 38;
+
+/| Darwin `EMSGSIZE` message too long (`40`).
+pub const EMSGSIZE: i32 = 40;
+
 /| Darwin `ENOTSUP` / `EOPNOTSUPP` operation not supported (`45`).
 pub const ENOTSUP: i32 = 45;
 
+/| Darwin `EAFNOSUPPORT` address family not supported by protocol family (`47`).
+pub const EAFNOSUPPORT: i32 = 47;
+
+/| Darwin `EADDRINUSE` address already in use (`48`).
+pub const EADDRINUSE: i32 = 48;
+
+/| Darwin `EADDRNOTAVAIL` cannot assign requested address (`49`).
+pub const EADDRNOTAVAIL: i32 = 49;
+
+/| Darwin `ENETDOWN` network is down (`50`).
+pub const ENETDOWN: i32 = 50;
+
+/| Darwin `ENETUNREACH` network is unreachable (`51`).
+pub const ENETUNREACH: i32 = 51;
+
+/| Darwin `ECONNABORTED` software caused connection abort (`53`).
+pub const ECONNABORTED: i32 = 53;
+
+/| Darwin `ECONNRESET` connection reset by peer (`54`).
+pub const ECONNRESET: i32 = 54;
+
+/| Darwin `ENOBUFS` no buffer space available (`55`).
+pub const ENOBUFS: i32 = 55;
+
+/| Darwin `EISCONN` socket is already connected (`56`).
+pub const EISCONN: i32 = 56;
+
+/| Darwin `ENOTCONN` socket is not connected (`57`).
+pub const ENOTCONN: i32 = 57;
+
 /| Darwin `ETIMEDOUT` operation timed out (`60`).
 pub const ETIMEDOUT: i32 = 60;
+
+/| Darwin `ECONNREFUSED` connection refused (`61`).
+pub const ECONNREFUSED: i32 = 61;
 
 /| Darwin `ELOOP` too many levels of symbolic links (`62` – returned by `O_NOFOLLOW_ANY`!).
 pub const ELOOP: i32 = 62;
 
 /| Darwin `ENAMETOOLONG` file name too long (`63`).
 pub const ENAMETOOLONG: i32 = 63;
+
+/| Darwin `EHOSTUNREACH` no route to host (`65`).
+pub const EHOSTUNREACH: i32 = 65;
 
 /| Darwin `ENOTEMPTY` directory not empty (`66`).
 pub const ENOTEMPTY: i32 = 66;
@@ -490,6 +660,81 @@ pub const ESTALE: i32 = 70;
 
 /| Darwin `ENOSYS` function not implemented (`78`).
 pub const ENOSYS: i32 = 78;
+
+/| Darwin `ECANCELED` asynchronous operation canceled (`89`).
+pub const ECANCELED: i32 = 89;
+
+/| Darwin `EOPNOTSUPP` operation not supported on socket (`102`).
+pub const EOPNOTSUPP: i32 = 102;
+
+/| Unspecified socket address family (`0`).
+pub const AF_UNSPEC: i32 = 0;
+
+/| Unix-domain local IPC socket family (`1`).
+pub const AF_UNIX: i32 = 1;
+
+/| IPv4 socket address family (`2`).
+pub const AF_INET: i32 = 2;
+
+/| IPv6 socket address family (`30` on Darwin!).
+pub const AF_INET6: i32 = 30;
+
+/| Reliable byte-stream socket type (`1`).
+pub const SOCK_STREAM: i32 = 1;
+
+/| Connectionless datagram socket type (`2`).
+pub const SOCK_DGRAM: i32 = 2;
+
+/| Dummy IPv4 protocol level (`0`).
+pub const IPPROTO_IP: i32 = 0;
+
+/| Transmission Control Protocol number (`6`).
+pub const IPPROTO_TCP: i32 = 6;
+
+/| User Datagram Protocol number (`17`).
+pub const IPPROTO_UDP: i32 = 17;
+
+/| IPv6 protocol level (`41`).
+pub const IPPROTO_IPV6: i32 = 41;
+
+/| Socket-level option level (`0xFFFF` on Darwin).
+pub const SOL_SOCKET: i32 = 0xFFFF;
+
+/| Allow local address reuse (`0x0004`).
+pub const SO_REUSEADDR: i32 = 0x0004;
+
+/| Enable periodic TCP keep-alive probes (`0x0008`).
+pub const SO_KEEPALIVE: i32 = 0x0008;
+
+/| Allow multiple sockets bound to identical `(ip, port)` (`0x0200`).
+pub const SO_REUSEPORT: i32 = 0x0200;
+
+/| Retrieve and clear pending asynchronous socket error (`0x1007`).
+pub const SO_ERROR: i32 = 0x1007;
+
+/| Suppress `SIGPIPE` delivery on broken-pipe socket writes (`0x1022` on Darwin).
+pub const SO_NOSIGPIPE: i32 = 0x1022;
+
+/| Disable Nagle packet coalescing (`0x01`).
+pub const TCP_NODELAY: i32 = 0x01;
+
+/| Restrict `AF_INET6` socket to IPv6 traffic only when non-zero (`27` on Darwin).
+pub const IPV6_V6ONLY: i32 = 27;
+
+/| Peek at incoming socket data without consuming it (`0x02`).
+pub const MSG_PEEK: i32 = 0x02;
+
+/| Per-call non-blocking `recv`/`send` modifier (`0x80` on Darwin).
+pub const MSG_DONTWAIT: i32 = 0x80;
+
+/| `shutdown` disable further receives (`0`).
+pub const SHUT_RD: i32 = 0;
+
+/| `shutdown` disable further sends (`1`).
+pub const SHUT_WR: i32 = 1;
+
+/| `shutdown` disable both receives and sends (`2`).
+pub const SHUT_RDWR: i32 = 2;
 
 // ------------------------------------- PUBLIC API --------------------------------------
 /| Returns the hosted `main` `argc` count captured at startup.
@@ -663,7 +908,7 @@ pub extern "C" fn darwin_flock(file_desc: i32, lock_op: i32) -> i32;
 @link(name: "kqueue")
 pub extern "C" fn darwin_kqueue() -> i32;
 
-/| Darwin `kevent64(...)` registration and completion wait prototype.
+/| Darwin `kevent64(…)` registration and completion wait prototype.
 @link(name: "kevent64")
 pub extern "C" fn darwin_kevent64(
     kq_fd: i32,
@@ -824,7 +1069,7 @@ pub extern "C" fn darwin_spawnattr_destroy(attr_ptr: *mut PosixSpawnAttr) -> i32
 @link(name: "posix_spawnattr_setflags")
 pub extern "C" fn darwin_spawnattr_setflags(attr_ptr: *mut PosixSpawnAttr, spawn_flags: i16) -> i32;
 
-/| Darwin `posix_spawn(...)` direct executable child-process creation prototype.
+/| Darwin `posix_spawn(…)` direct executable child-process creation prototype.
 @link(name: "posix_spawn")
 pub extern "C" fn darwin_posix_spawn(
     pid_out: *mut i32,
@@ -835,7 +1080,7 @@ pub extern "C" fn darwin_posix_spawn(
     envp_ptrs: *mut *mut u8,
 ) -> i32;
 
-/| Darwin `posix_spawnp(...)` `PATH`-searching child-process creation prototype.
+/| Darwin `posix_spawnp(…)` `PATH`-searching child-process creation prototype.
 @link(name: "posix_spawnp")
 pub extern "C" fn darwin_posix_spawnp(
     pid_out: *mut i32,
@@ -853,6 +1098,165 @@ pub extern "C" fn darwin_waitpid(child_pid: i32, status_out: *mut i32, wait_opti
 /| Darwin `kill(target_pid, sig_num)` signal dispatch prototype.
 @link(name: "kill")
 pub extern "C" fn darwin_kill(target_pid: i32, sig_num: i32) -> i32;
+
+/| Darwin `getentropy(buf_out, buf_len)` kernel CSPRNG prototype (`<= 256` bytes per call).
+@link(name: "getentropy")
+pub extern "C" fn darwin_getentropy(buf_out: *mut u8, buf_len: usize) -> i32;
+
+/| Darwin `arc4random_buf(buf_out, buf_len)` infallible user-space CSPRNG fill prototype.
+@link(name: "arc4random_buf")
+pub extern "C" fn darwin_arc4random_buf(buf_out: *mut u8, buf_len: usize);
+
+/| XNU `__ulock_wait(ulock_op, addr, expected_val, timeout_us)` microsecond futex park prototype.
+@link(name: "__ulock_wait")
+pub extern "C" fn darwin_ulock_wait(
+    ulock_op: u32,
+    addr: *opaque,
+    expected_val: u64,
+    timeout_us: u32,
+) -> i32;
+
+/| XNU `__ulock_wait2(ulock_op, addr, expected_val, timeout_ns, value2)` nanosecond futex park prototype.
+@link(name: "__ulock_wait2")
+pub extern "C" fn darwin_ulock_wait2(
+    ulock_op: u32,
+    addr: *opaque,
+    expected_val: u64,
+    timeout_ns: u64,
+    value2: u64,
+) -> i32;
+
+/| XNU `__ulock_wake(ulock_op, addr, wake_value)` futex wake prototype.
+@link(name: "__ulock_wake")
+pub extern "C" fn darwin_ulock_wake(ulock_op: u32, addr: *opaque, wake_value: u64) -> i32;
+
+/| Darwin `pthread_create(thread_out, attr_ptr, start_fn, arg_ptr)` worker thread spawn prototype.
+@link(name: "pthread_create")
+pub extern "C" fn darwin_pthread_create(
+    thread_out: *mut usize,
+    attr_ptr: *PosixPthreadAttr,
+    start_fn: PosixThreadStartFn,
+    arg_ptr: *mut opaque,
+) -> i32;
+
+/| Darwin `pthread_join(thread_id, retval_out)` worker thread join prototype.
+@link(name: "pthread_join")
+pub extern "C" fn darwin_pthread_join(thread_id: usize, retval_out: *mut *mut opaque) -> i32;
+
+/| Darwin `pthread_detach(thread_id)` worker thread detach prototype.
+@link(name: "pthread_detach")
+pub extern "C" fn darwin_pthread_detach(thread_id: usize) -> i32;
+
+/| Darwin `sched_yield()` scheduler timeslice yield prototype.
+@link(name: "sched_yield")
+pub extern "C" fn darwin_sched_yield() -> i32;
+
+/| Darwin `sysconf(name_code)` runtime configuration query prototype (`SC_NPROCESSORS_ONLN = 58`).
+@link(name: "sysconf")
+pub extern "C" fn darwin_sysconf(name_code: i32) -> isize;
+
+/| Darwin `socket(domain, sock_type, protocol)` descriptor creation prototype.
+@link(name: "socket")
+pub extern "C" fn darwin_socket(domain: i32, sock_type: i32, protocol: i32) -> i32;
+
+/| Darwin `socketpair(domain, sock_type, protocol, sv_out)` connected socket pair prototype.
+@link(name: "socketpair")
+pub extern "C" fn darwin_socketpair(
+    domain: i32,
+    sock_type: i32,
+    protocol: i32,
+    sv_out: *mut i32,
+) -> i32;
+
+/| Darwin `bind(sock_fd, addr_ptr, addr_len)` local address binding prototype.
+@link(name: "bind")
+pub extern "C" fn darwin_bind(sock_fd: i32, addr_ptr: *opaque, addr_len: u32) -> i32;
+
+/| Darwin `listen(sock_fd, backlog)` passive TCP listener setup prototype.
+@link(name: "listen")
+pub extern "C" fn darwin_listen(sock_fd: i32, backlog: i32) -> i32;
+
+/| Darwin `accept(sock_fd, addr_out, addr_len_inout)` incoming connection accept prototype.
+@link(name: "accept")
+pub extern "C" fn darwin_accept(
+    sock_fd: i32,
+    addr_out: *mut opaque,
+    addr_len_inout: *mut u32,
+) -> i32;
+
+/| Darwin `connect(sock_fd, addr_ptr, addr_len)` remote endpoint connection prototype.
+@link(name: "connect")
+pub extern "C" fn darwin_connect(sock_fd: i32, addr_ptr: *opaque, addr_len: u32) -> i32;
+
+/| Darwin `recv(sock_fd, buf_out, buf_len, flags)` stream/datagram receive prototype.
+@link(name: "recv")
+pub extern "C" fn darwin_recv(sock_fd: i32, buf_out: *mut u8, buf_len: usize, flags: i32) -> isize;
+
+/| Darwin `send(sock_fd, buf_ptr, buf_len, flags)` stream/datagram transmit prototype (`SO_NOSIGPIPE`).
+@link(name: "send")
+pub extern "C" fn darwin_send(sock_fd: i32, buf_ptr: *u8, buf_len: usize, flags: i32) -> isize;
+
+/| Darwin `recvfrom(…)` datagram receive with source address prototype.
+@link(name: "recvfrom")
+pub extern "C" fn darwin_recvfrom(
+    sock_fd: i32,
+    buf_out: *mut u8,
+    buf_len: usize,
+    flags: i32,
+    src_addr_out: *mut opaque,
+    addr_len_inout: *mut u32,
+) -> isize;
+
+/| Darwin `sendto(…)` datagram transmit to destination address prototype.
+@link(name: "sendto")
+pub extern "C" fn darwin_sendto(
+    sock_fd: i32,
+    buf_ptr: *u8,
+    buf_len: usize,
+    flags: i32,
+    dest_addr_ptr: *opaque,
+    addr_len: u32,
+) -> isize;
+
+/| Darwin `setsockopt(…)` socket option configuration prototype.
+@link(name: "setsockopt")
+pub extern "C" fn darwin_setsockopt(
+    sock_fd: i32,
+    level: i32,
+    opt_name: i32,
+    opt_val_ptr: *opaque,
+    opt_len: u32,
+) -> i32;
+
+/| Darwin `getsockopt(…)` socket option query prototype (`SO_ERROR`).
+@link(name: "getsockopt")
+pub extern "C" fn darwin_getsockopt(
+    sock_fd: i32,
+    level: i32,
+    opt_name: i32,
+    opt_val_out: *mut opaque,
+    opt_len_inout: *mut u32,
+) -> i32;
+
+/| Darwin `getsockname(sock_fd, addr_out, addr_len_inout)` bound local address query prototype.
+@link(name: "getsockname")
+pub extern "C" fn darwin_getsockname(
+    sock_fd: i32,
+    addr_out: *mut opaque,
+    addr_len_inout: *mut u32,
+) -> i32;
+
+/| Darwin `getpeername(sock_fd, addr_out, addr_len_inout)` connected peer address query prototype.
+@link(name: "getpeername")
+pub extern "C" fn darwin_getpeername(
+    sock_fd: i32,
+    addr_out: *mut opaque,
+    addr_len_inout: *mut u32,
+) -> i32;
+
+/| Darwin `shutdown(sock_fd, how)` half-duplex socket close prototype.
+@link(name: "shutdown")
+pub extern "C" fn darwin_shutdown(sock_fd: i32, how: i32) -> i32;
 
 /| Darwin `libSystem` `_exit(status_code)` C-ABI prototype.
 @link(name: "_exit")

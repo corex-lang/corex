@@ -200,11 +200,19 @@ fn buildRandomAsyncCxProgram(allocator: std.mem.Allocator, rng: std.Random) ![]u
     return std.fmt.allocPrint(
         allocator,
         "/# Generated Phase 8 Async Coroutine & Nursery Differential Fuzz Program\n\n" ++
+            "fn make_tok(flag_ref: &u64) -> CancelToken {{\n" ++
+            "    CancelToken {{ flag_ptr: &raw (flag_ref.*) }}\n" ++
+            "}}\n\n" ++
+            "fn read_tok_val(tok: CancelToken) -> i32 {{\n" ++
+            "    let fp = tok.flag_ptr;\n" ++
+            "    if fp.is_null() {{ return 0; }}\n" ++
+            "    unsafe {{ fp.* as i32 }}\n" ++
+            "}}\n\n" ++
             "pub async fn pinned_accum(slot: &mut i32, first_add: i32, second_add: i32) -> i32 {{\n" ++
             "    slot.* = slot.* +% first_add;\n" ++
             "    cx.async.yield_now().await;\n" ++
             "    slot.* = slot.* +% second_add;\n" ++
-            "    return slot.*;\n" ++
+            "    slot.*\n" ++
             "}}\n\n" ++
             "pub async fn run_async_fuzz_kernel() -> i32 {{\n" ++
             "    var local_state: i32 = {d};\n" ++
@@ -212,10 +220,11 @@ fn buildRandomAsyncCxProgram(allocator: std.mem.Allocator, rng: std.Random) ![]u
             "    let nursery_sum: i32 = cx.async.task_group(|grp| {{\n" ++
             "        let left_h = grp.spawn(own async {{\n" ++
             "            @drop_trace({d});\n" ++
-            "            let tok_item = CancelToken {{ _handle: {d}_usize }};\n" ++
+            "            let tok_flag = {d}_u64;\n" ++
+            "            let tok_item = make_tok(&tok_flag);\n" ++
             "            with context.cancel_token = tok_item {{\n" ++
             "                cx.async.yield_now().await;\n" ++
-            "                {d} +% (context.cancel_token._handle as i32)\n" ++
+            "                {d} +% read_tok_val(context.cancel_token)\n" ++
             "            }}\n" ++
             "        }});\n" ++
             "        let right_h = grp.spawn_local(own async {{\n" ++

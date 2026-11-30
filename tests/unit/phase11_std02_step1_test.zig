@@ -44,18 +44,23 @@ const CORE_MODULE_PATHS = [_][]const u8{
     "core/async.cx",
 };
 
-/// Canonical mounted `stdlib/cx/` source file paths (`11` files).
+/// Canonical mounted `stdlib/cx/` source file paths (`16` files).
 const CX_STDLIB_PATHS = [_][]const u8{
     "stdlib/cx/mod.cx",
+    "stdlib/cx/async.cx",
     "stdlib/cx/col.cx",
+    "stdlib/cx/crypto.cx",
     "stdlib/cx/env.cx",
     "stdlib/cx/fs.cx",
+    "stdlib/cx/http.cx",
     "stdlib/cx/io.cx",
     "stdlib/cx/math.cx",
     "stdlib/cx/mem.cx",
+    "stdlib/cx/net.cx",
     "stdlib/cx/path.cx",
     "stdlib/cx/process.cx",
     "stdlib/cx/str.cx",
+    "stdlib/cx/sync.cx",
     "stdlib/cx/time.cx",
 };
 
@@ -153,7 +158,7 @@ fn loadCoreTreeIntoDb(
     return file_ids;
 }
 
-/// Mounts all 14 `core/**/*.cx` and 8 Wave-3A `stdlib/cx/*.cx` files into `db` as `.std_core`.
+/// Mounts all 14 `core/**/*.cx` and 16 `stdlib/cx/*.cx` files into `db` as `.std_core`.
 fn loadCoreAndCxStdlibIntoDb(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -206,16 +211,21 @@ fn loadCoreAndCxStdlibIntoDb(
     const cx_mod_fid = all_fids[CORE_MODULE_PATHS.len];
     try db.registerRootModule("cx", cx_mod_fid);
     try db.registerCxStdlibPreludeRoot(cx_mod_fid);
-    try db.bindExternalModule(cx_mod_fid, "col", all_fids[CORE_MODULE_PATHS.len + 1]);
-    try db.bindExternalModule(cx_mod_fid, "env", all_fids[CORE_MODULE_PATHS.len + 2]);
-    try db.bindExternalModule(cx_mod_fid, "fs", all_fids[CORE_MODULE_PATHS.len + 3]);
-    try db.bindExternalModule(cx_mod_fid, "io", all_fids[CORE_MODULE_PATHS.len + 4]);
-    try db.bindExternalModule(cx_mod_fid, "math", all_fids[CORE_MODULE_PATHS.len + 5]);
-    try db.bindExternalModule(cx_mod_fid, "mem", all_fids[CORE_MODULE_PATHS.len + 6]);
-    try db.bindExternalModule(cx_mod_fid, "path", all_fids[CORE_MODULE_PATHS.len + 7]);
-    try db.bindExternalModule(cx_mod_fid, "process", all_fids[CORE_MODULE_PATHS.len + 8]);
-    try db.bindExternalModule(cx_mod_fid, "str", all_fids[CORE_MODULE_PATHS.len + 9]);
-    try db.bindExternalModule(cx_mod_fid, "time", all_fids[CORE_MODULE_PATHS.len + 10]);
+    try db.bindExternalModule(cx_mod_fid, "async", all_fids[CORE_MODULE_PATHS.len + 1]);
+    try db.bindExternalModule(cx_mod_fid, "col", all_fids[CORE_MODULE_PATHS.len + 2]);
+    try db.bindExternalModule(cx_mod_fid, "crypto", all_fids[CORE_MODULE_PATHS.len + 3]);
+    try db.bindExternalModule(cx_mod_fid, "env", all_fids[CORE_MODULE_PATHS.len + 4]);
+    try db.bindExternalModule(cx_mod_fid, "fs", all_fids[CORE_MODULE_PATHS.len + 5]);
+    try db.bindExternalModule(cx_mod_fid, "http", all_fids[CORE_MODULE_PATHS.len + 6]);
+    try db.bindExternalModule(cx_mod_fid, "io", all_fids[CORE_MODULE_PATHS.len + 7]);
+    try db.bindExternalModule(cx_mod_fid, "math", all_fids[CORE_MODULE_PATHS.len + 8]);
+    try db.bindExternalModule(cx_mod_fid, "mem", all_fids[CORE_MODULE_PATHS.len + 9]);
+    try db.bindExternalModule(cx_mod_fid, "net", all_fids[CORE_MODULE_PATHS.len + 10]);
+    try db.bindExternalModule(cx_mod_fid, "path", all_fids[CORE_MODULE_PATHS.len + 11]);
+    try db.bindExternalModule(cx_mod_fid, "process", all_fids[CORE_MODULE_PATHS.len + 12]);
+    try db.bindExternalModule(cx_mod_fid, "str", all_fids[CORE_MODULE_PATHS.len + 13]);
+    try db.bindExternalModule(cx_mod_fid, "sync", all_fids[CORE_MODULE_PATHS.len + 14]);
+    try db.bindExternalModule(cx_mod_fid, "time", all_fids[CORE_MODULE_PATHS.len + 15]);
     return all_fids;
 }
 
@@ -1292,7 +1302,7 @@ test "test_std02_wave3b_win32_startupinfo_abi_stdio_tls_disjointness_alphabetica
         );
 
         // Verify `stdlib/cx/io.cx` `StdioTlsHeader` occupies `<= 24 B` (`224 + size <= 248`, disjoint from `248..256`):
-        const io_fid = std_fids[CORE_MODULE_PATHS.len + 4];
+        const io_fid = std_fids[CORE_MODULE_PATHS.len + 7];
         _ = try db.resolveSignatures(io_fid);
         const io_mod_scope = db.symbol_table.file_module_scopes.get(io_fid.asInt()).?;
         const tls_hdr_sym = db.symbol_table.lookupInScopeDirect(
@@ -1482,29 +1492,39 @@ test "test_std02_wave3b_win32_startupinfo_abi_stdio_tls_disjointness_alphabetica
         // 10 + 25 + (7 + 3) = 45
         try std.testing.expectEqual(@as(i64, 45), report.outcomes[0].return_scalar_i64);
 
-        // Also mount all 10 real `stdlib/cx/*.cx` submodules in strictly alphabetical order:
+        // Also mount all 15 real `stdlib/cx/*.cx` submodules in strictly alphabetical order:
         const alpha_cx_paths = [_][]const u8{
+            "stdlib/cx/async.cx",
             "stdlib/cx/col.cx",
+            "stdlib/cx/crypto.cx",
             "stdlib/cx/env.cx",
             "stdlib/cx/fs.cx",
+            "stdlib/cx/http.cx",
             "stdlib/cx/io.cx",
             "stdlib/cx/math.cx",
             "stdlib/cx/mem.cx",
+            "stdlib/cx/net.cx",
             "stdlib/cx/path.cx",
             "stdlib/cx/process.cx",
             "stdlib/cx/str.cx",
+            "stdlib/cx/sync.cx",
             "stdlib/cx/time.cx",
         };
         const alpha_cx_names = [_][]const u8{
+            "async",
             "col",
+            "crypto",
             "env",
             "fs",
+            "http",
             "io",
             "math",
             "mem",
+            "net",
             "path",
             "process",
             "str",
+            "sync",
             "time",
         };
         const raw_mod_bytes = try std.Io.Dir.cwd().readFileAlloc(io, "stdlib/cx/mod.cx", allocator, .limited(1024 * 1024));
@@ -1561,7 +1581,7 @@ test "test_std02_wave3b_win32_startupinfo_abi_stdio_tls_disjointness_alphabetica
             try real_db.bindExternalModule(cx_root_fid, cx_name, sub_fid);
         }
         try std.testing.expectEqual(@as(u32, 0), (try real_db.resolveSignatures(cx_root_fid)).error_count);
-        const real_fs_fid = FileId.fromInt(23);
+        const real_fs_fid = FileId.fromInt(25);
         var fs_sink = DiagnosticSink.init(allocator);
         defer fs_sink.deinit();
         try collectAllDiagnostics(&real_db, real_fs_fid, &fs_sink);

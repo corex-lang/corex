@@ -142,6 +142,20 @@ const ClosureThunkSpec = struct {
     is_three_word: bool = false,
 };
 
+/// Synthesized `TaskGroup.for_each_chunk_mut` callback adapter descriptor (`@_cx_chunk_thunk_<thunk_idx>`).
+const ChunkThunkSpecLlvm = struct {
+    /// Zero-based index into `LlvmModuleEmitter.chunk_thunks`.
+    thunk_idx: u32,
+    /// Callable `TypeId` (`.closure_ty` or `.fn_ty`).
+    callable_ty: TypeId,
+    /// Mutable slice `TypeId` (`&mut [Elem]`).
+    slice_ref_ty: TypeId,
+    /// Slice element `TypeId` (`Elem`).
+    elem_ty: TypeId,
+    /// Return `TypeId` (`unit` or `unit!E`).
+    ret_ty: TypeId,
+};
+
 /// Lowered `MirPlace` address or compile-time array length constant.
 const PlaceLoweringResult = union(enum) {
     /// Compile-time constant array/SoA length yielded by `.slice_len` on fixed `[T; N]`.
@@ -516,6 +530,10 @@ const LlvmModuleEmitter = struct {
     res_err_check_set: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Ordered `Result` `TypeId`s requiring `@_cx_res_is_err_<id>` helpers for `TaskGroup` `Err` cascade.
     ordered_res_err_types: std.ArrayListUnmanaged(TypeId) = .empty,
+    /// Synthesized `for_each_chunk_mut` callback adapters.
+    chunk_thunks: std.ArrayListUnmanaged(ChunkThunkSpecLlvm) = .empty,
+    /// Map `(body_idx << 32 | inst_raw) -> chunk_thunk_idx`.
+    chunk_thunk_map: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// `true` when `@tls_scratch_ptr()` is referenced (`64 B` zero-initialized TLS).
     has_tls_scratch: bool = false,
     /// `true` when `@tls_alloc_state()` is referenced (`256 B` zero-initialized TLS).
@@ -572,6 +590,8 @@ const LlvmModuleEmitter = struct {
         }
         self.closure_thunks.deinit(self.allocator);
         self.closure_thunk_map.deinit(self.allocator);
+        self.chunk_thunks.deinit(self.allocator);
+        self.chunk_thunk_map.deinit(self.allocator);
         self.ctx_wrap_bodies.deinit(self.allocator);
         self.ctx_wrap_map.deinit(self.allocator);
         self.intrinsic_decls.deinit(self.allocator);
@@ -2018,6 +2038,36 @@ fn indexModuleEntities(emitter: *LlvmModuleEmitter) !void {
                                 emitter,
                                 emitter.input.pool.getFutureOutputType(fut_ty) orelse .unit_ty,
                             );
+                        }
+                    }
+                } else if (ikind == .async_for_each_chunk and emitter.has_async_ops) {
+                    const ch_args = body_ptr.extra_args.items[inst.operands.lhs .. inst.operands.lhs + inst.operands.rhs];
+                    if (ch_args.len >= 4) {
+                        try maybeRegisterResultErrCheckTypeLlvm(emitter, inst.type_id);
+                        const slice_ref_ty = emitter.input.pool.unwrapUnderlyingType(
+                            body_ptr.getInst(MirValueId.fromInt(ch_args[1])).type_id,
+                        );
+                        const slice_inner = emitter.input.pool.getSliceRefInner(slice_ref_ty) orelse slice_ref_ty;
+                        const elem_ty = emitter.input.pool.unwrapUnderlyingType(
+                            TypeId.fromInt(emitter.input.pool.getNode(slice_inner).lhs),
+                        );
+                        const callable_ty = emitter.input.pool.unwrapUnderlyingType(
+                            body_ptr.getInst(MirValueId.fromInt(ch_args[3])).type_id,
+                        );
+                        try collectCompositeType(emitter, slice_ref_ty, 0);
+                        try collectCompositeType(emitter, elem_ty, 0);
+                        try collectCompositeType(emitter, callable_ty, 0);
+                        const key: u64 = (@as(u64, b_idx) << 32) | @as(u64, @intCast(inst_raw));
+                        if (!emitter.chunk_thunk_map.contains(key)) {
+                            const c_idx: u32 = @intCast(emitter.chunk_thunks.items.len);
+                            try emitter.chunk_thunks.append(emitter.allocator, .{
+                                .thunk_idx = c_idx,
+                                .callable_ty = callable_ty,
+                                .slice_ref_ty = slice_ref_ty,
+                                .elem_ty = elem_ty,
+                                .ret_ty = emitter.input.pool.unwrapUnderlyingType(inst.type_id),
+                            });
+                            try emitter.chunk_thunk_map.put(emitter.allocator, key, c_idx);
                         }
                     }
                 }
@@ -3566,13 +3616,25 @@ fn emitSoaSlabHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
     }
 }
 
-/// Emits LLVM 20–23 stackless coroutine runtime types, FIFO `TaskGroup` scheduler, and `ReactorVTable` yield seam.
+/// Returns `true` if `emitter.extern_syms` already contains an `extern` function linking to `target_name`.
+fn hasExternSymNamedLlvm(emitter: *const LlvmModuleEmitter, target_name: []const u8) bool {
+    for (emitter.extern_syms.items) |sym_idx| {
+        const sym_rec = emitter.input.sym_table.getSymbol(sym_idx).*;
+        const ffi_meta = extractSymFfiMetaLlvm(emitter, sym_idx);
+        const ext_name = if (ffi_meta.link_name.len > 0) ffi_meta.link_name else sym_rec.name_text;
+        if (std.mem.eql(u8, ext_name, target_name)) return true;
+    }
+    return false;
+}
+
+/// Emits LLVM 20–23 stackless coroutine runtime types, worker-pool `TaskGroup` scheduler, timeouts, and `Waker` seam.
 fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
     const ptr_int = ptrIntType(emitter);
     const ptr_bytes: u32 = emitter.cfg.target.ptrBytes();
     const fn_attrs = fnUnwindAttrs(emitter);
     const is_wasm = emitter.cfg.target.isWasm();
     const is_freestanding = emitter.cfg.target.isFreestanding();
+    const has_os_threads = !is_wasm and !is_freestanding;
     const tls_kw = if (is_wasm) "internal global" else "internal thread_local global";
     const ctx_bytes: u64 = type_system.ContextFieldLayout.byteSizeForPtrWidth(emitter.cfg.target.ptrBytes());
 
@@ -3585,12 +3647,16 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
         "declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, " ++
             "ptr noalias nocapture readonly, i64, i1 immarg)",
     );
-    if (is_freestanding) {
+    try emitter.requireIntrinsicDecl(
+        "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)",
+    );
+    if (has_os_threads) {
         try emitter.requireIntrinsicDecl(
-            "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)",
+            "declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)",
         );
-    } else {
-        if (!emitter.declared_externs.contains("calloc")) {
+    }
+    if (!is_freestanding) {
+        if (!hasExternSymNamedLlvm(emitter, "calloc") and !emitter.declared_externs.contains("calloc")) {
             try emitter.requireIntrinsicDecl(
                 if (is_wasm)
                     "declare ptr @calloc(i32, i32) nounwind"
@@ -3598,7 +3664,7 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
                     "declare ptr @calloc(i64, i64) nounwind",
             );
         }
-        if (!emitter.declared_externs.contains("realloc")) {
+        if (!hasExternSymNamedLlvm(emitter, "realloc") and !emitter.declared_externs.contains("realloc")) {
             try emitter.requireIntrinsicDecl(
                 if (is_wasm)
                     "declare ptr @realloc(ptr, i32) nounwind"
@@ -3606,30 +3672,114 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
                     "declare ptr @realloc(ptr, i64) nounwind",
             );
         }
-        if (!emitter.declared_externs.contains("free")) {
+        if (!hasExternSymNamedLlvm(emitter, "free") and !emitter.declared_externs.contains("free")) {
             try emitter.requireIntrinsicDecl("declare void @free(ptr) nounwind");
         }
     }
 
+    // Platform OS clock, futex/event, and worker-thread declarations (`kernel32.dll` / POSIX / WASI):
+    if (emitter.cfg.target.isWindows() and !is_freestanding) {
+        const win_decls = [_]struct { name: []const u8, decl: []const u8 }{
+            .{ .name = "QueryPerformanceCounter", .decl = "declare i32 @QueryPerformanceCounter(ptr) nounwind\n" },
+            .{ .name = "QueryPerformanceFrequency", .decl = "declare i32 @QueryPerformanceFrequency(ptr) nounwind\n" },
+            .{ .name = "CreateEventW", .decl = "declare ptr @CreateEventW(ptr, i32, i32, ptr) nounwind\n" },
+            .{ .name = "SetEvent", .decl = "declare i32 @SetEvent(ptr) nounwind\n" },
+            .{ .name = "WaitForSingleObject", .decl = "declare i32 @WaitForSingleObject(ptr, i32) nounwind\n" },
+            .{ .name = "CloseHandle", .decl = "declare i32 @CloseHandle(ptr) nounwind\n" },
+            .{ .name = "CreateThread", .decl = "declare ptr @CreateThread(ptr, i64, ptr, ptr, i32, ptr) nounwind\n" },
+            .{ .name = "GetSystemInfo", .decl = "declare void @GetSystemInfo(ptr) nounwind\n" },
+        };
+        for (win_decls) |wd| {
+            if (!hasExternSymNamedLlvm(emitter, wd.name) and (try emitter.markExternDeclared(wd.name))) {
+                try emitter.writeAll(wd.decl);
+            }
+        }
+    } else if (emitter.cfg.target.isDarwin() and !is_freestanding) {
+        const darwin_decls = [_]struct { name: []const u8, decl: []const u8 }{
+            .{ .name = "clock_gettime", .decl = "declare i32 @clock_gettime(i32, ptr) nounwind\n" },
+            .{ .name = "__ulock_wait", .decl = "declare i32 @__ulock_wait(i32, ptr, i64, i32) nounwind\n" },
+            .{ .name = "__ulock_wake", .decl = "declare i32 @__ulock_wake(i32, ptr, i64) nounwind\n" },
+            .{ .name = "pthread_create", .decl = "declare i32 @pthread_create(ptr, ptr, ptr, ptr) nounwind\n" },
+            .{ .name = "pthread_detach", .decl = "declare i32 @pthread_detach(ptr) nounwind\n" },
+            .{ .name = "sysconf", .decl = "declare i64 @sysconf(i32) nounwind\n" },
+        };
+        for (darwin_decls) |dd| {
+            if (!hasExternSymNamedLlvm(emitter, dd.name) and (try emitter.markExternDeclared(dd.name))) {
+                try emitter.writeAll(dd.decl);
+            }
+        }
+    } else if (has_os_threads) {
+        const linux_decls = [_]struct { name: []const u8, decl: []const u8 }{
+            .{ .name = "clock_gettime", .decl = "declare i32 @clock_gettime(i32, ptr) nounwind\n" },
+            .{ .name = "syscall", .decl = "declare i64 @syscall(i64, ...) nounwind\n" },
+            .{ .name = "pthread_create", .decl = "declare i32 @pthread_create(ptr, ptr, ptr, ptr) nounwind\n" },
+            .{ .name = "pthread_detach", .decl = "declare i32 @pthread_detach(i64) nounwind\n" },
+            .{ .name = "sysconf", .decl = "declare i64 @sysconf(i32) nounwind\n" },
+        };
+        for (linux_decls) |ld| {
+            if (!hasExternSymNamedLlvm(emitter, ld.name) and (try emitter.markExternDeclared(ld.name))) {
+                try emitter.writeAll(ld.decl);
+            }
+        }
+    } else if (is_wasm and emitter.cfg.target.os == .wasi) {
+        if (!hasExternSymNamedLlvm(emitter, "clock_time_get") and (try emitter.markExternDeclared("clock_time_get"))) {
+            try emitter.writeAll(
+                "declare i32 @clock_time_get(i32, i64, ptr) nounwind " ++
+                    "\"wasm-import-module\"=\"wasi_snapshot_preview1\" \"wasm-import-name\"=\"clock_time_get\"\n",
+            );
+        }
+    }
+
+    // Core async runtime types and TLS/pool state:
     try emitter.print(
         "%_cx_fut_raw_t = type {{ ptr, {s}, {s}, {s} }}\n" ++
-            "%_cx_task_node_t = type {{ ptr, %_cx_fut_raw_t, ptr, {s}, ptr, [{d} x i8], {s}, i8, i8, i8 }}\n" ++
-            "%_cx_task_group_t = type {{ ptr, {s}, {s}, i8, i8 }}\n" ++
-            "@_cx_exec_q = {s} ptr null, align {d}\n" ++
+            "%_cx_exec_state_t = type {{ ptr, {s}, {s}, i32, i32, i32, ptr, ptr, ptr, i8 }}\n" ++
+            "%_cx_task_node_t = type {{ ptr, %_cx_fut_raw_t, ptr, {s}, ptr, [{d} x i8], {s}, ptr, ptr, i32, i32, i8, i8, i8 }}\n" ++
+            "%_cx_task_group_t = type {{ ptr, {s}, {s}, i64, ptr, i32, i32, i8, i8 }}\n" ++
+            "%_cx_timeout_state_t = type {{ %_cx_fut_raw_t, i64, i64, i64, {s}, {s}, {s}, ptr, ptr, i8, i8, i8 }}\n" ++
+            "%_cx_chunk_job_t = type {{ ptr, ptr, {s}, {s}, {s}, {s}, ptr, ptr, ptr, [{d} x i8], {s}, i32, i32, i8 }}\n",
+        .{
+            ptr_int, ptr_int, ptr_int,
+            ptr_int, ptr_int,
+            ptr_int, total_ctx_save_bytes, ptr_int,
+            ptr_int, ptr_int,
+            ptr_int, ptr_int, ptr_int,
+            ptr_int, ptr_int, ptr_int, ptr_int, total_ctx_save_bytes, ptr_int,
+        },
+    );
+    try emitter.print(
+        "@_cx_exec_q = {s} ptr null, align {d}\n" ++
             "@_cx_exec_q_len = {s} {s} 0, align {d}\n" ++
             "@_cx_exec_q_cap = {s} {s} 0, align {d}\n" ++
             "@_cx_active_poll_item = {s} {s} 1, align {d}\n" ++
-            "@_cx_coro_is_canceling = {s} i8 0, align 1\n",
+            "@_cx_coro_is_canceling = {s} i8 0, align 1\n" ++
+            "@_cx_tls_exec = {s} ptr null, align {d}\n" ++
+            "@_cx_pool_init_state = internal global i32 0, align 4\n" ++
+            "@_cx_pool_lock = internal global i32 0, align 4\n" ++
+            "@_cx_pool_wake_seq = internal global i32 0, align 4\n" ++
+            "@_cx_pool_win_ev = internal global ptr null, align {d}\n" ++
+            "@_cx_pool_q = internal global ptr null, align {d}\n" ++
+            "@_cx_pool_head = internal global {s} 0, align {d}\n" ++
+            "@_cx_pool_len = internal global {s} 0, align {d}\n" ++
+            "@_cx_pool_cap = internal global {s} 0, align {d}\n" ++
+            "@_cx_pool_chunk_job = internal global ptr null, align {d}\n" ++
+            "@_cx_mono_fallback = internal global i64 1000000, align 8\n",
         .{
-            ptr_int,   ptr_int,              ptr_int,
-            ptr_int,   total_ctx_save_bytes, ptr_int,
-            ptr_int,   ptr_int,              tls_kw,
-            ptr_bytes, tls_kw,               ptr_int,
-            ptr_bytes, tls_kw,               ptr_int,
-            ptr_bytes, tls_kw,               ptr_int,
-            ptr_bytes, tls_kw,
+            tls_kw,  ptr_bytes,
+            tls_kw,  ptr_int,   ptr_bytes,
+            tls_kw,  ptr_int,   ptr_bytes,
+            tls_kw,  ptr_int,   ptr_bytes,
+            tls_kw,
+            tls_kw,  ptr_bytes,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_bytes,
         },
     );
+
     if (is_freestanding) {
         try emitter.print(
             "@_cx_wasm_async_heap = internal global [65536 x i8] zeroinitializer, align 16\n" ++
@@ -3685,7 +3835,7 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "\ndefine internal ptr @_cx_async_zalloc({s} %raw_n) {s} {{\n" ++
                 "entry:\n" ++
                 "  %z0 = icmp eq {s} %raw_n, 0\n" ++
-                "  %n = select i1 %z0, {s} 1, {s} %raw_n\n" ++
+                "  %n = select i1 %z0, {s} 16, {s} %raw_n\n" ++
                 "  %out = call ptr @calloc({s} 1, {s} %n)\n" ++
                 "  %oom = icmp eq ptr %out, null\n" ++
                 "  br i1 %oom, label %trap, label %ok\n" ++
@@ -3698,7 +3848,7 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
                 "define internal ptr @_cx_async_grow_buf(ptr %old_p, {s} %old_b, {s} %new_b) {s} {{\n" ++
                 "entry:\n" ++
                 "  %z0 = icmp eq {s} %new_b, 0\n" ++
-                "  %nb = select i1 %z0, {s} 1, {s} %new_b\n" ++
+                "  %nb = select i1 %z0, {s} 16, {s} %new_b\n" ++
                 "  %np = call ptr @realloc(ptr %old_p, {s} %nb)\n" ++
                 "  %oom = icmp eq ptr %np, null\n" ++
                 "  br i1 %oom, label %trap, label %ok\n" ++
@@ -3714,10 +3864,305 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
                 "  ret void\n" ++
                 "}}\n\n",
             .{
-                ptr_int,  fn_attrs, ptr_int,  ptr_int, ptr_int, ptr_int, ptr_int,
-                ptr_int,  ptr_int,  fn_attrs, ptr_int, ptr_int, ptr_int, ptr_int,
+                ptr_int, fn_attrs, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
+                ptr_int, ptr_int,  fn_attrs, ptr_int, ptr_int, ptr_int, ptr_int,
                 fn_attrs,
             },
+        );
+    }
+
+    // Spinlock helpers `@_cx_spin_lock` and `@_cx_spin_unlock`:
+    try emitter.print(
+        "define internal void @_cx_spin_lock(ptr %lk) {s} {{\n" ++
+            "entry:\n" ++
+            "  br label %spin\n" ++
+            "spin:\n" ++
+            "  %cx = cmpxchg ptr %lk, i32 0, i32 1 acquire monotonic, align 4\n" ++
+            "  %ok = extractvalue {{ i32, i1 }} %cx, 1\n" ++
+            "  br i1 %ok, label %done, label %spin\n" ++
+            "done:\n" ++
+            "  ret void\n" ++
+            "}}\n\n" ++
+            "define internal void @_cx_spin_unlock(ptr %lk) {s} {{\n" ++
+            "entry:\n" ++
+            "  store atomic i32 0, ptr %lk release, align 4\n" ++
+            "  ret void\n" ++
+            "}}\n\n",
+        .{ fn_attrs, fn_attrs },
+    );
+
+    // `@_cx_host_mono_ns`, `@_cx_os_futex_wake`, `@_cx_os_futex_wait`, `@_cx_os_futex_destroy`, `@_cx_os_cpu_count`:
+    if (emitter.cfg.target.isWindows() and !is_freestanding) {
+        try emitter.print(
+            "define internal i64 @_cx_host_mono_ns() {s} {{\n" ++
+                "entry:\n" ++
+                "  %cnt_s = alloca i64, align 8\n" ++
+                "  %frq_s = alloca i64, align 8\n" ++
+                "  store i64 0, ptr %cnt_s, align 8\n" ++
+                "  store i64 0, ptr %frq_s, align 8\n" ++
+                "  %qpc_fn = select i1 true, ptr @QueryPerformanceCounter, ptr @QueryPerformanceCounter\n" ++
+                "  %qpf_fn = select i1 true, ptr @QueryPerformanceFrequency, ptr @QueryPerformanceFrequency\n" ++
+                "  %_rc1 = call i32 %qpc_fn(ptr %cnt_s)\n" ++
+                "  %_rc2 = call i32 %qpf_fn(ptr %frq_s)\n" ++
+                "  %cnt = load i64, ptr %cnt_s, align 8\n" ++
+                "  %frq = load i64, ptr %frq_s, align 8\n" ++
+                "  %bad = icmp sle i64 %frq, 0\n" ++
+                "  br i1 %bad, label %fb, label %calc\n" ++
+                "fb:\n" ++
+                "  %vfb = atomicrmw add ptr @_cx_mono_fallback, i64 1000000 monotonic, align 8\n" ++
+                "  ret i64 %vfb\n" ++
+                "calc:\n" ++
+                "  %c128 = zext i64 %cnt to i128\n" ++
+                "  %f128 = zext i64 %frq to i128\n" ++
+                "  %m128 = mul nuw i128 %c128, 1000000000\n" ++
+                "  %d128 = udiv i128 %m128, %f128\n" ++
+                "  %ns = trunc i128 %d128 to i64\n" ++
+                "  ret i64 %ns\n" ++
+                "}}\n\n" ++
+                "define internal ptr @_cx_win_get_event(ptr %ev_slot) {s} {{\n" ++
+                "entry:\n" ++
+                "  %cur = load atomic ptr, ptr %ev_slot acquire, align 8\n" ++
+                "  %hn = icmp ne ptr %cur, null\n" ++
+                "  br i1 %hn, label %ret_cur, label %mk\n" ++
+                "ret_cur:\n" ++
+                "  ret ptr %cur\n" ++
+                "mk:\n" ++
+                "  %ce_fn = select i1 true, ptr @CreateEventW, ptr @CreateEventW\n" ++
+                "  %nev = call ptr %ce_fn(ptr null, i32 0, i32 0, ptr null)\n" ++
+                "  %nnull = icmp eq ptr %nev, null\n" ++
+                "  br i1 %nnull, label %ret_null, label %cas\n" ++
+                "ret_null:\n" ++
+                "  ret ptr null\n" ++
+                "cas:\n" ++
+                "  %cx = cmpxchg ptr %ev_slot, ptr null, ptr %nev acq_rel acquire, align 8\n" ++
+                "  %won = extractvalue {{ ptr, i1 }} %cx, 1\n" ++
+                "  %prev = extractvalue {{ ptr, i1 }} %cx, 0\n" ++
+                "  br i1 %won, label %ret_new, label %close_dup\n" ++
+                "ret_new:\n" ++
+                "  ret ptr %nev\n" ++
+                "close_dup:\n" ++
+                "  %ch_fn = select i1 true, ptr @CloseHandle, ptr @CloseHandle\n" ++
+                "  %_ign = call i32 %ch_fn(ptr %nev)\n" ++
+                "  ret ptr %prev\n" ++
+                "}}\n\n" ++
+                "define internal void @_cx_os_futex_wake(ptr %seq_p, ptr %ev_slot) {s} {{\n" ++
+                "entry:\n" ++
+                "  %_old = atomicrmw add ptr %seq_p, i32 1 acq_rel, align 4\n" ++
+                "  %ev = call ptr @_cx_win_get_event(ptr %ev_slot)\n" ++
+                "  %hn = icmp ne ptr %ev, null\n" ++
+                "  br i1 %hn, label %sig, label %done\n" ++
+                "sig:\n" ++
+                "  %se_fn = select i1 true, ptr @SetEvent, ptr @SetEvent\n" ++
+                "  %_s = call i32 %se_fn(ptr %ev)\n" ++
+                "  br label %done\n" ++
+                "done:\n" ++
+                "  ret void\n" ++
+                "}}\n\n" ++
+                "define internal void @_cx_os_futex_wait(ptr %seq_p, i32 %exp, i64 %wait_ns, ptr %ev_slot) {s} {{\n" ++
+                "entry:\n" ++
+                "  %cur = load atomic i32, ptr %seq_p acquire, align 4\n" ++
+                "  %neq = icmp ne i32 %cur, %exp\n" ++
+                "  br i1 %neq, label %done, label %do_w\n" ++
+                "do_w:\n" ++
+                "  %ev = call ptr @_cx_win_get_event(ptr %ev_slot)\n" ++
+                "  %isn = icmp eq ptr %ev, null\n" ++
+                "  br i1 %isn, label %done, label %chk2\n" ++
+                "chk2:\n" ++
+                "  %cur2 = load atomic i32, ptr %seq_p acquire, align 4\n" ++
+                "  %neq2 = icmp ne i32 %cur2, %exp\n" ++
+                "  br i1 %neq2, label %done, label %park\n" ++
+                "park:\n" ++
+                "  %inf = icmp eq i64 %wait_ns, -1\n" ++
+                "  %ad = add i64 %wait_ns, 999999\n" ++
+                "  %dv = udiv i64 %ad, 1000000\n" ++
+                "  %gt50 = icmp ugt i64 %dv, 50\n" ++
+                "  %cl1 = select i1 %gt50, i64 50, i64 %dv\n" ++
+                "  %ez = icmp eq i64 %cl1, 0\n" ++
+                "  %cl2 = select i1 %ez, i64 1, i64 %cl1\n" ++
+                "  %ms64 = select i1 %inf, i64 10, i64 %cl2\n" ++
+                "  %ms32 = trunc i64 %ms64 to i32\n" ++
+                "  %wf_fn = select i1 true, ptr @WaitForSingleObject, ptr @WaitForSingleObject\n" ++
+                "  %_w = call i32 %wf_fn(ptr %ev, i32 %ms32)\n" ++
+                "  br label %done\n" ++
+                "done:\n" ++
+                "  ret void\n" ++
+                "}}\n\n" ++
+                "define internal void @_cx_os_futex_destroy(ptr %ev_slot) {s} {{\n" ++
+                "entry:\n" ++
+                "  %ev = atomicrmw xchg ptr %ev_slot, ptr null acq_rel, align 8\n" ++
+                "  %hn = icmp ne ptr %ev, null\n" ++
+                "  br i1 %hn, label %cl, label %done\n" ++
+                "cl:\n" ++
+                "  %ch_fn = select i1 true, ptr @CloseHandle, ptr @CloseHandle\n" ++
+                "  %_c = call i32 %ch_fn(ptr %ev)\n" ++
+                "  br label %done\n" ++
+                "done:\n" ++
+                "  ret void\n" ++
+                "}}\n\n" ++
+                "define internal i32 @_cx_os_cpu_count() {s} {{\n" ++
+                "entry:\n" ++
+                "  %si = alloca [64 x i8], align 8\n" ++
+                "  call void @llvm.memset.p0.i64(ptr align 8 %si, i8 0, i64 64, i1 false)\n" ++
+                "  %gs_fn = select i1 true, ptr @GetSystemInfo, ptr @GetSystemInfo\n" ++
+                "  call void %gs_fn(ptr %si)\n" ++
+                "  %np_p = getelementptr inbounds i8, ptr %si, i64 32\n" ++
+                "  %np = load i32, ptr %np_p, align 4\n" ++
+                "  %lt1 = icmp slt i32 %np, 2\n" ++
+                "  %c1 = select i1 %lt1, i32 2, i32 %np\n" ++
+                "  %gt8 = icmp sgt i32 %c1, 8\n" ++
+                "  %c2 = select i1 %gt8, i32 8, i32 %c1\n" ++
+                "  ret i32 %c2\n" ++
+                "}}\n\n",
+            .{ fn_attrs, fn_attrs, fn_attrs, fn_attrs, fn_attrs, fn_attrs },
+        );
+    } else if (emitter.cfg.target.isDarwin() and !is_freestanding) {
+        try emitter.print(
+            "define internal i64 @_cx_host_mono_ns() {s} {{\n" ++
+                "entry:\n" ++
+                "  %ts = alloca {{ i64, i64 }}, align 8\n" ++
+                "  store i64 0, ptr %ts, align 8\n" ++
+                "  %nsp = getelementptr inbounds {{ i64, i64 }}, ptr %ts, i32 0, i32 1\n" ++
+                "  store i64 0, ptr %nsp, align 8\n" ++
+                "  %cg_fn = select i1 true, ptr @clock_gettime, ptr @clock_gettime\n" ++
+                "  %_rc = call i32 %cg_fn(i32 6, ptr %ts)\n" ++
+                "  %sec = load i64, ptr %ts, align 8\n" ++
+                "  %ns = load i64, ptr %nsp, align 8\n" ++
+                "  %s_ns = mul i64 %sec, 1000000000\n" ++
+                "  %tot = add i64 %s_ns, %ns\n" ++
+                "  ret i64 %tot\n" ++
+                "}}\n\n" ++
+                "define internal void @_cx_os_futex_wake(ptr %seq_p, ptr %ev_slot) {s} {{\n" ++
+                "entry:\n" ++
+                "  %_old = atomicrmw add ptr %seq_p, i32 1 acq_rel, align 4\n" ++
+                "  %uw_fn = select i1 true, ptr @__ulock_wake, ptr @__ulock_wake\n" ++
+                "  %_w = call i32 %uw_fn(i32 257, ptr %seq_p, i64 0)\n" ++
+                "  ret void\n" ++
+                "}}\n\n" ++
+                "define internal void @_cx_os_futex_wait(ptr %seq_p, i32 %exp, i64 %wait_ns, ptr %ev_slot) {s} {{\n" ++
+                "entry:\n" ++
+                "  %cur = load atomic i32, ptr %seq_p acquire, align 4\n" ++
+                "  %neq = icmp ne i32 %cur, %exp\n" ++
+                "  br i1 %neq, label %done, label %park\n" ++
+                "park:\n" ++
+                "  %inf = icmp eq i64 %wait_ns, -1\n" ++
+                "  %ad = add i64 %wait_ns, 999\n" ++
+                "  %dv = udiv i64 %ad, 1000\n" ++
+                "  %gt = icmp ugt i64 %dv, 50000\n" ++
+                "  %cl1 = select i1 %gt, i64 50000, i64 %dv\n" ++
+                "  %ez = icmp eq i64 %cl1, 0\n" ++
+                "  %cl2 = select i1 %ez, i64 1, i64 %cl1\n" ++
+                "  %us64 = select i1 %inf, i64 10000, i64 %cl2\n" ++
+                "  %us32 = trunc i64 %us64 to i32\n" ++
+                "  %exp64 = zext i32 %exp to i64\n" ++
+                "  %ul_fn = select i1 true, ptr @__ulock_wait, ptr @__ulock_wait\n" ++
+                "  %_r = call i32 %ul_fn(i32 1, ptr %seq_p, i64 %exp64, i32 %us32)\n" ++
+                "  br label %done\n" ++
+                "done:\n" ++
+                "  ret void\n" ++
+                "}}\n\n" ++
+                "define internal void @_cx_os_futex_destroy(ptr %ev_slot) {s} {{\nentry:\n  ret void\n}}\n\n" ++
+                "define internal i32 @_cx_os_cpu_count() {s} {{\n" ++
+                "entry:\n" ++
+                "  %sc_fn = select i1 true, ptr @sysconf, ptr @sysconf\n" ++
+                "  %n64 = call i64 %sc_fn(i32 58)\n" ++
+                "  %lt2 = icmp slt i64 %n64, 2\n" ++
+                "  %c1 = select i1 %lt2, i64 2, i64 %n64\n" ++
+                "  %gt8 = icmp sgt i64 %c1, 8\n" ++
+                "  %c2 = select i1 %gt8, i64 8, i64 %c1\n" ++
+                "  %c32 = trunc i64 %c2 to i32\n" ++
+                "  ret i32 %c32\n" ++
+                "}}\n\n",
+            .{ fn_attrs, fn_attrs, fn_attrs, fn_attrs, fn_attrs },
+        );
+    } else if (has_os_threads) {
+        const futex_sysno: u32 = if (emitter.cfg.target.arch == .aarch64) 98 else 202;
+        try emitter.print(
+            "define internal i64 @_cx_host_mono_ns() {s} {{\n" ++
+                "entry:\n" ++
+                "  %ts = alloca {{ i64, i64 }}, align 8\n" ++
+                "  store i64 0, ptr %ts, align 8\n" ++
+                "  %nsp = getelementptr inbounds {{ i64, i64 }}, ptr %ts, i32 0, i32 1\n" ++
+                "  store i64 0, ptr %nsp, align 8\n" ++
+                "  %cg_fn = select i1 true, ptr @clock_gettime, ptr @clock_gettime\n" ++
+                "  %_rc = call i32 %cg_fn(i32 1, ptr %ts)\n" ++
+                "  %sec = load i64, ptr %ts, align 8\n" ++
+                "  %ns = load i64, ptr %nsp, align 8\n" ++
+                "  %s_ns = mul i64 %sec, 1000000000\n" ++
+                "  %tot = add i64 %s_ns, %ns\n" ++
+                "  ret i64 %tot\n" ++
+                "}}\n\n" ++
+                "define internal void @_cx_os_futex_wake(ptr %seq_p, ptr %ev_slot) {s} {{\n" ++
+                "entry:\n" ++
+                "  %_old = atomicrmw add ptr %seq_p, i32 1 acq_rel, align 4\n" ++
+                "  %sc_fn = select i1 true, ptr @syscall, ptr @syscall\n" ++
+                "  %_w = call i64 (i64, ...) %sc_fn(i64 {d}, ptr %seq_p, i32 129, i32 2147483647, ptr null, ptr null, i32 0)\n" ++
+                "  ret void\n" ++
+                "}}\n\n" ++
+                "define internal void @_cx_os_futex_wait(ptr %seq_p, i32 %exp, i64 %wait_ns, ptr %ev_slot) {s} {{\n" ++
+                "entry:\n" ++
+                "  %ts = alloca {{ i64, i64 }}, align 8\n" ++
+                "  %cur = load atomic i32, ptr %seq_p acquire, align 4\n" ++
+                "  %neq = icmp ne i32 %cur, %exp\n" ++
+                "  br i1 %neq, label %done, label %park\n" ++
+                "park:\n" ++
+                "  %inf = icmp eq i64 %wait_ns, -1\n" ++
+                "  %eff = select i1 %inf, i64 10000000, i64 %wait_ns\n" ++
+                "  %gt = icmp ugt i64 %eff, 50000000\n" ++
+                "  %cl = select i1 %gt, i64 50000000, i64 %eff\n" ++
+                "  %sec = udiv i64 %cl, 1000000000\n" ++
+                "  %rem = urem i64 %cl, 1000000000\n" ++
+                "  store i64 %sec, ptr %ts, align 8\n" ++
+                "  %nsp = getelementptr inbounds {{ i64, i64 }}, ptr %ts, i32 0, i32 1\n" ++
+                "  store i64 %rem, ptr %nsp, align 8\n" ++
+                "  %sc_fn = select i1 true, ptr @syscall, ptr @syscall\n" ++
+                "  %_r = call i64 (i64, ...) %sc_fn(i64 {d}, ptr %seq_p, i32 128, i32 %exp, ptr %ts, ptr null, i32 0)\n" ++
+                "  br label %done\n" ++
+                "done:\n" ++
+                "  ret void\n" ++
+                "}}\n\n" ++
+                "define internal void @_cx_os_futex_destroy(ptr %ev_slot) {s} {{\nentry:\n  ret void\n}}\n\n" ++
+                "define internal i32 @_cx_os_cpu_count() {s} {{\n" ++
+                "entry:\n" ++
+                "  %sc_fn = select i1 true, ptr @sysconf, ptr @sysconf\n" ++
+                "  %n64 = call i64 %sc_fn(i32 84)\n" ++
+                "  %lt2 = icmp slt i64 %n64, 2\n" ++
+                "  %c1 = select i1 %lt2, i64 2, i64 %n64\n" ++
+                "  %gt8 = icmp sgt i64 %c1, 8\n" ++
+                "  %c2 = select i1 %gt8, i64 8, i64 %c1\n" ++
+                "  %c32 = trunc i64 %c2 to i32\n" ++
+                "  ret i32 %c32\n" ++
+                "}}\n\n",
+            .{ fn_attrs, fn_attrs, futex_sysno, fn_attrs, futex_sysno, fn_attrs, fn_attrs },
+        );
+    } else if (is_wasm and emitter.cfg.target.os == .wasi) {
+        try emitter.print(
+            "define internal i64 @_cx_host_mono_ns() {s} {{\n" ++
+                "entry:\n" ++
+                "  %ns_s = alloca i64, align 8\n" ++
+                "  store i64 0, ptr %ns_s, align 8\n" ++
+                "  %ct_fn = select i1 true, ptr @clock_time_get, ptr @clock_time_get\n" ++
+                "  %_rc = call i32 %ct_fn(i32 1, i64 1, ptr %ns_s)\n" ++
+                "  %v = load i64, ptr %ns_s, align 8\n" ++
+                "  ret i64 %v\n" ++
+                "}}\n\n" ++
+                "define internal void @_cx_os_futex_wake(ptr %seq_p, ptr %ev_slot) {s} {{\nentry:\n  ret void\n}}\n\n" ++
+                "define internal void @_cx_os_futex_wait(ptr %seq_p, i32 %exp, i64 %wait_ns, ptr %ev_slot) {s} {{\nentry:\n  ret void\n}}\n\n" ++
+                "define internal void @_cx_os_futex_destroy(ptr %ev_slot) {s} {{\nentry:\n  ret void\n}}\n\n" ++
+                "define internal i32 @_cx_os_cpu_count() {s} {{\nentry:\n  ret i32 1\n}}\n\n",
+            .{ fn_attrs, fn_attrs, fn_attrs, fn_attrs, fn_attrs },
+        );
+    } else {
+        try emitter.print(
+            "define internal i64 @_cx_host_mono_ns() {s} {{\n" ++
+                "entry:\n" ++
+                "  %v = atomicrmw add ptr @_cx_mono_fallback, i64 1000000 monotonic, align 8\n" ++
+                "  ret i64 %v\n" ++
+                "}}\n\n" ++
+                "define internal void @_cx_os_futex_wake(ptr %seq_p, ptr %ev_slot) {s} {{\nentry:\n  ret void\n}}\n\n" ++
+                "define internal void @_cx_os_futex_wait(ptr %seq_p, i32 %exp, i64 %wait_ns, ptr %ev_slot) {s} {{\nentry:\n  ret void\n}}\n\n" ++
+                "define internal void @_cx_os_futex_destroy(ptr %ev_slot) {s} {{\nentry:\n  ret void\n}}\n\n" ++
+                "define internal i32 @_cx_os_cpu_count() {s} {{\nentry:\n  ret i32 1\n}}\n\n",
+            .{ fn_attrs, fn_attrs, fn_attrs, fn_attrs, fn_attrs },
         );
     }
 
@@ -3758,13 +4203,15 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
     }
     try emitter.writeAll("  ret void\n}\n\n");
 
-    // `@_cx_exec_push(<ptr_int> %item)` and `@_cx_reactor_notify_yield(i8 %reason)`:
     const max_q_elems: u64 = if (is_wasm)
         (std.math.maxInt(u32) / ptr_bytes)
     else
         (std.math.maxInt(u64) / @as(u64, ptr_bytes));
+    const cancel_slot_off: u64 = 7 * @as(u64, ptr_bytes);
     const reactor_slot_off: u64 = 8 * @as(u64, ptr_bytes);
     const reactor_ctx_off: u64 = 9 * @as(u64, ptr_bytes);
+
+    // `@_cx_exec_push`, `@_cx_exec_inbox_push`, and `@_cx_exec_drain_inbox`:
     try emitter.print(
         "define internal void @_cx_exec_push({s} %item) {s} {{\n" ++
             "entry:\n" ++
@@ -3821,7 +4268,230 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
         },
     );
     try emitter.print(
-        "define internal void @_cx_reactor_notify_yield(i8 %reason) {s} {{\n" ++
+        "define internal void @_cx_exec_inbox_push(ptr %ex, {s} %item) {s} {{\n" ++
+            "entry:\n" ++
+            "  %isn = icmp eq ptr %ex, null\n" ++
+            "  br i1 %isn, label %done, label %lck\n" ++
+            "lck:\n" ++
+            "  %lkp = getelementptr inbounds %_cx_exec_state_t, ptr %ex, i32 0, i32 3\n" ++
+            "  call void @_cx_spin_lock(ptr %lkp)\n" ++
+            "  %lp = getelementptr inbounds %_cx_exec_state_t, ptr %ex, i32 0, i32 1\n" ++
+            "  %cp = getelementptr inbounds %_cx_exec_state_t, ptr %ex, i32 0, i32 2\n" ++
+            "  %len = load {s}, ptr %lp, align {d}\n" ++
+            "  %cap = load {s}, ptr %cp, align {d}\n" ++
+            "  %need = icmp uge {s} %len, %cap\n" ++
+            "  br i1 %need, label %grow, label %push\n" ++
+            "grow:\n" ++
+            "  %isz = icmp eq {s} %cap, 0\n" ++
+            "  %dbl = mul {s} %cap, 2\n" ++
+            "  %nc = select i1 %isz, {s} 32, {s} %dbl\n" ++
+            "  %ob = mul {s} %cap, {d}\n" ++
+            "  %nb = mul {s} %nc, {d}\n" ++
+            "  %oarr = load ptr, ptr %ex, align {d}\n" ++
+            "  %narr = call ptr @_cx_async_grow_buf(ptr %oarr, {s} %ob, {s} %nb)\n" ++
+            "  store ptr %narr, ptr %ex, align {d}\n" ++
+            "  store {s} %nc, ptr %cp, align {d}\n" ++
+            "  br label %push\n" ++
+            "push:\n" ++
+            "  %arr = load ptr, ptr %ex, align {d}\n" ++
+            "  %ep = getelementptr inbounds {s}, ptr %arr, {s} %len\n" ++
+            "  store {s} %item, ptr %ep, align {d}\n" ++
+            "  %nl = add {s} %len, 1\n" ++
+            "  store {s} %nl, ptr %lp, align {d}\n" ++
+            "  call void @_cx_spin_unlock(ptr %lkp)\n" ++
+            "  %sqp = getelementptr inbounds %_cx_exec_state_t, ptr %ex, i32 0, i32 4\n" ++
+            "  %evp = getelementptr inbounds %_cx_exec_state_t, ptr %ex, i32 0, i32 6\n" ++
+            "  call void @_cx_os_futex_wake(ptr %sqp, ptr %evp)\n" ++
+            "  br label %done\n" ++
+            "done:\n" ++
+            "  ret void\n" ++
+            "}}\n\n",
+        .{
+            ptr_int,   fn_attrs,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_int,
+            ptr_bytes, ptr_int,
+            ptr_bytes, ptr_bytes,
+            ptr_int,   ptr_int,
+            ptr_bytes, ptr_int,
+            ptr_bytes, ptr_bytes,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_int,
+            ptr_bytes,
+        },
+    );
+    try emitter.print(
+        "define internal i8 @_cx_exec_drain_inbox(ptr %ex) {s} {{\n" ++
+            "entry:\n" ++
+            "  %i_s = alloca {s}, align {d}\n" ++
+            "  %any_s = alloca i8, align 1\n" ++
+            "  %isn = icmp eq ptr %ex, null\n" ++
+            "  br i1 %isn, label %ret0, label %lck\n" ++
+            "ret0:\n" ++
+            "  ret i8 0\n" ++
+            "lck:\n" ++
+            "  store i8 0, ptr %any_s, align 1\n" ++
+            "  store {s} 0, ptr %i_s, align {d}\n" ++
+            "  %lkp = getelementptr inbounds %_cx_exec_state_t, ptr %ex, i32 0, i32 3\n" ++
+            "  call void @_cx_spin_lock(ptr %lkp)\n" ++
+            "  %lp = getelementptr inbounds %_cx_exec_state_t, ptr %ex, i32 0, i32 1\n" ++
+            "  %len = load {s}, ptr %lp, align {d}\n" ++
+            "  %arr = load ptr, ptr %ex, align {d}\n" ++
+            "  br label %loop\n" ++
+            "loop:\n" ++
+            "  %i = load {s}, ptr %i_s, align {d}\n" ++
+            "  %lt = icmp ult {s} %i, %len\n" ++
+            "  br i1 %lt, label %body, label %fin\n" ++
+            "body:\n" ++
+            "  %ep = getelementptr inbounds {s}, ptr %arr, {s} %i\n" ++
+            "  %it = load {s}, ptr %ep, align {d}\n" ++
+            "  call void @_cx_exec_push({s} %it)\n" ++
+            "  store i8 1, ptr %any_s, align 1\n" ++
+            "  %ni = add {s} %i, 1\n" ++
+            "  store {s} %ni, ptr %i_s, align {d}\n" ++
+            "  br label %loop\n" ++
+            "fin:\n" ++
+            "  store {s} 0, ptr %lp, align {d}\n" ++
+            "  call void @_cx_spin_unlock(ptr %lkp)\n" ++
+            "  %rv = load i8, ptr %any_s, align 1\n" ++
+            "  ret i8 %rv\n" ++
+            "}}\n\n",
+        .{
+            fn_attrs,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_int,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_bytes,
+            ptr_int,
+            ptr_int,   ptr_int,
+            ptr_bytes,
+            ptr_int,   ptr_bytes,
+        },
+    );
+
+    // Reactor vtable helpers (`monotonic_ns`, `submit_timer`, `cancel_timer`, `poll_or_park`, `notify_yield`):
+    try emitter.print(
+        "define internal i64 @_cx_monotonic_ns() {s} {{\n" ++
+            "entry:\n" ++
+            "  %vtp = getelementptr inbounds i8, ptr @_cx_default_ctx, {s} {d}\n" ++
+            "  %rcp = getelementptr inbounds i8, ptr @_cx_default_ctx, {s} {d}\n" ++
+            "  %vt = load ptr, ptr %vtp, align {d}\n" ++
+            "  %rctx = load ptr, ptr %rcp, align {d}\n" ++
+            "  %hvt = icmp ne ptr %vt, null\n" ++
+            "  br i1 %hvt, label %chk_fn, label %host\n" ++
+            "chk_fn:\n" ++
+            "  %mfn = load ptr, ptr %vt, align {d}\n" ++
+            "  %hfn = icmp ne ptr %mfn, null\n" ++
+            "  br i1 %hfn, label %call_vt, label %host\n" ++
+            "call_vt:\n" ++
+            "  %vns = call i64 %mfn(ptr %rctx)\n" ++
+            "  ret i64 %vns\n" ++
+            "host:\n" ++
+            "  %hns = call i64 @_cx_host_mono_ns()\n" ++
+            "  ret i64 %hns\n" ++
+            "}}\n\n" ++
+            "define internal i64 @_cx_reactor_submit_timer(i64 %dur_ns, i32 %slot_idx) {s} {{\n" ++
+            "entry:\n" ++
+            "  %sub = alloca {{ i8, i8, i16, i32, i64, ptr, i32, i32 }}, align 8\n" ++
+            "  %vtp = getelementptr inbounds i8, ptr @_cx_default_ctx, {s} {d}\n" ++
+            "  %rcp = getelementptr inbounds i8, ptr @_cx_default_ctx, {s} {d}\n" ++
+            "  %vt = load ptr, ptr %vtp, align {d}\n" ++
+            "  %rctx = load ptr, ptr %rcp, align {d}\n" ++
+            "  %isn = icmp eq ptr %vt, null\n" ++
+            "  br i1 %isn, label %ret_none, label %chk_fn\n" ++
+            "ret_none:\n" ++
+            "  ret i64 -1\n" ++
+            "chk_fn:\n" ++
+            "  %sfp = getelementptr inbounds ptr, ptr %vt, {s} 3\n" ++
+            "  %sfn = load ptr, ptr %sfp, align {d}\n" ++
+            "  %fnz = icmp eq ptr %sfn, null\n" ++
+            "  br i1 %fnz, label %ret_none, label %do_sub\n" ++
+            "do_sub:\n" ++
+            "  call void @llvm.memset.p0.i64(ptr align 8 %sub, i8 0, i64 {d}, i1 false)\n" ++
+            "  store i8 5, ptr %sub, align 8\n" ++
+            "  %fdp = getelementptr inbounds {{ i8, i8, i16, i32, i64, ptr, i32, i32 }}, ptr %sub, i32 0, i32 3\n" ++
+            "  %nsp = getelementptr inbounds {{ i8, i8, i16, i32, i64, ptr, i32, i32 }}, ptr %sub, i32 0, i32 4\n" ++
+            "  %sip = getelementptr inbounds {{ i8, i8, i16, i32, i64, ptr, i32, i32 }}, ptr %sub, i32 0, i32 7\n" ++
+            "  store i32 -1, ptr %fdp, align 4\n" ++
+            "  store i64 %dur_ns, ptr %nsp, align 8\n" ++
+            "  store i32 %slot_idx, ptr %sip, align 4\n" ++
+            "  %rc = call i64 %sfn(ptr %rctx, ptr %sub)\n" ++
+            "  %is_min = icmp eq i64 %rc, -9223372036854775808\n" ++
+            "  %out = select i1 %is_min, i64 -1, i64 %rc\n" ++
+            "  ret i64 %out\n" ++
+            "}}\n\n",
+        .{
+            fn_attrs,
+            ptr_int, reactor_slot_off,
+            ptr_int, reactor_ctx_off,
+            ptr_bytes, ptr_bytes,
+            ptr_bytes,
+            fn_attrs,
+            ptr_int, reactor_slot_off,
+            ptr_int, reactor_ctx_off,
+            ptr_bytes, ptr_bytes,
+            ptr_int, ptr_bytes,
+            @as(u64, if (is_wasm) 28 else 32),
+        },
+    );
+    try emitter.print(
+        "define internal void @_cx_reactor_cancel_timer(i64 %tok) {s} {{\n" ++
+            "entry:\n" ++
+            "  %neg = icmp slt i64 %tok, 0\n" ++
+            "  br i1 %neg, label %done, label %chk_vt\n" ++
+            "chk_vt:\n" ++
+            "  %vtp = getelementptr inbounds i8, ptr @_cx_default_ctx, {s} {d}\n" ++
+            "  %rcp = getelementptr inbounds i8, ptr @_cx_default_ctx, {s} {d}\n" ++
+            "  %vt = load ptr, ptr %vtp, align {d}\n" ++
+            "  %rctx = load ptr, ptr %rcp, align {d}\n" ++
+            "  %hvt = icmp ne ptr %vt, null\n" ++
+            "  br i1 %hvt, label %chk_fn, label %done\n" ++
+            "chk_fn:\n" ++
+            "  %cfp = getelementptr inbounds ptr, ptr %vt, {s} 4\n" ++
+            "  %cfn = load ptr, ptr %cfp, align {d}\n" ++
+            "  %hfn = icmp ne ptr %cfn, null\n" ++
+            "  br i1 %hfn, label %do_c, label %done\n" ++
+            "do_c:\n" ++
+            "  %sl32 = trunc i64 %tok to i32\n" ++
+            "  %sh32 = lshr i64 %tok, 32\n" ++
+            "  %gn16 = trunc i64 %sh32 to i16\n" ++
+            "  call void %cfn(ptr %rctx, i32 %sl32, i16 %gn16)\n" ++
+            "  br label %done\n" ++
+            "done:\n" ++
+            "  ret void\n" ++
+            "}}\n\n" ++
+            "define internal i8 @_cx_reactor_poll_or_park() {s} {{\n" ++
+            "entry:\n" ++
+            "  %cqes = alloca [384 x i8], align 8\n" ++
+            "  %vtp = getelementptr inbounds i8, ptr @_cx_default_ctx, {s} {d}\n" ++
+            "  %rcp = getelementptr inbounds i8, ptr @_cx_default_ctx, {s} {d}\n" ++
+            "  %vt = load ptr, ptr %vtp, align {d}\n" ++
+            "  %rctx = load ptr, ptr %rcp, align {d}\n" ++
+            "  %isn = icmp eq ptr %vt, null\n" ++
+            "  br i1 %isn, label %ret0, label %chk_fn\n" ++
+            "ret0:\n" ++
+            "  ret i8 0\n" ++
+            "chk_fn:\n" ++
+            "  %pfp = getelementptr inbounds ptr, ptr %vt, {s} 5\n" ++
+            "  %pfn = load ptr, ptr %pfp, align {d}\n" ++
+            "  %fnz = icmp eq ptr %pfn, null\n" ++
+            "  br i1 %fnz, label %ret0, label %do_p\n" ++
+            "do_p:\n" ++
+            "  call void @llvm.memset.p0.i64(ptr align 8 %cqes, i8 0, i64 384, i1 false)\n" ++
+            "  %n = call {s} %pfn(ptr %rctx, ptr %cqes, {s} 16, i1 zeroext true)\n" ++
+            "  %gt0 = icmp ugt {s} %n, 0\n" ++
+            "  %r8 = zext i1 %gt0 to i8\n" ++
+            "  ret i8 %r8\n" ++
+            "}}\n\n" ++
+            "define internal void @_cx_reactor_notify_yield(i8 %reason) {s} {{\n" ++
             "entry:\n" ++
             "  %vtp = getelementptr inbounds i8, ptr @_cx_default_ctx, {s} {d}\n" ++
             "  %rcp = getelementptr inbounds i8, ptr @_cx_default_ctx, {s} {d}\n" ++
@@ -3842,22 +4512,156 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "}}\n\n",
         .{
             fn_attrs,
-            ptr_int,
-            reactor_slot_off,
-            ptr_int,
-            reactor_ctx_off,
-            ptr_bytes,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
+            ptr_int, reactor_slot_off,
+            ptr_int, reactor_ctx_off,
+            ptr_bytes, ptr_bytes,
+            ptr_int, ptr_bytes,
+            fn_attrs,
+            ptr_int, reactor_slot_off,
+            ptr_int, reactor_ctx_off,
+            ptr_bytes, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_int, ptr_int,
+            fn_attrs,
+            ptr_int, reactor_slot_off,
+            ptr_int, reactor_ctx_off,
+            ptr_bytes, ptr_bytes,
+            ptr_int, ptr_bytes,
         },
     );
 
-    // `@_cx_coro_alloc`, `@_cx_coro_free`, `@_cx_async_fut_cancel`, and `@_cx_async_fut_poll`:
-    const res_sz_i64_conv = if (is_wasm)
-        "  %rsz64 = zext i32 %rsz to i64\n"
-    else
-        "  %rsz64 = add i64 %rsz, 0\n";
+    // `@_cx_wake_item`, `@_cx_waker_wake_cb`, and `@_cx_async_current_waker`:
+    try emitter.print(
+        "define internal void @_cx_wake_item({s} %item, ptr %wexec) {s} {{\n" ++
+            "entry:\n" ++
+            "  %isz = icmp eq {s} %item, 0\n" ++
+            "  br i1 %isz, label %done, label %chk_tag\n" ++
+            "chk_tag:\n" ++
+            "  %lsb = and {s} %item, 1\n" ++
+            "  %is_root = icmp ne {s} %lsb, 0\n" ++
+            "  br i1 %is_root, label %wake_root, label %wake_tn\n" ++
+            "wake_root:\n" ++
+            "  %masked = and {s} %item, -2\n" ++
+            "  %exp0 = inttoptr {s} %masked to ptr\n" ++
+            "  %en0 = icmp eq ptr %exp0, null\n" ++
+            "  %ex = select i1 %en0, ptr %wexec, ptr %exp0\n" ++
+            "  %en1 = icmp eq ptr %ex, null\n" ++
+            "  br i1 %en1, label %done, label %r_loop\n" ++
+            "r_loop:\n" ++
+            "  %rsp = getelementptr inbounds %_cx_exec_state_t, ptr %ex, i32 0, i32 5\n" ++
+            "  %rst = load atomic i32, ptr %rsp acquire, align 4\n" ++
+            "  %is0 = icmp eq i32 %rst, 0\n" ++
+            "  br i1 %is0, label %r_cas0, label %r_chk2\n" ++
+            "r_cas0:\n" ++
+            "  %rcx0 = cmpxchg ptr %rsp, i32 0, i32 1 acq_rel acquire, align 4\n" ++
+            "  %rok0 = extractvalue {{ i32, i1 }} %rcx0, 1\n" ++
+            "  br i1 %rok0, label %r_push, label %r_loop\n" ++
+            "r_push:\n" ++
+            "  call void @_cx_exec_inbox_push(ptr %ex, {s} 1)\n" ++
+            "  br label %done\n" ++
+            "r_chk2:\n" ++
+            "  %is2 = icmp eq i32 %rst, 2\n" ++
+            "  br i1 %is2, label %r_cas2, label %done\n" ++
+            "r_cas2:\n" ++
+            "  %rcx2 = cmpxchg ptr %rsp, i32 2, i32 3 acq_rel acquire, align 4\n" ++
+            "  %rok2 = extractvalue {{ i32, i1 }} %rcx2, 1\n" ++
+            "  br i1 %rok2, label %done, label %r_loop\n" ++
+            "wake_tn:\n" ++
+            "  %tn = inttoptr {s} %item to ptr\n" ++
+            "  %tsp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 9\n" ++
+            "  br label %t_loop\n" ++
+            "t_loop:\n" ++
+            "  %tst = load atomic i32, ptr %tsp acquire, align 4\n" ++
+            "  %tis0 = icmp eq i32 %tst, 0\n" ++
+            "  br i1 %tis0, label %t_cas0, label %t_chk2\n" ++
+            "t_cas0:\n" ++
+            "  %tcx0 = cmpxchg ptr %tsp, i32 0, i32 1 acq_rel acquire, align 4\n" ++
+            "  %tok0 = extractvalue {{ i32, i1 }} %tcx0, 1\n" ++
+            "  br i1 %tok0, label %t_enq, label %t_loop\n" ++
+            "t_enq:\n" ++
+            "  %tpkp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 13\n" ++
+            "  store atomic i8 0, ptr %tpkp release, align 1\n" ++
+            "  %oep = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 8\n" ++
+            "  %oex = load ptr, ptr %oep, align {d}\n" ++
+            "  %hoex = icmp ne ptr %oex, null\n" ++
+            "  br i1 %hoex, label %t_local, label %t_pool\n" ++
+            "t_local:\n" ++
+            "  call void @_cx_exec_inbox_push(ptr %oex, {s} %item)\n" ++
+            "  br label %done\n" ++
+            "t_pool:\n" ++
+            "  call void @_cx_pool_enqueue(ptr %tn)\n" ++
+            "  %grp = load ptr, ptr %tn, align {d}\n" ++
+            "  %hg = icmp ne ptr %grp, null\n" ++
+            "  br i1 %hg, label %t_chk_pe, label %done\n" ++
+            "t_chk_pe:\n" ++
+            "  %pep = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 4\n" ++
+            "  %pex = load ptr, ptr %pep, align {d}\n" ++
+            "  %hpe = icmp ne ptr %pex, null\n" ++
+            "  br i1 %hpe, label %t_wake_pe, label %done\n" ++
+            "t_wake_pe:\n" ++
+            "  %psq = getelementptr inbounds %_cx_exec_state_t, ptr %pex, i32 0, i32 4\n" ++
+            "  %pev = getelementptr inbounds %_cx_exec_state_t, ptr %pex, i32 0, i32 6\n" ++
+            "  call void @_cx_os_futex_wake(ptr %psq, ptr %pev)\n" ++
+            "  br label %done\n" ++
+            "t_chk2:\n" ++
+            "  %tis2 = icmp eq i32 %tst, 2\n" ++
+            "  br i1 %tis2, label %t_cas2, label %done\n" ++
+            "t_cas2:\n" ++
+            "  %tcx2 = cmpxchg ptr %tsp, i32 2, i32 3 acq_rel acquire, align 4\n" ++
+            "  %tok2 = extractvalue {{ i32, i1 }} %tcx2, 1\n" ++
+            "  br i1 %tok2, label %done, label %t_loop\n" ++
+            "done:\n" ++
+            "  ret void\n" ++
+            "}}\n\n" ++
+            "define internal void @_cx_waker_wake_cb(ptr %data) {s} {{\n" ++
+            "entry:\n" ++
+            "  %di = ptrtoint ptr %data to {s}\n" ++
+            "  call void @_cx_wake_item({s} %di, ptr null)\n" ++
+            "  ret void\n" ++
+            "}}\n\n" ++
+            "define internal void @_cx_async_current_waker(ptr %out_w) {s} {{\n" ++
+            "entry:\n" ++
+            "  %act = load {s}, ptr @_cx_active_poll_item, align {d}\n" ++
+            "  %ex = load ptr, ptr @_cx_tls_exec, align {d}\n" ++
+            "  %hex = icmp ne ptr %ex, null\n" ++
+            "  br i1 %hex, label %mark_w, label %after_m\n" ++
+            "mark_w:\n" ++
+            "  %hwp = getelementptr inbounds %_cx_exec_state_t, ptr %ex, i32 0, i32 9\n" ++
+            "  store atomic i8 1, ptr %hwp release, align 1\n" ++
+            "  br label %after_m\n" ++
+            "after_m:\n" ++
+            "  %is1 = icmp eq {s} %act, 1\n" ++
+            "  %tag_ex = and i1 %is1, %hex\n" ++
+            "  %exi = ptrtoint ptr %ex to {s}\n" ++
+            "  %ex1 = or {s} %exi, 1\n" ++
+            "  %di = select i1 %tag_ex, {s} %ex1, {s} %act\n" ++
+            "  %dp = inttoptr {s} %di to ptr\n" ++
+            "  store ptr %dp, ptr %out_w, align 1\n" ++
+            "  %fnp = getelementptr inbounds i8, ptr %out_w, {s} {d}\n" ++
+            "  store ptr @_cx_waker_wake_cb, ptr %fnp, align 1\n" ++
+            "  ret void\n" ++
+            "}}\n\n",
+        .{
+            ptr_int,   fn_attrs,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_bytes,
+            ptr_int,   ptr_bytes,
+            ptr_bytes,
+            fn_attrs,  ptr_int,
+            ptr_int,
+            fn_attrs,
+            ptr_int,   ptr_bytes,
+            ptr_bytes,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_int,
+            ptr_int,   ptr_bytes,
+        },
+    );
+
+    // `@_cx_coro_alloc`, `@_cx_coro_free`, `@_cx_unlink_timeout`, `@_cx_write_timeout_err`, `@_cx_async_fut_cancel`:
     try emitter.print(
         "define internal ptr @_cx_coro_alloc(i32 %b_idx) {s} {{\n" ++
             "entry:\n" ++
@@ -3891,15 +4695,8 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %dp = getelementptr inbounds i8, ptr %fr, {s} 12\n" ++
             "  store i16 %d16, ptr %dp, align 2\n" ++
             "  ret ptr %fr\n" ++
-            "}}\n\n",
-        .{
-            fn_attrs, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
-            ptr_int,  ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
-            ptr_int,  ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
-        },
-    );
-    try emitter.print(
-        "define internal void @_cx_coro_free(ptr %fr) {s} {{\n" ++
+            "}}\n\n" ++
+            "define internal void @_cx_coro_free(ptr %fr) {s} {{\n" ++
             "entry:\n" ++
             "  %isn = icmp eq ptr %fr, null\n" ++
             "  br i1 %isn, label %done, label %do_free\n" ++
@@ -3910,6 +4707,150 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %neg_d = sub {s} 0, %d_ext\n" ++
             "  %raw = getelementptr inbounds i8, ptr %fr, {s} %neg_d\n" ++
             "  call void @_cx_async_free(ptr %raw)\n" ++
+            "  br label %done\n" ++
+            "done:\n" ++
+            "  ret void\n" ++
+            "}}\n\n",
+        .{
+            fn_attrs, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
+            ptr_int,  ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
+            ptr_int,  ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
+            fn_attrs, ptr_int, ptr_int, ptr_int, ptr_int,
+        },
+    );
+    try emitter.print(
+        "define internal void @_cx_link_timeout(ptr %ts) {s} {{\n" ++
+            "entry:\n" ++
+            "  %tls_ex = load ptr, ptr @_cx_tls_exec, align {d}\n" ++
+            "  %act = load {s}, ptr @_cx_active_poll_item, align {d}\n" ++
+            "  %has_tls = icmp ne ptr %tls_ex, null\n" ++
+            "  br i1 %has_tls, label %have_ex, label %chk_tn\n" ++
+            "chk_tn:\n" ++
+            "  %gt1 = icmp ugt {s} %act, 1\n" ++
+            "  %lsb = and {s} %act, 1\n" ++
+            "  %evn = icmp eq {s} %lsb, 0\n" ++
+            "  %istn = and i1 %gt1, %evn\n" ++
+            "  br i1 %istn, label %ld_grp, label %done\n" ++
+            "ld_grp:\n" ++
+            "  %atn = inttoptr {s} %act to ptr\n" ++
+            "  %grp = load ptr, ptr %atn, align {d}\n" ++
+            "  %hgrp = icmp ne ptr %grp, null\n" ++
+            "  br i1 %hgrp, label %ld_pe, label %done\n" ++
+            "ld_pe:\n" ++
+            "  %pep = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 4\n" ++
+            "  %pex = load ptr, ptr %pep, align {d}\n" ++
+            "  %hpex = icmp ne ptr %pex, null\n" ++
+            "  br i1 %hpex, label %have_ex, label %done\n" ++
+            "have_ex:\n" ++
+            "  %tex = phi ptr [ %tls_ex, %entry ], [ %pex, %ld_pe ]\n" ++
+            "  %tis1 = icmp eq {s} %act, 1\n" ++
+            "  %texi = ptrtoint ptr %tex to {s}\n" ++
+            "  %tex1 = or {s} %texi, 1\n" ++
+            "  %twi = select i1 %tis1, {s} %tex1, {s} %act\n" ++
+            "  %twip = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 6\n" ++
+            "  %twep = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 7\n" ++
+            "  %tnxp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 8\n" ++
+            "  store {s} %twi, ptr %twip, align {d}\n" ++
+            "  store ptr %tex, ptr %twep, align {d}\n" ++
+            "  %tlkp = getelementptr inbounds %_cx_exec_state_t, ptr %tex, i32 0, i32 3\n" ++
+            "  call void @_cx_spin_lock(ptr %tlkp)\n" ++
+            "  %tthp = getelementptr inbounds %_cx_exec_state_t, ptr %tex, i32 0, i32 7\n" ++
+            "  %told = load ptr, ptr %tthp, align {d}\n" ++
+            "  store ptr %told, ptr %tnxp, align {d}\n" ++
+            "  store ptr %ts, ptr %tthp, align {d}\n" ++
+            "  call void @_cx_spin_unlock(ptr %tlkp)\n" ++
+            "  %xthread = icmp ne ptr %tex, %tls_ex\n" ++
+            "  br i1 %xthread, label %wake_pe, label %done\n" ++
+            "wake_pe:\n" ++
+            "  %psq = getelementptr inbounds %_cx_exec_state_t, ptr %tex, i32 0, i32 4\n" ++
+            "  %pev = getelementptr inbounds %_cx_exec_state_t, ptr %tex, i32 0, i32 6\n" ++
+            "  call void @_cx_os_futex_wake(ptr %psq, ptr %pev)\n" ++
+            "  br label %done\n" ++
+            "done:\n" ++
+            "  ret void\n" ++
+            "}}\n\n",
+        .{
+            fn_attrs,
+            ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_bytes,
+        },
+    );
+    try emitter.print(
+        "define internal void @_cx_unlink_timeout(ptr %ts) {s} {{\n" ++
+            "entry:\n" ++
+            "  %pp_s = alloca ptr, align {d}\n" ++
+            "  %wep = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 7\n" ++
+            "  %ex = load ptr, ptr %wep, align {d}\n" ++
+            "  %isn = icmp eq ptr %ex, null\n" ++
+            "  br i1 %isn, label %done, label %lck\n" ++
+            "lck:\n" ++
+            "  %lkp = getelementptr inbounds %_cx_exec_state_t, ptr %ex, i32 0, i32 3\n" ++
+            "  call void @_cx_spin_lock(ptr %lkp)\n" ++
+            "  %thp = getelementptr inbounds %_cx_exec_state_t, ptr %ex, i32 0, i32 7\n" ++
+            "  store ptr %thp, ptr %pp_s, align {d}\n" ++
+            "  br label %loop\n" ++
+            "loop:\n" ++
+            "  %pp = load ptr, ptr %pp_s, align {d}\n" ++
+            "  %cur = load ptr, ptr %pp, align {d}\n" ++
+            "  %cn = icmp eq ptr %cur, null\n" ++
+            "  br i1 %cn, label %fin, label %chk\n" ++
+            "chk:\n" ++
+            "  %eq = icmp eq ptr %cur, %ts\n" ++
+            "  br i1 %eq, label %rm, label %adv\n" ++
+            "rm:\n" ++
+            "  %nxp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 8\n" ++
+            "  %nx = load ptr, ptr %nxp, align {d}\n" ++
+            "  store ptr %nx, ptr %pp, align {d}\n" ++
+            "  br label %fin\n" ++
+            "adv:\n" ++
+            "  %cnxp = getelementptr inbounds %_cx_timeout_state_t, ptr %cur, i32 0, i32 8\n" ++
+            "  store ptr %cnxp, ptr %pp_s, align {d}\n" ++
+            "  br label %loop\n" ++
+            "fin:\n" ++
+            "  store ptr null, ptr %wep, align {d}\n" ++
+            "  %tnxp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 8\n" ++
+            "  store ptr null, ptr %tnxp, align {d}\n" ++
+            "  call void @_cx_spin_unlock(ptr %lkp)\n" ++
+            "  br label %done\n" ++
+            "done:\n" ++
+            "  ret void\n" ++
+            "}}\n\n" ++
+            "define internal void @_cx_write_timeout_err(ptr %out_p, ptr %ts, i8 %code) {s} {{\n" ++
+            "entry:\n" ++
+            "  %isn = icmp eq ptr %out_p, null\n" ++
+            "  br i1 %isn, label %done, label %wr\n" ++
+            "wr:\n" ++
+            "  %htp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 9\n" ++
+            "  %ht = load i8, ptr %htp, align 1\n" ++
+            "  %is_t = icmp ne i8 %ht, 0\n" ++
+            "  br i1 %is_t, label %tagged, label %niche\n" ++
+            "tagged:\n" ++
+            "  store i8 1, ptr %out_p, align 1\n" ++
+            "  %pop = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 5\n" ++
+            "  %poff = load {s}, ptr %pop, align {d}\n" ++
+            "  %edst = getelementptr inbounds i8, ptr %out_p, {s} %poff\n" ++
+            "  store i8 %code, ptr %edst, align 1\n" ++
+            "  br label %done\n" ++
+            "niche:\n" ++
+            "  store i8 %code, ptr %out_p, align 1\n" ++
             "  br label %done\n" ++
             "done:\n" ++
             "  ret void\n" ++
@@ -3924,10 +4865,11 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %h = load ptr, ptr %raw_fut, align 1\n" ++
             "  store {s} 0, ptr %kp, align 1\n" ++
             "  store ptr null, ptr %raw_fut, align 1\n" ++
-            "  %isk1 = icmp eq {s} %k, 1\n" ++
             "  %hh = icmp ne ptr %h, null\n" ++
-            "  %do_c = and i1 %isk1, %hh\n" ++
-            "  br i1 %do_c, label %canc_coro, label %done\n" ++
+            "  br i1 %hh, label %disp, label %done\n" ++
+            "disp:\n" ++
+            "  %isk1 = icmp eq {s} %k, 1\n" ++
+            "  br i1 %isk1, label %canc_coro, label %chk5\n" ++
             "canc_coro:\n" ++
             "  %bp = getelementptr inbounds i8, ptr %h, {s} 4\n" ++
             "  %b_idx = load i32, ptr %bp, align 4\n" ++
@@ -3937,25 +4879,58 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  store i8 %prev_c, ptr @_cx_coro_is_canceling, align 1\n" ++
             "  call void @_cx_coro_free(ptr %h)\n" ++
             "  br label %done\n" ++
+            "chk5:\n" ++
+            "  %isk5 = icmp eq {s} %k, 5\n" ++
+            "  br i1 %isk5, label %canc_to, label %done\n" ++
+            "canc_to:\n" ++
+            "  %tdp = getelementptr inbounds %_cx_timeout_state_t, ptr %h, i32 0, i32 11\n" ++
+            "  %tdv = load i8, ptr %tdp, align 1\n" ++
+            "  %not_d = icmp eq i8 %tdv, 0\n" ++
+            "  br i1 %not_d, label %do_to_c, label %free_to\n" ++
+            "do_to_c:\n" ++
+            "  store i8 1, ptr %tdp, align 1\n" ++
+            "  %tkp = getelementptr inbounds %_cx_timeout_state_t, ptr %h, i32 0, i32 3\n" ++
+            "  %tk = load i64, ptr %tkp, align 8\n" ++
+            "  call void @_cx_reactor_cancel_timer(i64 %tk)\n" ++
+            "  store i64 -1, ptr %tkp, align 8\n" ++
+            "  call void @_cx_unlink_timeout(ptr %h)\n" ++
+            "  %ifp = getelementptr inbounds %_cx_timeout_state_t, ptr %h, i32 0, i32 0\n" ++
+            "  call void @_cx_async_fut_cancel(ptr %ifp)\n" ++
+            "  br label %free_to\n" ++
+            "free_to:\n" ++
+            "  call void @_cx_async_free(ptr %h)\n" ++
+            "  br label %done\n" ++
             "done:\n" ++
             "  ret void\n" ++
             "}}\n\n",
         .{
-            fn_attrs, ptr_int, ptr_int, ptr_int, ptr_int,
-            fn_attrs, ptr_int, ptr_int, ptr_int, ptr_int,
+            fn_attrs, ptr_bytes, ptr_bytes, ptr_bytes, ptr_bytes, ptr_bytes,
+            ptr_bytes, ptr_bytes, ptr_bytes, ptr_bytes, ptr_bytes,
+            fn_attrs, ptr_int, ptr_bytes, ptr_int,
+            fn_attrs, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
         },
     );
+
+    // `@_cx_async_fut_poll` handling kinds `1` (coro), `2` (yield), `3` (join), `4` (cancel_h), `5` (timeout), `6` (park_if_eq):
+    const res_sz_i64_conv = if (is_wasm)
+        "  %rsz64 = zext i32 %rsz to i64\n"
+    else
+        "  %rsz64 = add i64 %rsz, 0\n";
     try emitter.print(
         "define internal i32 @_cx_async_fut_poll(ptr %raw_fut, ptr %out_ptr, ptr %parked_out) {s} {{\n" ++
             "entry:\n" ++
+            "  %ipk_s = alloca i8, align 1\n" ++
             "  %kp = getelementptr inbounds %_cx_fut_raw_t, ptr %raw_fut, i32 0, i32 1\n" ++
             "  %ap = getelementptr inbounds %_cx_fut_raw_t, ptr %raw_fut, i32 0, i32 2\n" ++
+            "  %sp = getelementptr inbounds %_cx_fut_raw_t, ptr %raw_fut, i32 0, i32 3\n" ++
             "  %k = load {s}, ptr %kp, align 1\n" ++
             "  switch {s} %k, label %ret_rdy [\n" ++
             "    {s} 1, label %on_coro\n" ++
             "    {s} 2, label %on_yield\n" ++
             "    {s} 3, label %on_join\n" ++
             "    {s} 4, label %on_cancel_h\n" ++
+            "    {s} 5, label %on_timeout\n" ++
+            "    {s} 6, label %on_park_eq\n" ++
             "  ]\n" ++
             "on_yield:\n" ++
             "  %ya = load {s}, ptr %ap, align 1\n" ++
@@ -3969,15 +4944,192 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  store {s} 4294967294, ptr %ap, align 1\n" ++
             "  store {s} 0, ptr %kp, align 1\n" ++
             "  ret i32 1\n" ++
-            "on_join:\n" ++
+            "on_park_eq:\n" ++
+            "  %pa = load {s}, ptr %ap, align 1\n" ++
+            "  %p0 = icmp eq {s} %pa, 0\n" ++
+            "  br i1 %p0, label %pk_first, label %pk_done\n" ++
+            "pk_first:\n" ++
+            "  store {s} 1, ptr %ap, align 1\n" ++
+            "  %wp = load ptr, ptr %raw_fut, align 1\n" ++
+            "  %wnull = icmp eq ptr %wp, null\n" ++
+            "  br i1 %wnull, label %pk_done, label %pk_ld\n" ++
+            "pk_ld:\n" ++
+            "  %ex_raw = load {s}, ptr %sp, align 1\n" ++
+            "  %exp32 = {s} {s} %ex_raw {s}\n" ++
+            "  %cur32 = load atomic i32, ptr %wp acquire, align 4\n" ++
+            "  %peq = icmp eq i32 %cur32, %exp32\n" ++
+            "  br i1 %peq, label %pk_pend, label %pk_done\n" ++
+            "pk_pend:\n" ++
+            "  %hpk0 = icmp ne ptr %parked_out, null\n" ++
+            "  br i1 %hpk0, label %pk_set, label %pk_ret0\n" ++
+            "pk_set:\n" ++
+            "  store i8 1, ptr %parked_out, align 1\n" ++
+            "  br label %pk_ret0\n" ++
+            "pk_ret0:\n" ++
+            "  ret i32 0\n" ++
+            "pk_done:\n" ++
+            "  store {s} 0, ptr %kp, align 1\n" ++
+            "  store ptr null, ptr %raw_fut, align 1\n" ++
+            "  ret i32 1\n",
+        .{
+            fn_attrs,
+            ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
+            ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
+            ptr_int, ptr_int, ptr_int,
+            ptr_int,
+            if (is_wasm) "add" else "trunc", ptr_int, if (is_wasm) ", 0" else "to i32",
+            ptr_int,
+        },
+    );
+    try emitter.print(
+        "on_timeout:\n" ++
+            "  %ts = load ptr, ptr %raw_fut, align 1\n" ++
+            "  %tsn = icmp eq ptr %ts, null\n" ++
+            "  br i1 %tsn, label %to_clear_rdy, label %to_chk_done\n" ++
+            "to_clear_rdy:\n" ++
+            "  store {s} 0, ptr %kp, align 1\n" ++
+            "  store ptr null, ptr %raw_fut, align 1\n" ++
+            "  ret i32 1\n" ++
+            "to_chk_done:\n" ++
+            "  %tdp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 11\n" ++
+            "  %tdv = load i8, ptr %tdp, align 1\n" ++
+            "  %is_td = icmp ne i8 %tdv, 0\n" ++
+            "  br i1 %is_td, label %to_clear_rdy, label %to_chk_canc\n" ++
+            "to_chk_canc:\n" ++
+            "  %cfp_s = getelementptr inbounds i8, ptr @_cx_default_ctx, {s} {d}\n" ++
+            "  %cfp = load ptr, ptr %cfp_s, align {d}\n" ++
+            "  %hcf = icmp ne ptr %cfp, null\n" ++
+            "  br i1 %hcf, label %to_ld_cf, label %to_poll_in\n" ++
+            "to_ld_cf:\n" ++
+            "  %cfv = load atomic i64, ptr %cfp acquire, align 8\n" ++
+            "  %iscf = icmp ne i64 %cfv, 0\n" ++
+            "  br i1 %iscf, label %to_canc_hit, label %to_poll_in\n" ++
+            "to_canc_hit:\n" ++
+            "  store i8 1, ptr %tdp, align 1\n" ++
+            "  %ctkp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 3\n" ++
+            "  %ctk = load i64, ptr %ctkp, align 8\n" ++
+            "  call void @_cx_reactor_cancel_timer(i64 %ctk)\n" ++
+            "  store i64 -1, ptr %ctkp, align 8\n" ++
+            "  call void @_cx_unlink_timeout(ptr %ts)\n" ++
+            "  %cifp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 0\n" ++
+            "  call void @_cx_async_fut_cancel(ptr %cifp)\n" ++
+            "  call void @_cx_write_timeout_err(ptr %out_ptr, ptr %ts, i8 2)\n" ++
+            "  call void @_cx_async_free(ptr %ts)\n" ++
+            "  br label %to_clear_rdy\n" ++
+            "to_poll_in:\n" ++
+            "  store i8 0, ptr %ipk_s, align 1\n" ++
+            "  %osz_p = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 4\n" ++
+            "  %pof_p = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 5\n" ++
+            "  %osz = load {s}, ptr %osz_p, align {d}\n" ++
+            "  %pof = load {s}, ptr %pof_p, align {d}\n" ++
+            "  %hout = icmp ne ptr %out_ptr, null\n" ++
+            "  %hosz = icmp ne {s} %osz, 0\n" ++
+            "  %has_okd = and i1 %hout, %hosz\n" ++
+            "  %ok_gep = getelementptr inbounds i8, ptr %out_ptr, {s} %pof\n" ++
+            "  %ok_dst = select i1 %has_okd, ptr %ok_gep, ptr null\n" ++
+            "  %ifp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 0\n" ++
+            "  %irdy = call i32 @_cx_async_fut_poll(ptr %ifp, ptr %ok_dst, ptr %ipk_s)\n" ++
+            "  %idone = icmp ne i32 %irdy, 0\n" ++
+            "  br i1 %idone, label %to_in_rdy, label %to_chk_dl\n" ++
+            "to_in_rdy:\n" ++
+            "  store i8 1, ptr %tdp, align 1\n" ++
+            "  %rtkp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 3\n" ++
+            "  %rtk = load i64, ptr %rtkp, align 8\n" ++
+            "  call void @_cx_reactor_cancel_timer(i64 %rtk)\n" ++
+            "  store i64 -1, ptr %rtkp, align 8\n" ++
+            "  call void @_cx_unlink_timeout(ptr %ts)\n" ++
+            "  br i1 %hout, label %to_ok_tag, label %to_ok_free\n" ++
+            "to_ok_tag:\n" ++
+            "  %htp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 9\n" ++
+            "  %htv = load i8, ptr %htp, align 1\n" ++
+            "  %h_tg = icmp ne i8 %htv, 0\n" ++
+            "  %z_ok = icmp eq {s} %osz, 0\n" ++
+            "  %wr_z = or i1 %h_tg, %z_ok\n" ++
+            "  br i1 %wr_z, label %to_st0, label %to_ok_free\n" ++
+            "to_st0:\n" ++
+            "  store i8 0, ptr %out_ptr, align 1\n" ++
+            "  br label %to_ok_free\n" ++
+            "to_ok_free:\n" ++
+            "  call void @_cx_async_free(ptr %ts)\n" ++
+            "  br label %to_clear_rdy\n" ++
+            "to_chk_dl:\n" ++
+            "  %now = call i64 @_cx_monotonic_ns()\n" ++
+            "  %hsp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 10\n" ++
+            "  %hsv = load i8, ptr %hsp, align 1\n" ++
+            "  %not_s = icmp eq i8 %hsv, 0\n" ++
+            "  br i1 %not_s, label %to_start, label %to_started\n" ++
+            "to_start:\n" ++
+            "  store i8 1, ptr %hsp, align 1\n" ++
+            "  %durp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 1\n" ++
+            "  %dlp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 2\n" ++
+            "  %dur = load i64, ptr %durp, align 8\n" ++
+            "  %z_dur = icmp eq i64 %dur, 0\n" ++
+            "  br i1 %z_dur, label %to_elapsed, label %to_arm\n" ++
+            "to_arm:\n" ++
+            "  %rem_m = sub i64 -1, %dur\n" ++
+            "  %ov_dl = icmp ugt i64 %now, %rem_m\n" ++
+            "  %raw_dl = add i64 %now, %dur\n" ++
+            "  %dl = select i1 %ov_dl, i64 -1, i64 %raw_dl\n" ++
+            "  store i64 %dl, ptr %dlp, align 8\n" ++
+            "  %ntk = call i64 @_cx_reactor_submit_timer(i64 %dur, i32 1)\n" ++
+            "  %atkp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 3\n" ++
+            "  store i64 %ntk, ptr %atkp, align 8\n" ++
+            "  call void @_cx_link_timeout(ptr %ts)\n" ++
+            "  br label %to_ret_pend\n" ++
+            "to_started:\n" ++
+            "  %sdlp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 2\n" ++
+            "  %sdl = load i64, ptr %sdlp, align 8\n" ++
+            "  %exp_d = icmp uge i64 %now, %sdl\n" ++
+            "  br i1 %exp_d, label %to_elapsed, label %to_ret_pend\n" ++
+            "to_elapsed:\n" ++
+            "  store i8 1, ptr %tdp, align 1\n" ++
+            "  %etkp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 3\n" ++
+            "  %etk = load i64, ptr %etkp, align 8\n" ++
+            "  call void @_cx_reactor_cancel_timer(i64 %etk)\n" ++
+            "  store i64 -1, ptr %etkp, align 8\n" ++
+            "  call void @_cx_unlink_timeout(ptr %ts)\n" ++
+            "  %eifp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 0\n" ++
+            "  call void @_cx_async_fut_cancel(ptr %eifp)\n" ++
+            "  call void @_cx_write_timeout_err(ptr %out_ptr, ptr %ts, i8 1)\n" ++
+            "  call void @_cx_async_free(ptr %ts)\n" ++
+            "  br label %to_clear_rdy\n" ++
+            "to_ret_pend:\n" ++
+            "  %hpk_t = icmp ne ptr %parked_out, null\n" ++
+            "  br i1 %hpk_t, label %to_set_pk, label %to_r0\n" ++
+            "to_set_pk:\n" ++
+            "  %ipkv = load i8, ptr %ipk_s, align 1\n" ++
+            "  store i8 %ipkv, ptr %parked_out, align 1\n" ++
+            "  br label %to_r0\n" ++
+            "to_r0:\n" ++
+            "  ret i32 0\n",
+        .{
+            ptr_int,
+            ptr_int, cancel_slot_off, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_int,
+            ptr_int,
+        },
+    );
+    try emitter.print(
+        "on_join:\n" ++
             "  %jtn = load ptr, ptr %raw_fut, align 1\n" ++
             "  %jnull = icmp eq ptr %jtn, null\n" ++
             "  br i1 %jnull, label %j_clear, label %j_chk\n" ++
             "j_chk:\n" ++
-            "  %jcp = getelementptr inbounds %_cx_task_node_t, ptr %jtn, i32 0, i32 7\n" ++
-            "  %jc = load i8, ptr %jcp, align 1\n" ++
+            "  %jcp = getelementptr inbounds %_cx_task_node_t, ptr %jtn, i32 0, i32 11\n" ++
+            "  %jc = load atomic i8, ptr %jcp acquire, align 1\n" ++
             "  %jdone = icmp ne i8 %jc, 0\n" ++
-            "  br i1 %jdone, label %j_copy, label %j_park\n" ++
+            "  br i1 %jdone, label %j_copy, label %j_lock\n" ++
+            "j_lock:\n" ++
+            "  %jwlk = getelementptr inbounds %_cx_task_node_t, ptr %jtn, i32 0, i32 10\n" ++
+            "  call void @_cx_spin_lock(ptr %jwlk)\n" ++
+            "  %jc2 = load atomic i8, ptr %jcp acquire, align 1\n" ++
+            "  %jdone2 = icmp ne i8 %jc2, 0\n" ++
+            "  br i1 %jdone2, label %j_unlk_cp, label %j_park\n" ++
+            "j_unlk_cp:\n" ++
+            "  call void @_cx_spin_unlock(ptr %jwlk)\n" ++
+            "  br label %j_copy\n" ++
             "j_copy:\n" ++
             "  %jrbp = getelementptr inbounds %_cx_task_node_t, ptr %jtn, i32 0, i32 2\n" ++
             "  %jrszp = getelementptr inbounds %_cx_task_node_t, ptr %jtn, i32 0, i32 3\n" ++
@@ -3997,9 +5149,19 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  store {s} 0, ptr %kp, align 1\n" ++
             "  ret i32 1\n" ++
             "j_park:\n" ++
-            "  %jwp = getelementptr inbounds %_cx_task_node_t, ptr %jtn, i32 0, i32 6\n" ++
             "  %act = load {s}, ptr @_cx_active_poll_item, align {d}\n" ++
-            "  store {s} %act, ptr %jwp, align {d}\n" ++
+            "  %jex = load ptr, ptr @_cx_tls_exec, align {d}\n" ++
+            "  %jis1 = icmp eq {s} %act, 1\n" ++
+            "  %jhex = icmp ne ptr %jex, null\n" ++
+            "  %jtag = and i1 %jis1, %jhex\n" ++
+            "  %jexi = ptrtoint ptr %jex to {s}\n" ++
+            "  %jex1 = or {s} %jexi, 1\n" ++
+            "  %jwi = select i1 %jtag, {s} %jex1, {s} %act\n" ++
+            "  %jwp = getelementptr inbounds %_cx_task_node_t, ptr %jtn, i32 0, i32 6\n" ++
+            "  %jwep = getelementptr inbounds %_cx_task_node_t, ptr %jtn, i32 0, i32 7\n" ++
+            "  store {s} %jwi, ptr %jwp, align {d}\n" ++
+            "  store ptr %jex, ptr %jwep, align {d}\n" ++
+            "  call void @_cx_spin_unlock(ptr %jwlk)\n" ++
             "  %hpk = icmp ne ptr %parked_out, null\n" ++
             "  br i1 %hpk, label %j_set_pk, label %j_ret0\n" ++
             "j_set_pk:\n" ++
@@ -4038,44 +5200,77 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  ret i32 1\n" ++
             "}}\n\n",
         .{
-            fn_attrs,
-            ptr_int,
-            ptr_int,
-            ptr_int,
-            ptr_int,
-            ptr_int,
-            ptr_int,
-            ptr_int,
-            ptr_int,
-            ptr_int,
-            ptr_int,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
+            ptr_bytes, ptr_int, ptr_bytes, ptr_int,
             res_sz_i64_conv,
             ptr_int,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_int,
-            ptr_int,
+            ptr_int, ptr_bytes, ptr_bytes,
+            ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
+            ptr_int, ptr_bytes, ptr_bytes,
+            ptr_int, ptr_int, ptr_int,
         },
     );
 
-    // `@_cx_async_group_cancel_all`, `@_cx_async_cancel_node`, and `@_cx_exec_step_task`:
+    // `@_cx_notify_join_waiter`, `@_cx_async_group_cancel_all`, `@_cx_async_cancel_node`, and `@_cx_exec_step_task`:
     try emitter.print(
-        "define internal void @_cx_async_group_cancel_all(ptr %grp) {s} {{\n" ++
+        "define internal void @_cx_notify_join_waiter(ptr %tn) {s} {{\n" ++
+            "entry:\n" ++
+            "  %wlk = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 10\n" ++
+            "  call void @_cx_spin_lock(ptr %wlk)\n" ++
+            "  %jwp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 6\n" ++
+            "  %jwep = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 7\n" ++
+            "  %w = load {s}, ptr %jwp, align {d}\n" ++
+            "  %wex = load ptr, ptr %jwep, align {d}\n" ++
+            "  store {s} 0, ptr %jwp, align {d}\n" ++
+            "  store ptr null, ptr %jwep, align {d}\n" ++
+            "  call void @_cx_spin_unlock(ptr %wlk)\n" ++
+            "  %hw = icmp ne {s} %w, 0\n" ++
+            "  br i1 %hw, label %wake, label %done\n" ++
+            "wake:\n" ++
+            "  call void @_cx_wake_item({s} %w, ptr %wex)\n" ++
+            "  br label %done\n" ++
+            "done:\n" ++
+            "  ret void\n" ++
+            "}}\n\n" ++
+            "define internal void @_cx_async_group_cancel_all(ptr %grp) {s} {{\n" ++
             "entry:\n" ++
             "  %ri_s = alloca {s}, align {d}\n" ++
             "  %gn = icmp eq ptr %grp, null\n" ++
             "  br i1 %gn, label %done, label %init\n" ++
             "init:\n" ++
-            "  %gcp = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 3\n" ++
-            "  store i8 1, ptr %gcp, align 1\n" ++
+            "  %gcp = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 7\n" ++
+            "  %cfp = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 3\n" ++
+            "  store atomic i8 1, ptr %gcp release, align 1\n" ++
+            "  store atomic i64 1, ptr %cfp release, align 8\n" ++
+            "  %pep = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 4\n" ++
+            "  %pex = load ptr, ptr %pep, align {d}\n" ++
+            "  %tex = load ptr, ptr @_cx_tls_exec, align {d}\n" ++
+            "  %hpe = icmp ne ptr %pex, null\n" ++
+            "  %diff_ex = icmp ne ptr %tex, %pex\n" ++
+            "  %from_worker = and i1 %hpe, %diff_ex\n" ++
+            "  br i1 %from_worker, label %sig_parent, label %wait_workers\n" ++
+            "sig_parent:\n" ++
+            "  %psq0 = getelementptr inbounds %_cx_exec_state_t, ptr %pex, i32 0, i32 4\n" ++
+            "  %pev0 = getelementptr inbounds %_cx_exec_state_t, ptr %pex, i32 0, i32 6\n" ++
+            "  call void @_cx_os_futex_wake(ptr %psq0, ptr %pev0)\n" ++
+            "  ret void\n" ++
+            "wait_workers:\n" ++
+            "  %awp = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 5\n" ++
+            "  %aw = load atomic i32, ptr %awp acquire, align 4\n" ++
+            "  %aw_nz = icmp ne i32 %aw, 0\n" ++
+            "  br i1 %aw_nz, label %ww_park, label %lifo_init\n" ++
+            "ww_park:\n" ++
+            "  br i1 %hpe, label %ww_fut, label %wait_workers\n" ++
+            "ww_fut:\n" ++
+            "  %psq1 = getelementptr inbounds %_cx_exec_state_t, ptr %pex, i32 0, i32 4\n" ++
+            "  %pev1 = getelementptr inbounds %_cx_exec_state_t, ptr %pex, i32 0, i32 6\n" ++
+            "  %seq1 = load atomic i32, ptr %psq1 acquire, align 4\n" ++
+            "  %aw2 = load atomic i32, ptr %awp acquire, align 4\n" ++
+            "  %aw2_nz = icmp ne i32 %aw2, 0\n" ++
+            "  br i1 %aw2_nz, label %ww_do, label %lifo_init\n" ++
+            "ww_do:\n" ++
+            "  call void @_cx_os_futex_wait(ptr %psq1, i32 %seq1, i64 1000000, ptr %pev1)\n" ++
+            "  br label %wait_workers\n" ++
+            "lifo_init:\n" ++
             "  %glp = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 1\n" ++
             "  %glen = load {s}, ptr %glp, align {d}\n" ++
             "  store {s} %glen, ptr %ri_s, align {d}\n" ++
@@ -4102,25 +5297,18 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "}}\n\n",
         .{
             fn_attrs,
+            ptr_int, ptr_bytes, ptr_bytes, ptr_int, ptr_bytes, ptr_bytes,
+            ptr_int, ptr_int,
+            fn_attrs,
+            ptr_int, ptr_bytes,
+            ptr_bytes, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
             ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_int,
-            ptr_int,
-            ptr_bytes,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
+            ptr_int, ptr_int, ptr_bytes,
+            ptr_bytes, ptr_int, ptr_bytes,
+            ptr_int, ptr_int, ptr_bytes, ptr_int,
         },
     );
     try emitter.print(
@@ -4130,16 +5318,35 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %isn = icmp eq ptr %tn, null\n" ++
             "  br i1 %isn, label %done, label %chk\n" ++
             "chk:\n" ++
-            "  %cp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 7\n" ++
-            "  %xp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 8\n" ++
-            "  %cv = load i8, ptr %cp, align 1\n" ++
+            "  %cp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 11\n" ++
+            "  %xp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 12\n" ++
+            "  %cv = load atomic i8, ptr %cp acquire, align 1\n" ++
             "  %xv = load i8, ptr %xp, align 1\n" ++
             "  %any = or i8 %cv, %xv\n" ++
             "  %skip = icmp ne i8 %any, 0\n" ++
-            "  br i1 %skip, label %done, label %run\n" ++
+            "  br i1 %skip, label %done, label %wait_run\n" ++
+            "wait_run:\n" ++
+            "  %oep = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 8\n" ++
+            "  %oex = load ptr, ptr %oep, align {d}\n" ++
+            "  %grp = load ptr, ptr %tn, align {d}\n" ++
+            "  %is_w = icmp eq ptr %oex, null\n" ++
+            "  %hg = icmp ne ptr %grp, null\n" ++
+            "  %chk_w = and i1 %is_w, %hg\n" ++
+            "  %stp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 9\n" ++
+            "  br i1 %chk_w, label %spin_w, label %claim\n" ++
+            "spin_w:\n" ++
+            "  %wst = load atomic i32, ptr %stp acquire, align 4\n" ++
+            "  %is2 = icmp eq i32 %wst, 2\n" ++
+            "  %is3 = icmp eq i32 %wst, 3\n" ++
+            "  %mid = or i1 %is2, %is3\n" ++
+            "  br i1 %mid, label %spin_w, label %claim\n" ++
+            "claim:\n" ++
+            "  %pst = atomicrmw xchg ptr %stp, i32 4 acq_rel, align 4\n" ++
+            "  %was4 = icmp eq i32 %pst, 4\n" ++
+            "  br i1 %was4, label %done, label %run\n" ++
             "run:\n" ++
             "  store i8 1, ptr %xp, align 1\n" ++
-            "  store i8 1, ptr %cp, align 1\n" ++
+            "  store atomic i8 1, ptr %cp release, align 1\n" ++
             "  %spoll = load {s}, ptr @_cx_active_poll_item, align {d}\n" ++
             "  call void @_cx_ctx_save(ptr %sctx)\n" ++
             "  %tctx = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 5\n" ++
@@ -4150,21 +5357,7 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  call void @_cx_async_fut_cancel(ptr %tfut)\n" ++
             "  store {s} %spoll, ptr @_cx_active_poll_item, align {d}\n" ++
             "  call void @_cx_ctx_restore(ptr %sctx)\n" ++
-            "  %jwp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 6\n" ++
-            "  %jw = load {s}, ptr %jwp, align {d}\n" ++
-            "  %hw = icmp ne {s} %jw, 0\n" ++
-            "  br i1 %hw, label %wake, label %done\n" ++
-            "wake:\n" ++
-            "  store {s} 0, ptr %jwp, align {d}\n" ++
-            "  %not1 = icmp ne {s} %jw, 1\n" ++
-            "  br i1 %not1, label %clr_pk, label %push_w\n" ++
-            "clr_pk:\n" ++
-            "  %wp = inttoptr {s} %jw to ptr\n" ++
-            "  %wpp = getelementptr inbounds %_cx_task_node_t, ptr %wp, i32 0, i32 9\n" ++
-            "  store i8 0, ptr %wpp, align 1\n" ++
-            "  br label %push_w\n" ++
-            "push_w:\n" ++
-            "  call void @_cx_exec_push({s} %jw)\n" ++
+            "  call void @_cx_notify_join_waiter(ptr %tn)\n" ++
             "  br label %done\n" ++
             "done:\n" ++
             "  ret void\n" ++
@@ -4172,21 +5365,10 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
         .{
             fn_attrs,
             total_ctx_save_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_int,
-            ptr_int,
+            ptr_bytes, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
         },
     );
     try emitter.print(
@@ -4195,12 +5377,42 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %sctx = alloca [{d} x i8], align 16\n" ++
             "  %pk_s = alloca i8, align 1\n" ++
             "  %isn = icmp eq ptr %tn, null\n" ++
-            "  br i1 %isn, label %done, label %chk\n" ++
-            "chk:\n" ++
-            "  %cp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 7\n" ++
-            "  %cv = load i8, ptr %cp, align 1\n" ++
+            "  br i1 %isn, label %done, label %chk_c\n" ++
+            "chk_c:\n" ++
+            "  %cp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 11\n" ++
+            "  %cv = load atomic i8, ptr %cp acquire, align 1\n" ++
             "  %isd = icmp ne i8 %cv, 0\n" ++
-            "  br i1 %isd, label %done, label %step\n" ++
+            "  br i1 %isd, label %done, label %chk_g\n" ++
+            "chk_g:\n" ++
+            "  %grp = load ptr, ptr %tn, align {d}\n" ++
+            "  %hg = icmp ne ptr %grp, null\n" ++
+            "  br i1 %hg, label %chk_gc, label %claim\n" ++
+            "chk_gc:\n" ++
+            "  %gcp = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 7\n" ++
+            "  %gcv = load atomic i8, ptr %gcp acquire, align 1\n" ++
+            "  %isgc = icmp ne i8 %gcv, 0\n" ++
+            "  br i1 %isgc, label %done, label %claim\n" ++
+            "claim:\n" ++
+            "  %stp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 9\n" ++
+            "  %pst = atomicrmw xchg ptr %stp, i32 2 acq_rel, align 4\n" ++
+            "  %was4 = icmp eq i32 %pst, 4\n" ++
+            "  br i1 %was4, label %done, label %chk_wrk\n" ++
+            "chk_wrk:\n" ++
+            "  %oep = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 8\n" ++
+            "  %oex = load ptr, ptr %oep, align {d}\n" ++
+            "  %is_w = icmp eq ptr %oex, null\n" ++
+            "  %w_hg = and i1 %is_w, %hg\n" ++
+            "  br i1 %w_hg, label %w_enter, label %step\n" ++
+            "w_enter:\n" ++
+            "  %awp = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 5\n" ++
+            "  %_aw0 = atomicrmw add ptr %awp, i32 1 acq_rel, align 4\n" ++
+            "  %gcp2 = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 7\n" ++
+            "  %gcv2 = load atomic i8, ptr %gcp2 acquire, align 1\n" ++
+            "  %isgc2 = icmp ne i8 %gcv2, 0\n" ++
+            "  br i1 %isgc2, label %w_abort_early, label %step\n" ++
+            "w_abort_early:\n" ++
+            "  store atomic i32 0, ptr %stp release, align 4\n" ++
+            "  br label %w_exit\n" ++
             "step:\n" ++
             "  %spoll = load {s}, ptr @_cx_active_poll_item, align {d}\n" ++
             "  call void @_cx_ctx_save(ptr %sctx)\n" ++
@@ -4208,8 +5420,8 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  call void @_cx_ctx_restore(ptr %tctx)\n" ++
             "  %tni = ptrtoint ptr %tn to {s}\n" ++
             "  store {s} %tni, ptr @_cx_active_poll_item, align {d}\n" ++
-            "  %pkp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 9\n" ++
-            "  store i8 0, ptr %pkp, align 1\n" ++
+            "  %pkp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 13\n" ++
+            "  store atomic i8 0, ptr %pkp monotonic, align 1\n" ++
             "  store i8 0, ptr %pk_s, align 1\n" ++
             "  %tfut = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 1\n" ++
             "  %trbp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 2\n" ++
@@ -4222,44 +5434,76 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  br i1 %pend, label %on_pend, label %on_rdy\n" ++
             "on_pend:\n" ++
             "  %pkv = load i8, ptr %pk_s, align 1\n" ++
-            "  store i8 %pkv, ptr %pkp, align 1\n" ++
             "  %ispk = icmp ne i8 %pkv, 0\n" ++
-            "  br i1 %ispk, label %done, label %requeue\n" ++
+            "  br i1 %ispk, label %try_park, label %requeue\n" ++
+            "try_park:\n" ++
+            "  %pcx = cmpxchg ptr %stp, i32 2, i32 0 acq_rel acquire, align 4\n" ++
+            "  %pok = extractvalue {{ i32, i1 }} %pcx, 1\n" ++
+            "  br i1 %pok, label %park_ok, label %requeue\n" ++
+            "park_ok:\n" ++
+            "  store atomic i8 1, ptr %pkp release, align 1\n" ++
+            "  br label %after_poll\n" ++
             "requeue:\n" ++
+            "  store atomic i32 1, ptr %stp release, align 4\n" ++
+            "  br i1 %is_w, label %rq_pool, label %rq_loc\n" ++
+            "rq_loc:\n" ++
+            "  %cur_ex = load ptr, ptr @_cx_tls_exec, align {d}\n" ++
+            "  %same_ex = icmp eq ptr %cur_ex, %oex\n" ++
+            "  br i1 %same_ex, label %rq_push, label %rq_inbox\n" ++
+            "rq_push:\n" ++
             "  call void @_cx_exec_push({s} %tni)\n" ++
-            "  br label %done\n" ++
+            "  br label %after_poll\n" ++
+            "rq_inbox:\n" ++
+            "  call void @_cx_exec_inbox_push(ptr %oex, {s} %tni)\n" ++
+            "  br label %after_poll\n" ++
+            "rq_pool:\n" ++
+            "  call void @_cx_pool_enqueue(ptr %tn)\n" ++
+            "  br label %after_poll\n" ++
             "on_rdy:\n" ++
-            "  store i8 1, ptr %cp, align 1\n" ++
+            "  store atomic i32 4, ptr %stp release, align 4\n" ++
+            "  store atomic i8 1, ptr %cp release, align 1\n" ++
             "  %ecp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 4\n" ++
             "  %ecfn = load ptr, ptr %ecp, align {d}\n" ++
             "  %hec = icmp ne ptr %ecfn, null\n" ++
             "  %hrb = icmp ne ptr %trb, null\n" ++
             "  %doec = and i1 %hec, %hrb\n" ++
-            "  br i1 %doec, label %chk_err, label %chk_wake\n" ++
+            "  br i1 %doec, label %chk_err, label %notify_w\n" ++
             "chk_err:\n" ++
             "  %iserr = call i8 %ecfn(ptr %trb)\n" ++
             "  %errnz = icmp ne i8 %iserr, 0\n" ++
-            "  br i1 %errnz, label %casc_err, label %chk_wake\n" ++
+            "  br i1 %errnz, label %casc_err, label %notify_w\n" ++
             "casc_err:\n" ++
-            "  %tgrp = load ptr, ptr %tn, align {d}\n" ++
-            "  call void @_cx_async_group_cancel_all(ptr %tgrp)\n" ++
-            "  br label %chk_wake\n" ++
-            "chk_wake:\n" ++
-            "  %jwp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 6\n" ++
-            "  %jw = load {s}, ptr %jwp, align {d}\n" ++
-            "  %hw = icmp ne {s} %jw, 0\n" ++
-            "  br i1 %hw, label %wake, label %done\n" ++
-            "wake:\n" ++
-            "  store {s} 0, ptr %jwp, align {d}\n" ++
-            "  %not1 = icmp ne {s} %jw, 1\n" ++
-            "  br i1 %not1, label %clr_pk, label %push_w\n" ++
-            "clr_pk:\n" ++
-            "  %wp = inttoptr {s} %jw to ptr\n" ++
-            "  %wpp = getelementptr inbounds %_cx_task_node_t, ptr %wp, i32 0, i32 9\n" ++
-            "  store i8 0, ptr %wpp, align 1\n" ++
-            "  br label %push_w\n" ++
-            "push_w:\n" ++
-            "  call void @_cx_exec_push({s} %jw)\n" ++
+            "  call void @_cx_async_group_cancel_all(ptr %grp)\n" ++
+            "  br label %notify_w\n" ++
+            "notify_w:\n" ++
+            "  call void @_cx_notify_join_waiter(ptr %tn)\n" ++
+            "  br i1 %w_hg, label %wake_pe_rdy, label %after_poll\n" ++
+            "wake_pe_rdy:\n" ++
+            "  %pep_r = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 4\n" ++
+            "  %pex_r = load ptr, ptr %pep_r, align {d}\n" ++
+            "  %hper = icmp ne ptr %pex_r, null\n" ++
+            "  br i1 %hper, label %do_wper, label %after_poll\n" ++
+            "do_wper:\n" ++
+            "  %psqr = getelementptr inbounds %_cx_exec_state_t, ptr %pex_r, i32 0, i32 4\n" ++
+            "  %pevr = getelementptr inbounds %_cx_exec_state_t, ptr %pex_r, i32 0, i32 6\n" ++
+            "  call void @_cx_os_futex_wake(ptr %psqr, ptr %pevr)\n" ++
+            "  br label %after_poll\n" ++
+            "after_poll:\n" ++
+            "  br i1 %w_hg, label %w_exit, label %done\n" ++
+            "w_exit:\n" ++
+            "  %awp_e = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 5\n" ++
+            "  %prev_aw = atomicrmw sub ptr %awp_e, i32 1 acq_rel, align 4\n" ++
+            "  %was1 = icmp eq i32 %prev_aw, 1\n" ++
+            "  br i1 %was1, label %w_wake_last, label %done\n" ++
+            "w_wake_last:\n" ++
+            "  %pep_e = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 4\n" ++
+            "  %pex_e = load ptr, ptr %pep_e, align {d}\n" ++
+            "  %hpee = icmp ne ptr %pex_e, null\n" ++
+            "  br i1 %hpee, label %do_wpee, label %done\n" ++
+            "do_wpee:\n" ++
+            "  %psqe = getelementptr inbounds %_cx_exec_state_t, ptr %pex_e, i32 0, i32 4\n" ++
+            "  %peve = getelementptr inbounds %_cx_exec_state_t, ptr %pex_e, i32 0, i32 6\n" ++
+            "  call void @_cx_os_futex_wake(ptr %psqe, ptr %peve)\n" ++
             "  br label %done\n" ++
             "done:\n" ++
             "  ret void\n" ++
@@ -4267,29 +5511,471 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
         .{
             fn_attrs,
             total_ctx_save_bytes,
-            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_int, ptr_bytes,
+            ptr_bytes,
+            ptr_int, ptr_bytes,
             ptr_bytes,
             ptr_int,
             ptr_int,
             ptr_bytes,
             ptr_bytes,
-            ptr_int,
             ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_int,
-            ptr_int,
         },
     );
 
-    // `@_cx_async_group_enter`, `@_cx_async_spawn`, `@_cx_async_group_exit`, and `@_cx_async_block_on`:
+    // Worker pool + chunk-job helpers (`@_cx_run_chunk_job_step`, `@_cx_pool_try_steal_one`, `@_cx_pool_enqueue`):
+    try emitter.print(
+        "define internal void @_cx_run_chunk_job_step(ptr %job) {s} {{\n" ++
+            "entry:\n" ++
+            "  %sctx = alloca [{d} x i8], align 16\n" ++
+            "  %etmp = alloca [64 x i8], align 16\n" ++
+            "  call void @_cx_ctx_save(ptr %sctx)\n" ++
+            "  %jctx = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 9\n" ++
+            "  call void @_cx_ctx_restore(ptr %jctx)\n" ++
+            "  %grp = load ptr, ptr %job, align {d}\n" ++
+            "  %hg = icmp ne ptr %grp, null\n" ++
+            "  %bp_p = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 1\n" ++
+            "  %tl_p = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 2\n" ++
+            "  %es_p = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 3\n" ++
+            "  %cs_p = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 4\n" ++
+            "  %nc_p = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 5\n" ++
+            "  %cl_p = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 6\n" ++
+            "  %cb_p = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 7\n" ++
+            "  %eo_p = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 8\n" ++
+            "  %nx_p = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 10\n" ++
+            "  %el_p = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 12\n" ++
+            "  %he_p = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 13\n" ++
+            "  %bptr = load ptr, ptr %bp_p, align {d}\n" ++
+            "  %tlen = load {s}, ptr %tl_p, align {d}\n" ++
+            "  %estr = load {s}, ptr %es_p, align {d}\n" ++
+            "  %csz = load {s}, ptr %cs_p, align {d}\n" ++
+            "  %nchk = load {s}, ptr %nc_p, align {d}\n" ++
+            "  %clos = load ptr, ptr %cl_p, align {d}\n" ++
+            "  %cbfn = load ptr, ptr %cb_p, align {d}\n" ++
+            "  %eout = load ptr, ptr %eo_p, align {d}\n" ++
+            "  br label %loop\n" ++
+            "loop:\n" ++
+            "  %hev = load atomic i8, ptr %he_p acquire, align 1\n" ++
+            "  %has_e = icmp ne i8 %hev, 0\n" ++
+            "  br i1 %has_e, label %exit, label %chk_g\n" ++
+            "chk_g:\n" ++
+            "  br i1 %hg, label %ld_gc, label %claim\n" ++
+            "ld_gc:\n" ++
+            "  %gcp = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 7\n" ++
+            "  %gcv = load atomic i8, ptr %gcp acquire, align 1\n" ++
+            "  %isgc = icmp ne i8 %gcv, 0\n" ++
+            "  br i1 %isgc, label %exit, label %claim\n" ++
+            "claim:\n" ++
+            "  %ci = atomicrmw add ptr %nx_p, {s} 1 monotonic, align {d}\n" ++
+            "  %ge = icmp uge {s} %ci, %nchk\n" ++
+            "  br i1 %ge, label %exit, label %run_c\n" ++
+            "run_c:\n" ++
+            "  %off = mul {s} %ci, %csz\n" ++
+            "  %rem = sub {s} %tlen, %off\n" ++
+            "  %lt = icmp ult {s} %rem, %csz\n" ++
+            "  %clen = select i1 %lt, {s} %rem, {s} %csz\n" ++
+            "  %boff = mul {s} %off, %estr\n" ++
+            "  %cptr = getelementptr inbounds i8, ptr %bptr, {s} %boff\n" ++
+            "  %rc = call i8 %cbfn(ptr %clos, {s} %ci, ptr %cptr, {s} %clen, ptr %etmp)\n" ++
+            "  %fail = icmp ne i8 %rc, 0\n" ++
+            "  br i1 %fail, label %on_err, label %loop\n" ++
+            "on_err:\n" ++
+            "  call void @_cx_spin_lock(ptr %el_p)\n" ++
+            "  %hev2 = load i8, ptr %he_p, align 1\n" ++
+            "  %first = icmp eq i8 %hev2, 0\n" ++
+            "  br i1 %first, label %cp_err, label %unlk_err\n" ++
+            "cp_err:\n" ++
+            "  %heo = icmp ne ptr %eout, null\n" ++
+            "  br i1 %heo, label %do_cpe, label %set_he\n" ++
+            "do_cpe:\n" ++
+            "  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %eout, ptr align 16 %etmp, i64 64, i1 false)\n" ++
+            "  br label %set_he\n" ++
+            "set_he:\n" ++
+            "  store atomic i8 1, ptr %he_p release, align 1\n" ++
+            "  br label %unlk_err\n" ++
+            "unlk_err:\n" ++
+            "  call void @_cx_spin_unlock(ptr %el_p)\n" ++
+            "  br label %exit\n" ++
+            "exit:\n" ++
+            "  call void @_cx_ctx_restore(ptr %sctx)\n" ++
+            "  ret void\n" ++
+            "}}\n\n",
+        .{
+            fn_attrs,
+            total_ctx_save_bytes,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_bytes, ptr_bytes, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int,
+            ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
+        },
+    );
+    try emitter.print(
+        "define internal i8 @_cx_pool_try_steal_one() {s} {{\n" ++
+            "entry:\n" ++
+            "  call void @_cx_spin_lock(ptr @_cx_pool_lock)\n" ++
+            "  %hd = load {s}, ptr @_cx_pool_head, align {d}\n" ++
+            "  %ln = load {s}, ptr @_cx_pool_len, align {d}\n" ++
+            "  %has = icmp ult {s} %hd, %ln\n" ++
+            "  br i1 %has, label %pop, label %empty\n" ++
+            "empty:\n" ++
+            "  call void @_cx_spin_unlock(ptr @_cx_pool_lock)\n" ++
+            "  ret i8 0\n" ++
+            "pop:\n" ++
+            "  %q = load ptr, ptr @_cx_pool_q, align {d}\n" ++
+            "  %ep = getelementptr inbounds ptr, ptr %q, {s} %hd\n" ++
+            "  %tn = load ptr, ptr %ep, align {d}\n" ++
+            "  %nhd = add {s} %hd, 1\n" ++
+            "  %at_end = icmp eq {s} %nhd, %ln\n" ++
+            "  %fhd = select i1 %at_end, {s} 0, {s} %nhd\n" ++
+            "  %fln = select i1 %at_end, {s} 0, {s} %ln\n" ++
+            "  store {s} %fhd, ptr @_cx_pool_head, align {d}\n" ++
+            "  store {s} %fln, ptr @_cx_pool_len, align {d}\n" ++
+            "  call void @_cx_spin_unlock(ptr @_cx_pool_lock)\n" ++
+            "  %h_tn = icmp ne ptr %tn, null\n" ++
+            "  br i1 %h_tn, label %step, label %ret0\n" ++
+            "step:\n" ++
+            "  call void @_cx_exec_step_task(ptr %tn)\n" ++
+            "  ret i8 1\n" ++
+            "ret0:\n" ++
+            "  ret i8 0\n" ++
+            "}}\n\n",
+        .{
+            fn_attrs,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int,
+            ptr_bytes, ptr_int, ptr_bytes,
+            ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+        },
+    );
+
+    if (has_os_threads) {
+        if (emitter.cfg.target.isWindows()) {
+            try emitter.print("define internal i32 @_cx_worker_main(ptr %arg) {s} {{\n", .{fn_attrs});
+        } else {
+            try emitter.print("define internal ptr @_cx_worker_main(ptr %arg) {s} {{\n", .{fn_attrs});
+        }
+        try emitter.writeAll(
+            "entry:\n" ++
+                "  br label %wloop\n" ++
+                "wloop:\n" ++
+                "  %cj = load atomic ptr, ptr @_cx_pool_chunk_job acquire, align 8\n" ++
+                "  %hcj = icmp ne ptr %cj, null\n" ++
+                "  br i1 %hcj, label %chk_cj, label %steal\n" ++
+                "chk_cj:\n" ++
+                "  %nxp = getelementptr inbounds %_cx_chunk_job_t, ptr %cj, i32 0, i32 10\n" ++
+                "  %ncp = getelementptr inbounds %_cx_chunk_job_t, ptr %cj, i32 0, i32 5\n" ++
+                "  %hep = getelementptr inbounds %_cx_chunk_job_t, ptr %cj, i32 0, i32 13\n" ++
+                "  %nx = load atomic i64, ptr %nxp monotonic, align 8\n" ++
+                "  %nc = load i64, ptr %ncp, align 8\n" ++
+                "  %he = load atomic i8, ptr %hep monotonic, align 1\n" ++
+                "  %lt = icmp ult i64 %nx, %nc\n" ++
+                "  %ok_e = icmp eq i8 %he, 0\n" ++
+                "  %go_cj = and i1 %lt, %ok_e\n" ++
+                "  br i1 %go_cj, label %run_cj, label %steal\n" ++
+                "run_cj:\n" ++
+                "  %awp = getelementptr inbounds %_cx_chunk_job_t, ptr %cj, i32 0, i32 11\n" ++
+                "  %_a0 = atomicrmw add ptr %awp, i32 1 acq_rel, align 4\n" ++
+                "  %cj2 = load atomic ptr, ptr @_cx_pool_chunk_job acquire, align 8\n" ++
+                "  %same = icmp eq ptr %cj2, %cj\n" ++
+                "  br i1 %same, label %do_cj, label %end_cj\n" ++
+                "do_cj:\n" ++
+                "  call void @_cx_run_chunk_job_step(ptr %cj)\n" ++
+                "  br label %end_cj\n" ++
+                "end_cj:\n" ++
+                "  %_a1 = atomicrmw sub ptr %awp, i32 1 acq_rel, align 4\n" ++
+                "  br label %wloop\n" ++
+                "steal:\n" ++
+                "  %st = call i8 @_cx_pool_try_steal_one()\n" ++
+                "  %hst = icmp ne i8 %st, 0\n" ++
+                "  br i1 %hst, label %wloop, label %prep_wait\n" ++
+                "prep_wait:\n" ++
+                "  %seq = load atomic i32, ptr @_cx_pool_wake_seq acquire, align 4\n" ++
+                "  call void @_cx_spin_lock(ptr @_cx_pool_lock)\n" ++
+                "  %phd = load i64, ptr @_cx_pool_head, align 8\n" ++
+                "  %pln = load i64, ptr @_cx_pool_len, align 8\n" ++
+                "  %has_q = icmp ult i64 %phd, %pln\n" ++
+                "  call void @_cx_spin_unlock(ptr @_cx_pool_lock)\n" ++
+                "  br i1 %has_q, label %wloop, label %do_wait\n" ++
+                "do_wait:\n" ++
+                "  call void @_cx_os_futex_wait(ptr @_cx_pool_wake_seq, i32 %seq, i64 -1, ptr @_cx_pool_win_ev)\n" ++
+                "  br label %wloop\n" ++
+                "}\n\n",
+        );
+
+        try emitter.print(
+            "define internal void @_cx_ensure_worker_pool() {s} {{\n" ++
+                "entry:\n" ++
+                "  %i_s = alloca i32, align 4\n" ++
+                "  %th_s = alloca i64, align 8\n" ++
+                "  %st0 = load atomic i32, ptr @_cx_pool_init_state acquire, align 4\n" ++
+                "  %rdy0 = icmp eq i32 %st0, 2\n" ++
+                "  br i1 %rdy0, label %done, label %try_init\n" ++
+                "try_init:\n" ++
+                "  %cx = cmpxchg ptr @_cx_pool_init_state, i32 0, i32 1 acq_rel acquire, align 4\n" ++
+                "  %won = extractvalue {{ i32, i1 }} %cx, 1\n" ++
+                "  br i1 %won, label %spawn_init, label %wait_init\n" ++
+                "wait_init:\n" ++
+                "  %stw = load atomic i32, ptr @_cx_pool_init_state acquire, align 4\n" ++
+                "  %rdyw = icmp eq i32 %stw, 2\n" ++
+                "  br i1 %rdyw, label %done, label %wait_init\n" ++
+                "spawn_init:\n" ++
+                "  %ncpu = call i32 @_cx_os_cpu_count()\n" ++
+                "  store i32 0, ptr %i_s, align 4\n" ++
+                "  br label %sloop\n" ++
+                "sloop:\n" ++
+                "  %idx = load i32, ptr %i_s, align 4\n" ++
+                "  %lt = icmp slt i32 %idx, %ncpu\n" ++
+                "  br i1 %lt, label %sbody, label %sfin\n" ++
+                "sbody:\n",
+            .{fn_attrs},
+        );
+        if (emitter.cfg.target.isWindows()) {
+            try emitter.writeAll(
+                "  %ct_fn = select i1 true, ptr @CreateThread, ptr @CreateThread\n" ++
+                    "  %th = call ptr %ct_fn(ptr null, i64 0, ptr @_cx_worker_main, ptr null, i32 0, ptr null)\n" ++
+                    "  %hth = icmp ne ptr %th, null\n" ++
+                    "  br i1 %hth, label %cl_th, label %snext\n" ++
+                    "cl_th:\n" ++
+                    "  %ch_fn = select i1 true, ptr @CloseHandle, ptr @CloseHandle\n" ++
+                    "  %_ich = call i32 %ch_fn(ptr %th)\n" ++
+                    "  br label %snext\n",
+            );
+        } else if (emitter.cfg.target.isDarwin()) {
+            try emitter.writeAll(
+                "  store i64 0, ptr %th_s, align 8\n" ++
+                    "  %pc_fn = select i1 true, ptr @pthread_create, ptr @pthread_create\n" ++
+                    "  %prc = call i32 %pc_fn(ptr %th_s, ptr null, ptr @_cx_worker_main, ptr null)\n" ++
+                    "  %pok = icmp eq i32 %prc, 0\n" ++
+                    "  br i1 %pok, label %dt_th, label %snext\n" ++
+                    "dt_th:\n" ++
+                    "  %thp = load ptr, ptr %th_s, align 8\n" ++
+                    "  %pd_fn = select i1 true, ptr @pthread_detach, ptr @pthread_detach\n" ++
+                    "  %_ipd = call i32 %pd_fn(ptr %thp)\n" ++
+                    "  br label %snext\n",
+            );
+        } else {
+            try emitter.writeAll(
+                "  store i64 0, ptr %th_s, align 8\n" ++
+                    "  %pc_fn = select i1 true, ptr @pthread_create, ptr @pthread_create\n" ++
+                    "  %prc = call i32 %pc_fn(ptr %th_s, ptr null, ptr @_cx_worker_main, ptr null)\n" ++
+                    "  %pok = icmp eq i32 %prc, 0\n" ++
+                    "  br i1 %pok, label %dt_th, label %snext\n" ++
+                    "dt_th:\n" ++
+                    "  %th64 = load i64, ptr %th_s, align 8\n" ++
+                    "  %pd_fn = select i1 true, ptr @pthread_detach, ptr @pthread_detach\n" ++
+                    "  %_ipd = call i32 %pd_fn(i64 %th64)\n" ++
+                    "  br label %snext\n",
+            );
+        }
+        try emitter.writeAll(
+            "snext:\n" ++
+                "  %nidx = add i32 %idx, 1\n" ++
+                "  store i32 %nidx, ptr %i_s, align 4\n" ++
+                "  br label %sloop\n" ++
+                "sfin:\n" ++
+                "  store atomic i32 2, ptr @_cx_pool_init_state release, align 4\n" ++
+                "  br label %done\n" ++
+                "done:\n" ++
+                "  ret void\n" ++
+                "}\n\n",
+        );
+
+        try emitter.print(
+            "define internal void @_cx_pool_enqueue(ptr %tn) {s} {{\n" ++
+                "entry:\n" ++
+                "  call void @_cx_ensure_worker_pool()\n" ++
+                "  call void @_cx_spin_lock(ptr @_cx_pool_lock)\n" ++
+                "  %ln = load i64, ptr @_cx_pool_len, align 8\n" ++
+                "  %cp = load i64, ptr @_cx_pool_cap, align 8\n" ++
+                "  %need = icmp uge i64 %ln, %cp\n" ++
+                "  br i1 %need, label %grow, label %push\n" ++
+                "grow:\n" ++
+                "  %isz = icmp eq i64 %cp, 0\n" ++
+                "  %dbl = mul i64 %cp, 2\n" ++
+                "  %nc = select i1 %isz, i64 64, i64 %dbl\n" ++
+                "  %ob = mul i64 %cp, 8\n" ++
+                "  %nb = mul i64 %nc, 8\n" ++
+                "  %oq = load ptr, ptr @_cx_pool_q, align 8\n" ++
+                "  %nq = call ptr @_cx_async_grow_buf(ptr %oq, i64 %ob, i64 %nb)\n" ++
+                "  %hd = load i64, ptr @_cx_pool_head, align 8\n" ++
+                "  %gt0 = icmp ugt i64 %hd, 0\n" ++
+                "  %ltl = icmp ult i64 %hd, %ln\n" ++
+                "  %do_mv = and i1 %gt0, %ltl\n" ++
+                "  br i1 %do_mv, label %mv, label %set_q\n" ++
+                "mv:\n" ++
+                "  %src = getelementptr inbounds ptr, ptr %nq, i64 %hd\n" ++
+                "  %cnt = sub i64 %ln, %hd\n" ++
+                "  %mvb = mul i64 %cnt, 8\n" ++
+                "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %nq, ptr align 8 %src, i64 %mvb, i1 false)\n" ++
+                "  store i64 %cnt, ptr @_cx_pool_len, align 8\n" ++
+                "  store i64 0, ptr @_cx_pool_head, align 8\n" ++
+                "  br label %set_q\n" ++
+                "set_q:\n" ++
+                "  store ptr %nq, ptr @_cx_pool_q, align 8\n" ++
+                "  store i64 %nc, ptr @_cx_pool_cap, align 8\n" ++
+                "  br label %push\n" ++
+                "push:\n" ++
+                "  %q = load ptr, ptr @_cx_pool_q, align 8\n" ++
+                "  %pln = load i64, ptr @_cx_pool_len, align 8\n" ++
+                "  %ep = getelementptr inbounds ptr, ptr %q, i64 %pln\n" ++
+                "  store ptr %tn, ptr %ep, align 8\n" ++
+                "  %nln = add i64 %pln, 1\n" ++
+                "  store i64 %nln, ptr @_cx_pool_len, align 8\n" ++
+                "  call void @_cx_spin_unlock(ptr @_cx_pool_lock)\n" ++
+                "  call void @_cx_os_futex_wake(ptr @_cx_pool_wake_seq, ptr @_cx_pool_win_ev)\n" ++
+                "  ret void\n" ++
+                "}}\n\n",
+            .{fn_attrs},
+        );
+    } else {
+        try emitter.print(
+            "define internal void @_cx_ensure_worker_pool() {s} {{\nentry:\n  ret void\n}}\n\n" ++
+                "define internal void @_cx_pool_enqueue(ptr %tn) {s} {{\n" ++
+                "entry:\n" ++
+                "  %tni = ptrtoint ptr %tn to {s}\n" ++
+                "  call void @_cx_exec_push({s} %tni)\n" ++
+                "  ret void\n" ++
+                "}}\n\n",
+            .{ fn_attrs, fn_attrs, ptr_int, ptr_int },
+        );
+    }
+
+    // `@_cx_exec_check_timeouts`, `@_cx_async_group_enter`, `@_cx_async_spawn`, `@_cx_async_timeout_make`:
+    try emitter.print(
+        "define internal i8 @_cx_exec_check_timeouts(ptr %ex, ptr %wait_out) {s} {{\n" ++
+            "entry:\n" ++
+            "  %min_s = alloca i64, align 8\n" ++
+            "  %woke_s = alloca i8, align 1\n" ++
+            "  %tw_arr = alloca [16 x {s}], align {d}\n" ++
+            "  %twn_s = alloca {s}, align {d}\n" ++
+            "  %cur_s = alloca ptr, align {d}\n" ++
+            "  %wi_s = alloca {s}, align {d}\n" ++
+            "  %isn = icmp eq ptr %ex, null\n" ++
+            "  br i1 %isn, label %null_ex, label %scan_init\n" ++
+            "null_ex:\n" ++
+            "  store i64 -1, ptr %wait_out, align 8\n" ++
+            "  ret i8 0\n" ++
+            "scan_init:\n" ++
+            "  %now = call i64 @_cx_monotonic_ns()\n" ++
+            "  store i64 -1, ptr %min_s, align 8\n" ++
+            "  store i8 0, ptr %woke_s, align 1\n" ++
+            "  store {s} 0, ptr %twn_s, align {d}\n" ++
+            "  %lkp = getelementptr inbounds %_cx_exec_state_t, ptr %ex, i32 0, i32 3\n" ++
+            "  call void @_cx_spin_lock(ptr %lkp)\n" ++
+            "  %thp = getelementptr inbounds %_cx_exec_state_t, ptr %ex, i32 0, i32 7\n" ++
+            "  %hd = load ptr, ptr %thp, align {d}\n" ++
+            "  store ptr %hd, ptr %cur_s, align {d}\n" ++
+            "  br label %sloop\n" ++
+            "sloop:\n" ++
+            "  %cur = load ptr, ptr %cur_s, align {d}\n" ++
+            "  %cn = icmp eq ptr %cur, null\n" ++
+            "  br i1 %cn, label %sfin, label %sbody\n" ++
+            "sbody:\n" ++
+            "  %dp = getelementptr inbounds %_cx_timeout_state_t, ptr %cur, i32 0, i32 11\n" ++
+            "  %sp = getelementptr inbounds %_cx_timeout_state_t, ptr %cur, i32 0, i32 10\n" ++
+            "  %dv = load i8, ptr %dp, align 1\n" ++
+            "  %sv = load i8, ptr %sp, align 1\n" ++
+            "  %nd = icmp eq i8 %dv, 0\n" ++
+            "  %hs = icmp ne i8 %sv, 0\n" ++
+            "  %act = and i1 %nd, %hs\n" ++
+            "  br i1 %act, label %chk_dl, label %snext\n" ++
+            "chk_dl:\n" ++
+            "  %dlp = getelementptr inbounds %_cx_timeout_state_t, ptr %cur, i32 0, i32 2\n" ++
+            "  %dl = load i64, ptr %dlp, align 8\n" ++
+            "  %exp = icmp uge i64 %now, %dl\n" ++
+            "  br i1 %exp, label %on_exp, label %on_rem\n" ++
+            "on_exp:\n" ++
+            "  %wip = getelementptr inbounds %_cx_timeout_state_t, ptr %cur, i32 0, i32 6\n" ++
+            "  %wi = load {s}, ptr %wip, align {d}\n" ++
+            "  %hwi = icmp ne {s} %wi, 0\n" ++
+            "  %twn = load {s}, ptr %twn_s, align {d}\n" ++
+            "  %lt16 = icmp ult {s} %twn, 16\n" ++
+            "  %can_rec = and i1 %hwi, %lt16\n" ++
+            "  br i1 %can_rec, label %rec_w, label %snext\n" ++
+            "rec_w:\n" ++
+            "  store i8 1, ptr %woke_s, align 1\n" ++
+            "  store {s} 0, ptr %wip, align {d}\n" ++
+            "  %tep = getelementptr inbounds [16 x {s}], ptr %tw_arr, {s} 0, {s} %twn\n" ++
+            "  store {s} %wi, ptr %tep, align {d}\n" ++
+            "  %ntwn = add {s} %twn, 1\n" ++
+            "  store {s} %ntwn, ptr %twn_s, align {d}\n" ++
+            "  br label %snext\n" ++
+            "on_rem:\n" ++
+            "  %rem = sub i64 %dl, %now\n" ++
+            "  %cm = load i64, ptr %min_s, align 8\n" ++
+            "  %lt_m = icmp ult i64 %rem, %cm\n" ++
+            "  %nm = select i1 %lt_m, i64 %rem, i64 %cm\n" ++
+            "  store i64 %nm, ptr %min_s, align 8\n" ++
+            "  br label %snext\n" ++
+            "snext:\n" ++
+            "  %nxp = getelementptr inbounds %_cx_timeout_state_t, ptr %cur, i32 0, i32 8\n" ++
+            "  %nx = load ptr, ptr %nxp, align {d}\n" ++
+            "  store ptr %nx, ptr %cur_s, align {d}\n" ++
+            "  br label %sloop\n",
+        .{
+            fn_attrs,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_bytes, ptr_bytes, ptr_bytes,
+            ptr_int, ptr_bytes, ptr_int,
+            ptr_int, ptr_bytes, ptr_int,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_int, ptr_int, ptr_int, ptr_bytes, ptr_int, ptr_int, ptr_bytes,
+            ptr_bytes, ptr_bytes,
+        },
+    );
+    try emitter.print(
+        "sfin:\n" ++
+            "  call void @_cx_spin_unlock(ptr %lkp)\n" ++
+            "  store {s} 0, ptr %wi_s, align {d}\n" ++
+            "  %ftwn = load {s}, ptr %twn_s, align {d}\n" ++
+            "  br label %wloop\n" ++
+            "wloop:\n" ++
+            "  %k = load {s}, ptr %wi_s, align {d}\n" ++
+            "  %wlt = icmp ult {s} %k, %ftwn\n" ++
+            "  br i1 %wlt, label %wbody, label %wdone\n" ++
+            "wbody:\n" ++
+            "  %wep = getelementptr inbounds [16 x {s}], ptr %tw_arr, {s} 0, {s} %k\n" ++
+            "  %wit = load {s}, ptr %wep, align {d}\n" ++
+            "  %wnz = icmp ne {s} %wit, 0\n" ++
+            "  br i1 %wnz, label %wt_it, label %wnext\n" ++
+            "wt_it:\n" ++
+            "  call void @_cx_wake_item({s} %wit, ptr %ex)\n" ++
+            "  br label %wnext\n" ++
+            "wnext:\n" ++
+            "  %nk = add {s} %k, 1\n" ++
+            "  store {s} %nk, ptr %wi_s, align {d}\n" ++
+            "  br label %wloop\n" ++
+            "wdone:\n" ++
+            "  %fm = load i64, ptr %min_s, align 8\n" ++
+            "  store i64 %fm, ptr %wait_out, align 8\n" ++
+            "  %fw = load i8, ptr %woke_s, align 1\n" ++
+            "  ret i8 %fw\n" ++
+            "}}\n\n",
+        .{
+            ptr_int, ptr_bytes, ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes, ptr_int,
+            ptr_int, ptr_int, ptr_int, ptr_int, ptr_bytes,
+            ptr_int, ptr_int,
+            ptr_int, ptr_int, ptr_bytes,
+        },
+    );
+
     const fut_raw_bytes: u64 = 4 * @as(u64, ptr_bytes);
     try emitter.print(
         "define internal ptr @_cx_async_group_enter() {s} {{\n" ++
@@ -4297,9 +5983,42 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %gep = getelementptr %_cx_task_group_t, ptr null, i32 1\n" ++
             "  %gsz = ptrtoint ptr %gep to {s}\n" ++
             "  %g = call ptr @_cx_async_zalloc({s} %gsz)\n" ++
+            "  %tex = load ptr, ptr @_cx_tls_exec, align {d}\n" ++
+            "  %pep = getelementptr inbounds %_cx_task_group_t, ptr %g, i32 0, i32 4\n" ++
+            "  store ptr %tex, ptr %pep, align {d}\n" ++
             "  ret ptr %g\n" ++
             "}}\n\n" ++
-            "define internal ptr @_cx_async_spawn(ptr %grp, ptr %raw_fut, {s} %out_sz, ptr %echk) {s} {{\n" ++
+            "define internal ptr @_cx_async_timeout_make(i64 %dur_ns, ptr %inner_fut, {s} %ok_sz, {s} %pay_off, i8 %has_tag) {s} {{\n" ++
+            "entry:\n" ++
+            "  %tgep = getelementptr %_cx_timeout_state_t, ptr null, i32 1\n" ++
+            "  %tsz = ptrtoint ptr %tgep to {s}\n" ++
+            "  %ts = call ptr @_cx_async_zalloc({s} %tsz)\n" ++
+            "  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %ts, ptr align 1 %inner_fut, i64 {d}, i1 false)\n" ++
+            "  %ikp = getelementptr inbounds %_cx_fut_raw_t, ptr %inner_fut, i32 0, i32 1\n" ++
+            "  store {s} 0, ptr %ikp, align 1\n" ++
+            "  store ptr null, ptr %inner_fut, align 1\n" ++
+            "  %dp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 1\n" ++
+            "  %tkp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 3\n" ++
+            "  %osp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 4\n" ++
+            "  %pop = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 5\n" ++
+            "  %htp = getelementptr inbounds %_cx_timeout_state_t, ptr %ts, i32 0, i32 9\n" ++
+            "  store i64 %dur_ns, ptr %dp, align 8\n" ++
+            "  store i64 -1, ptr %tkp, align 8\n" ++
+            "  store {s} %ok_sz, ptr %osp, align {d}\n" ++
+            "  store {s} %pay_off, ptr %pop, align {d}\n" ++
+            "  store i8 %has_tag, ptr %htp, align 1\n" ++
+            "  ret ptr %ts\n" ++
+            "}}\n\n",
+        .{
+            fn_attrs, ptr_int, ptr_int, ptr_bytes, ptr_bytes,
+            ptr_int, ptr_int, fn_attrs,
+            ptr_int, ptr_int, fut_raw_bytes, ptr_int,
+            ptr_int, ptr_bytes, ptr_int, ptr_bytes,
+        },
+    );
+
+    try emitter.print(
+        "define internal ptr @_cx_async_spawn(ptr %grp, ptr %raw_fut, {s} %out_sz, ptr %echk, i32 %is_local) {s} {{\n" ++
             "entry:\n" ++
             "  %tgep = getelementptr %_cx_task_node_t, ptr null, i32 1\n" ++
             "  %tsz = ptrtoint ptr %tgep to {s}\n" ++
@@ -4321,34 +6040,29 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %rb = call ptr @_cx_async_zalloc({s} %out_sz)\n" ++
             "  %trbp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 2\n" ++
             "  store ptr %rb, ptr %trbp, align {d}\n" ++
-            "  br label %after_res\n",
+            "  br label %after_res\n" ++
+            "after_res:\n" ++
+            "  %tecp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 4\n" ++
+            "  %tstp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 9\n" ++
+            "  store ptr %echk, ptr %tecp, align {d}\n" ++
+            "  store i32 1, ptr %tstp, align 4\n" ++
+            "  %tctx = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 5\n" ++
+            "  call void @_cx_ctx_save(ptr %tctx)\n" ++
+            "  %hgrp = icmp ne ptr %grp, null\n" ++
+            "  br i1 %hgrp, label %grp_add, label %disp\n",
         .{
-            fn_attrs,
-            ptr_int,
-            ptr_int,
-            ptr_int,
-            fn_attrs,
-            ptr_int,
-            ptr_int,
-            ptr_bytes,
-            fut_raw_bytes,
-            ptr_int,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_int,
+            ptr_int, fn_attrs,
+            ptr_int, ptr_int, ptr_bytes,
+            fut_raw_bytes, ptr_int,
+            ptr_int, ptr_bytes, ptr_int,
+            ptr_int, ptr_bytes,
             ptr_bytes,
         },
     );
     try emitter.print(
-        "after_res:\n" ++
-            "  %tecp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 4\n" ++
-            "  store ptr %echk, ptr %tecp, align {d}\n" ++
-            "  %tctx = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 5\n" ++
-            "  call void @_cx_ctx_save(ptr %tctx)\n" ++
-            "  %hgrp = icmp ne ptr %grp, null\n" ++
-            "  br i1 %hgrp, label %grp_add, label %enq\n" ++
-            "grp_add:\n" ++
+        "grp_add:\n" ++
+            "  %glkp = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 6\n" ++
+            "  call void @_cx_spin_lock(ptr %glkp)\n" ++
             "  %glp = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 1\n" ++
             "  %gcp = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 2\n" ++
             "  %glen = load {s}, ptr %glp, align {d}\n" ++
@@ -4362,14 +6076,15 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %gov1 = icmp ule {s} %gnc, %gcap\n" ++
             "  %gov2 = icmp ugt {s} %gnc, {d}\n" ++
             "  %gov = or i1 %gov1, %gov2\n" ++
-            "  br i1 %gov, label %trap, label %grp_realloc\n" ++
+            "  br i1 %gov, label %grp_trap, label %grp_realloc\n" ++
+            "grp_trap:\n" ++
+            "  call void @_cx_spin_unlock(ptr %glkp)\n" ++
+            "  br label %trap\n" ++
             "grp_realloc:\n" ++
             "  %goldb = mul {s} %gcap, {d}\n" ++
             "  %gnb = mul {s} %gnc, {d}\n" ++
             "  %gold = load ptr, ptr %grp, align {d}\n" ++
             "  %gnew = call ptr @_cx_async_grow_buf(ptr %gold, {s} %goldb, {s} %gnb)\n" ++
-            "  br label %grp_grown\n" ++
-            "grp_grown:\n" ++
             "  store ptr %gnew, ptr %grp, align {d}\n" ++
             "  store {s} %gnc, ptr %gcp, align {d}\n" ++
             "  br label %grp_push\n" ++
@@ -4379,64 +6094,224 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  store ptr %tn, ptr %gtep, align {d}\n" ++
             "  %nglen = add {s} %glen, 1\n" ++
             "  store {s} %nglen, ptr %glp, align {d}\n" ++
-            "  br label %enq\n" ++
-            "enq:\n" ++
+            "  call void @_cx_spin_unlock(ptr %glkp)\n" ++
+            "  br label %disp\n",
+        .{
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int,
+            ptr_int, ptr_int, ptr_int, ptr_int,
+            ptr_int, ptr_int, max_q_elems,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_bytes, ptr_int, ptr_int,
+            ptr_bytes, ptr_int, ptr_bytes,
+            ptr_bytes, ptr_int, ptr_bytes,
+            ptr_int, ptr_int, ptr_bytes,
+        },
+    );
+    try emitter.print(
+        "disp:\n" ++
+            "  %vtp = getelementptr inbounds i8, ptr @_cx_default_ctx, {s} {d}\n" ++
+            "  %vt = load ptr, ptr %vtp, align {d}\n" ++
+            "  %no_vt = icmp eq ptr %vt, null\n" ++
+            "  %not_loc = icmp eq i32 %is_local, 0\n" ++
+            "  %has_ost = select i1 {s}, i1 true, i1 false\n" ++
+            "  %c_w0 = and i1 %not_loc, %no_vt\n" ++
+            "  %use_pool = and i1 %c_w0, %has_ost\n" ++
+            "  %oep = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 8\n" ++
+            "  br i1 %use_pool, label %enq_pool, label %enq_loc\n" ++
+            "enq_pool:\n" ++
+            "  store ptr null, ptr %oep, align {d}\n" ++
+            "  call void @_cx_pool_enqueue(ptr %tn)\n" ++
+            "  ret ptr %tn\n" ++
+            "enq_loc:\n" ++
+            "  %tex = load ptr, ptr @_cx_tls_exec, align {d}\n" ++
+            "  store ptr %tex, ptr %oep, align {d}\n" ++
             "  %tni = ptrtoint ptr %tn to {s}\n" ++
             "  call void @_cx_exec_push({s} %tni)\n" ++
             "  ret ptr %tn\n" ++
             "}}\n\n",
         .{
+            ptr_int, reactor_slot_off, ptr_bytes,
+            if (has_os_threads and !emitter.input.is_oracle_trace_enabled) "true" else "false",
             ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_int,
-            ptr_int,
-            ptr_int,
-            ptr_int,
-            ptr_int,
-            ptr_int,
-            max_q_elems,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_bytes,
-            ptr_int,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_int,
+            ptr_bytes, ptr_bytes, ptr_int, ptr_int,
         },
     );
+
+    // `@_cx_async_for_each_chunk`:
+    try emitter.print(
+        "define internal i8 @_cx_async_for_each_chunk(" ++
+            "ptr %grp, ptr %base_p, {s} %tot_len, {s} %elem_stride, {s} %chunk_sz, " ++
+            "ptr %clos_p, ptr %cb_fn, ptr %err_out, {s} %err_sz) {s} {{\n" ++
+            "entry:\n" ++
+            "  %job = alloca %_cx_chunk_job_t, align 16\n" ++
+            "  %ebuf = alloca [64 x i8], align 16\n" ++
+            "  %ci_s = alloca {s}, align {d}\n" ++
+            "  %isz = icmp eq {s} %tot_len, 0\n" ++
+            "  br i1 %isz, label %ret0, label %setup\n" ++
+            "ret0:\n" ++
+            "  ret i8 0\n" ++
+            "setup:\n" ++
+            "  %cz = icmp eq {s} %chunk_sz, 0\n" ++
+            "  %eff_csz = select i1 %cz, {s} 1, {s} %chunk_sz\n" ++
+            "  %tm1 = sub {s} %tot_len, 1\n" ++
+            "  %q = udiv {s} %tm1, %eff_csz\n" ++
+            "  %num_c = add {s} %q, 1\n" ++
+            "  %vtp = getelementptr inbounds i8, ptr @_cx_default_ctx, {s} {d}\n" ++
+            "  %vt = load ptr, ptr %vtp, align {d}\n" ++
+            "  %no_vt = icmp eq ptr %vt, null\n" ++
+            "  %ge2 = icmp uge {s} %num_c, 2\n" ++
+            "  %has_ost = select i1 {s}, i1 true, i1 false\n" ++
+            "  %p0 = and i1 %ge2, %no_vt\n" ++
+            "  %do_par = and i1 %p0, %has_ost\n" ++
+            "  br i1 %do_par, label %par_run, label %seq_init\n" ++
+            "par_run:\n" ++
+            "  call void @_cx_ensure_worker_pool()\n" ++
+            "  %jgep = getelementptr %_cx_chunk_job_t, ptr null, i32 1\n" ++
+            "  %jsz = ptrtoint ptr %jgep to {s}\n" ++
+            "  %jsz64 = {s} {s} %jsz {s}\n" ++
+            "  call void @llvm.memset.p0.i64(ptr align 16 %job, i8 0, i64 %jsz64, i1 false)\n" ++
+            "  call void @llvm.memset.p0.i64(ptr align 16 %ebuf, i8 0, i64 64, i1 false)\n" ++
+            "  store ptr %grp, ptr %job, align 16\n" ++
+            "  %j_bp = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 1\n" ++
+            "  %j_tl = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 2\n" ++
+            "  %j_es = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 3\n" ++
+            "  %j_cs = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 4\n" ++
+            "  %j_nc = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 5\n" ++
+            "  %j_cl = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 6\n" ++
+            "  %j_cb = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 7\n" ++
+            "  %j_eo = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 8\n" ++
+            "  %j_cx = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 9\n",
+        .{
+            ptr_int, ptr_int, ptr_int, ptr_int, fn_attrs,
+            ptr_int, ptr_bytes, ptr_int,
+            ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
+            ptr_int, reactor_slot_off, ptr_bytes, ptr_int,
+            if (has_os_threads and !emitter.input.is_oracle_trace_enabled) "true" else "false",
+            ptr_int,
+            if (is_wasm) "zext" else "add", ptr_int, if (is_wasm) "to i64" else ", 0",
+        },
+    );
+    try emitter.print(
+        "  store ptr %base_p, ptr %j_bp, align {d}\n" ++
+            "  store {s} %tot_len, ptr %j_tl, align {d}\n" ++
+            "  store {s} %elem_stride, ptr %j_es, align {d}\n" ++
+            "  store {s} %eff_csz, ptr %j_cs, align {d}\n" ++
+            "  store {s} %num_c, ptr %j_nc, align {d}\n" ++
+            "  store ptr %clos_p, ptr %j_cl, align {d}\n" ++
+            "  store ptr %cb_fn, ptr %j_cb, align {d}\n" ++
+            "  store ptr %ebuf, ptr %j_eo, align {d}\n" ++
+            "  call void @_cx_ctx_save(ptr %j_cx)\n" ++
+            "  %pcx = cmpxchg ptr @_cx_pool_chunk_job, ptr null, ptr %job acq_rel acquire, align {d}\n" ++
+            "  %pub = extractvalue {{ ptr, i1 }} %pcx, 1\n" ++
+            "  br i1 %pub, label %par_wake, label %par_step\n" ++
+            "par_wake:\n" ++
+            "  call void @_cx_os_futex_wake(ptr @_cx_pool_wake_seq, ptr @_cx_pool_win_ev)\n" ++
+            "  br label %par_step\n" ++
+            "par_step:\n" ++
+            "  call void @_cx_run_chunk_job_step(ptr %job)\n" ++
+            "  br i1 %pub, label %par_unpub, label %par_chk_err\n" ++
+            "par_unpub:\n" ++
+            "  store atomic ptr null, ptr @_cx_pool_chunk_job release, align {d}\n" ++
+            "  %j_aw = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 11\n" ++
+            "  br label %par_wait_w\n" ++
+            "par_wait_w:\n" ++
+            "  %awv = load atomic i32, ptr %j_aw acquire, align 4\n" ++
+            "  %awnz = icmp ne i32 %awv, 0\n" ++
+            "  br i1 %awnz, label %par_wait_w, label %par_chk_err\n" ++
+            "par_chk_err:\n" ++
+            "  %j_he = getelementptr inbounds %_cx_chunk_job_t, ptr %job, i32 0, i32 13\n" ++
+            "  %hev = load atomic i8, ptr %j_he acquire, align 1\n" ++
+            "  %has_pe = icmp ne i8 %hev, 0\n" ++
+            "  br i1 %has_pe, label %ret_err, label %ret0\n",
+        .{
+            ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_bytes, ptr_bytes, ptr_bytes,
+            ptr_bytes, ptr_bytes,
+        },
+    );
+    try emitter.print(
+        "seq_init:\n" ++
+            "  store {s} 0, ptr %ci_s, align {d}\n" ++
+            "  %hg_s = icmp ne ptr %grp, null\n" ++
+            "  br label %seq_loop\n" ++
+            "seq_loop:\n" ++
+            "  %ci = load {s}, ptr %ci_s, align {d}\n" ++
+            "  %slt = icmp ult {s} %ci, %num_c\n" ++
+            "  br i1 %slt, label %seq_chk_g, label %ret0\n" ++
+            "seq_chk_g:\n" ++
+            "  br i1 %hg_s, label %seq_ld_gc, label %seq_body\n" ++
+            "seq_ld_gc:\n" ++
+            "  %sgcp = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 7\n" ++
+            "  %sgcv = load atomic i8, ptr %sgcp acquire, align 1\n" ++
+            "  %sisgc = icmp ne i8 %sgcv, 0\n" ++
+            "  br i1 %sisgc, label %ret0, label %seq_body\n" ++
+            "seq_body:\n" ++
+            "  %soff = mul {s} %ci, %eff_csz\n" ++
+            "  %srem = sub {s} %tot_len, %soff\n" ++
+            "  %sclt = icmp ult {s} %srem, %eff_csz\n" ++
+            "  %sclen = select i1 %sclt, {s} %srem, {s} %eff_csz\n" ++
+            "  %sboff = mul {s} %soff, %elem_stride\n" ++
+            "  %scptr = getelementptr inbounds i8, ptr %base_p, {s} %sboff\n" ++
+            "  %src = call i8 %cb_fn(ptr %clos_p, {s} %ci, ptr %scptr, {s} %sclen, ptr %ebuf)\n" ++
+            "  %sfail = icmp ne i8 %src, 0\n" ++
+            "  br i1 %sfail, label %ret_err, label %seq_next\n" ++
+            "seq_next:\n" ++
+            "  %nci = add {s} %ci, 1\n" ++
+            "  store {s} %nci, ptr %ci_s, align {d}\n" ++
+            "  br label %seq_loop\n" ++
+            "ret_err:\n" ++
+            "  %heo = icmp ne ptr %err_out, null\n" ++
+            "  %hesz = icmp ne {s} %err_sz, 0\n" ++
+            "  %do_ecp = and i1 %heo, %hesz\n" ++
+            "  br i1 %do_ecp, label %cp_eout, label %canc_g\n" ++
+            "cp_eout:\n" ++
+            "  %esz64 = {s} {s} %err_sz {s}\n" ++
+            "  %gt64 = icmp ugt i64 %esz64, 64\n" ++
+            "  %min64 = select i1 %gt64, i64 64, i64 %esz64\n" ++
+            "  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %err_out, ptr align 16 %ebuf, i64 %min64, i1 false)\n" ++
+            "  br label %canc_g\n" ++
+            "canc_g:\n" ++
+            "  call void @_cx_async_group_cancel_all(ptr %grp)\n" ++
+            "  ret i8 1\n" ++
+            "}}\n\n",
+        .{
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes, ptr_int,
+            ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int, ptr_int,
+            ptr_int, ptr_int, ptr_bytes,
+            ptr_int,
+            if (is_wasm) "zext" else "add", ptr_int, if (is_wasm) "to i64" else ", 0",
+        },
+    );
+
+    // `@_cx_async_group_exit`:
     try emitter.print(
         "define internal void @_cx_async_group_exit(ptr %grp, i8 %is_err) {s} {{\n" ++
             "entry:\n" ++
             "  %pend_s = alloca i8, align 1\n" ++
             "  %prog_s = alloca i8, align 1\n" ++
+            "  %wait_s = alloca i64, align 8\n" ++
+            "  %seq_s = alloca i32, align 4\n" ++
             "  %ti_s = alloca {s}, align {d}\n" ++
             "  %qi_s = alloca {s}, align {d}\n" ++
             "  %fi_s = alloca {s}, align {d}\n" ++
             "  %gn = icmp eq ptr %grp, null\n" ++
             "  br i1 %gn, label %done, label %chk_ex\n" ++
             "chk_ex:\n" ++
-            "  %gexp = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 4\n" ++
+            "  %gexp = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 8\n" ++
             "  %gex = load i8, ptr %gexp, align 1\n" ++
             "  %already = icmp ne i8 %gex, 0\n" ++
             "  br i1 %already, label %done, label %chk_abort\n" ++
             "chk_abort:\n" ++
-            "  %gcp = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 3\n" ++
-            "  %gc = load i8, ptr %gcp, align 1\n" ++
+            "  %gcp = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 7\n" ++
+            "  %gc = load atomic i8, ptr %gcp acquire, align 1\n" ++
             "  %cc = load i8, ptr @_cx_coro_is_canceling, align 1\n" ++
             "  %o1 = or i8 %is_err, %cc\n" ++
             "  %o2 = or i8 %o1, %gc\n" ++
@@ -4444,8 +6319,21 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  br i1 %ab, label %do_abort, label %outer_loop\n" ++
             "do_abort:\n" ++
             "  call void @_cx_async_group_cancel_all(ptr %grp)\n" ++
-            "  br label %cleanup\n" ++
+            "  br label %wait_cleanup\n" ++
             "outer_loop:\n" ++
+            "  %tex0 = load ptr, ptr @_cx_tls_exec, align {d}\n" ++
+            "  %htex0 = icmp ne ptr %tex0, null\n" ++
+            "  br i1 %htex0, label %ld_seq, label %no_seq\n" ++
+            "ld_seq:\n" ++
+            "  %sqp0 = getelementptr inbounds %_cx_exec_state_t, ptr %tex0, i32 0, i32 4\n" ++
+            "  %sq0 = load atomic i32, ptr %sqp0 acquire, align 4\n" ++
+            "  store i32 %sq0, ptr %seq_s, align 4\n" ++
+            "  %_dr0 = call i8 @_cx_exec_drain_inbox(ptr %tex0)\n" ++
+            "  br label %scan_tasks\n" ++
+            "no_seq:\n" ++
+            "  store i32 0, ptr %seq_s, align 4\n" ++
+            "  br label %scan_tasks\n" ++
+            "scan_tasks:\n" ++
             "  store i8 0, ptr %pend_s, align 1\n" ++
             "  store i8 0, ptr %prog_s, align 1\n" ++
             "  store {s} 0, ptr %ti_s, align {d}\n" ++
@@ -4460,20 +6348,24 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %gtarr = load ptr, ptr %grp, align {d}\n" ++
             "  %tep = getelementptr inbounds ptr, ptr %gtarr, {s} %ti\n" ++
             "  %tn = load ptr, ptr %tep, align {d}\n" ++
-            "  %tcp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 7\n" ++
-            "  %tc = load i8, ptr %tcp, align 1\n" ++
+            "  %tcp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 11\n" ++
+            "  %tc = load atomic i8, ptr %tcp acquire, align 1\n" ++
             "  %tdone = icmp ne i8 %tc, 0\n" ++
             "  br i1 %tdone, label %inner_next, label %inner_pend\n" ++
             "inner_pend:\n" ++
             "  store i8 1, ptr %pend_s, align 1\n" ++
-            "  %tpkp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 9\n" ++
-            "  %tpk = load i8, ptr %tpkp, align 1\n" ++
-            "  %ispk = icmp ne i8 %tpk, 0\n" ++
-            "  br i1 %ispk, label %inner_next, label %inner_step\n" ++
+            "  %toep = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 8\n" ++
+            "  %toex = load ptr, ptr %toep, align {d}\n" ++
+            "  %is_loc_t = icmp ne ptr %toex, null\n" ++
+            "  %tpkp = getelementptr inbounds %_cx_task_node_t, ptr %tn, i32 0, i32 13\n" ++
+            "  %tpk = load atomic i8, ptr %tpkp acquire, align 1\n" ++
+            "  %not_pk = icmp eq i8 %tpk, 0\n" ++
+            "  %can_step = and i1 %is_loc_t, %not_pk\n" ++
+            "  br i1 %can_step, label %inner_step, label %inner_next\n" ++
             "inner_step:\n" ++
             "  store i8 1, ptr %prog_s, align 1\n" ++
             "  call void @_cx_exec_step_task(ptr %tn)\n" ++
-            "  %gc2 = load i8, ptr %gcp, align 1\n" ++
+            "  %gc2 = load atomic i8, ptr %gcp acquire, align 1\n" ++
             "  %isc2 = icmp ne i8 %gc2, 0\n" ++
             "  br i1 %isc2, label %do_abort, label %inner_next\n" ++
             "inner_next:\n" ++
@@ -4483,32 +6375,32 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "inner_end:\n" ++
             "  %pv = load i8, ptr %pend_s, align 1\n" ++
             "  %hp = icmp ne i8 %pv, 0\n" ++
-            "  br i1 %hp, label %chk_prog, label %cleanup\n" ++
+            "  br i1 %hp, label %chk_gc3, label %wait_cleanup\n" ++
+            "chk_gc3:\n" ++
+            "  %gc3 = load atomic i8, ptr %gcp acquire, align 1\n" ++
+            "  %isc3 = icmp ne i8 %gc3, 0\n" ++
+            "  br i1 %isc3, label %do_abort, label %chk_prog\n" ++
             "chk_prog:\n" ++
             "  %pgv = load i8, ptr %prog_s, align 1\n" ++
             "  %hpg = icmp ne i8 %pgv, 0\n" ++
-            "  br i1 %hpg, label %outer_loop, label %outer_q_init\n",
+            "  br i1 %hpg, label %outer_loop, label %try_steal\n" ++
+            "try_steal:\n" ++
+            "  %st1 = call i8 @_cx_pool_try_steal_one()\n" ++
+            "  %hst1 = icmp ne i8 %st1, 0\n" ++
+            "  br i1 %hst1, label %outer_loop, label %outer_q_init\n",
         .{
             fn_attrs,
-            ptr_int,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
             ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
             ptr_int,
+            ptr_bytes, ptr_int, ptr_bytes,
             ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_int,
-            ptr_bytes,
+            ptr_int, ptr_int, ptr_bytes,
         },
     );
     try emitter.print(
@@ -4519,7 +6411,7 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %oqi = load {s}, ptr %qi_s, align {d}\n" ++
             "  %oqlen = load {s}, ptr @_cx_exec_q_len, align {d}\n" ++
             "  %oqlt = icmp ult {s} %oqi, %oqlen\n" ++
-            "  br i1 %oqlt, label %outer_q_body, label %deadlock_trap\n" ++
+            "  br i1 %oqlt, label %outer_q_body, label %idle_park\n" ++
             "outer_q_body:\n" ++
             "  %oqarr = load ptr, ptr @_cx_exec_q, align {d}\n" ++
             "  %oqep = getelementptr inbounds {s}, ptr %oqarr, {s} %oqi\n" ++
@@ -4531,12 +6423,16 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  br i1 %oqok, label %outer_q_chk_tn, label %outer_q_next\n" ++
             "outer_q_chk_tn:\n" ++
             "  %otn = inttoptr {s} %oqit to ptr\n" ++
-            "  %otcp = getelementptr inbounds %_cx_task_node_t, ptr %otn, i32 0, i32 7\n" ++
-            "  %otpkp = getelementptr inbounds %_cx_task_node_t, ptr %otn, i32 0, i32 9\n" ++
-            "  %otc = load i8, ptr %otcp, align 1\n" ++
-            "  %otpk = load i8, ptr %otpkp, align 1\n" ++
+            "  %otcp = getelementptr inbounds %_cx_task_node_t, ptr %otn, i32 0, i32 11\n" ++
+            "  %otpkp = getelementptr inbounds %_cx_task_node_t, ptr %otn, i32 0, i32 13\n" ++
+            "  %otoep = getelementptr inbounds %_cx_task_node_t, ptr %otn, i32 0, i32 8\n" ++
+            "  %otc = load atomic i8, ptr %otcp acquire, align 1\n" ++
+            "  %otpk = load atomic i8, ptr %otpkp acquire, align 1\n" ++
+            "  %otoex = load ptr, ptr %otoep, align {d}\n" ++
             "  %otany = or i8 %otc, %otpk\n" ++
-            "  %otrun = icmp eq i8 %otany, 0\n" ++
+            "  %otrun0 = icmp eq i8 %otany, 0\n" ++
+            "  %otloc = icmp ne ptr %otoex, null\n" ++
+            "  %otrun = and i1 %otrun0, %otloc\n" ++
             "  br i1 %otrun, label %outer_q_step, label %outer_q_next\n" ++
             "outer_q_step:\n" ++
             "  store {s} 0, ptr %oqep, align {d}\n" ++
@@ -4546,25 +6442,63 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  %noqi = add {s} %oqi, 1\n" ++
             "  store {s} %noqi, ptr %qi_s, align {d}\n" ++
             "  br label %outer_q_loop\n" ++
+            "idle_park:\n" ++
+            "  store i64 -1, ptr %wait_s, align 8\n" ++
+            "  %tex1 = load ptr, ptr @_cx_tls_exec, align {d}\n" ++
+            "  %twk = call i8 @_cx_exec_check_timeouts(ptr %tex1, ptr %wait_s)\n" ++
+            "  %htwk = icmp ne i8 %twk, 0\n" ++
+            "  br i1 %htwk, label %outer_loop, label %idle_reac\n" ++
+            "idle_reac:\n" ++
+            "  %rpr = call i8 @_cx_reactor_poll_or_park()\n" ++
+            "  %hrpr = icmp ne i8 %rpr, 0\n" ++
+            "  br i1 %hrpr, label %idle_after_r, label %idle_fut\n" ++
+            "idle_after_r:\n" ++
+            "  %_twk2 = call i8 @_cx_exec_check_timeouts(ptr %tex1, ptr %wait_s)\n" ++
+            "  br label %outer_loop\n" ++
+            "idle_fut:\n" ++
+            "  %htex1 = icmp ne ptr %tex1, null\n" ++
+            "  br i1 %htex1, label %idle_chk_src, label %deadlock_trap\n" ++
+            "idle_chk_src:\n" ++
+            "  %wst = load i64, ptr %wait_s, align 8\n" ++
+            "  %has_to = icmp ne i64 %wst, -1\n" ++
+            "  %pst = load atomic i32, ptr @_cx_pool_init_state acquire, align 4\n" ++
+            "  %has_pl = icmp ne i32 %pst, 0\n" ++
+            "  %hwp = getelementptr inbounds %_cx_exec_state_t, ptr %tex1, i32 0, i32 9\n" ++
+            "  %hwv = load atomic i8, ptr %hwp acquire, align 1\n" ++
+            "  %has_wk = icmp ne i8 %hwv, 0\n" ++
+            "  %s0 = or i1 %has_to, %has_pl\n" ++
+            "  %can_wait = or i1 %s0, %has_wk\n" ++
+            "  br i1 %can_wait, label %do_fut_w, label %deadlock_trap\n" ++
+            "do_fut_w:\n" ++
+            "  %sqp1 = getelementptr inbounds %_cx_exec_state_t, ptr %tex1, i32 0, i32 4\n" ++
+            "  %evp1 = getelementptr inbounds %_cx_exec_state_t, ptr %tex1, i32 0, i32 6\n" ++
+            "  %seq_v = load i32, ptr %seq_s, align 4\n" ++
+            "  %eff_w = select i1 %has_to, i64 %wst, i64 5000000\n" ++
+            "  call void @_cx_os_futex_wait(ptr %sqp1, i32 %seq_v, i64 %eff_w, ptr %evp1)\n" ++
+            "  br label %outer_loop\n" ++
             "deadlock_trap:\n" ++
             "  call void @_cx_rt_trap(i32 0)\n" ++
             "  unreachable\n",
         .{
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_int,
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_int,
-            ptr_bytes, ptr_int,
-            ptr_int,   ptr_int,
-            ptr_bytes, ptr_int,
-            ptr_int,   ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int,
+            ptr_bytes, ptr_int, ptr_int, ptr_int, ptr_bytes,
+            ptr_int, ptr_int, ptr_bytes, ptr_int,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_int, ptr_bytes,
+            ptr_bytes,
         },
     );
     try emitter.print(
-        "cleanup:\n" ++
+        "wait_cleanup:\n" ++
+            "  %awp_c = getelementptr inbounds %_cx_task_group_t, ptr %grp, i32 0, i32 5\n" ++
+            "  %awc = load atomic i32, ptr %awp_c acquire, align 4\n" ++
+            "  %awc_nz = icmp ne i32 %awc, 0\n" ++
+            "  br i1 %awc_nz, label %wait_cleanup, label %cleanup\n" ++
+            "cleanup:\n" ++
             "  store i8 1, ptr %gexp, align 1\n" ++
             "  store {s} 0, ptr %qi_s, align {d}\n" ++
             "  br label %scrub_loop\n" ++
@@ -4592,16 +6526,14 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  store {s} %nsqi, ptr %qi_s, align {d}\n" ++
             "  br label %scrub_loop\n",
         .{
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_int,
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_int,
-            ptr_bytes, ptr_int,
-            ptr_bytes, ptr_int,
-            ptr_int,   ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int,
+            ptr_bytes, ptr_int, ptr_int, ptr_int, ptr_bytes, ptr_int,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_int, ptr_bytes,
         },
     );
     try emitter.print(
@@ -4651,28 +6583,42 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  ret void\n" ++
             "}}\n\n",
         .{
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_bytes,
-            ptr_bytes, ptr_int,
-            ptr_int,   ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int,
+            ptr_bytes, ptr_int, ptr_bytes,
+            ptr_bytes,
+            ptr_int, ptr_int, ptr_bytes,
             ptr_bytes,
         },
     );
+
+    // `@_cx_async_block_on`:
     try emitter.print(
         "define internal void @_cx_async_block_on(ptr %raw_fut, ptr %out_ptr) {s} {{\n" ++
             "entry:\n" ++
             "  %rf = alloca %_cx_fut_raw_t, align {d}\n" ++
+            "  %ex_st = alloca %_cx_exec_state_t, align 16\n" ++
             "  %bctx = alloca [{d} x i8], align 16\n" ++
             "  %rctx = alloca [{d} x i8], align 16\n" ++
             "  %rpk = alloca i8, align 1\n" ++
+            "  %wait_s = alloca i64, align 8\n" ++
             "  %qh_s = alloca {s}, align {d}\n" ++
             "  call void @llvm.memcpy.p0.p0.i64(ptr align {d} %rf, ptr align 1 %raw_fut, i64 {d}, i1 false)\n" ++
             "  %skp = getelementptr inbounds %_cx_fut_raw_t, ptr %raw_fut, i32 0, i32 1\n" ++
             "  store {s} 0, ptr %skp, align 1\n" ++
             "  store ptr null, ptr %raw_fut, align 1\n" ++
+            "  %exgep = getelementptr %_cx_exec_state_t, ptr null, i32 1\n" ++
+            "  %exsz = ptrtoint ptr %exgep to {s}\n" ++
+            "  %exsz64 = {s} {s} %exsz {s}\n" ++
+            "  call void @llvm.memset.p0.i64(ptr align 16 %ex_st, i8 0, i64 %exsz64, i1 false)\n" ++
+            "  %rsp = getelementptr inbounds %_cx_exec_state_t, ptr %ex_st, i32 0, i32 5\n" ++
+            "  %pv_ep = getelementptr inbounds %_cx_exec_state_t, ptr %ex_st, i32 0, i32 8\n" ++
+            "  store i32 1, ptr %rsp, align 4\n" ++
+            "  %prev_ex = load ptr, ptr @_cx_tls_exec, align {d}\n" ++
+            "  store ptr %prev_ex, ptr %pv_ep, align {d}\n" ++
+            "  store ptr %ex_st, ptr @_cx_tls_exec, align {d}\n" ++
             "  %qbase = load {s}, ptr @_cx_exec_q_len, align {d}\n" ++
             "  %spoll = load {s}, ptr @_cx_active_poll_item, align {d}\n" ++
             "  call void @_cx_ctx_save(ptr %bctx)\n" ++
@@ -4686,26 +6632,27 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             ptr_bytes,
             total_ctx_save_bytes,
             total_ctx_save_bytes,
-            ptr_int,
-            ptr_bytes,
-            ptr_bytes,
-            fut_raw_bytes,
+            ptr_int, ptr_bytes,
+            ptr_bytes, fut_raw_bytes,
             ptr_int,
             ptr_int,
-            ptr_bytes,
+            if (is_wasm) "zext" else "add", ptr_int, if (is_wasm) "to i64" else ", 0",
+            ptr_bytes, ptr_bytes, ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int, ptr_bytes,
             ptr_int,
-            ptr_bytes,
-            ptr_int,
-            ptr_int,
-            ptr_bytes,
+            ptr_int, ptr_bytes,
         },
     );
     try emitter.print(
         "loop:\n" ++
+            "  %_dr0 = call i8 @_cx_exec_drain_inbox(ptr %ex_st)\n" ++
+            "  br label %scan_q\n" ++
+            "scan_q:\n" ++
             "  %qh = load {s}, ptr %qh_s, align {d}\n" ++
             "  %qlen = load {s}, ptr @_cx_exec_q_len, align {d}\n" ++
             "  %empty = icmp uge {s} %qh, %qlen\n" ++
-            "  br i1 %empty, label %deadlock_root, label %chk_zero\n" ++
+            "  br i1 %empty, label %on_empty, label %chk_zero\n" ++
             "chk_zero:\n" ++
             "  %qarr = load ptr, ptr @_cx_exec_q, align {d}\n" ++
             "  %qep = getelementptr inbounds {s}, ptr %qarr, {s} %qh\n" ++
@@ -4715,6 +6662,46 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "skip_zero:\n" ++
             "  %zqh = add {s} %qh, 1\n" ++
             "  store {s} %zqh, ptr %qh_s, align {d}\n" ++
+            "  br label %scan_q\n" ++
+            "on_empty:\n" ++
+            "  %sqp = getelementptr inbounds %_cx_exec_state_t, ptr %ex_st, i32 0, i32 4\n" ++
+            "  %seq = load atomic i32, ptr %sqp acquire, align 4\n" ++
+            "  %dr1 = call i8 @_cx_exec_drain_inbox(ptr %ex_st)\n" ++
+            "  %hdr1 = icmp ne i8 %dr1, 0\n" ++
+            "  br i1 %hdr1, label %loop, label %emp_to\n" ++
+            "emp_to:\n" ++
+            "  store i64 -1, ptr %wait_s, align 8\n" ++
+            "  %twk = call i8 @_cx_exec_check_timeouts(ptr %ex_st, ptr %wait_s)\n" ++
+            "  %htwk = icmp ne i8 %twk, 0\n" ++
+            "  br i1 %htwk, label %loop, label %emp_reac\n" ++
+            "emp_reac:\n" ++
+            "  call void @_cx_ctx_restore(ptr %rctx)\n" ++
+            "  %rpr = call i8 @_cx_reactor_poll_or_park()\n" ++
+            "  call void @_cx_ctx_restore(ptr %bctx)\n" ++
+            "  %hrpr = icmp ne i8 %rpr, 0\n" ++
+            "  br i1 %hrpr, label %emp_after_r, label %emp_steal\n" ++
+            "emp_after_r:\n" ++
+            "  %_dr2 = call i8 @_cx_exec_drain_inbox(ptr %ex_st)\n" ++
+            "  %_tw2 = call i8 @_cx_exec_check_timeouts(ptr %ex_st, ptr %wait_s)\n" ++
+            "  br label %loop\n" ++
+            "emp_steal:\n" ++
+            "  %st = call i8 @_cx_pool_try_steal_one()\n" ++
+            "  %hst = icmp ne i8 %st, 0\n" ++
+            "  br i1 %hst, label %loop, label %emp_wait\n" ++
+            "emp_wait:\n" ++
+            "  %wst = load i64, ptr %wait_s, align 8\n" ++
+            "  %has_to = icmp ne i64 %wst, -1\n" ++
+            "  %pst = load atomic i32, ptr @_cx_pool_init_state acquire, align 4\n" ++
+            "  %has_pl = icmp ne i32 %pst, 0\n" ++
+            "  %hwp = getelementptr inbounds %_cx_exec_state_t, ptr %ex_st, i32 0, i32 9\n" ++
+            "  %hwv = load atomic i8, ptr %hwp acquire, align 1\n" ++
+            "  %has_wk = icmp ne i8 %hwv, 0\n" ++
+            "  %s0 = or i1 %has_to, %has_pl\n" ++
+            "  %can_wait = or i1 %s0, %has_wk\n" ++
+            "  br i1 %can_wait, label %do_park, label %deadlock_root\n" ++
+            "do_park:\n" ++
+            "  %evp = getelementptr inbounds %_cx_exec_state_t, ptr %ex_st, i32 0, i32 6\n" ++
+            "  call void @_cx_os_futex_wait(ptr %sqp, i32 %seq, i64 %wst, ptr %evp)\n" ++
             "  br label %loop\n" ++
             "deadlock_root:\n" ++
             "  call void @_cx_rt_trap(i32 0)\n" ++
@@ -4737,11 +6724,9 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
         .{
             ptr_int, ptr_bytes,
             ptr_int, ptr_bytes,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_int,
-            ptr_int, ptr_bytes,
-            ptr_int, ptr_int,
-            ptr_int, ptr_bytes,
+            ptr_int,
+            ptr_bytes, ptr_int, ptr_int, ptr_int, ptr_bytes, ptr_int,
+            ptr_int, ptr_int, ptr_bytes,
             ptr_int, ptr_bytes,
             ptr_int, ptr_int,
             ptr_int, ptr_bytes,
@@ -4752,6 +6737,7 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
     );
     try emitter.print(
         "poll_root:\n" ++
+            "  store atomic i32 2, ptr %rsp release, align 4\n" ++
             "  call void @_cx_ctx_restore(ptr %rctx)\n" ++
             "  store {s} 1, ptr @_cx_active_poll_item, align {d}\n" ++
             "  store i8 0, ptr %rpk, align 1\n" ++
@@ -4763,8 +6749,13 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "root_pend:\n" ++
             "  %pkv = load i8, ptr %rpk, align 1\n" ++
             "  %ispk = icmp ne i8 %pkv, 0\n" ++
-            "  br i1 %ispk, label %loop, label %enq_root\n" ++
+            "  br i1 %ispk, label %root_try_pk, label %enq_root\n" ++
+            "root_try_pk:\n" ++
+            "  %rcx = cmpxchg ptr %rsp, i32 2, i32 0 acq_rel acquire, align 4\n" ++
+            "  %rok = extractvalue {{ i32, i1 }} %rcx, 1\n" ++
+            "  br i1 %rok, label %loop, label %enq_root\n" ++
             "enq_root:\n" ++
+            "  store atomic i32 1, ptr %rsp release, align 4\n" ++
             "  call void @_cx_exec_push({s} 1)\n" ++
             "  br label %loop\n" ++
             "step_task:\n" ++
@@ -4773,8 +6764,19 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  call void @_cx_ctx_restore(ptr %bctx)\n" ++
             "  br label %loop\n" ++
             "finish:\n" ++
+            "  store atomic i32 4, ptr %rsp release, align 4\n" ++
             "  call void @_cx_ctx_restore(ptr %rctx)\n" ++
             "  store {s} %spoll, ptr @_cx_active_poll_item, align {d}\n" ++
+            "  store ptr %prev_ex, ptr @_cx_tls_exec, align {d}\n" ++
+            "  %ibx = load ptr, ptr %ex_st, align 16\n" ++
+            "  %hibx = icmp ne ptr %ibx, null\n" ++
+            "  br i1 %hibx, label %free_ibx, label %dest_ev\n" ++
+            "free_ibx:\n" ++
+            "  call void @_cx_async_free(ptr %ibx)\n" ++
+            "  br label %dest_ev\n" ++
+            "dest_ev:\n" ++
+            "  %fevp = getelementptr inbounds %_cx_exec_state_t, ptr %ex_st, i32 0, i32 6\n" ++
+            "  call void @_cx_os_futex_destroy(ptr %fevp)\n" ++
             "  store {s} %qbase, ptr @_cx_exec_q_len, align {d}\n" ++
             "  %qb0 = icmp eq {s} %qbase, 0\n" ++
             "  %fqarr = load ptr, ptr @_cx_exec_q, align {d}\n" ++
@@ -4790,13 +6792,16 @@ fn emitAsyncRuntimeHelpersLlvm(emitter: *LlvmModuleEmitter) !void {
             "  ret void\n" ++
             "}}\n\n",
         .{
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_int,
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_bytes,
-            ptr_int,   ptr_bytes,
-            ptr_bytes, ptr_int,
+            ptr_int, ptr_bytes,
+            ptr_int,
+            ptr_int,
+            ptr_int, ptr_bytes,
             ptr_bytes,
+            ptr_int, ptr_bytes,
+            ptr_int,
+            ptr_bytes,
+            ptr_bytes,
+            ptr_int, ptr_bytes,
         },
     );
 }
@@ -8415,6 +10420,25 @@ fn emitLoadValueFromPtr(
     return std.fmt.allocPrint(emitter.allocator, "%_ld_{d}", .{tmp_id});
 }
 
+/// Selects `actual_ty` when storing a `Future[T]` or closure SSA value with a distinct `producer_id` into `declared_ty`.
+fn resolveStoreValueTypeLlvm(
+    emitter: *LlvmModuleEmitter,
+    declared_ty: TypeId,
+    actual_ty: TypeId,
+) !TypeId {
+    if (actual_ty.isError()) return declared_ty;
+    const unw_decl = try unwrapTransparentType(emitter, declared_ty);
+    const unw_act = try unwrapTransparentType(emitter, actual_ty);
+    const decl_tag = emitter.input.pool.getTag(unw_decl);
+    const act_tag = emitter.input.pool.getTag(unw_act);
+    if ((decl_tag == .future_ty and act_tag == .future_ty) or
+        (decl_tag == .closure_ty and act_tag == .closure_ty))
+    {
+        return actual_ty;
+    }
+    return declared_ty;
+}
+
 /// Stores a CoreX SSA value `val_str` of `raw_ty` into `ptr_str` (`bool` zero-extended to `i8`).
 fn emitStoreValueToPtr(
     emitter: *LlvmModuleEmitter,
@@ -10447,20 +12471,22 @@ fn emitMirInstLlvm(
                 .const_len => {},
                 .addr_val => |av| {
                     defer emitter.allocator.free(av.ptr_str);
-                    const mvs = lookupMvsScopeForLocal(state, av.root_param_local);
-                    const val_ssa = try std.fmt.allocPrint(emitter.allocator, "%_v_{d}", .{val_raw});
-                    defer emitter.allocator.free(val_ssa);
-                    try emitStoreValueToPtr(
-                        emitter,
-                        state,
-                        val_ty,
-                        val_ssa,
-                        av.ptr_str,
-                        av.align_bytes,
-                        mvs.scope_md,
-                        mvs.noalias_md,
-                        eff_access_grp,
-                    );
+                    if (!(try isZeroSizedType(emitter, av.pointee_ty)) and !(try isZeroSizedType(emitter, val_ty))) {
+                        const mvs = lookupMvsScopeForLocal(state, av.root_param_local);
+                        const val_ssa = try std.fmt.allocPrint(emitter.allocator, "%_v_{d}", .{val_raw});
+                        defer emitter.allocator.free(val_ssa);
+                        try emitStoreValueToPtr(
+                            emitter,
+                            state,
+                            val_ty,
+                            val_ssa,
+                            av.ptr_str,
+                            av.align_bytes,
+                            mvs.scope_md,
+                            mvs.noalias_md,
+                            eff_access_grp,
+                        );
+                    }
                 },
             }
             try state.print("  %_v_{d} = add i8 0, 0\n", .{dst_raw});
@@ -13484,19 +15510,26 @@ fn emitAggregateMakeLlvm(
                     };
                     defer emitter.allocator.free(pay_ptr);
 
-                    if (arg_len == 1 and
-                        (try unwrapTransparentType(
-                            emitter,
-                            body.getInst(MirValueId.fromInt(args[0])).type_id,
-                        )) == var_pay_ty)
-                    {
+                    const raw_arg0_ty = if (arg_len == 1)
+                        body.getInst(MirValueId.fromInt(args[0])).type_id
+                    else
+                        TypeId.err_ty;
+                    const unw_arg0_ty = if (arg_len == 1)
+                        try unwrapTransparentType(emitter, raw_arg0_ty)
+                    else
+                        TypeId.err_ty;
+                    const store_pay_ty = if (arg_len == 1)
+                        try resolveStoreValueTypeLlvm(emitter, var_pay_ty, raw_arg0_ty)
+                    else
+                        var_pay_ty;
+                    if (arg_len == 1 and (unw_arg0_ty == var_pay_ty or store_pay_ty != var_pay_ty)) {
                         const pay_lay = try emitter.resolver.resolveType(var_pay_ty);
                         const arg_ssa = try std.fmt.allocPrint(emitter.allocator, "%_v_{d}", .{args[0]});
                         defer emitter.allocator.free(arg_ssa);
                         try emitStoreValueToPtr(
                             emitter,
                             state,
-                            var_pay_ty,
+                            store_pay_ty,
                             arg_ssa,
                             pay_ptr,
                             @min(
@@ -15013,7 +17046,7 @@ fn emitIntrinsicOpLlvm(
             );
         },
 
-        .simd_add, .simd_sub, .simd_mul => {
+        .simd_add, .simd_sub, .simd_mul, .simd_and, .simd_or, .simd_xor => {
             if (args.len < 2) {
                 try state.print("  %_v_{d} = add i8 0, 0\n", .{dst_raw});
                 return;
@@ -15026,10 +17059,19 @@ fn emitIntrinsicOpLlvm(
             const lane_llvm = try formatLlvmValueType(emitter, lane_ty);
             defer emitter.allocator.free(lane_llvm);
             const is_flt = lane_ty == .f32_ty or lane_ty == .f64_ty;
+            const is_bitwise = ikind == .simd_and or ikind == .simd_or or ikind == .simd_xor;
+            const op_lane_llvm: []const u8 = if (is_bitwise and is_flt)
+                (if (lane_ty == .f32_ty) "i32" else "i64")
+            else
+                lane_llvm;
             const vop = switch (ikind) {
                 .simd_add => if (is_flt) "fadd" else "add",
                 .simd_sub => if (is_flt) "fsub" else "sub",
-                else => if (is_flt) "fmul" else "mul",
+                .simd_mul => if (is_flt) "fmul" else "mul",
+                .simd_and => "and",
+                .simd_or => "or",
+                .simd_xor => "xor",
+                else => unreachable,
             };
 
             const vec_align = @max(vec_lay.alignBytes(), 16);
@@ -15045,10 +17087,10 @@ fn emitIntrinsicOpLlvm(
                     "  %_vbl_{d} = load <{d} x {s}>, ptr {s}, align {d}\n" ++
                     "  %_vbr_{d} = load <{d} x {s}>, ptr {s}, align {d}\n",
                 .{
-                    lanes,  lane_llvm, args[0],   slot_l, vec_align,
-                    lanes,  lane_llvm, args[1],   slot_r, vec_align,
-                    tmp_id, lanes,     lane_llvm, slot_l, vec_align,
-                    tmp_id, lanes,     lane_llvm, slot_r, vec_align,
+                    lanes,  lane_llvm,    args[0],      slot_l, vec_align,
+                    lanes,  lane_llvm,    args[1],      slot_r, vec_align,
+                    tmp_id, lanes,        op_lane_llvm, slot_l, vec_align,
+                    tmp_id, lanes,        op_lane_llvm, slot_r, vec_align,
                 },
             );
             try state.print(
@@ -15056,10 +17098,202 @@ fn emitIntrinsicOpLlvm(
                     "  store <{d} x {s}> %_vbo_{d}, ptr {s}, align {d}\n" ++
                     "  %_v_{d} = load [{d} x {s}], ptr {s}, align {d}\n",
                 .{
-                    tmp_id, vop,       lanes,  lane_llvm, tmp_id,    tmp_id,
-                    lanes,  lane_llvm, tmp_id, slot_l,    vec_align, dst_raw,
-                    lanes,  lane_llvm, slot_l, vec_align,
+                    tmp_id, vop,          lanes,  op_lane_llvm, tmp_id,    tmp_id,
+                    lanes,  op_lane_llvm, tmp_id, slot_l,       vec_align, dst_raw,
+                    lanes,  lane_llvm,    slot_l, vec_align,
                 },
+            );
+        },
+
+        .simd_rotl, .simd_rotr, .simd_shl, .simd_shr => {
+            if (args.len < 2) {
+                try state.print("  %_v_{d} = add i8 0, 0\n", .{dst_raw});
+                return;
+            }
+            const vec_ty = try unwrapTransparentType(emitter, inst.type_id);
+            const vec_lay = try emitter.resolver.resolveType(vec_ty);
+            const vec_node = emitter.input.pool.getNode(vec_ty);
+            const lane_ty = try unwrapTransparentType(emitter, TypeId.fromInt(vec_node.lhs));
+            const lanes: u64 = vec_node.rhs & ~type_system.SYMBOLIC_ARRAY_LEN_FLAG;
+            const lane_info = resolveIntegerInfo(emitter, lane_ty) orelse IntScalarInfo{ .bits = 32, .is_signed = false };
+            const lane_bits: u32 = lane_info.bits;
+
+            const vec_align = @max(vec_lay.alignBytes(), 16);
+            const vec_store_bytes = std.math.ceilPowerOfTwo(u64, @max(vec_lay.size_bytes, 1)) catch vec_lay.size_bytes;
+            const slot_v = try state.allocEntryBytes(vec_store_bytes, vec_align);
+            defer emitter.allocator.free(slot_v);
+            const tmp_id = state.nextTmp();
+            try state.print(
+                "  store [{d} x i{d}] %_v_{d}, ptr {s}, align {d}\n" ++
+                    "  %_vsv_{d} = load <{d} x i{d}>, ptr {s}, align {d}\n",
+                .{ lanes, lane_bits, args[0], slot_v, vec_align, tmp_id, lanes, lane_bits, slot_v, vec_align },
+            );
+
+            const sh_arg_info = resolveIntegerInfo(emitter, body.getInst(MirValueId.fromInt(args[1])).type_id) orelse
+                IntScalarInfo{ .bits = 32, .is_signed = false };
+            if (sh_arg_info.bits == 32) {
+                try state.print("  %_vsh32_{d} = add i32 %_v_{d}, 0\n", .{ tmp_id, args[1] });
+            } else if (sh_arg_info.bits < 32) {
+                try state.print("  %_vsh32_{d} = zext i{d} %_v_{d} to i32\n", .{ tmp_id, sh_arg_info.bits, args[1] });
+            } else {
+                try state.print("  %_vsh32_{d} = trunc i{d} %_v_{d} to i32\n", .{ tmp_id, sh_arg_info.bits, args[1] });
+            }
+
+            if (ikind == .simd_rotl or ikind == .simd_rotr) {
+                const intr_fn = if (ikind == .simd_rotl) "fshl" else "fshr";
+                const decl_line = try std.fmt.allocPrint(
+                    emitter.allocator,
+                    "declare <{d} x i{d}> @llvm.{s}.v{d}i{d}(<{d} x i{d}>, <{d} x i{d}>, <{d} x i{d}>)",
+                    .{ lanes, lane_bits, intr_fn, lanes, lane_bits, lanes, lane_bits, lanes, lane_bits, lanes, lane_bits },
+                );
+                defer emitter.allocator.free(decl_line);
+                try emitter.requireIntrinsicDecl(decl_line);
+
+                try state.print("  %_vshm_{d} = and i32 %_vsh32_{d}, {d}\n", .{ tmp_id, tmp_id, lane_bits - 1 });
+                if (lane_bits == 32) {
+                    try state.print("  %_vshl_{d} = add i32 %_vshm_{d}, 0\n", .{ tmp_id, tmp_id });
+                } else if (lane_bits < 32) {
+                    try state.print("  %_vshl_{d} = trunc i32 %_vshm_{d} to i{d}\n", .{ tmp_id, tmp_id, lane_bits });
+                } else {
+                    try state.print("  %_vshl_{d} = zext i32 %_vshm_{d} to i{d}\n", .{ tmp_id, tmp_id, lane_bits });
+                }
+                try state.print(
+                    "  %_vshi_{d} = insertelement <{d} x i{d}> poison, i{d} %_vshl_{d}, i32 0\n" ++
+                        "  %_vshs_{d} = shufflevector <{d} x i{d}> %_vshi_{d}, <{d} x i{d}> poison, <{d} x i32> zeroinitializer\n" ++
+                        "  %_vsro_{d} = call <{d} x i{d}> @llvm.{s}.v{d}i{d}(" ++
+                        "<{d} x i{d}> %_vsv_{d}, <{d} x i{d}> %_vsv_{d}, <{d} x i{d}> %_vshs_{d})\n",
+                    .{
+                        tmp_id, lanes,     lane_bits, lane_bits, tmp_id,
+                        tmp_id, lanes,     lane_bits, tmp_id,    lanes,     lane_bits, lanes,
+                        tmp_id, lanes,     lane_bits, intr_fn,   lanes,     lane_bits, lanes,
+                        lane_bits, tmp_id, lanes,     lane_bits, tmp_id,    lanes,     lane_bits,
+                        tmp_id,
+                    },
+                );
+            } else {
+                const is_signed_shr = (ikind == .simd_shr and lane_info.is_signed);
+                const clamp_hi: u32 = if (is_signed_shr) (lane_bits - 1) else 0;
+                try state.print(
+                    "  %_vsge_{d} = icmp uge i32 %_vsh32_{d}, {d}\n" ++
+                        "  %_vshm_{d} = select i1 %_vsge_{d}, i32 {d}, i32 %_vsh32_{d}\n",
+                    .{ tmp_id, tmp_id, lane_bits, tmp_id, tmp_id, clamp_hi, tmp_id },
+                );
+                if (lane_bits == 32) {
+                    try state.print("  %_vshl_{d} = add i32 %_vshm_{d}, 0\n", .{ tmp_id, tmp_id });
+                } else if (lane_bits < 32) {
+                    try state.print("  %_vshl_{d} = trunc i32 %_vshm_{d} to i{d}\n", .{ tmp_id, tmp_id, lane_bits });
+                } else {
+                    try state.print("  %_vshl_{d} = zext i32 %_vshm_{d} to i{d}\n", .{ tmp_id, tmp_id, lane_bits });
+                }
+                try state.print(
+                    "  %_vshi_{d} = insertelement <{d} x i{d}> poison, i{d} %_vshl_{d}, i32 0\n" ++
+                        "  %_vshs_{d} = shufflevector <{d} x i{d}> %_vshi_{d}, <{d} x i{d}> poison, <{d} x i32> zeroinitializer\n",
+                    .{
+                        tmp_id, lanes, lane_bits, lane_bits, tmp_id,
+                        tmp_id, lanes, lane_bits, tmp_id,    lanes, lane_bits, lanes,
+                    },
+                );
+                if (is_signed_shr) {
+                    try state.print(
+                        "  %_vsro_{d} = ashr <{d} x i{d}> %_vsv_{d}, %_vshs_{d}\n",
+                        .{ tmp_id, lanes, lane_bits, tmp_id, tmp_id },
+                    );
+                } else {
+                    const sh_op = if (ikind == .simd_shl) "shl" else "lshr";
+                    try state.print(
+                        "  %_vsrw_{d} = {s} <{d} x i{d}> %_vsv_{d}, %_vshs_{d}\n" ++
+                            "  %_vsro_{d} = select i1 %_vsge_{d}, <{d} x i{d}> zeroinitializer, <{d} x i{d}> %_vsrw_{d}\n",
+                        .{
+                            tmp_id, sh_op,  lanes,  lane_bits, tmp_id, tmp_id,
+                            tmp_id, tmp_id, lanes,  lane_bits, lanes,  lane_bits, tmp_id,
+                        },
+                    );
+                }
+            }
+            try state.print(
+                "  store <{d} x i{d}> %_vsro_{d}, ptr {s}, align {d}\n" ++
+                    "  %_v_{d} = load [{d} x i{d}], ptr {s}, align {d}\n",
+                .{ lanes, lane_bits, tmp_id, slot_v, vec_align, dst_raw, lanes, lane_bits, slot_v, vec_align },
+            );
+        },
+
+        .simd_shuffle => {
+            if (args.len < 2) {
+                try state.print("  %_v_{d} = add i8 0, 0\n", .{dst_raw});
+                return;
+            }
+            const vec_ty = try unwrapTransparentType(emitter, inst.type_id);
+            const vec_lay = try emitter.resolver.resolveType(vec_ty);
+            const vec_node = emitter.input.pool.getNode(vec_ty);
+            const lane_ty = try unwrapTransparentType(emitter, TypeId.fromInt(vec_node.lhs));
+            const lanes: usize = @intCast(vec_node.rhs & ~type_system.SYMBOLIC_ARRAY_LEN_FLAG);
+            const lane_llvm = try formatLlvmValueType(emitter, lane_ty);
+            defer emitter.allocator.free(lane_llvm);
+
+            const vec_align = @max(vec_lay.alignBytes(), 16);
+            const vec_store_bytes = std.math.ceilPowerOfTwo(u64, @max(vec_lay.size_bytes, 1)) catch vec_lay.size_bytes;
+            const slot_v = try state.allocEntryBytes(vec_store_bytes, vec_align);
+            defer emitter.allocator.free(slot_v);
+            const tmp_id = state.nextTmp();
+            try state.print(
+                "  store [{d} x {s}] %_v_{d}, ptr {s}, align {d}\n" ++
+                    "  %_vshv_{d} = load <{d} x {s}>, ptr {s}, align {d}\n",
+                .{ lanes, lane_llvm, args[0], slot_v, vec_align, tmp_id, lanes, lane_llvm, slot_v, vec_align },
+            );
+
+            var const_mask: [64]u32 = @splat(0);
+            if (lanes <= 64 and tryExtractConstShuffleMaskLlvm(emitter, body, args[1], lanes, &const_mask)) {
+                var mask_lit: std.ArrayListUnmanaged(u8) = .empty;
+                defer mask_lit.deinit(emitter.allocator);
+                try mask_lit.append(emitter.allocator, '<');
+                for (0..lanes) |li| {
+                    if (li > 0) try mask_lit.appendSlice(emitter.allocator, ", ");
+                    const piece = try std.fmt.allocPrint(emitter.allocator, "i32 {d}", .{const_mask[li]});
+                    defer emitter.allocator.free(piece);
+                    try mask_lit.appendSlice(emitter.allocator, piece);
+                }
+                try mask_lit.append(emitter.allocator, '>');
+                try state.print(
+                    "  %_vsho_{d} = shufflevector <{d} x {s}> %_vshv_{d}, <{d} x {s}> poison, <{d} x i32> {s}\n",
+                    .{ tmp_id, lanes, lane_llvm, tmp_id, lanes, lane_llvm, lanes, mask_lit.items },
+                );
+            } else {
+                const mask_bytes = std.math.ceilPowerOfTwo(u64, @max(@as(u64, lanes) * 4, 16)) catch (@as(u64, lanes) * 4);
+                const slot_m = try state.allocEntryBytes(mask_bytes, 16);
+                defer emitter.allocator.free(slot_m);
+                try state.print(
+                    "  store [{d} x i32] %_v_{d}, ptr {s}, align 16\n" ++
+                        "  %_vshm_{d} = load <{d} x i32>, ptr {s}, align 16\n",
+                    .{ lanes, args[1], slot_m, tmp_id, lanes, slot_m },
+                );
+                var cur_acc = try emitter.allocator.dupe(u8, "poison");
+                defer emitter.allocator.free(cur_acc);
+                for (0..lanes) |li| {
+                    const step_t = state.nextTmp();
+                    try state.print(
+                        "  %_vs_raw_{d} = extractelement <{d} x i32> %_vshm_{d}, i32 {d}\n" ++
+                            "  %_vs_idx_{d} = and i32 %_vs_raw_{d}, {d}\n" ++
+                            "  %_vs_el_{d} = extractelement <{d} x {s}> %_vshv_{d}, i32 %_vs_idx_{d}\n" ++
+                            "  %_vs_ac_{d} = insertelement <{d} x {s}> {s}, {s} %_vs_el_{d}, i32 {d}\n",
+                        .{
+                            step_t, lanes,     tmp_id, li,
+                            step_t, step_t,    lanes - 1,
+                            step_t, lanes,     lane_llvm, tmp_id, step_t,
+                            step_t, lanes,     lane_llvm, cur_acc, lane_llvm, step_t, li,
+                        },
+                    );
+                    emitter.allocator.free(cur_acc);
+                    cur_acc = try std.fmt.allocPrint(emitter.allocator, "%_vs_ac_{d}", .{step_t});
+                }
+                try state.print(
+                    "  %_vsho_{d} = select i1 true, <{d} x {s}> {s}, <{d} x {s}> {s}\n",
+                    .{ tmp_id, lanes, lane_llvm, cur_acc, lanes, lane_llvm, cur_acc },
+                );
+            }
+            try state.print(
+                "  store <{d} x {s}> %_vsho_{d}, ptr {s}, align {d}\n" ++
+                    "  %_v_{d} = load [{d} x {s}], ptr {s}, align {d}\n",
+                .{ lanes, lane_llvm, tmp_id, slot_v, vec_align, dst_raw, lanes, lane_llvm, slot_v, vec_align },
             );
         },
 
@@ -15783,11 +18017,20 @@ fn emitIntrinsicOpLlvm(
                     try emitter.allocator.dupe(u8, "null");
                 defer emitter.allocator.free(err_fn_s);
 
+                const loc_info = resolveIntegerInfo(emitter, body.getInst(MirValueId.fromInt(args[0])).type_id) orelse
+                    IntScalarInfo{ .bits = 32, .is_signed = false };
                 const tmp_id = state.nextTmp();
+                if (loc_info.bits == 32) {
+                    try state.print("  %_sp_lc_{d} = add i32 %_v_{d}, 0\n", .{ tmp_id, args[0] });
+                } else if (loc_info.bits < 32) {
+                    try state.print("  %_sp_lc_{d} = zext i{d} %_v_{d} to i32\n", .{ tmp_id, loc_info.bits, args[0] });
+                } else {
+                    try state.print("  %_sp_lc_{d} = trunc i{d} %_v_{d} to i32\n", .{ tmp_id, loc_info.bits, args[0] });
+                }
                 try state.print(
                     "  %_sp_gp_{d} = load ptr, ptr %_v_{d}, align 1\n" ++
-                        "  %_v_{d} = call ptr @_cx_async_spawn(ptr %_sp_gp_{d}, ptr {s}, {s} {d}, ptr {s})\n",
-                    .{ tmp_id, args[1], dst_raw, tmp_id, fut_slot, ptr_int, out_lay.size_bytes, err_fn_s },
+                        "  %_v_{d} = call ptr @_cx_async_spawn(ptr %_sp_gp_{d}, ptr {s}, {s} {d}, ptr {s}, i32 %_sp_lc_{d})\n",
+                    .{ tmp_id, args[1], dst_raw, tmp_id, fut_slot, ptr_int, out_lay.size_bytes, err_fn_s, tmp_id },
                 );
             }
         },
@@ -15821,7 +18064,40 @@ fn emitIntrinsicOpLlvm(
         .async_cancel => {
             const dst_ty = try unwrapTransparentType(emitter, inst.type_id);
             if (args.len >= 2 or dst_ty == .bool_ty) {
-                if (!emitter.has_async_ops or args.len < 1) {
+                const flag_const = if (args.len >= 2) extractConstU32Llvm(body, args[1]) else 1;
+                if (flag_const != null and flag_const.? == 2) {
+                    const tok_lay = try emitter.resolver.resolveType(dst_ty);
+                    const tok_slot = try state.allocEntryBytes(tok_lay.size_bytes, tok_lay.alignBytes());
+                    defer emitter.allocator.free(tok_slot);
+                    try emitMemsetZero(emitter, state, tok_slot, tok_lay.size_bytes, tok_lay.alignBytes());
+                    if (emitter.has_async_ops and args.len >= 1) {
+                        const tmp_id = state.nextTmp();
+                        const prev_lbl = try emitter.allocator.dupe(u8, state.cur_label);
+                        defer emitter.allocator.free(prev_lbl);
+                        try state.print(
+                            "  %_at_gp_{d} = load ptr, ptr %_v_{d}, align 1\n" ++
+                                "  %_at_hn_{d} = icmp ne ptr %_at_gp_{d}, null\n" ++
+                                "  br i1 %_at_hn_{d}, label %_at_gep_{d}, label %_at_jn_{d}\n" ++
+                                "_at_gep_{d}:\n" ++
+                                "  %_at_fp_{d} = getelementptr inbounds %_cx_task_group_t, ptr %_at_gp_{d}, i32 0, i32 3\n" ++
+                                "  br label %_at_jn_{d}\n" ++
+                                "_at_jn_{d}:\n" ++
+                                "  %_at_p_{d} = phi ptr [ %_at_fp_{d}, %_at_gep_{d} ], [ null, %{s} ]\n" ++
+                                "  store ptr %_at_p_{d}, ptr {s}, align 1\n",
+                            .{
+                                tmp_id, args[0], tmp_id, tmp_id, tmp_id, tmp_id, tmp_id, tmp_id,
+                                tmp_id, tmp_id,  tmp_id, tmp_id, tmp_id, tmp_id, tmp_id, prev_lbl,
+                                tmp_id, tok_slot,
+                            },
+                        );
+                        state.setLabelOwned(try std.fmt.allocPrint(emitter.allocator, "_at_jn_{d}", .{tmp_id}));
+                    }
+                    const loaded = try emitLoadValueFromPtr(emitter, state, dst_ty, tok_slot, tok_lay.alignBytes(), null, 0, 0, 0);
+                    defer emitter.allocator.free(loaded);
+                    const val_ty = try formatLlvmValueType(emitter, dst_ty);
+                    defer emitter.allocator.free(val_ty);
+                    try state.print("  %_v_{d} = select i1 true, {s} {s}, {s} {s}\n", .{ dst_raw, val_ty, loaded, val_ty, loaded });
+                } else if (!emitter.has_async_ops or args.len < 1) {
                     try state.print("  %_v_{d} = select i1 true, i1 false, i1 false\n", .{dst_raw});
                 } else {
                     const tmp_id = state.nextTmp();
@@ -15832,8 +18108,8 @@ fn emitIntrinsicOpLlvm(
                             "  %_ac_hn_{d} = icmp ne ptr %_ac_gp_{d}, null\n" ++
                             "  br i1 %_ac_hn_{d}, label %_ac_ld_{d}, label %_ac_jn_{d}\n" ++
                             "_ac_ld_{d}:\n" ++
-                            "  %_ac_cp_{d} = getelementptr inbounds %_cx_task_group_t, ptr %_ac_gp_{d}, i32 0, i32 3\n" ++
-                            "  %_ac_cv_{d} = load i8, ptr %_ac_cp_{d}, align 1\n" ++
+                            "  %_ac_cp_{d} = getelementptr inbounds %_cx_task_group_t, ptr %_ac_gp_{d}, i32 0, i32 7\n" ++
+                            "  %_ac_cv_{d} = load atomic i8, ptr %_ac_cp_{d} acquire, align 1\n" ++
                             "  %_ac_b_{d} = icmp ne i8 %_ac_cv_{d}, 0\n" ++
                             "  br label %_ac_jn_{d}\n" ++
                             "_ac_jn_{d}:\n" ++
@@ -15904,6 +18180,181 @@ fn emitIntrinsicOpLlvm(
             const val_ty = try formatLlvmValueType(emitter, fut_ty);
             defer emitter.allocator.free(val_ty);
             try state.print("  %_v_{d} = select i1 true, {s} {s}, {s} {s}\n", .{ dst_raw, val_ty, loaded, val_ty, loaded });
+        },
+
+        .async_current_waker => {
+            if (try isZeroSizedType(emitter, inst.type_id)) {
+                try state.print("  %_v_{d} = add i8 0, 0\n", .{dst_raw});
+            } else {
+                const w_ty = try unwrapTransparentType(emitter, inst.type_id);
+                const w_lay = try emitter.resolver.resolveType(w_ty);
+                const w_slot = try state.allocEntryBytes(w_lay.size_bytes, w_lay.alignBytes());
+                defer emitter.allocator.free(w_slot);
+                try emitMemsetZero(emitter, state, w_slot, w_lay.size_bytes, w_lay.alignBytes());
+                if (emitter.has_async_ops) {
+                    try state.print("  call void @_cx_async_current_waker(ptr {s})\n", .{w_slot});
+                }
+                const loaded = try emitLoadValueFromPtr(emitter, state, w_ty, w_slot, w_lay.alignBytes(), null, 0, 0, 0);
+                defer emitter.allocator.free(loaded);
+                const val_ty = try formatLlvmValueType(emitter, w_ty);
+                defer emitter.allocator.free(val_ty);
+                try state.print("  %_v_{d} = select i1 true, {s} {s}, {s} {s}\n", .{ dst_raw, val_ty, loaded, val_ty, loaded });
+            }
+        },
+
+        .async_park_if_eq => {
+            const fut_ty = try unwrapTransparentType(emitter, inst.type_id);
+            const fut_lay = try emitter.resolver.resolveType(fut_ty);
+            const fut_slot = try state.allocEntryBytes(fut_lay.size_bytes, fut_lay.alignBytes());
+            defer emitter.allocator.free(fut_slot);
+            try emitMemsetZero(emitter, state, fut_slot, fut_lay.size_bytes, fut_lay.alignBytes());
+            if (emitter.has_async_ops and args.len >= 2) {
+                const tmp_id = state.nextTmp();
+                if (emitter.cfg.target.ptrBytes() == 8) {
+                    try state.print("  %_pk_ex_{d} = zext i32 %_v_{d} to i64\n", .{ tmp_id, args[1] });
+                } else {
+                    try state.print("  %_pk_ex_{d} = add i32 %_v_{d}, 0\n", .{ tmp_id, args[1] });
+                }
+                try state.print(
+                    "  store ptr %_v_{d}, ptr {s}, align 1\n" ++
+                        "  %_pk_kp_{d} = getelementptr inbounds %_cx_fut_raw_t, ptr {s}, i32 0, i32 1\n" ++
+                        "  %_pk_sp_{d} = getelementptr inbounds %_cx_fut_raw_t, ptr {s}, i32 0, i32 3\n" ++
+                        "  store {s} 6, ptr %_pk_kp_{d}, align 1\n" ++
+                        "  store {s} %_pk_ex_{d}, ptr %_pk_sp_{d}, align 1\n",
+                    .{ args[0], fut_slot, tmp_id, fut_slot, tmp_id, fut_slot, ptr_int, tmp_id, ptr_int, tmp_id, tmp_id },
+                );
+            }
+            const loaded = try emitLoadValueFromPtr(emitter, state, fut_ty, fut_slot, fut_lay.alignBytes(), null, 0, 0, 0);
+            defer emitter.allocator.free(loaded);
+            const val_ty = try formatLlvmValueType(emitter, fut_ty);
+            defer emitter.allocator.free(val_ty);
+            try state.print("  %_v_{d} = select i1 true, {s} {s}, {s} {s}\n", .{ dst_raw, val_ty, loaded, val_ty, loaded });
+        },
+
+        .async_with_timeout => {
+            const fut_ty = try unwrapTransparentType(emitter, inst.type_id);
+            const fut_lay = try emitter.resolver.resolveType(fut_ty);
+            const fut_slot = try state.allocEntryBytes(fut_lay.size_bytes, fut_lay.alignBytes());
+            defer emitter.allocator.free(fut_slot);
+            try emitMemsetZero(emitter, state, fut_slot, fut_lay.size_bytes, fut_lay.alignBytes());
+            if (emitter.has_async_ops and args.len >= 2) {
+                const res_ty = emitter.input.pool.unwrapUnderlyingType(
+                    emitter.input.pool.getFutureOutputType(fut_ty) orelse .unit_ty,
+                );
+                const res_lay = try emitter.resolver.resolveType(res_ty);
+                const sum_lay = type_system.computeSumMemoryLayout(
+                    emitter.input.pool,
+                    emitter.input.sym_table,
+                    res_ty,
+                    emitter.target_layout,
+                );
+                const inner_fut_ty = try unwrapTransparentType(
+                    emitter,
+                    body.getInst(MirValueId.fromInt(args[1])).type_id,
+                );
+                const inner_lay = try emitter.resolver.resolveType(inner_fut_ty);
+                const inner_slot = try state.allocEntryBytes(inner_lay.size_bytes, inner_lay.alignBytes());
+                defer emitter.allocator.free(inner_slot);
+                try emitMemsetZero(emitter, state, inner_slot, inner_lay.size_bytes, inner_lay.alignBytes());
+                const inner_ssa = try std.fmt.allocPrint(emitter.allocator, "%_v_{d}", .{args[1]});
+                defer emitter.allocator.free(inner_ssa);
+                try emitStoreValueToPtr(emitter, state, inner_fut_ty, inner_ssa, inner_slot, inner_lay.alignBytes(), 0, 0, 0);
+
+                const ok_ty = emitter.input.pool.unwrapUnderlyingType(
+                    emitter.input.pool.getFutureOutputType(inner_fut_ty) orelse .unit_ty,
+                );
+                const ok_lay = try emitter.resolver.resolveType(ok_ty);
+                const has_tag: u8 = @intFromBool(sum_lay.repr == .explicit_tag and sum_lay.tag_bytes > 0);
+                const tmp_id = state.nextTmp();
+                try state.print(
+                    "  %_to_th_{d} = call ptr @_cx_async_timeout_make(i64 %_v_{d}, ptr {s}, {s} {d}, {s} {d}, i8 {d})\n" ++
+                        "  store ptr %_to_th_{d}, ptr {s}, align 1\n" ++
+                        "  %_to_kp_{d} = getelementptr inbounds %_cx_fut_raw_t, ptr {s}, i32 0, i32 1\n" ++
+                        "  %_to_sp_{d} = getelementptr inbounds %_cx_fut_raw_t, ptr {s}, i32 0, i32 3\n" ++
+                        "  store {s} 5, ptr %_to_kp_{d}, align 1\n" ++
+                        "  store {s} {d}, ptr %_to_sp_{d}, align 1\n",
+                    .{
+                        tmp_id, args[0], inner_slot, ptr_int, ok_lay.size_bytes, ptr_int, sum_lay.payload_offset, has_tag,
+                        tmp_id, fut_slot, tmp_id, fut_slot, tmp_id, fut_slot, ptr_int, tmp_id, ptr_int, res_lay.size_bytes, tmp_id,
+                    },
+                );
+            }
+            const loaded = try emitLoadValueFromPtr(emitter, state, fut_ty, fut_slot, fut_lay.alignBytes(), null, 0, 0, 0);
+            defer emitter.allocator.free(loaded);
+            const val_ty = try formatLlvmValueType(emitter, fut_ty);
+            defer emitter.allocator.free(val_ty);
+            try state.print("  %_v_{d} = select i1 true, {s} {s}, {s} {s}\n", .{ dst_raw, val_ty, loaded, val_ty, loaded });
+        },
+
+        .async_for_each_chunk => {
+            const body_idx: u32 = @intCast(
+                (@intFromPtr(body) - @intFromPtr(emitter.input.bodies.ptr)) / @sizeOf(MirBody),
+            );
+            const key: u64 = (@as(u64, body_idx) << 32) | @as(u64, dst_raw);
+            const is_zst_ret = try isZeroSizedType(emitter, inst.type_id);
+            if (!emitter.has_async_ops or args.len < 4 or !emitter.chunk_thunk_map.contains(key)) {
+                if (is_zst_ret) {
+                    try state.print("  %_v_{d} = add i8 0, 0\n", .{dst_raw});
+                } else {
+                    const val_ty = try formatLlvmValueType(emitter, inst.type_id);
+                    defer emitter.allocator.free(val_ty);
+                    const zero_s = resolveZeroLiteralForLlvmType(val_ty);
+                    try state.print("  %_v_{d} = select i1 true, {s} {s}, {s} {s}\n", .{ dst_raw, val_ty, zero_s, val_ty, zero_s });
+                }
+            } else {
+                const c_idx = emitter.chunk_thunk_map.get(key).?;
+                const cthunk = emitter.chunk_thunks.items[c_idx];
+                const elem_lay = try emitter.resolver.resolveType(cthunk.elem_ty);
+                const cb_lay = try emitter.resolver.resolveType(cthunk.callable_ty);
+                const cb_slot = try state.allocEntryBytes(@max(cb_lay.size_bytes, 16), @max(cb_lay.alignBytes(), 8));
+                defer emitter.allocator.free(cb_slot);
+                try emitMemsetZero(emitter, state, cb_slot, @max(cb_lay.size_bytes, 16), @max(cb_lay.alignBytes(), 8));
+                const cb_ssa = try std.fmt.allocPrint(emitter.allocator, "%_v_{d}", .{args[3]});
+                defer emitter.allocator.free(cb_ssa);
+                try emitStoreValueToPtr(emitter, state, cthunk.callable_ty, cb_ssa, cb_slot, @max(cb_lay.alignBytes(), 8), 0, 0, 0);
+
+                const sl_val_ty = try formatLlvmValueType(emitter, cthunk.slice_ref_ty);
+                defer emitter.allocator.free(sl_val_ty);
+                const tmp_id = state.nextTmp();
+                try state.print(
+                    "  %_fc_gp_{d} = load ptr, ptr %_v_{d}, align 1\n" ++
+                        "  %_fc_sp_{d} = extractvalue {s} %_v_{d}, 0\n" ++
+                        "  %_fc_sl_{d} = extractvalue {s} %_v_{d}, 1\n",
+                    .{ tmp_id, args[0], tmp_id, sl_val_ty, args[1], tmp_id, sl_val_ty, args[1] },
+                );
+
+                if (is_zst_ret) {
+                    try state.print(
+                        "  %_fc_rc_{d} = call i8 @_cx_async_for_each_chunk(ptr %_fc_gp_{d}, ptr %_fc_sp_{d}, " ++
+                            "{s} %_fc_sl_{d}, {s} {d}, {s} %_v_{d}, ptr {s}, ptr @_cx_chunk_thunk_{d}, ptr null, {s} 0)\n" ++
+                            "  %_v_{d} = add i8 0, 0\n",
+                        .{
+                            tmp_id, tmp_id, tmp_id, ptr_int, tmp_id, ptr_int, elem_lay.size_bytes,
+                            ptr_int, args[2], cb_slot, c_idx, ptr_int, dst_raw,
+                        },
+                    );
+                } else {
+                    const ret_ty = try unwrapTransparentType(emitter, inst.type_id);
+                    const ret_lay = try emitter.resolver.resolveType(ret_ty);
+                    const out_slot = try state.allocEntryBytes(ret_lay.size_bytes, ret_lay.alignBytes());
+                    defer emitter.allocator.free(out_slot);
+                    try emitMemsetZero(emitter, state, out_slot, ret_lay.size_bytes, ret_lay.alignBytes());
+                    try emitWriteSumDiscriminantToPtr(emitter, state, ret_ty, out_slot, ret_lay.alignBytes(), 0);
+                    try state.print(
+                        "  %_fc_rc_{d} = call i8 @_cx_async_for_each_chunk(ptr %_fc_gp_{d}, ptr %_fc_sp_{d}, " ++
+                            "{s} %_fc_sl_{d}, {s} {d}, {s} %_v_{d}, ptr {s}, ptr @_cx_chunk_thunk_{d}, ptr {s}, {s} {d})\n",
+                        .{
+                            tmp_id, tmp_id, tmp_id, ptr_int, tmp_id, ptr_int, elem_lay.size_bytes,
+                            ptr_int, args[2], cb_slot, c_idx, out_slot, ptr_int, ret_lay.size_bytes,
+                        },
+                    );
+                    const loaded = try emitLoadValueFromPtr(emitter, state, ret_ty, out_slot, ret_lay.alignBytes(), null, 0, 0, 0);
+                    defer emitter.allocator.free(loaded);
+                    const val_ty = try formatLlvmValueType(emitter, ret_ty);
+                    defer emitter.allocator.free(val_ty);
+                    try state.print("  %_v_{d} = select i1 true, {s} {s}, {s} {s}\n", .{ dst_raw, val_ty, loaded, val_ty, loaded });
+                }
+            }
         },
 
         .async_block_on => {
@@ -15995,9 +18446,6 @@ fn emitIntrinsicOpLlvm(
         .sys_munmap,
         .wasm_memory_grow,
         .simd_load_unaligned,
-        .simd_and,
-        .simd_or,
-        .simd_xor,
         .simd_eq,
         .simd_gt_s8,
         .simd_lt_s8,
@@ -18438,7 +20886,7 @@ fn emitStd01IntrinsicOpLlvm(
             defer emitter.allocator.free(val_ty);
             try state.print("  %_v_{d} = select i1 true, {s} {s}, {s} {s}\n", .{ dst_raw, val_ty, loaded, val_ty, loaded });
         },
-        .simd_and, .simd_or, .simd_xor, .simd_eq, .simd_gt_s8, .simd_lt_s8, .simd_swizzle, .simd_shl_u8, .simd_shr_u8 => {
+        .simd_eq, .simd_gt_s8, .simd_lt_s8, .simd_swizzle, .simd_shl_u8, .simd_shr_u8 => {
             if (args.len < 2) return;
             const dst_ty = try unwrapTransparentType(emitter, inst.type_id);
             const lay = try emitter.resolver.resolveType(dst_ty);
@@ -18598,6 +21046,64 @@ fn emitStd01IntrinsicOpLlvm(
     }
 }
 
+/// Extracts a compile-time `[u32; N]` shuffle mask from `mask_val_raw` (`true` when compile-time constant).
+fn tryExtractConstShuffleMaskLlvm(
+    emitter: *const LlvmModuleEmitter,
+    body: *const MirBody,
+    mask_val_raw: u32,
+    lane_count: usize,
+    out_mask: *[64]u32,
+) bool {
+    if (lane_count == 0 or lane_count > 64) return false;
+    const lane_mask: u32 = @intCast(lane_count - 1);
+    var cur_val = mask_val_raw;
+    var steps: u8 = 0;
+    while (steps < 8 and cur_val < body.insts.len) : (steps += 1) {
+        const inst = body.insts.get(cur_val);
+        if (inst.op == .copy_val) {
+            cur_val = inst.operands.lhs;
+            continue;
+        }
+        if (inst.op == .aggregate_make) {
+            const agg_kind: mir.AggregateKind = @fromBackingInt(@intCast(@as(u8, @truncate(inst.aux_u16))));
+            if (agg_kind == .array_elems and inst.operands.rhs == lane_count and
+                inst.operands.lhs + inst.operands.rhs <= body.extra_args.items.len)
+            {
+                for (0..lane_count) |li| {
+                    const elem_c = extractConstU32Llvm(body, body.extra_args.items[inst.operands.lhs + li]) orelse
+                        return false;
+                    out_mask[li] = elem_c & lane_mask;
+                }
+                return true;
+            }
+            if (agg_kind == .array_repeat and inst.operands.rhs == lane_count) {
+                const elem_c = extractConstU32Llvm(body, inst.operands.lhs) orelse return false;
+                for (0..lane_count) |li| {
+                    out_mask[li] = elem_c & lane_mask;
+                }
+                return true;
+            }
+            return false;
+        }
+        if (inst.op == .const_scalar and inst.operands.lhs < body.consts.items.len) {
+            switch (body.consts.items[inst.operands.lhs]) {
+                .raw_blob => |rb| {
+                    const bstore = emitter.input.blob_store orelse return false;
+                    const bytes = bstore.getBytes(rb.blob_id) orelse return false;
+                    if (bytes.len < lane_count * 4) return false;
+                    for (0..lane_count) |li| {
+                        out_mask[li] = std.mem.readInt(u32, bytes[li * 4 ..][0..4], .little) & lane_mask;
+                    }
+                    return true;
+                },
+                else => return false,
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
 /// Extracts a compile-time `u32` constant from SSA `val_raw` in `body` (`null` if non-constant).
 fn extractConstU32Llvm(body: *const MirBody, val_raw: u32) ?u32 {
     if (val_raw >= body.insts.len) return null;
@@ -18685,7 +21191,6 @@ fn emitPopulateCoroFrameArgsLlvm(
         const param_decl = callee_body.locals.items[param_idx];
         const param_off = callee_plan.getLocalOffset(param_idx);
         const arg_raw = formal_args[arg_i];
-        _ = caller_body;
         if (try isZeroSizedType(emitter, param_decl.type_id)) continue;
         const ap_id = state.nextTmp();
         try state.print(
@@ -18699,7 +21204,12 @@ fn emitPopulateCoroFrameArgsLlvm(
             defer emitter.allocator.free(dst_s);
             const arg_ssa = try std.fmt.allocPrint(emitter.allocator, "%_v_{d}", .{arg_raw});
             defer emitter.allocator.free(arg_ssa);
-            try emitStoreValueToPtr(emitter, state, param_decl.type_id, arg_ssa, dst_s, 1, 0, 0, 0);
+            const actual_arg_ty = if (arg_raw < caller_body.insts.len)
+                caller_body.getInst(MirValueId.fromInt(arg_raw)).type_id
+            else
+                param_decl.type_id;
+            const store_ty = try resolveStoreValueTypeLlvm(emitter, param_decl.type_id, actual_arg_ty);
+            try emitStoreValueToPtr(emitter, state, store_ty, arg_ssa, dst_s, 1, 0, 0, 0);
         }
     }
 }
@@ -19464,10 +21974,15 @@ fn emitMirTerminatorLlvm(
                     if (needs_mem_view) {
                         ret_mem_ptr = try state.allocEntryBytes(ret_lay.size_bytes, ret_lay.alignBytes());
                         try emitMemsetZero(emitter, state, ret_mem_ptr, ret_lay.size_bytes, ret_lay.alignBytes());
+                        const store_ret_ty = try resolveStoreValueTypeLlvm(
+                            emitter,
+                            unwrapped_ret,
+                            body.getInst(MirValueId.fromInt(term.cond_or_val)).type_id,
+                        );
                         try emitStoreValueToPtr(
                             emitter,
                             state,
-                            unwrapped_ret,
+                            store_ret_ty,
                             ret_val_ssa,
                             ret_mem_ptr,
                             ret_lay.alignBytes(),
@@ -20346,7 +22861,12 @@ fn emitMirTerminatorLlvm(
                         try emitMemsetZero(emitter, state, cfp_ssa, fut_lay.size_bytes, 1);
                         const fut_ssa = try std.fmt.allocPrint(emitter.allocator, "%_v_{d}", .{term.cond_or_val});
                         defer emitter.allocator.free(fut_ssa);
-                        try emitStoreValueToPtr(emitter, state, fut_ty, fut_ssa, cfp_ssa, 1, 0, 0, 0);
+                        const actual_fut_ty = if (term.cond_or_val < body.insts.len)
+                            body.getInst(MirValueId.fromInt(term.cond_or_val)).type_id
+                        else
+                            fut_ty;
+                        const store_fut_ty = try resolveStoreValueTypeLlvm(emitter, fut_ty, actual_fut_ty);
+                        try emitStoreValueToPtr(emitter, state, store_fut_ty, fut_ssa, cfp_ssa, 1, 0, 0, 0);
                         try state.print(
                             "  store i32 {d}, ptr %_frame, align 4\n" ++
                                 "  br label %_coro_disp_{d}\n",
@@ -20397,10 +22917,15 @@ fn emitCoroPollRetTerminatorLlvm(
             try emitMemsetZero(emitter, state, ret_mem_ptr, ret_lay.size_bytes, ret_lay.alignBytes());
             const rv_ssa = try std.fmt.allocPrint(emitter.allocator, "%_v_{d}", .{term.cond_or_val});
             defer emitter.allocator.free(rv_ssa);
+            const store_coro_ret_ty = try resolveStoreValueTypeLlvm(
+                emitter,
+                unwrapped_ret,
+                body.getInst(MirValueId.fromInt(term.cond_or_val)).type_id,
+            );
             try emitStoreValueToPtr(
                 emitter,
                 state,
-                unwrapped_ret,
+                store_coro_ret_ty,
                 rv_ssa,
                 ret_mem_ptr,
                 ret_lay.alignBytes(),
@@ -21692,6 +24217,257 @@ fn emitAsyncCoroPollBodyLlvm(emitter: *LlvmModuleEmitter, body_idx: u32, body: *
     try emitter.writeAll("}\n\n");
 }
 
+/// Emits `@_cx_chunk_thunk_<idx>` invoking a `TaskGroup.for_each_chunk_mut` closure or `fn` pointer.
+fn emitSingleChunkThunkLlvm(emitter: *LlvmModuleEmitter, cthunk: ChunkThunkSpecLlvm) !void {
+    const ptr_int = ptrIntType(emitter);
+    const fn_attrs = fnUnwindAttrs(emitter);
+
+    var state = try BodyEmitState.initSynthetic(emitter.allocator, ptr_int);
+    defer state.deinit();
+
+    const cb_ty = try unwrapTransparentType(emitter, cthunk.callable_ty);
+    const is_closure = !cb_ty.isPrimitiveOrSentinel() and emitter.input.pool.getNode(cb_ty).tag == .closure_ty;
+    const is_three_word = is_closure and codegen_abi.isThreeWordClosureType(emitter.input.pool, cb_ty);
+    const sig_view = emitter.input.pool.getFnSignatureView(cb_ty);
+    const callee_ret_ty = try unwrapTransparentType(emitter, if (sig_view) |sv| sv.ret_ty else cthunk.ret_ty);
+
+    var callee_recipe = try classifyFnTypeAbi(emitter, cb_ty, false, if (is_closure) true else null);
+    defer callee_recipe.deinit(emitter.allocator);
+
+    const cb_lay = try emitter.resolver.resolveType(cb_ty);
+    const cb_val = try emitLoadValueFromPtr(
+        emitter,
+        &state,
+        cb_ty,
+        "%_clos_raw",
+        @max(cb_lay.alignBytes(), 1),
+        null,
+        0,
+        0,
+        0,
+    );
+    defer emitter.allocator.free(cb_val);
+
+    const callee_op: []u8 = if (is_closure) blk: {
+        const cl_repr = if (is_three_word) "{ ptr, ptr, ptr }" else "{ ptr, ptr }";
+        try state.print(
+            "  %_ct_env = extractvalue {s} {s}, 0\n" ++
+                "  %_ct_fn = extractvalue {s} {s}, 1\n",
+            .{ cl_repr, cb_val, cl_repr, cb_val },
+        );
+        break :blk try emitter.allocator.dupe(u8, "%_ct_fn");
+    } else try emitter.allocator.dupe(u8, cb_val);
+    defer emitter.allocator.free(callee_op);
+
+    const sl_val_ty = try formatLlvmValueType(emitter, cthunk.slice_ref_ty);
+    defer emitter.allocator.free(sl_val_ty);
+    try state.print(
+        "  %_ct_s0 = insertvalue {s} undef, ptr %_bptr, 0\n" ++
+            "  %_ct_sl = insertvalue {s} %_ct_s0, {s} %_clen, 1\n",
+        .{ sl_val_ty, sl_val_ty, ptr_int },
+    );
+
+    var call_args_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer call_args_buf.deinit(emitter.allocator);
+    var arg_cnt: usize = 0;
+
+    var sret_slot: ?[]u8 = null;
+    defer if (sret_slot) |s_ptr| emitter.allocator.free(s_ptr);
+    if (callee_recipe.has_sret) {
+        const ret_lay = try emitter.resolver.resolveType(callee_ret_ty);
+        const sret_align = @max(ret_lay.alignBytes(), callee_recipe.sret_recipe.pointee_align_bytes);
+        const slot = try state.allocEntryBytes(ret_lay.size_bytes, sret_align);
+        try emitMemsetZero(emitter, &state, slot, ret_lay.size_bytes, sret_align);
+        const sret_piece = try formatAbiParamDeclPiece(emitter, callee_ret_ty, callee_recipe.sret_recipe, slot);
+        defer emitter.allocator.free(sret_piece);
+        try call_args_buf.appendSlice(emitter.allocator, sret_piece);
+        arg_cnt += 1;
+        sret_slot = slot;
+    }
+
+    if (is_closure) {
+        if (arg_cnt > 0) try call_args_buf.appendSlice(emitter.allocator, ", ");
+        try call_args_buf.appendSlice(
+            emitter.allocator,
+            if (is_three_word) "ptr noundef %_ct_env" else "ptr nonnull noundef %_ct_env",
+        );
+        arg_cnt += 1;
+    } else if (callee_recipe.has_implicit_context) {
+        const ctx_piece = try formatAbiParamDeclPiece(
+            emitter,
+            .usize_ty,
+            callee_recipe.context_recipe,
+            "@_cx_default_ctx",
+        );
+        defer emitter.allocator.free(ctx_piece);
+        if (arg_cnt > 0) try call_args_buf.appendSlice(emitter.allocator, ", ");
+        try call_args_buf.appendSlice(emitter.allocator, ctx_piece);
+        arg_cnt += 1;
+    }
+
+    const arg_val_tys = [2]TypeId{ .usize_ty, cthunk.slice_ref_ty };
+    const arg_val_ssas = [2][]const u8{ "%_cidx", "%_ct_sl" };
+    var p_idx: usize = 0;
+    while (p_idx < 2 and p_idx < callee_recipe.param_recipes.len) : (p_idx += 1) {
+        const p_rec = callee_recipe.param_recipes[p_idx];
+        if (p_rec.pass_mode == .ignore_zst) continue;
+        const val_ty = arg_val_tys[p_idx];
+        const val_ssa = arg_val_ssas[p_idx];
+        const formal_ty = if (sig_view) |sv| sv.getParamType(p_idx) else val_ty;
+
+        const arg_op: []u8 = if (p_rec.pass_mode == .indirect_by_ref or p_rec.pass_mode == .indirect_byval) blk_ind: {
+            const v_lay = try emitter.resolver.resolveType(val_ty);
+            const copy_align = @max(v_lay.alignBytes(), p_rec.pointee_align_bytes);
+            const copy_slot = try state.allocEntryBytes(v_lay.size_bytes, copy_align);
+            try emitMemsetZero(emitter, &state, copy_slot, v_lay.size_bytes, copy_align);
+            try emitStoreValueToPtr(emitter, &state, val_ty, val_ssa, copy_slot, copy_align, 0, 0, 0);
+            break :blk_ind copy_slot;
+        } else blk_dir: {
+            const abi_ty = try formatAbiParamOrRetType(emitter, formal_ty, p_rec);
+            defer emitter.allocator.free(abi_ty);
+            break :blk_dir try emitCoerceValueToAbi(emitter, &state, val_ty, val_ssa, abi_ty);
+        };
+        defer emitter.allocator.free(arg_op);
+
+        const arg_piece = try formatAbiParamDeclPiece(emitter, formal_ty, p_rec, arg_op);
+        defer emitter.allocator.free(arg_piece);
+        if (arg_cnt > 0) try call_args_buf.appendSlice(emitter.allocator, ", ");
+        try call_args_buf.appendSlice(emitter.allocator, arg_piece);
+        arg_cnt += 1;
+    }
+
+    if (callee_recipe.swifterror_kind != .none) {
+        try state.ensureSwifterrorCallSlot();
+        if (arg_cnt > 0) try call_args_buf.appendSlice(emitter.allocator, ", ");
+        try call_args_buf.appendSlice(emitter.allocator, "ptr swifterror %_cx_call_err");
+        try state.writeAll("  store ptr null, ptr %_cx_call_err, align 8\n");
+    }
+
+    const ret_decl = try formatAbiReturnDecl(emitter, callee_ret_ty, &callee_recipe);
+    defer emitter.allocator.free(ret_decl.full_decl);
+    defer emitter.allocator.free(ret_decl.bare_ty);
+    const is_void_abi = std.mem.eql(u8, ret_decl.bare_ty, "void");
+
+    if (is_void_abi) {
+        try state.print(
+            "  call {s}void {s}({s})\n",
+            .{ resolveCallingConvPrefix(&callee_recipe), callee_op, call_args_buf.items },
+        );
+    } else {
+        try state.print(
+            "  %_ct_rv = call {s}{s} {s}({s})\n",
+            .{ resolveCallingConvPrefix(&callee_recipe), ret_decl.full_decl, callee_op, call_args_buf.items },
+        );
+    }
+
+    const is_result_ret = !callee_ret_ty.isPrimitiveOrSentinel() and
+        emitter.input.pool.getNode(callee_ret_ty).tag == .result_ty;
+    if (callee_recipe.swifterror_kind != .none) {
+        try state.writeAll(
+            "  %_ct_ce = load ptr, ptr %_cx_call_err, align 8\n" ++
+                "  %_ct_he = icmp ne ptr %_ct_ce, null\n" ++
+                "  br i1 %_ct_he, label %ct_err, label %ct_ok\n" ++
+                "ct_err:\n",
+        );
+        state.setLabelOwned(try emitter.allocator.dupe(u8, "ct_err"));
+        if (is_result_ret and !(try isZeroSizedType(emitter, callee_ret_ty))) {
+            const res_lay = try emitter.resolver.resolveType(callee_ret_ty);
+            const sum_detail = (try emitter.resolver.getSumDetail(callee_ret_ty)).?;
+            const res_slot = try state.allocEntryBytes(res_lay.size_bytes, res_lay.alignBytes());
+            defer emitter.allocator.free(res_slot);
+            try emitMemsetZero(emitter, &state, res_slot, res_lay.size_bytes, res_lay.alignBytes());
+            const res_pay_ptr = if (sum_detail.payload_offset == 0)
+                try emitter.allocator.dupe(u8, res_slot)
+            else blk_pp: {
+                try state.print(
+                    "  %_ct_epp = getelementptr inbounds i8, ptr {s}, {s} {d}\n",
+                    .{ res_slot, ptr_int, sum_detail.payload_offset },
+                );
+                break :blk_pp try emitter.allocator.dupe(u8, "%_ct_epp");
+            };
+            defer emitter.allocator.free(res_pay_ptr);
+            try emitDecodeSwifterrorToPayloadPtr(emitter, &state, &callee_recipe, "%_ct_ce", res_pay_ptr);
+            try emitWriteSumDiscriminantToPtr(emitter, &state, callee_ret_ty, res_slot, res_lay.alignBytes(), 1);
+            if (res_lay.size_bytes > 0) {
+                try state.writeAll(
+                    "  %_ct_hoe = icmp ne ptr %_err_out, null\n" ++
+                        "  br i1 %_ct_hoe, label %ct_cp, label %ct_ret1\n" ++
+                        "ct_cp:\n",
+                );
+                state.setLabelOwned(try emitter.allocator.dupe(u8, "ct_cp"));
+                try emitMemcpyBytes(emitter, &state, "%_err_out", 1, res_slot, res_lay.alignBytes(), res_lay.size_bytes);
+                try state.writeAll("  br label %ct_ret1\nct_ret1:\n");
+                state.setLabelOwned(try emitter.allocator.dupe(u8, "ct_ret1"));
+            }
+        }
+        try state.writeAll("  ret i8 1\nct_ok:\n  ret i8 0\n");
+    } else if (is_result_ret and !(try isZeroSizedType(emitter, callee_ret_ty))) {
+        const res_lay = try emitter.resolver.resolveType(callee_ret_ty);
+        const res_slot: []u8 = if (callee_recipe.has_sret)
+            try emitter.allocator.dupe(u8, sret_slot.?)
+        else blk_rs: {
+            const slot = try state.allocEntryBytes(res_lay.size_bytes, res_lay.alignBytes());
+            try emitMemsetZero(emitter, &state, slot, res_lay.size_bytes, res_lay.alignBytes());
+            if (!is_void_abi) {
+                const unpacked = try emitCoerceAbiToValue(
+                    emitter,
+                    &state,
+                    callee_ret_ty,
+                    ret_decl.bare_ty,
+                    "%_ct_rv",
+                );
+                defer emitter.allocator.free(unpacked);
+                try emitStoreValueToPtr(emitter, &state, callee_ret_ty, unpacked, slot, res_lay.alignBytes(), 0, 0, 0);
+            }
+            break :blk_rs slot;
+        };
+        defer emitter.allocator.free(res_slot);
+
+        const discr_s = try emitReadSumDiscriminantFromPtr(
+            emitter,
+            &state,
+            callee_ret_ty,
+            res_slot,
+            res_lay.alignBytes(),
+        );
+        defer emitter.allocator.free(discr_s);
+        try state.print(
+            "  %_ct_ie = icmp eq i32 {s}, 1\n" ++
+                "  br i1 %_ct_ie, label %ct_err, label %ct_ok\n" ++
+                "ct_err:\n",
+            .{discr_s},
+        );
+        state.setLabelOwned(try emitter.allocator.dupe(u8, "ct_err"));
+        if (res_lay.size_bytes > 0) {
+            try state.writeAll(
+                "  %_ct_hoe = icmp ne ptr %_err_out, null\n" ++
+                    "  br i1 %_ct_hoe, label %ct_cp, label %ct_ret1\n" ++
+                    "ct_cp:\n",
+            );
+            state.setLabelOwned(try emitter.allocator.dupe(u8, "ct_cp"));
+            try emitMemcpyBytes(emitter, &state, "%_err_out", 1, res_slot, res_lay.alignBytes(), res_lay.size_bytes);
+            try state.writeAll("  br label %ct_ret1\nct_ret1:\n");
+            state.setLabelOwned(try emitter.allocator.dupe(u8, "ct_ret1"));
+        }
+        try state.writeAll("  ret i8 1\nct_ok:\n  ret i8 0\n");
+    } else {
+        try state.writeAll("  ret i8 0\n");
+    }
+
+    const hdr_s = try std.fmt.allocPrint(
+        emitter.allocator,
+        "define internal i8 @_cx_chunk_thunk_{d}(ptr %_clos_raw, {s} %_cidx, ptr %_bptr, {s} %_clen, ptr %_err_out) {s} {{\nentry:\n",
+        .{ cthunk.thunk_idx, ptr_int, ptr_int, fn_attrs },
+    );
+    defer emitter.allocator.free(hdr_s);
+    try emitter.synth_globals.appendSlice(emitter.allocator, hdr_s);
+    if (state.entry_allocas.items.len > 0) {
+        try emitter.synth_globals.appendSlice(emitter.allocator, state.entry_allocas.items);
+    }
+    try emitter.synth_globals.appendSlice(emitter.allocator, state.cur_buf.items);
+    try emitter.synth_globals.appendSlice(emitter.allocator, "}\n\n");
+}
+
 /// Appends `@_cx_res_is_err_*`, `@_cx_coro_frame_size`, `@_cx_coro_poll_dispatch`, and `@_cx_coro_lookup_fn`.
 fn emitAsyncDispatchTablesLlvm(emitter: *LlvmModuleEmitter) !void {
     const ptr_int = ptrIntType(emitter);
@@ -21730,6 +24506,10 @@ fn emitAsyncDispatchTablesLlvm(emitter: *LlvmModuleEmitter) !void {
         }
         try emitter.synth_globals.appendSlice(emitter.allocator, helper_state.cur_buf.items);
         try emitter.synth_globals.appendSlice(emitter.allocator, "}\n\n");
+    }
+
+    for (emitter.chunk_thunks.items) |cthunk| {
+        try emitSingleChunkThunkLlvm(emitter, cthunk);
     }
 
     const sbuf = &emitter.synth_globals;

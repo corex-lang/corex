@@ -2179,15 +2179,20 @@ test "test_drift_guard_phase111c_core_stdlib_and_comparisons_zero_warnings" {
     };
     const stdlib_paths = [_][]const u8{
         "stdlib/cx/mod.cx",
+        "stdlib/cx/async.cx",
         "stdlib/cx/col.cx",
+        "stdlib/cx/crypto.cx",
         "stdlib/cx/env.cx",
         "stdlib/cx/fs.cx",
+        "stdlib/cx/http.cx",
         "stdlib/cx/io.cx",
         "stdlib/cx/math.cx",
         "stdlib/cx/mem.cx",
+        "stdlib/cx/net.cx",
         "stdlib/cx/path.cx",
         "stdlib/cx/process.cx",
         "stdlib/cx/str.cx",
+        "stdlib/cx/sync.cx",
         "stdlib/cx/time.cx",
     };
 
@@ -2242,16 +2247,21 @@ test "test_drift_guard_phase111c_core_stdlib_and_comparisons_zero_warnings" {
         const cx_mod_fid = all_fids[core_paths.len];
         try db.registerRootModule("cx", cx_mod_fid);
         try db.registerCxStdlibPreludeRoot(cx_mod_fid);
-        try db.bindExternalModule(cx_mod_fid, "col", all_fids[core_paths.len + 1]);
-        try db.bindExternalModule(cx_mod_fid, "env", all_fids[core_paths.len + 2]);
-        try db.bindExternalModule(cx_mod_fid, "fs", all_fids[core_paths.len + 3]);
-        try db.bindExternalModule(cx_mod_fid, "io", all_fids[core_paths.len + 4]);
-        try db.bindExternalModule(cx_mod_fid, "math", all_fids[core_paths.len + 5]);
-        try db.bindExternalModule(cx_mod_fid, "mem", all_fids[core_paths.len + 6]);
-        try db.bindExternalModule(cx_mod_fid, "path", all_fids[core_paths.len + 7]);
-        try db.bindExternalModule(cx_mod_fid, "process", all_fids[core_paths.len + 8]);
-        try db.bindExternalModule(cx_mod_fid, "str", all_fids[core_paths.len + 9]);
-        try db.bindExternalModule(cx_mod_fid, "time", all_fids[core_paths.len + 10]);
+        try db.bindExternalModule(cx_mod_fid, "async", all_fids[core_paths.len + 1]);
+        try db.bindExternalModule(cx_mod_fid, "col", all_fids[core_paths.len + 2]);
+        try db.bindExternalModule(cx_mod_fid, "crypto", all_fids[core_paths.len + 3]);
+        try db.bindExternalModule(cx_mod_fid, "env", all_fids[core_paths.len + 4]);
+        try db.bindExternalModule(cx_mod_fid, "fs", all_fids[core_paths.len + 5]);
+        try db.bindExternalModule(cx_mod_fid, "http", all_fids[core_paths.len + 6]);
+        try db.bindExternalModule(cx_mod_fid, "io", all_fids[core_paths.len + 7]);
+        try db.bindExternalModule(cx_mod_fid, "math", all_fids[core_paths.len + 8]);
+        try db.bindExternalModule(cx_mod_fid, "mem", all_fids[core_paths.len + 9]);
+        try db.bindExternalModule(cx_mod_fid, "net", all_fids[core_paths.len + 10]);
+        try db.bindExternalModule(cx_mod_fid, "path", all_fids[core_paths.len + 11]);
+        try db.bindExternalModule(cx_mod_fid, "process", all_fids[core_paths.len + 12]);
+        try db.bindExternalModule(cx_mod_fid, "str", all_fids[core_paths.len + 13]);
+        try db.bindExternalModule(cx_mod_fid, "sync", all_fids[core_paths.len + 14]);
+        try db.bindExternalModule(cx_mod_fid, "time", all_fids[core_paths.len + 15]);
 
         try db.setExplicitLintTargetFiles(&all_fids);
 

@@ -17,7 +17,7 @@ It serves two roles:
 
 ## 2. Cross-Language Capability Matrix
 
-Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `stage0/` + `core/` + `stdlib/cx/` + `vscode-ext-corex` (`Phases 0–11.2a`); **`[v0.0.1]`** = scheduled in `Phases 11.2b–12` prior to initial release; **`[0.x]`** = scheduled in `Phase 13.0–13.4` prior to `v1.0.0`.
+Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `stage0/` + `core/` + `stdlib/cx/` + `vscode-ext-corex` (`Phases 0–11.2b`); **`[v0.0.1]`** = scheduled in `Phases 11.3–12` prior to initial release; **`[0.x]`** = scheduled in `Phase 13.0–13.4` prior to `v1.0.0`.
 
 | Dimension | CoreX | Rust | Zig | C23 / C++23 | Go | Python |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -25,7 +25,7 @@ Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `st
 | **Lifetime Annotation Burden** | **Zero** (interprocedural Tarjan SCC inference) `[Live]` | High (`'a`, `'b`, HRTB `for<'a>`, Pin) | None (unchecked pointers) | None (unchecked pointers/refs) | None (heap escape + GC) | None (GC) |
 | **Compile-Time Bounds-Check Elimination** | **Built-in Pentagon + `Intv` proof engine (`E0307` on static OOB)** `[Live]` | Relies on LLVM optimizer; runtime panic otherwise | Runtime check in Safe modes; UB in Fast | Unchecked (silent OOB UB) | Partial; runtime panic otherwise | Runtime `IndexError` |
 | **Must-Consume Linear Types (`@linear`)** | **Native** (`E0304` across all normal/error/`defer` paths) `[Live]` | Workarounds only (`#[must_use]` allows `let _ = x; drop`) | No | No | No | No |
-| **Static `@no_alloc` / `@no_panic` / `@max_stack(N)` Proofs** | **Built-in call-graph verifier + counterexample trace** `[Live]` | External hacks (`no_std` / symbol linker tricks) | Partial / manual | No | No | No |
+| **Static `@no_alloc` / `@no_panic` / `@no_block` / `@max_stack(N)` Proofs** | **Built-in call-graph verifier + counterexample trace (`E0316`, `E0320`–`E0322`)** `[Live]` | External hacks (`no_std` / symbol linker tricks) | Partial / manual | No | No | No |
 | **Supply-Chain Capability Sandboxing** | **Lockfile-enforced (`fs`, `net`, `process`, `env`, `ffi`, `unsafe_op` per pkg)** `[Live]` | None (`build.rs` / proc-macros run arbitrary code) | Build runner sandboxing partial | None | None | None (`setup.py` / arbitrary imports) |
 | **Error Handling ABI** | **`T!E` zero-branch register return (`swiftcc` + `swifterror`)** `[Live]` | Stack/register `Result<T, E>` enum | Error union `E!T` | Exceptions (slow unwind) or `errno` | Multi-return `(T, error)` + `if err != nil` | Exceptions |
 | **Zero-Alloc Formatted Panics & Strings** | **Plain `"…"` (`str`) + `f"{x=}"` / `f#"…"#` + stack `FmtArgs` (`0` heap allocs)** `[Live]` | `format_args!` (verbose macros, separate `{:?}`/`{}`) | `std.fmt` comptime format strings | `printf` (unsafe) / `std::format` (heavy) | `fmt.Sprintf` (heap/reflection) | `f"{x=}"` (heap-allocated) |
@@ -94,10 +94,11 @@ CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swi
 -   **Declarative FFI SAST Contracts:** `@null_terminated` (`E0308`), `@owned_by_caller` / `@free_with` / `@consumes` (`E0310`), `@may_be_null` / `@non_null` (`E0311`), `@slice_len` / `@byte_len` (`E0312` / `E0307` Pentagon proofs), and `@escapes` (`E0306`) turn unsafe C boundaries into compile-time-verified contracts.
 -   **SDK-Less 11-Target Linking & `< 10 KB` Freestanding `wasm32`:** Emits Linux (`gnu`/`musl`), macOS (`x86_64`/`aarch64`), Windows (`msvc`/`gnu` with programmatic PE/COFF `.def` → Short-Import `.lib` synthesis), `wasm32-unknown-wasi`, and `< 10 KB` `wasm32-unknown-freestanding` artifacts with deterministic `K_GNU`/`K_BSD`/`K_COFF` archives.
 
-### 3.8 `Pin`-Free `16 KiB` Stackless `async`/`await` & `@linear` `TaskGroup` Nurseries (`[Live]`)
+### 3.8 `Pin`-Free `16 KiB` Stackless `async`/`await`, `@linear` `TaskGroup`, `4 B` OS Futexes & Zero-`libssl` Verified HTTPS (`[Live]`)
 
 -   **Zero-Heap-Per-Await State Machines (`E0317`):** `async fn` and `async` blocks lower into liveness-colored stackless frames with `FramePinned` interior-borrow stability (no `Pin<&mut Self>` boilerplate) and a static `<= 16 KiB` inline frame cap (`E0317`).
--   **Lexical `@linear` `cx.async.task_group` Nurseries (`E0309`):** Spawned `TaskHandle[T]` values are `@linear` obligations (`E0304` if forgotten on normal exit, automatically canceled and reaped on `?` error or parent cancellation), while SAST proves concurrent borrow exclusivity, `Send`/`Sync`/`@thread_local` safety, and zero parent-scope escapes (`E0309`).
+-   **Lexical `@linear` `cx.async.task_group` Nurseries & `Fix-08B` Quarantine Reaping (`E0309`, `E0322`):** Spawned `TaskHandle[T]` values are `@linear` obligations (`E0304` if forgotten on normal exit, automatically canceled and reaped across `64 B` `InFlightOpSlot` + `CompletionReaper` barriers on `?` error or `with_timeout`), SAST proves concurrent borrow exclusivity, `Send`/`Sync`/`@thread_local` safety (`E0309`), and `@no_block` freedom from `cx.sync` `4 B` `AtomicU32` OS-futex locks (`E0322`), and `SimReactor` executes deterministic virtual-clock replay with zero OS syscalls.
+-   **Zero-`libssl` Pure-`.cx` TLS 1.3, `Span16` HTTP/1.1 & `1.86 KiB` `BaoVerifier` (`STD-03`):** `cx.crypto`, `cx.net`, and `cx.http` deliver `Simd[u32, 4]`/`Simd[u32, 8]` `BLAKE3` (`48 B` `.rodata`), iterative `1,856 B` `.obao` `BaoVerifier`, strict FIPS 186-5 `Ed25519`, RFC 9162 `Merkle` proofs, `CompilerDb`-identical `Wyhash` v4.3 `Fingerprint128`, pure-`.cx` TLS 1.3 (`X25519` + `P-256` HRR, `ChaCha20-Poly1305` + `AES-128-GCM`, native OS root loader), and `Span16` HTTP/1.1 streaming `fetch_blake3_verified` / `fetch_bao_verified` across static Linux `musl`, macOS, and Windows.
 
 ### 3.9 Built-In `< 10 ms` Language Server, Capability Auditor & Zero-Legacy Migration Suite (`[Live]`)
 

@@ -129,9 +129,9 @@ pub struct SlotMap[K, V] {
 @repr(C) @derive(Copy, Equatable)
 pub struct WyHasher {
     /| Running 64-bit mixed accumulator state.
-    state: u64 = 0xA076_1D64_78BD_642F_u64,
+    state: u64 = 0x2D35_8DCC_AA6C_78A5_u64,
     /| Secondary 64-bit stream seed mixed across stripes.
-    seed: u64 = 0xE703_7ED1_A0B4_28DB_u64,
+    seed: u64 = 0x8BB8_4B93_962E_ACC9_u64,
 }
 
 /| 16-lane control-byte match bitmask on `x86_64` and `aarch64` (`1` bit per matched byte lane).
@@ -294,16 +294,16 @@ const SMALLVEC_LEN_MASK: u32 = 0x7FFF_FFFF_u32;
 const SLOT_FREE_NONE: u32 = 0xFFFF_FFFF_u32;
 
 /| Primary `Wyhash` secret constant `P0`.
-const WY_P0: u64 = 0xA076_1D64_78BD_642F_u64;
+const WY_P0: u64 = 0x2D35_8DCC_AA6C_78A5_u64;
 
 /| Secondary `Wyhash` secret constant `P1`.
-const WY_P1: u64 = 0xE703_7ED1_A0B4_28DB_u64;
+const WY_P1: u64 = 0x8BB8_4B93_962E_ACC9_u64;
 
 /| Tertiary `Wyhash` secret constant `P2`.
-const WY_P2: u64 = 0x8EBC_6AF0_9C88_C6E3_u64;
+const WY_P2: u64 = 0x4B33_A62E_D433_D4A3_u64;
 
 /| Quaternary `Wyhash` secret constant `P3`.
-const WY_P3: u64 = 0x5899_65CC_7537_4CC3_u64;
+const WY_P3: u64 = 0x4D5A_2DA5_1DE1_AA47_u64;
 
 /| SwissTable control byte marking an unoccupied slot (`0b1111_1111`).
 const CTRL_EMPTY: u8 = 0xFF_u8;
@@ -2701,7 +2701,7 @@ impl[T: Clone, const N: usize] Clone for SmallVec[T, N] {
         var out: Self = Self.with_capacity(count);
         let src: &[T] = self.as_slice();
         var i: usize = 0;
-        while i < count {
+        while i < src.len() {
             out.push(src[i].clone());
             i = i +% 1;
         }
@@ -2866,7 +2866,7 @@ impl[T] Deque[T] {
         let tail_room: usize = cap_val -% head_idx;
         if cur_len <= tail_room {
             let front: &[T] = unsafe {
-                @slice_from_raw_parts(self.as_ptr().add(head_idx) as *T, cur_len)
+                @slice_from_raw_parts(self.ptr.add(head_idx) as *T, cur_len)
             };
             let empty_back: &[T] = unsafe {
                 @slice_from_raw_parts(self.ptr as *T, 0)
@@ -2877,7 +2877,7 @@ impl[T] Deque[T] {
             @slice_from_raw_parts(self.ptr.add(head_idx) as *T, tail_room)
         };
         let back_part: &[T] = unsafe {
-            @slice_from_raw_parts(self.as_ptr() as *T, cur_len -% tail_room)
+            @slice_from_raw_parts(self.ptr as *T, cur_len -% tail_room)
         };
         (front_part, back_part)
     }

@@ -11,6 +11,7 @@
 //! Unicode box-drawing divergence report (`╭`, `│`, `╰`, `├`, `─`, `✓`, `✗`) on any mismatch.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mem_foundation = @import("mem_foundation.zig");
 const vfs_sourcemap = @import("vfs_sourcemap.zig");
 const syntax_arenas = @import("syntax_arenas.zig");
@@ -103,6 +104,8 @@ pub const DiffOracleOptions = struct {
     extra_file_ids: []const FileId = &.{},
     /// Step-count cap enforced on Tier 1 and Tier 2 `MirVm` runs.
     comptime_step_limit: u64 = router.DEFAULT_COMPTIME_STEP_LIMIT,
+    /// Arena byte-budget cap enforced on Tier 1 and Tier 2 `MirVm` runs.
+    comptime_mem_limit: u64 = mir_vm.DEFAULT_MEM_LIMIT,
     /// Optional deterministic `--sim --seed=<u64>` override stored into `context.rng_seed` before `main`.
     sim_seed: u64 = 0,
     /// Optional diagnostic sink receiving front-end or codegen errors.
@@ -232,6 +235,7 @@ fn executeVmTierOnDb(
         &vm_sink,
         .{
             .step_budget = options.comptime_step_limit,
+            .mem_limit = options.comptime_mem_limit,
             .target_layout = host_spec.asTargetLayout(),
             .workspace_root = if (options.workspace_root) |ws_root| ws_root else db.workspace_root,
             .io = options.io,
@@ -454,6 +458,17 @@ fn executeNativeTierOnDb(
         while (env_iter.next()) |entry| {
             try child_env.put(entry.key_ptr.*, entry.value_ptr.*);
         }
+    } else if (builtin.os.tag == .windows) {
+        if ((std.process.Environ{ .block = .global }).createMap(allocator)) |host_env_val| {
+            var host_env = host_env_val;
+            defer host_env.deinit();
+            const win_sys_keys = [_][]const u8{ "SystemRoot", "SystemDrive", "WINDIR" };
+            for (win_sys_keys) |sys_key| {
+                if (host_env.get(sys_key)) |sys_val| {
+                    try child_env.put(sys_key, sys_val);
+                }
+            }
+        } else |_| {}
     }
     try child_env.put("COREX_ORACLE_TRACE_FILE", trace_path);
 
@@ -1094,27 +1109,37 @@ test "test_diff_oracle_phase8_async_coroutines_fifo_task_group_and_cancellation_
 
     // [2] Direct `async fn main()` + `with context.cancel_token` isolation across sibling tasks:
     const async_main_src =
+        \\fn make_tok(flag_ref: &u64) -> CancelToken {
+        \\    CancelToken { flag_ptr: &raw (flag_ref.*) }
+        \\}
+        \\fn read_tok_val(tok: CancelToken) -> i32 {
+        \\    let fp = tok.flag_ptr;
+        \\    if fp.is_null() { return 0; }
+        \\    unsafe { fp.* as i32 }
+        \\}
         \\pub async fn main() -> i32 {
         \\    let total: i32 = cx.async.task_group(|grp| {
         \\        let t1 = grp.spawn(own async {
-        \\            let tok1 = CancelToken { _handle: 11_usize };
+        \\            let f1 = 11_u64;
+        \\            let tok1 = make_tok(&f1);
         \\            with context.cancel_token = tok1 {
         \\                cx.async.yield_now().await;
-        \\                context.cancel_token._handle as i32
+        \\                read_tok_val(context.cancel_token)
         \\            }
         \\        });
         \\        let t2 = grp.spawn(own async {
-        \\            let tok2 = CancelToken { _handle: 31_usize };
+        \\            let f2 = 31_u64;
+        \\            let tok2 = make_tok(&f2);
         \\            with context.cancel_token = tok2 {
         \\                cx.async.yield_now().await;
-        \\                context.cancel_token._handle as i32
+        \\                read_tok_val(context.cancel_token)
         \\            }
         \\        });
         \\        let j1 = t1.join();
         \\        let j2 = t2.join();
-        \\        j1.await + j2.await + (context.cancel_token._handle as i32)
+        \\        j1.await + j2.await + read_tok_val(context.cancel_token)
         \\    }).await;
-        \\    return total;
+        \\    total
         \\}
     ;
 

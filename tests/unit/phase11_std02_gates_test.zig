@@ -30,9 +30,9 @@ const mir_sast = corex.mir_sast;
 
 /// Mounted `FileId` handles for `core/**/*.cx`, `stdlib/cx/*.cx`, and optional `__std02_probe`.
 const MountedStdBundle = struct {
-    /// Fixed storage for up to `26` mounted standard-library `FileId`s.
+    /// Fixed storage for up to `31` mounted standard-library `FileId`s.
     storage: [CORE_MODULE_PATHS.len + CX_STDLIB_PATHS.len + 1]FileId = undefined,
-    /// Active count (`25` without probe, `26` with `__std02_probe`).
+    /// Active count (`30` without probe, `31` with `__std02_probe`).
     count: usize = 0,
     /// `FileId` of `stdlib/cx/path.cx` inside `db`.
     path_fid: FileId = .none,
@@ -65,18 +65,23 @@ const CORE_MODULE_PATHS = [_][]const u8{
     "core/async.cx",
 };
 
-/// Canonical mounted `stdlib/cx/` source file paths (`11` files).
+/// Canonical mounted `stdlib/cx/` source file paths (`16` files).
 const CX_STDLIB_PATHS = [_][]const u8{
     "stdlib/cx/mod.cx",
+    "stdlib/cx/async.cx",
     "stdlib/cx/col.cx",
+    "stdlib/cx/crypto.cx",
     "stdlib/cx/env.cx",
     "stdlib/cx/fs.cx",
+    "stdlib/cx/http.cx",
     "stdlib/cx/io.cx",
     "stdlib/cx/math.cx",
     "stdlib/cx/mem.cx",
+    "stdlib/cx/net.cx",
     "stdlib/cx/path.cx",
     "stdlib/cx/process.cx",
     "stdlib/cx/str.cx",
+    "stdlib/cx/sync.cx",
     "stdlib/cx/time.cx",
 };
 
@@ -99,7 +104,7 @@ fn normalizeLfAlloc(allocator: std.mem.Allocator, raw_bytes: []const u8) ![]u8 {
     return out_buf.toOwnedSlice(allocator);
 }
 
-/// Mounts all 14 `core/**/*.cx` and 11 `stdlib/cx/*.cx` files (plus optional `cx.__std02_probe`) into `db`.
+/// Mounts all 14 `core/**/*.cx` and 16 `stdlib/cx/*.cx` files (plus optional `cx.__std02_probe`) into `db`.
 fn mountStdCoreAndCxIntoDb(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -177,19 +182,24 @@ fn mountStdCoreAndCxIntoDb(
 
     const cx_base = CORE_MODULE_PATHS.len;
     const cx_mod_fid = bundle.storage[cx_base];
-    bundle.path_fid = bundle.storage[cx_base + 7];
+    bundle.path_fid = bundle.storage[cx_base + 11];
     try db.registerRootModule("cx", cx_mod_fid);
     try db.registerCxStdlibPreludeRoot(cx_mod_fid);
-    try db.bindExternalModule(cx_mod_fid, "col", bundle.storage[cx_base + 1]);
-    try db.bindExternalModule(cx_mod_fid, "env", bundle.storage[cx_base + 2]);
-    try db.bindExternalModule(cx_mod_fid, "fs", bundle.storage[cx_base + 3]);
-    try db.bindExternalModule(cx_mod_fid, "io", bundle.storage[cx_base + 4]);
-    try db.bindExternalModule(cx_mod_fid, "math", bundle.storage[cx_base + 5]);
-    try db.bindExternalModule(cx_mod_fid, "mem", bundle.storage[cx_base + 6]);
-    try db.bindExternalModule(cx_mod_fid, "path", bundle.storage[cx_base + 7]);
-    try db.bindExternalModule(cx_mod_fid, "process", bundle.storage[cx_base + 8]);
-    try db.bindExternalModule(cx_mod_fid, "str", bundle.storage[cx_base + 9]);
-    try db.bindExternalModule(cx_mod_fid, "time", bundle.storage[cx_base + 10]);
+    try db.bindExternalModule(cx_mod_fid, "async", bundle.storage[cx_base + 1]);
+    try db.bindExternalModule(cx_mod_fid, "col", bundle.storage[cx_base + 2]);
+    try db.bindExternalModule(cx_mod_fid, "crypto", bundle.storage[cx_base + 3]);
+    try db.bindExternalModule(cx_mod_fid, "env", bundle.storage[cx_base + 4]);
+    try db.bindExternalModule(cx_mod_fid, "fs", bundle.storage[cx_base + 5]);
+    try db.bindExternalModule(cx_mod_fid, "http", bundle.storage[cx_base + 6]);
+    try db.bindExternalModule(cx_mod_fid, "io", bundle.storage[cx_base + 7]);
+    try db.bindExternalModule(cx_mod_fid, "math", bundle.storage[cx_base + 8]);
+    try db.bindExternalModule(cx_mod_fid, "mem", bundle.storage[cx_base + 9]);
+    try db.bindExternalModule(cx_mod_fid, "net", bundle.storage[cx_base + 10]);
+    try db.bindExternalModule(cx_mod_fid, "path", bundle.storage[cx_base + 11]);
+    try db.bindExternalModule(cx_mod_fid, "process", bundle.storage[cx_base + 12]);
+    try db.bindExternalModule(cx_mod_fid, "str", bundle.storage[cx_base + 13]);
+    try db.bindExternalModule(cx_mod_fid, "sync", bundle.storage[cx_base + 14]);
+    try db.bindExternalModule(cx_mod_fid, "time", bundle.storage[cx_base + 15]);
 
     bundle.count = CORE_MODULE_PATHS.len + CX_STDLIB_PATHS.len;
     if (probe_src_opt) |probe_src| {

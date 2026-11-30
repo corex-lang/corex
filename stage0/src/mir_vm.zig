@@ -740,6 +740,44 @@ const VmFutureKind = enum(u64) {
     join_task = 3,
     /// `TaskHandle[T].cancel()` future canceling a spawned task (`4`).
     cancel_task = 4,
+    /// `with_timeout(dur_ns, fut)` deadline-bounded future (`5`).
+    timeout_fut = 5,
+    /// `park_if_eq(word, expected)` futex-style leaf awaitable (`6`).
+    park_if_eq = 6,
+};
+
+/// State for an active `with_timeout` future stored in `MirVm.timeout_states`.
+const VmTimeoutState = struct {
+    /// Owned snapshot pointer holding the inner `Future[T]`.
+    inner_fut_ptr: SymbolicPtr,
+    /// Concrete `Future[T]` `TypeId` of `inner_fut_ptr`.
+    inner_fut_ty: TypeId,
+    /// Unwrapped inner output `TypeId` (`T`).
+    inner_out_ty: TypeId,
+    /// Outer `T!TimeoutError` result `TypeId`.
+    res_ty: TypeId,
+    /// Relative timeout duration in nanoseconds.
+    dur_ns: u64,
+    /// Absolute monotonic deadline in nanoseconds (set on first poll).
+    deadline_ns: u64 = 0,
+    /// Submitted `ReactorVTable.submit_io` timer token (`< 0` when none).
+    timer_token: i64 = -1,
+    /// Executor item (`0` = root, `task_id + 1` = spawned task) currently awaiting this timeout.
+    waiter_item: u32 = std.math.maxInt(u32),
+    /// `true` once the first poll has armed `deadline_ns`.
+    has_started: bool = false,
+    /// `true` once completed or canceled (prevents double-cancellation).
+    is_done: bool = false,
+};
+
+/// State for a `park_if_eq(word, expected)` future stored in `MirVm.park_states`.
+const VmParkIfEqState = struct {
+    /// Target `u32` atomic word pointer inspected on first poll.
+    word_ptr: SymbolicPtr,
+    /// Expected `u32` value required to suspend.
+    expected_u32: u32,
+    /// `true` once the first poll has checked `*word == expected`.
+    has_polled_once: bool = false,
 };
 
 /// Poll result returned by a single cooperative step in `MirVm`.
@@ -816,6 +854,8 @@ const VmTaskNode = struct {
 const VmTaskGroup = struct {
     /// Spawned `VmTaskNode` indices in registration order (`LIFO` reverse order on cancellation).
     task_ids: std.ArrayListUnmanaged(u32) = .empty,
+    /// Lazily allocated 8-byte `u64` backing flag for `group.token() -> CancelToken`.
+    cancel_flag_alloc: ComptimeAllocId = .none,
     /// `true` once `cancel_all()`, sibling `Err`, or parent cancellation triggers group-wide cancellation.
     is_canceled: bool = false,
     /// `true` once `async_task_group_exit` has drained/reaped this group.
@@ -851,6 +891,8 @@ pub const CANONICAL_F32_QNAN_BITS: u32 = 0x7FC0_0000;
 
 /// Lower 30-bit payload mask for `ComptimeAllocId`.
 const ALLOC_PAYLOAD_MASK: u32 = 0x3FFF_FFFF;
+/// Synthetic callable index used by `Waker.wake_fn` handles returned from `current_waker()`.
+const VM_BUILTIN_WAKER_FN_IDX: u32 = ALLOC_PAYLOAD_MASK - 2;
 /// Maximum host alignment supported by `BumpArena.allocAligned` (`16` bytes).
 const MAX_HOST_ALIGN_BYTES: usize = 16;
 
@@ -1397,6 +1439,12 @@ pub const MirVm = struct {
     task_groups: std.ArrayListUnmanaged(VmTaskGroup) = .empty,
     /// Active FIFO cooperative ready queue (`0` = root `block_on`, `task_id + 1` = spawned task).
     exec_ready_queue: std.ArrayListUnmanaged(u32) = .empty,
+    /// Waker notification inbox drained into `exec_ready_queue` by `block_on` / `TaskGroup` exit.
+    exec_waker_inbox: std.ArrayListUnmanaged(u32) = .empty,
+    /// Deadline-bounded `with_timeout` states indexed by `handle_id - 1`.
+    timeout_states: std.ArrayListUnmanaged(VmTimeoutState) = .empty,
+    /// Leaf `park_if_eq` states indexed by `handle_id - 1`.
+    park_states: std.ArrayListUnmanaged(VmParkIfEqState) = .empty,
     /// Currently polling executor item (`0` = root, `task_id + 1` = spawned task, `maxInt(u32)` = none).
     active_polling_item: u32 = std.math.maxInt(u32),
     /// `true` while executing a coroutine `cancel_bb` cleanup pad so `async_task_group_exit` cancels children.
@@ -1491,6 +1539,9 @@ pub const MirVm = struct {
         self.task_groups.deinit(self.allocator);
         self.task_nodes.deinit(self.allocator);
         self.exec_ready_queue.deinit(self.allocator);
+        self.exec_waker_inbox.deinit(self.allocator);
+        self.timeout_states.deinit(self.allocator);
+        self.park_states.deinit(self.allocator);
 
         if (self.host_sys_state) |*sys_st| {
             sys_st.deinit(self.allocator);
@@ -2375,8 +2426,8 @@ pub const MirVm = struct {
                 else
                     std.mem.readInt(u32, alloc_rec.bytes[start_off..][0..4], .little);
                 const target_alloc = findExactProvenance(alloc_rec, src_ptr.byte_offset) orelse {
+                    if (stored_off == 0) return SymbolicPtr.NULL;
                     if (self.isStdCoreOrOracleFrame(self.call_stack.items.len -| 1)) {
-                        if (stored_off == 0) return SymbolicPtr.NULL;
                         return self.virtualAddrToPtr(stored_off);
                     }
                     return self.failWithTrap(
@@ -4789,6 +4840,20 @@ pub const MirVm = struct {
         }
 
         const fn_idx = callable_idx.?;
+        if (fn_idx == VM_BUILTIN_WAKER_FN_IDX) {
+            if (call_site.args_len >= 1 and call_site.args_start < caller_body.extra_args.items.len) {
+                const arg0_vid = caller_body.extra_args.items[call_site.args_start];
+                const data_slot = self.call_stack.items[frame_idx].regs[arg0_vid];
+                if (data_slot.sym_ptr.byte_offset >= 1) {
+                    const woken_item: u32 = @intCast(data_slot.sym_ptr.byte_offset - 1);
+                    if (woken_item >= 1 and woken_item - 1 < self.task_nodes.items.len) {
+                        self.task_nodes.items[woken_item - 1].is_parked_on_join = false;
+                    }
+                    self.exec_waker_inbox.append(self.allocator, woken_item) catch return error.OutOfMemory;
+                }
+            }
+            return .{ .scalar_u64 = 0 };
+        }
         if (fn_idx == ALLOC_PAYLOAD_MASK - 1) {
             return self.failWithTrap(
                 error.UnresolvedCallee,
@@ -8758,6 +8823,22 @@ pub const MirVm = struct {
                 const fut_slot = self.call_stack.items[frame_idx].regs[args[0]];
                 return self.blockOnFutureInVm(fut_slot.sym_ptr, fut_ty, inst.type_id);
             },
+            .async_current_waker => {
+                self.context_op_counter += 1;
+                return self.evalAsyncCurrentWaker(inst.type_id);
+            },
+            .async_park_if_eq => {
+                self.context_op_counter += 1;
+                return self.evalAsyncParkIfEq(frame_idx, args, inst.type_id);
+            },
+            .async_with_timeout => {
+                self.context_op_counter += 1;
+                return self.evalAsyncWithTimeout(frame_idx, args, inst.type_id);
+            },
+            .async_for_each_chunk => {
+                self.context_op_counter += 1;
+                return self.evalAsyncForEachChunk(frame_idx, args, inst.type_id);
+            },
             .implements => {
                 const is_impl = type_system.evalStaticImplements(
                     self.pool,
@@ -9774,6 +9855,119 @@ pub const MirVm = struct {
                 }
                 const snap = try self.allocSnapshotForType(dst_ty, true);
                 try self.writeScalarBytes(snap, 0, &out_buf);
+                self.sealSnapshot(snap);
+                return .{ .sym_ptr = snap };
+            },
+            .simd_rotl, .simd_rotr, .simd_shl, .simd_shr => {
+                if (args.len < 2) return .{ .sym_ptr = SymbolicPtr.NULL };
+                const dst_ty = self.pool.unwrapUnderlyingType(inst.type_id);
+                const dst_node = self.pool.getNode(dst_ty);
+                if (dst_node.tag != .array_ty) return .{ .sym_ptr = SymbolicPtr.NULL };
+                const lane_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(dst_node.lhs));
+                const lane_count: usize = dst_node.rhs;
+                const lane_info = resolveIntInfo(self.pool, lane_ty, self.options.target_layout) orelse
+                    return .{ .sym_ptr = SymbolicPtr.NULL };
+                const lane_bits: u32 = lane_info.bits;
+                const lane_bytes: usize = lane_bits / 8;
+                const total_bytes: usize = @min(lane_count * lane_bytes, 64);
+                const lane_mask: u64 = if (lane_bits >= 64)
+                    std.math.maxInt(u64)
+                else
+                    (@as(u64, 1) << @as(u6, @intCast(lane_bits))) - 1;
+                const bits_raw = try self.readIntBitsFromSlot(
+                    self.call_stack.items[frame_idx].regs[args[1]],
+                    body.getInst(MirValueId.fromInt(args[1])).type_id,
+                );
+                const bits_u32: u32 = @truncate(@as(u128, @bitCast(bits_raw)));
+                var src_buf: [64]u8 = @splat(0);
+                var out_buf: [64]u8 = @splat(0);
+                try self.readScalarBytes(self.call_stack.items[frame_idx].regs[args[0]].sym_ptr, 0, src_buf[0..total_bytes]);
+                for (0..lane_count) |i| {
+                    const base_off = i * lane_bytes;
+                    if (base_off + lane_bytes > total_bytes) break;
+                    var raw_lane: u64 = 0;
+                    for (0..lane_bytes) |b_idx| {
+                        raw_lane |= @as(u64, src_buf[base_off + b_idx]) << @as(u6, @intCast(b_idx * 8));
+                    }
+                    const out_lane: u64 = switch (kind) {
+                        .simd_shl => if (bits_u32 >= lane_bits)
+                            0
+                        else
+                            (raw_lane << @as(u6, @intCast(bits_u32))) & lane_mask,
+                        .simd_shr => blk_shr: {
+                            if (!lane_info.is_signed) {
+                                break :blk_shr if (bits_u32 >= lane_bits)
+                                    0
+                                else
+                                    raw_lane >> @as(u6, @intCast(bits_u32));
+                            }
+                            const sign_shift: u6 = @intCast(64 - lane_bits);
+                            const signed_val: i64 = (@as(i64, @bitCast(raw_lane << sign_shift))) >> sign_shift;
+                            if (bits_u32 >= lane_bits) {
+                                break :blk_shr if (signed_val < 0) lane_mask else 0;
+                            }
+                            const shifted_signed = signed_val >> @as(u6, @intCast(bits_u32));
+                            break :blk_shr @as(u64, @bitCast(shifted_signed)) & lane_mask;
+                        },
+                        .simd_rotl => blk_rotl: {
+                            const rot: u32 = bits_u32 & (lane_bits - 1);
+                            if (rot == 0) break :blk_rotl raw_lane & lane_mask;
+                            const sh_l: u6 = @intCast(rot);
+                            const sh_r: u6 = @intCast(lane_bits - rot);
+                            break :blk_rotl (((raw_lane & lane_mask) << sh_l) | ((raw_lane & lane_mask) >> sh_r)) & lane_mask;
+                        },
+                        .simd_rotr => blk_rotr: {
+                            const rot: u32 = bits_u32 & (lane_bits - 1);
+                            if (rot == 0) break :blk_rotr raw_lane & lane_mask;
+                            const sh_r: u6 = @intCast(rot);
+                            const sh_l: u6 = @intCast(lane_bits - rot);
+                            break :blk_rotr (((raw_lane & lane_mask) >> sh_r) | ((raw_lane & lane_mask) << sh_l)) & lane_mask;
+                        },
+                        else => unreachable,
+                    };
+                    for (0..lane_bytes) |b_idx| {
+                        out_buf[base_off + b_idx] = @truncate(out_lane >> @as(u6, @intCast(b_idx * 8)));
+                    }
+                }
+                const snap = try self.allocSnapshotForType(dst_ty, true);
+                try self.writeScalarBytes(snap, 0, out_buf[0..total_bytes]);
+                self.sealSnapshot(snap);
+                return .{ .sym_ptr = snap };
+            },
+            .simd_shuffle => {
+                if (args.len < 2) return .{ .sym_ptr = SymbolicPtr.NULL };
+                const dst_ty = self.pool.unwrapUnderlyingType(inst.type_id);
+                const dst_node = self.pool.getNode(dst_ty);
+                if (dst_node.tag != .array_ty) return .{ .sym_ptr = SymbolicPtr.NULL };
+                const lane_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(dst_node.lhs));
+                const lane_count: usize = dst_node.rhs;
+                const lane_lay = type_system.computeTypeLayoutWithPool(
+                    self.pool,
+                    self.sym_table,
+                    lane_ty,
+                    self.options.target_layout,
+                );
+                const lane_bytes: usize = @intCast(lane_lay.byte_size);
+                const vec_bytes: usize = @min(lane_count * lane_bytes, 512);
+                const mask_bytes: usize = @min(lane_count * 4, 256);
+                var src_buf: [512]u8 = @splat(0);
+                var mask_buf: [256]u8 = @splat(0);
+                var out_buf: [512]u8 = @splat(0);
+                try self.readScalarBytes(self.call_stack.items[frame_idx].regs[args[0]].sym_ptr, 0, src_buf[0..vec_bytes]);
+                try self.readScalarBytes(self.call_stack.items[frame_idx].regs[args[1]].sym_ptr, 0, mask_buf[0..mask_bytes]);
+                for (0..lane_count) |i| {
+                    if ((i + 1) * 4 > mask_bytes or (i + 1) * lane_bytes > vec_bytes) break;
+                    const mask_u32 = std.mem.readInt(u32, mask_buf[i * 4 ..][0..4], .little);
+                    const src_idx: usize = @as(usize, mask_u32) & (lane_count - 1);
+                    if ((src_idx + 1) * lane_bytes <= vec_bytes) {
+                        @memcpy(
+                            out_buf[i * lane_bytes ..][0..lane_bytes],
+                            src_buf[src_idx * lane_bytes ..][0..lane_bytes],
+                        );
+                    }
+                }
+                const snap = try self.allocSnapshotForType(dst_ty, true);
+                try self.writeScalarBytes(snap, 0, out_buf[0..vec_bytes]);
                 self.sealSnapshot(snap);
                 return .{ .sym_ptr = snap };
             },
@@ -10923,7 +11117,7 @@ pub const MirVm = struct {
         };
     }
 
-    /// Evaluates `async_cancel` (`handle.cancel()`, `group.cancel_all()`, and `group.is_canceled()`).
+    /// Evaluates `async_cancel` (`handle.cancel()`, `group.cancel_all()`, `group.is_canceled()`, `group.token()`).
     fn evalAsyncCancel(
         self: *MirVm,
         frame_idx: usize,
@@ -10933,11 +11127,42 @@ pub const MirVm = struct {
         if (args.len < 1) return .{ .scalar_u64 = 0 };
         const ret_ty = self.pool.unwrapUnderlyingType(ret_raw_ty);
 
-        // [1] `group.is_canceled()` (`args.len >= 2`, returns `bool`):
+        // [1] `group.is_canceled()` (`flag == 1`) or `group.token()` (`flag == 2`):
         if (args.len >= 2 or ret_ty == .bool_ty) {
+            const caller_body = self.call_stack.items[frame_idx].body;
+            const flag_val: u64 = if (args.len >= 2)
+                @truncate(@as(u128, @bitCast(try self.readIntBitsFromSlot(
+                    self.call_stack.items[frame_idx].regs[args[1]],
+                    caller_body.getInst(MirValueId.fromInt(args[1])).type_id,
+                ))))
+            else
+                1;
             const group_ref_ptr = self.call_stack.items[frame_idx].regs[args[0]].sym_ptr;
             const group_handle = try self.readPointerAt(group_ref_ptr, self.options.target_layout.ptr_align_log2);
             const group_id = group_handle.byte_offset -| 1;
+            if (flag_val == 2) {
+                var flag_ptr = SymbolicPtr.NULL;
+                if (group_id < self.task_groups.items.len) {
+                    var flag_alloc = self.task_groups.items[group_id].cancel_flag_alloc;
+                    if (flag_alloc == .none) {
+                        flag_alloc = try self.allocMemory(8, 3, true, false, true, 0, self.active_inst_span);
+                        self.task_groups.items[group_id].cancel_flag_alloc = flag_alloc;
+                        var init_buf: [8]u8 = @splat(0);
+                        std.mem.writeInt(
+                            u64,
+                            &init_buf,
+                            @intFromBool(self.task_groups.items[group_id].is_canceled),
+                            .little,
+                        );
+                        try self.writeScalarBytes(.{ .alloc_id = flag_alloc, .byte_offset = 0 }, 3, &init_buf);
+                    }
+                    flag_ptr = .{ .alloc_id = flag_alloc, .byte_offset = 0 };
+                }
+                const tok_snap = try self.allocSnapshotForType(ret_ty, true);
+                try self.writePointerAt(tok_snap, self.options.target_layout.ptr_align_log2, flag_ptr);
+                self.sealSnapshot(tok_snap);
+                return .{ .sym_ptr = tok_snap };
+            }
             const is_canc = group_id < self.task_groups.items.len and self.task_groups.items[group_id].is_canceled;
             return .{ .scalar_u64 = @intFromBool(is_canc) };
         }
@@ -10960,6 +11185,12 @@ pub const MirVm = struct {
     fn cancelAllTasksInGroup(self: *MirVm, group_id: u32) VmEvalError!void {
         if (group_id >= self.task_groups.items.len) return;
         self.task_groups.items[group_id].is_canceled = true;
+        const flag_alloc = self.task_groups.items[group_id].cancel_flag_alloc;
+        if (flag_alloc != .none) {
+            var one_buf: [8]u8 = @splat(0);
+            std.mem.writeInt(u64, &one_buf, 1, .little);
+            try self.writeScalarBytes(.{ .alloc_id = flag_alloc, .byte_offset = 0 }, 3, &one_buf);
+        }
         var rev_idx = self.task_groups.items[group_id].task_ids.items.len;
         while (rev_idx > 0) {
             rev_idx -= 1;
@@ -11016,7 +11247,452 @@ pub const MirVm = struct {
         }
         if (kind_raw == @backingInt(VmFutureKind.coro_frame) and handle_id > 0) {
             try self.cancelCoroFrame(@intCast(handle_id - 1));
+        } else if (kind_raw == @backingInt(VmFutureKind.timeout_fut) and handle_id > 0) {
+            const t_idx: usize = @intCast(handle_id - 1);
+            if (t_idx < self.timeout_states.items.len and !self.timeout_states.items[t_idx].is_done) {
+                self.timeout_states.items[t_idx].is_done = true;
+                const tok_val = self.timeout_states.items[t_idx].timer_token;
+                if (tok_val >= 0) {
+                    self.timeout_states.items[t_idx].timer_token = -1;
+                    try self.cancelReactorTimerIfPresent(@intCast(tok_val));
+                }
+                const inner_ptr = self.timeout_states.items[t_idx].inner_fut_ptr;
+                const inner_ty = self.timeout_states.items[t_idx].inner_fut_ty;
+                try self.cancelFutureAtPtr(inner_ptr, inner_ty);
+            }
         }
+    }
+
+    /// Extracts a single-pointer capability field (`CancelToken.flag_ptr`, `Reactor.vtable`, `ReactorCtx.state`) from `context`.
+    fn extractContextPtrSlot(self: *MirVm, slot_idx: usize) SymbolicPtr {
+        if (slot_idx >= self.context_slots_init.len or !self.context_slots_init[slot_idx]) return SymbolicPtr.NULL;
+        const stored_repr = classifyValueRepr(
+            self.pool,
+            self.sym_table,
+            self.context_slot_types[slot_idx],
+            self.options.target_layout,
+        );
+        return switch (stored_repr) {
+            .inline_ptr => self.context_slots[slot_idx].sym_ptr,
+            .by_value_snapshot => self.readPointerAt(self.context_slots[slot_idx].sym_ptr, 0) catch SymbolicPtr.NULL,
+            .inline_scalar => SymbolicPtr.NULL,
+        };
+    }
+
+    /// Returns `true` when `context.cancel_token` (`slot 7`) points to a non-zero `u64` flag.
+    fn isActiveCancelTokenCanceled(self: *MirVm) VmEvalError!bool {
+        const flag_ptr = self.extractContextPtrSlot(7);
+        if (flag_ptr.alloc_id.isNullOrNone()) return false;
+        var flag_buf: [8]u8 = @splat(0);
+        try self.readScalarBytes(flag_ptr, 0, &flag_buf);
+        return std.mem.readInt(u64, &flag_buf, .little) != 0;
+    }
+
+    /// Queries monotonic nanoseconds from `context.reactor.vtable.monotonic_ns` or host OS clock (`oracle` mode).
+    fn queryActiveMonotonicNs(self: *MirVm) VmEvalError!u64 {
+        const ptr_width: u32 = self.options.target_layout.ptr_byte_size;
+        const vtable_ptr = self.extractContextPtrSlot(8);
+        if (!vtable_ptr.alloc_id.isNullOrNone()) {
+            const cb_ptr = self.readPointerAt(vtable_ptr, 0) catch SymbolicPtr.NULL;
+            if (cb_ptr.alloc_id.isFnAddr()) {
+                const fn_idx = cb_ptr.alloc_id.payloadIndex();
+                if (fn_idx < self.callables.items.len) {
+                    if (self.callables.items[fn_idx].body) |cb_body| {
+                        const rctx_ptr = self.extractContextPtrSlot(9);
+                        const call_res = try self.invokeBodyInternal(
+                            cb_body,
+                            &[1]RegSlot{.{ .sym_ptr = rctx_ptr }},
+                            &.{},
+                            self.active_inst_span,
+                        );
+                        return call_res.scalar_u64;
+                    }
+                }
+            }
+        }
+        _ = ptr_width;
+        if (self.options.is_oracle_runtime_mode) {
+            if (builtin.os.tag == .windows) {
+                const win_qpc = struct {
+                    extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) i32;
+                    extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) i32;
+                };
+                var counter: i64 = 0;
+                var freq: i64 = 0;
+                _ = win_qpc.QueryPerformanceCounter(&counter);
+                _ = win_qpc.QueryPerformanceFrequency(&freq);
+                if (counter > 0 and freq > 0) {
+                    const scaled: u128 = (@as(u128, @intCast(counter)) * 1_000_000_000) / @as(u128, @intCast(freq));
+                    return @intCast(@min(scaled, std.math.maxInt(u64)));
+                }
+            } else if (builtin.os.tag != .wasi and builtin.os.tag != .freestanding) {
+                var ts: std.c.timespec = undefined;
+                if (std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts) == 0) {
+                    const secs: u64 = if (ts.sec > 0) @intCast(ts.sec) else 0;
+                    const nsecs: u64 = if (ts.nsec > 0) @intCast(ts.nsec) else 0;
+                    return secs *| 1_000_000_000 +| nsecs;
+                }
+            }
+        }
+        return self.steps_executed *| 1_000;
+    }
+
+    /// Submits a `SIM_OP_TIMER` (`kind = 5`) `IoSubmission` to `context.reactor.vtable.submit_io` if present.
+    fn submitReactorTimerIfPresent(self: *MirVm, dur_ns: u64, slot_idx: u32) VmEvalError!i64 {
+        const ptr_width: u32 = self.options.target_layout.ptr_byte_size;
+        const vtable_ptr = self.extractContextPtrSlot(8);
+        if (vtable_ptr.alloc_id.isNullOrNone()) return -1;
+        const submit_slot_ptr = self.advanceSymbolicPtr(vtable_ptr, @as(u64, ptr_width) * 3) catch return -1;
+        const cb_ptr = self.readPointerAt(submit_slot_ptr, 0) catch SymbolicPtr.NULL;
+        if (!cb_ptr.alloc_id.isFnAddr()) return -1;
+        const fn_idx = cb_ptr.alloc_id.payloadIndex();
+        if (fn_idx >= self.callables.items.len) return -1;
+        const cb_body = self.callables.items[fn_idx].body orelse return -1;
+
+        const sub_bytes: u64 = if (ptr_width == 8) 32 else 28;
+        const sub_alloc = try self.allocMemory(sub_bytes, 3, true, false, true, 0, self.active_inst_span);
+        const sub_ptr = SymbolicPtr{ .alloc_id = sub_alloc, .byte_offset = 0 };
+        var hdr_buf: [16]u8 = @splat(0);
+        hdr_buf[0] = 5; // `SIM_OP_TIMER`
+        std.mem.writeInt(i32, hdr_buf[4..8], -1, .little);
+        std.mem.writeInt(u64, hdr_buf[8..16], dur_ns, .little);
+        try self.writeScalarBytes(sub_ptr, 0, &hdr_buf);
+        try self.writePointerAt(try self.advanceSymbolicPtr(sub_ptr, 16), 0, SymbolicPtr.NULL);
+        var tail_buf: [8]u8 = @splat(0);
+        std.mem.writeInt(u32, tail_buf[4..8], slot_idx, .little);
+        try self.writeScalarBytes(try self.advanceSymbolicPtr(sub_ptr, 16 + ptr_width), 0, &tail_buf);
+
+        const rctx_ptr = self.extractContextPtrSlot(9);
+        const res = try self.invokeBodyInternal(
+            cb_body,
+            &[2]RegSlot{ .{ .sym_ptr = rctx_ptr }, .{ .sym_ptr = sub_ptr } },
+            &.{},
+            self.active_inst_span,
+        );
+        const signed_res: i64 = @bitCast(res.scalar_u64);
+        return if (signed_res == std.math.minInt(i64)) -1 else signed_res;
+    }
+
+    /// Cancels an active `SIM_OP_TIMER` token via `context.reactor.vtable.cancel_io` if present.
+    fn cancelReactorTimerIfPresent(self: *MirVm, token: u64) VmEvalError!void {
+        const ptr_width: u32 = self.options.target_layout.ptr_byte_size;
+        const vtable_ptr = self.extractContextPtrSlot(8);
+        if (vtable_ptr.alloc_id.isNullOrNone()) return;
+        const cancel_slot_ptr = self.advanceSymbolicPtr(vtable_ptr, @as(u64, ptr_width) * 4) catch return;
+        const cb_ptr = self.readPointerAt(cancel_slot_ptr, 0) catch SymbolicPtr.NULL;
+        if (!cb_ptr.alloc_id.isFnAddr()) return;
+        const fn_idx = cb_ptr.alloc_id.payloadIndex();
+        if (fn_idx >= self.callables.items.len) return;
+        const cb_body = self.callables.items[fn_idx].body orelse return;
+        const rctx_ptr = self.extractContextPtrSlot(9);
+        if (cb_body.param_count >= 3) {
+            const slot_u32: u32 = @truncate(token);
+            const gen_u16: u16 = @truncate(token >> 32);
+            _ = try self.invokeBodyInternal(
+                cb_body,
+                &[3]RegSlot{
+                    .{ .sym_ptr = rctx_ptr },
+                    .{ .scalar_u64 = slot_u32 },
+                    .{ .scalar_u64 = gen_u16 },
+                },
+                &.{},
+                self.active_inst_span,
+            );
+        } else {
+            _ = try self.invokeBodyInternal(
+                cb_body,
+                &[2]RegSlot{ .{ .sym_ptr = rctx_ptr }, .{ .scalar_u64 = token } },
+                &.{},
+                self.active_inst_span,
+            );
+        }
+    }
+
+    /// Invokes `context.reactor.vtable.poll_or_park(rctx, cqes, 16, true)` when ready queue and inbox are empty.
+    fn invokeReactorPollOrParkIfPresent(self: *MirVm) VmEvalError!bool {
+        const ptr_width: u32 = self.options.target_layout.ptr_byte_size;
+        const vtable_ptr = self.extractContextPtrSlot(8);
+        if (vtable_ptr.alloc_id.isNullOrNone()) return false;
+        const poll_slot_ptr = self.advanceSymbolicPtr(vtable_ptr, @as(u64, ptr_width) * 5) catch return false;
+        const cb_ptr = self.readPointerAt(poll_slot_ptr, 0) catch SymbolicPtr.NULL;
+        if (!cb_ptr.alloc_id.isFnAddr()) return false;
+        const fn_idx = cb_ptr.alloc_id.payloadIndex();
+        if (fn_idx >= self.callables.items.len) return false;
+        const cb_body = self.callables.items[fn_idx].body orelse return false;
+
+        const cqe_alloc = try self.allocMemory(16 * 24, 3, true, false, true, 0, self.active_inst_span);
+        const cqe_ptr = SymbolicPtr{ .alloc_id = cqe_alloc, .byte_offset = 0 };
+        var zero_cqes: [16 * 24]u8 = @splat(0);
+        try self.writeScalarBytes(cqe_ptr, 0, &zero_cqes);
+        const rctx_ptr = self.extractContextPtrSlot(9);
+        const res = try self.invokeBodyInternal(
+            cb_body,
+            &[4]RegSlot{
+                .{ .sym_ptr = rctx_ptr },
+                .{ .sym_ptr = cqe_ptr },
+                .{ .scalar_u64 = 16 },
+                .{ .scalar_u64 = 1 },
+            },
+            &.{},
+            self.active_inst_span,
+        );
+        return res.scalar_u64 > 0 or self.exec_waker_inbox.items.len > 0;
+    }
+
+    /// Evaluates `async_current_waker() -> Waker`.
+    fn evalAsyncCurrentWaker(self: *MirVm, waker_ty: TypeId) VmEvalError!RegSlot {
+        const ptr_width: u32 = self.options.target_layout.ptr_byte_size;
+        const ptr_align = self.options.target_layout.ptr_align_log2;
+        const snap = try self.allocSnapshotForType(waker_ty, true);
+        if (self.active_polling_item != std.math.maxInt(u32)) {
+            try self.writePointerAt(snap, ptr_align, .{
+                .alloc_id = self.dangling_empty_alloc,
+                .byte_offset = self.active_polling_item + 1,
+            });
+            try self.writePointerAt(try self.advanceSymbolicPtr(snap, ptr_width), ptr_align, .{
+                .alloc_id = ComptimeAllocId.fromFnIndex(VM_BUILTIN_WAKER_FN_IDX),
+                .byte_offset = 0,
+            });
+        } else {
+            try self.writePointerAt(snap, ptr_align, SymbolicPtr.NULL);
+            try self.writePointerAt(try self.advanceSymbolicPtr(snap, ptr_width), ptr_align, SymbolicPtr.NULL);
+        }
+        self.sealSnapshot(snap);
+        return .{ .sym_ptr = snap };
+    }
+
+    /// Evaluates `async_park_if_eq(word, expected) -> Future[unit]`.
+    fn evalAsyncParkIfEq(
+        self: *MirVm,
+        frame_idx: usize,
+        args: []const u32,
+        fut_raw_ty: TypeId,
+    ) VmEvalError!RegSlot {
+        const fut_ty = self.pool.unwrapUnderlyingType(fut_raw_ty);
+        if (args.len < 2) return self.makeFutureSnapshot(fut_ty, 0, .empty, 0, .unit_ty);
+        const caller_body = self.call_stack.items[frame_idx].body;
+        const word_ptr = self.call_stack.items[frame_idx].regs[args[0]].sym_ptr;
+        const exp_bits = try self.readIntBitsFromSlot(
+            self.call_stack.items[frame_idx].regs[args[1]],
+            caller_body.getInst(MirValueId.fromInt(args[1])).type_id,
+        );
+        const park_id: u32 = @intCast(self.park_states.items.len);
+        self.park_states.append(self.allocator, .{
+            .word_ptr = word_ptr,
+            .expected_u32 = @truncate(@as(u128, @bitCast(exp_bits))),
+        }) catch return error.OutOfMemory;
+        return self.makeFutureSnapshot(fut_ty, park_id + 1, .park_if_eq, 0, .unit_ty);
+    }
+
+    /// Evaluates `async_with_timeout(dur_ns, fut) -> Future[T!TimeoutError]`.
+    fn evalAsyncWithTimeout(
+        self: *MirVm,
+        frame_idx: usize,
+        args: []const u32,
+        fut_raw_ty: TypeId,
+    ) VmEvalError!RegSlot {
+        const fut_ty = self.pool.unwrapUnderlyingType(fut_raw_ty);
+        const res_ty = self.pool.unwrapUnderlyingType(self.pool.getFutureOutputType(fut_ty) orelse .unit_ty);
+        if (args.len < 2) return self.makeFutureSnapshot(fut_ty, 0, .empty, 0, res_ty);
+        const caller_body = self.call_stack.items[frame_idx].body;
+        const dur_bits = try self.readIntBitsFromSlot(
+            self.call_stack.items[frame_idx].regs[args[0]],
+            caller_body.getInst(MirValueId.fromInt(args[0])).type_id,
+        );
+        const dur_ns: u64 = @truncate(@as(u128, @bitCast(dur_bits)));
+        const inner_fut_ty = self.pool.unwrapUnderlyingType(caller_body.getInst(MirValueId.fromInt(args[1])).type_id);
+        const inner_out_ty = self.pool.unwrapUnderlyingType(
+            self.pool.getFutureOutputType(inner_fut_ty) orelse .unit_ty,
+        );
+        const src_fut_ptr = self.call_stack.items[frame_idx].regs[args[1]].sym_ptr;
+        const ptr_width: u32 = self.options.target_layout.ptr_byte_size;
+        const inner_lay = type_system.computeTypeLayoutWithPool(
+            self.pool,
+            self.sym_table,
+            inner_fut_ty,
+            self.options.target_layout,
+        );
+        const owned_fut_id = try self.allocMemory(
+            @max(inner_lay.byte_size, @as(u64, ptr_width) * 4),
+            @max(inner_lay.align_log2, self.options.target_layout.ptr_align_log2),
+            true,
+            false,
+            true,
+            0,
+            self.active_inst_span,
+        );
+        const owned_fut_ptr = SymbolicPtr{ .alloc_id = owned_fut_id, .byte_offset = 0 };
+        try self.copyMemoryRange(owned_fut_ptr, src_fut_ptr, inner_lay.byte_size, 0);
+        if (src_fut_ptr.alloc_id.domain() == .vm_alloc) {
+            const src_idx = src_fut_ptr.alloc_id.payloadIndex();
+            if (src_idx > 1 and src_idx < self.allocations.items.len and self.allocations.items[src_idx].is_mutable) {
+                try self.writeUsizeAt(try self.advanceSymbolicPtr(src_fut_ptr, ptr_width), 0);
+            }
+        }
+        const timeout_id: u32 = @intCast(self.timeout_states.items.len);
+        self.timeout_states.append(self.allocator, .{
+            .inner_fut_ptr = owned_fut_ptr,
+            .inner_fut_ty = inner_fut_ty,
+            .inner_out_ty = inner_out_ty,
+            .res_ty = res_ty,
+            .dur_ns = dur_ns,
+        }) catch return error.OutOfMemory;
+        return self.makeFutureSnapshot(fut_ty, timeout_id + 1, .timeout_fut, 0, res_ty);
+    }
+
+    /// Constructs `.Ok(ok_slot)` or `.Err(err_code)` (`1` = `Elapsed`, `2` = `Canceled`) for `T!TimeoutError`.
+    fn buildTimeoutResultSlot(
+        self: *MirVm,
+        res_ty: TypeId,
+        ok_ty: TypeId,
+        ok_slot: ?RegSlot,
+        err_code: u8,
+    ) VmEvalError!RegSlot {
+        const unwrapped_res = self.pool.unwrapUnderlyingType(res_ty);
+        const res_snap = try self.allocSnapshotForType(unwrapped_res, true);
+        const sum_lay = type_system.computeSumMemoryLayout(
+            self.pool,
+            self.sym_table,
+            unwrapped_res,
+            self.options.target_layout,
+        );
+        const payload_ptr = try self.advanceSymbolicPtr(res_snap, sum_lay.payload_offset);
+        if (ok_slot) |val_slot| {
+            try self.writeSumDiscriminantAt(res_snap, unwrapped_res, 0);
+            if (ok_ty != .unit_ty) {
+                try self.storeTypedSlotToMemory(payload_ptr, ok_ty, val_slot);
+            }
+        } else {
+            try self.writeSumDiscriminantAt(res_snap, unwrapped_res, 1);
+            try self.writeScalarBytes(payload_ptr, 0, &[1]u8{err_code});
+        }
+        return self.loadTypedSlotFromMemory(res_snap, unwrapped_res);
+    }
+
+    /// Evaluates `TaskGroup.for_each_chunk_mut(group_ref, slice, chunk_size, closure)`.
+    fn evalAsyncForEachChunk(
+        self: *MirVm,
+        frame_idx: usize,
+        args: []const u32,
+        ret_raw_ty: TypeId,
+    ) VmEvalError!RegSlot {
+        const ret_ty = self.pool.unwrapUnderlyingType(ret_raw_ty);
+        if (args.len < 4) return .{ .scalar_u64 = 0 };
+        const caller_body = self.call_stack.items[frame_idx].body;
+        const group_ref_ptr = self.call_stack.items[frame_idx].regs[args[0]].sym_ptr;
+        const group_handle = try self.readPointerAt(group_ref_ptr, self.options.target_layout.ptr_align_log2);
+        const group_id = group_handle.byte_offset -| 1;
+
+        const slice_slot = self.call_stack.items[frame_idx].regs[args[1]];
+        const slice_ref_ty = self.pool.unwrapUnderlyingType(caller_body.getInst(MirValueId.fromInt(args[1])).type_id);
+        const slice_ref_node = self.pool.getNode(slice_ref_ty);
+        const slice_inner_ty = if (slice_ref_node.tag == .mut_ref_ty or slice_ref_node.tag == .ref_ty)
+            self.pool.unwrapUnderlyingType(TypeId.fromInt(slice_ref_node.lhs))
+        else
+            slice_ref_ty;
+        const elem_ty = TypeId.fromInt(self.pool.getNode(slice_inner_ty).lhs);
+        const elem_lay = type_system.computeTypeLayoutWithPool(
+            self.pool,
+            self.sym_table,
+            elem_ty,
+            self.options.target_layout,
+        );
+        const fat = try self.readFatSliceParts(slice_slot.sym_ptr);
+        const raw_chunk_sz = try self.readIntBitsFromSlot(
+            self.call_stack.items[frame_idx].regs[args[2]],
+            caller_body.getInst(MirValueId.fromInt(args[2])).type_id,
+        );
+        const eff_chunk_sz: u64 = @max(@as(u64, @truncate(@as(u128, @bitCast(raw_chunk_sz)))), 1);
+
+        const clos_slot = self.call_stack.items[frame_idx].regs[args[3]];
+        const clos_ty = self.pool.unwrapUnderlyingType(caller_body.getInst(MirValueId.fromInt(args[3])).type_id);
+
+        // Unpack target callable + optional captured closure environment:
+        var callable_idx: ?u32 = null;
+        var cap_args: std.ArrayListUnmanaged(RegSlot) = .empty;
+        defer cap_args.deinit(self.allocator);
+        if (clos_slot.sym_ptr.alloc_id.isFnAddr()) {
+            callable_idx = clos_slot.sym_ptr.alloc_id.payloadIndex();
+        } else if (self.pool.getNode(clos_ty).tag == .closure_ty) {
+            const fn_ptr = try self.readPointerAt(
+                try self.advanceSymbolicPtr(clos_slot.sym_ptr, self.options.target_layout.ptr_byte_size),
+                self.options.target_layout.ptr_align_log2,
+            );
+            if (fn_ptr.alloc_id.isFnAddr()) {
+                callable_idx = fn_ptr.alloc_id.payloadIndex();
+                if (callable_idx.? < self.callables.items.len) {
+                    if (self.callables.items[callable_idx.?].body) |closure_body| {
+                        const capture_count = closure_body.param_count -| 2;
+                        if (capture_count > 0) {
+                            const cap_env_ptr = try self.readPointerAt(
+                                clos_slot.sym_ptr,
+                                self.options.target_layout.ptr_align_log2,
+                            );
+                            var cur_off: u64 = 0;
+                            for (0..capture_count) |cap_i| {
+                                const cap_ty = closure_body.locals.items[1 + cap_i].type_id;
+                                const cap_lay = type_system.computeTypeLayoutWithPool(
+                                    self.pool,
+                                    self.sym_table,
+                                    cap_ty,
+                                    self.options.target_layout,
+                                );
+                                if (cap_lay.byte_size == 0) {
+                                    cap_args.append(self.allocator, .{ .scalar_u64 = 0 }) catch return error.OutOfMemory;
+                                    continue;
+                                }
+                                cur_off = std.mem.alignForward(u64, cur_off, @max(@as(u64, cap_lay.align_bytes), 1));
+                                const cap_ptr = try self.advanceSymbolicPtr(cap_env_ptr, cur_off);
+                                const cap_val = try self.loadTypedSlotFromMemory(cap_ptr, cap_ty);
+                                cap_args.append(self.allocator, cap_val) catch return error.OutOfMemory;
+                                cur_off += cap_lay.byte_size;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const cb_idx = callable_idx orelse return .{ .scalar_u64 = 0 };
+        if (cb_idx >= self.callables.items.len) return .{ .scalar_u64 = 0 };
+        const cb_body = self.callables.items[cb_idx].body orelse return .{ .scalar_u64 = 0 };
+
+        var call_args: std.ArrayListUnmanaged(RegSlot) = .empty;
+        defer call_args.deinit(self.allocator);
+        var chunk_idx: u64 = 0;
+        var offset_elems: u64 = 0;
+        while (offset_elems < fat.elem_len) {
+            if (group_id < self.task_groups.items.len and self.task_groups.items[group_id].is_canceled) {
+                break;
+            }
+            const rem_elems = fat.elem_len - offset_elems;
+            const this_len = @min(eff_chunk_sz, rem_elems);
+            const byte_delta = offset_elems * elem_lay.byte_size;
+            const sub_ptr = if (byte_delta == 0)
+                fat.data_ptr
+            else
+                try self.advanceSymbolicPtr(fat.data_ptr, byte_delta);
+            const sub_slice_slot = try self.makeFatSliceSlot(slice_ref_ty, sub_ptr, this_len);
+
+            call_args.clearRetainingCapacity();
+            call_args.appendSlice(self.allocator, cap_args.items) catch return error.OutOfMemory;
+            call_args.append(self.allocator, .{ .scalar_u64 = chunk_idx }) catch return error.OutOfMemory;
+            call_args.append(self.allocator, sub_slice_slot) catch return error.OutOfMemory;
+
+            const chunk_res = try self.invokeBodyInternal(cb_body, call_args.items, &.{}, self.active_inst_span);
+            if (self.pool.getNode(ret_ty).tag == .result_ty and try self.isResultSlotErr(chunk_res, ret_ty)) {
+                try self.cancelAllTasksInGroup(group_id);
+                return chunk_res;
+            }
+            offset_elems += this_len;
+            chunk_idx += 1;
+        }
+
+        if (self.pool.getNode(ret_ty).tag == .result_ty) {
+            const ok_snap = try self.allocSnapshotForType(ret_ty, true);
+            try self.writeSumDiscriminantAt(ok_snap, ret_ty, 0);
+            return self.loadTypedSlotFromMemory(ok_snap, ret_ty);
+        }
+        return .{ .scalar_u64 = 0 };
     }
 
     /// Cancels `coro_frames[coro_id]`: drops unpolled non-`Copy` args at `state == 0` or runs `cancel_bb`.
@@ -11132,6 +11808,34 @@ pub const MirVm = struct {
                     }
                 }
                 if (!has_stepped_outer) {
+                    if (self.exec_waker_inbox.items.len > 0 or try self.invokeReactorPollOrParkIfPresent()) {
+                        for (self.exec_waker_inbox.items) |woken_item| {
+                            if (woken_item >= 1 and woken_item - 1 < self.task_nodes.items.len) {
+                                self.task_nodes.items[woken_item - 1].is_parked_on_join = false;
+                            }
+                            self.exec_ready_queue.append(self.allocator, woken_item) catch return error.OutOfMemory;
+                        }
+                        self.exec_waker_inbox.clearRetainingCapacity();
+                        for (self.timeout_states.items) |*t_st| {
+                            if (!t_st.is_done and t_st.has_started and t_st.waiter_item != std.math.maxInt(u32)) {
+                                if (t_st.waiter_item >= 1 and t_st.waiter_item - 1 < self.task_nodes.items.len) {
+                                    self.task_nodes.items[t_st.waiter_item - 1].is_parked_on_join = false;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    // Native oracle fallback when a parked task carries an active `with_timeout`:
+                    var has_active_timeout = false;
+                    for (self.timeout_states.items) |*t_st| {
+                        if (!t_st.is_done and t_st.has_started and t_st.waiter_item != std.math.maxInt(u32)) {
+                            has_active_timeout = true;
+                            if (t_st.waiter_item >= 1 and t_st.waiter_item - 1 < self.task_nodes.items.len) {
+                                self.task_nodes.items[t_st.waiter_item - 1].is_parked_on_join = false;
+                            }
+                        }
+                    }
+                    if (has_active_timeout) continue;
                     return self.failWithTrap(
                         error.ArithmeticTrap,
                         .e0507_comptime_arithmetic_trap,
@@ -11204,6 +11908,41 @@ pub const MirVm = struct {
 
         while (true) {
             try self.tickStepBudget();
+            if (queue_head >= self.exec_ready_queue.items.len) {
+                if (self.exec_waker_inbox.items.len > 0) {
+                    for (self.exec_waker_inbox.items) |woken_item| {
+                        if (woken_item >= 1 and woken_item - 1 < self.task_nodes.items.len) {
+                            self.task_nodes.items[woken_item - 1].is_parked_on_join = false;
+                        }
+                        self.exec_ready_queue.append(self.allocator, woken_item) catch return error.OutOfMemory;
+                    }
+                    self.exec_waker_inbox.clearRetainingCapacity();
+                }
+            }
+            if (queue_head >= self.exec_ready_queue.items.len) {
+                self.restoreContextSnapshot(root_ctx);
+                const did_reactor_progress = try self.invokeReactorPollOrParkIfPresent();
+                self.restoreContextSnapshot(baseline_ctx);
+                if (self.exec_waker_inbox.items.len > 0) {
+                    for (self.exec_waker_inbox.items) |woken_item| {
+                        if (woken_item >= 1 and woken_item - 1 < self.task_nodes.items.len) {
+                            self.task_nodes.items[woken_item - 1].is_parked_on_join = false;
+                        }
+                        self.exec_ready_queue.append(self.allocator, woken_item) catch return error.OutOfMemory;
+                    }
+                    self.exec_waker_inbox.clearRetainingCapacity();
+                }
+                if (did_reactor_progress or self.options.is_oracle_runtime_mode) {
+                    for (self.timeout_states.items) |*t_st| {
+                        if (!t_st.is_done and t_st.has_started and t_st.waiter_item != std.math.maxInt(u32)) {
+                            if (t_st.waiter_item >= 1 and t_st.waiter_item - 1 < self.task_nodes.items.len) {
+                                self.task_nodes.items[t_st.waiter_item - 1].is_parked_on_join = false;
+                            }
+                            self.exec_ready_queue.append(self.allocator, t_st.waiter_item) catch return error.OutOfMemory;
+                        }
+                    }
+                }
+            }
             if (queue_head >= self.exec_ready_queue.items.len) {
                 return self.failWithTrap(
                     error.ArithmeticTrap,
@@ -11359,6 +12098,93 @@ pub const MirVm = struct {
             }
             try self.writeUsizeAt(try self.advanceSymbolicPtr(fut_ptr, ptr_width), 0);
             return .{ .ready = .{ .scalar_u64 = 0 } };
+        }
+
+        if (raw_kind == @backingInt(VmFutureKind.park_if_eq) and handle_id > 0) {
+            const p_idx: usize = @intCast(handle_id - 1);
+            if (p_idx < self.park_states.items.len and !self.park_states.items[p_idx].has_polled_once) {
+                self.park_states.items[p_idx].has_polled_once = true;
+                var word_buf: [4]u8 = @splat(0);
+                try self.readScalarBytes(self.park_states.items[p_idx].word_ptr, 0, &word_buf);
+                const cur_u32 = std.mem.readInt(u32, &word_buf, .little);
+                if (cur_u32 == self.park_states.items[p_idx].expected_u32) {
+                    is_parked_on_join_out.* = true;
+                    return .pending;
+                }
+            }
+            try self.writeUsizeAt(try self.advanceSymbolicPtr(fut_ptr, ptr_width), 0);
+            return .{ .ready = .{ .scalar_u64 = 0 } };
+        }
+
+        if (raw_kind == @backingInt(VmFutureKind.timeout_fut) and handle_id > 0) {
+            const t_idx: usize = @intCast(handle_id - 1);
+            if (t_idx >= self.timeout_states.items.len or self.timeout_states.items[t_idx].is_done) {
+                return .{ .ready = .{ .scalar_u64 = 0 } };
+            }
+            const inner_ptr = self.timeout_states.items[t_idx].inner_fut_ptr;
+            const inner_ty = self.timeout_states.items[t_idx].inner_fut_ty;
+            const inner_out_ty = self.timeout_states.items[t_idx].inner_out_ty;
+            const res_ty = self.timeout_states.items[t_idx].res_ty;
+
+            // [1] Check cooperative `context.cancel_token` first:
+            if (try self.isActiveCancelTokenCanceled()) {
+                self.timeout_states.items[t_idx].is_done = true;
+                const tok_val = self.timeout_states.items[t_idx].timer_token;
+                if (tok_val >= 0) {
+                    self.timeout_states.items[t_idx].timer_token = -1;
+                    try self.cancelReactorTimerIfPresent(@intCast(tok_val));
+                }
+                try self.cancelFutureAtPtr(inner_ptr, inner_ty);
+                try self.writeUsizeAt(try self.advanceSymbolicPtr(fut_ptr, ptr_width), 0);
+                return .{ .ready = try self.buildTimeoutResultSlot(res_ty, inner_out_ty, null, 2) };
+            }
+
+            // [2] Poll inner `Future[T]` once before checking deadline:
+            var inner_parked = false;
+            const inner_res = try self.pollFutureAtPtr(inner_ptr, inner_ty, inner_out_ty, &inner_parked);
+            switch (inner_res) {
+                .ready => |ok_slot| {
+                    self.timeout_states.items[t_idx].is_done = true;
+                    const tok_val = self.timeout_states.items[t_idx].timer_token;
+                    if (tok_val >= 0) {
+                        self.timeout_states.items[t_idx].timer_token = -1;
+                        try self.cancelReactorTimerIfPresent(@intCast(tok_val));
+                    }
+                    try self.writeUsizeAt(try self.advanceSymbolicPtr(fut_ptr, ptr_width), 0);
+                    return .{ .ready = try self.buildTimeoutResultSlot(res_ty, inner_out_ty, ok_slot, 0) };
+                },
+                .pending => {},
+            }
+
+            // [3] Arm or evaluate monotonic deadline (`dur_ns == 0` expires after first pending poll):
+            const now_ns = try self.queryActiveMonotonicNs();
+            if (!self.timeout_states.items[t_idx].has_started) {
+                const dur_ns = self.timeout_states.items[t_idx].dur_ns;
+                self.timeout_states.items[t_idx].has_started = true;
+                self.timeout_states.items[t_idx].deadline_ns = now_ns +| dur_ns;
+                if (dur_ns == 0) {
+                    self.timeout_states.items[t_idx].is_done = true;
+                    try self.cancelFutureAtPtr(inner_ptr, inner_ty);
+                    try self.writeUsizeAt(try self.advanceSymbolicPtr(fut_ptr, ptr_width), 0);
+                    return .{ .ready = try self.buildTimeoutResultSlot(res_ty, inner_out_ty, null, 1) };
+                }
+                const submitted_tok = try self.submitReactorTimerIfPresent(dur_ns, self.active_polling_item +| 1);
+                self.timeout_states.items[t_idx].timer_token = submitted_tok;
+            } else if (now_ns >= self.timeout_states.items[t_idx].deadline_ns) {
+                self.timeout_states.items[t_idx].is_done = true;
+                const tok_val = self.timeout_states.items[t_idx].timer_token;
+                if (tok_val >= 0) {
+                    self.timeout_states.items[t_idx].timer_token = -1;
+                    try self.cancelReactorTimerIfPresent(@intCast(tok_val));
+                }
+                try self.cancelFutureAtPtr(inner_ptr, inner_ty);
+                try self.writeUsizeAt(try self.advanceSymbolicPtr(fut_ptr, ptr_width), 0);
+                return .{ .ready = try self.buildTimeoutResultSlot(res_ty, inner_out_ty, null, 1) };
+            }
+
+            self.timeout_states.items[t_idx].waiter_item = self.active_polling_item;
+            is_parked_on_join_out.* = inner_parked;
+            return .pending;
         }
 
         if (raw_kind == @backingInt(VmFutureKind.coro_frame) and handle_id > 0) {

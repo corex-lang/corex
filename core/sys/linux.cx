@@ -1,8 +1,8 @@
 /# Linux POSIX Syscall Constants, Kernel Descriptors & C-ABI Prototypes (`core.sys.linux`)
 /#
 /# Declares `@repr(C)` Linux kernel and POSIX ABI records (`open_how`, `statx`, `stat`, `dirent64`,
-/# `inotify_event`, `iovec`, `timespec`, `pollfd`, `posix_spawn_file_actions_t`), `x86_64`/`aarch64`
-/# syscall and flag constants, and zero-bloat `libc` / `syscall` `extern "C"` prototypes.
+/# `inotify_event`, `epoll_event`, `itimerspec`, `sockaddr_*`, `pthread_attr_t`, `iovec`, `timespec`),
+/# `x86_64`/`aarch64` syscall and flag constants, and zero-bloat `libc` / `syscall` `extern "C"` prototypes.
 /#
 /# Variadic `openat`, `ioctl`, and `syscall` symbols declare exact C `...` prototypes paired with
 /# typed `@inline` wrappers so `aarch64` and `x86_64` calling conventions remain 100% ABI-sound.
@@ -241,6 +241,84 @@ pub struct PosixSpawnAttr {
 /| Dynamically resolved `posix_spawn_file_actions_addchdir_np` C-ABI function-pointer signature.
 type PosixSpawnAddChdirFn = extern "C" fn(*mut PosixSpawnFileActions, *u8) -> i32;
 
+/| Linux `x86_64` `epoll_event` record (`12` bytes at `align: 4`, matching packed `<sys/epoll.h>` without `E0441` hazards).
+@cfg(not (target.arch == "aarch64")) @repr(C, align: 4) @derive(Copy)
+pub struct LinuxEpollEvent {
+    /| Bitmask of monitored or triggered `EPOLL*` readiness flags.
+    pub events: u32,
+    /| Low 32 bits of the 64-bit `epoll_data_t` correlation token.
+    pub data_lo: u32,
+    /| High 32 bits of the 64-bit `epoll_data_t` correlation token.
+    pub data_hi: u32,
+}
+
+/| Linux `aarch64` `epoll_event` record (`16` bytes at natural `align: 8`).
+@cfg(target.arch == "aarch64") @repr(C, align: 8) @derive(Copy)
+pub struct LinuxEpollEvent {
+    /| Bitmask of monitored or triggered `EPOLL*` readiness flags.
+    pub events: u32,
+    /| Explicit alignment word preceding 8-byte `data_u64` on `aarch64` (`0`).
+    pub pad0: u32 = 0,
+    /| Full 64-bit `epoll_data_t` correlation token.
+    pub data_u64: u64,
+}
+
+/| Linux `timerfd` interval and initial-expiration specification (`struct itimerspec`, `32` bytes).
+@repr(C, align: 8)
+pub struct LinuxItimerspec {
+    /| Periodic reload interval (`0` seconds and `0` nanoseconds for one-shot timers).
+    pub it_interval: PosixTimespec,
+    /| Initial expiration deadline or relative timeout (`0` disarms the timer).
+    pub it_value: PosixTimespec,
+}
+
+/| Linux IPv4 socket address record (`struct sockaddr_in`, `16` bytes).
+@repr(C)
+pub struct PosixSockaddrIn {
+    /| Address family (`AF_INET = 2`).
+    pub sin_family: u16,
+    /| Network byte-order (big-endian) 16-bit port number.
+    pub sin_port: u16,
+    /| Four-octet IPv4 address in network byte order.
+    pub sin_addr: [u8; 4],
+    /| Zero-padded tail matching `sizeof(struct sockaddr)` (`[0; 8]`).
+    pub sin_zero: [u8; 8] = [0; 8],
+}
+
+/| Linux IPv6 socket address record (`struct sockaddr_in6`, `28` bytes).
+@repr(C, align: 4)
+pub struct PosixSockaddrIn6 {
+    /| Address family (`AF_INET6 = 10`).
+    pub sin6_family: u16,
+    /| Network byte-order (big-endian) 16-bit port number.
+    pub sin6_port: u16,
+    /| IPv6 traffic class and 20-bit flow label.
+    pub sin6_flowinfo: u32,
+    /| Sixteen-octet IPv6 address in network byte order.
+    pub sin6_addr: [u8; 16],
+    /| Zone / interface scope identifier for link-local addresses.
+    pub sin6_scope_id: u32,
+}
+
+/| Protocol-independent socket address storage container (`struct sockaddr_storage`, `128` bytes).
+@repr(C, align: 8)
+pub struct PosixSockaddrStorage {
+    /| Address family tag (`AF_INET`, `AF_INET6`, `AF_UNIX`).
+    pub ss_family: u16,
+    /| Opaque address payload bytes bringing total size to `128` bytes.
+    pub ss_pad: [u8; 126],
+}
+
+/| Opaque `pthread_attr_t` storage sized for both `glibc` (`56B`) and `musl` (`56B`).
+@repr(C, align: 8)
+pub struct PosixPthreadAttr {
+    /| Opaque ABI storage words (`64` bytes).
+    pub opaque_words: [u64; 8],
+}
+
+/| POSIX `pthread_create` worker entry-point C-ABI function-pointer signature.
+pub type PosixThreadStartFn = extern "C" fn(*mut opaque) -> *mut opaque;
+
 // --------------------------------------- CONSTS ----------------------------------------
 /| Standard input file descriptor (`0`).
 pub const STDIN_FILENO: i32 = 0;
@@ -297,6 +375,22 @@ pub const SYS_STATX: i64 = 332;
 /| Linux `aarch64` `SYS_statx` syscall number (`291`).
 @cfg(target.arch == "aarch64")
 pub const SYS_STATX: i64 = 291;
+
+/| Linux `x86_64` `SYS_futex` syscall number (`202`).
+@cfg(not (target.arch == "aarch64"))
+pub const SYS_FUTEX: i64 = 202;
+
+/| Linux `aarch64` `SYS_futex` syscall number (`98`).
+@cfg(target.arch == "aarch64")
+pub const SYS_FUTEX: i64 = 98;
+
+/| Linux `x86_64` `SYS_getrandom` syscall number (`318`).
+@cfg(not (target.arch == "aarch64"))
+pub const SYS_GETRANDOM: i64 = 318;
+
+/| Linux `aarch64` `SYS_getrandom` syscall number (`278`).
+@cfg(target.arch == "aarch64")
+pub const SYS_GETRANDOM: i64 = 278;
 
 /| Special `dirfd` sentinel resolving relative paths against the current working directory (`-100`).
 pub const AT_FDCWD: i32 = -100;
@@ -572,6 +666,9 @@ pub const ECHILD: i32 = 10;
 /| Linux `EAGAIN` / `EWOULDBLOCK` resource temporarily unavailable (`11`).
 pub const EAGAIN: i32 = 11;
 
+/| Linux `EWOULDBLOCK` non-blocking socket operation would block (`11`, identical to `EAGAIN`).
+pub const EWOULDBLOCK: i32 = 11;
+
 /| Linux `ENOMEM` out of memory (`12`).
 pub const ENOMEM: i32 = 12;
 
@@ -644,19 +741,252 @@ pub const ENOTEMPTY: i32 = 39;
 /| Linux `ELOOP` too many levels of symbolic links (`40`).
 pub const ELOOP: i32 = 40;
 
+/| Linux `ENOTSOCK` socket operation on non-socket (`88`).
+pub const ENOTSOCK: i32 = 88;
+
+/| Linux `EMSGSIZE` message too long (`90`).
+pub const EMSGSIZE: i32 = 90;
+
 /| Linux `EOPNOTSUPP` / `ENOTSUP` operation not supported (`95`).
 pub const EOPNOTSUPP: i32 = 95;
+
+/| Linux `EAFNOSUPPORT` address family not supported by protocol (`97`).
+pub const EAFNOSUPPORT: i32 = 97;
+
+/| Linux `EADDRINUSE` address already in use (`98`).
+pub const EADDRINUSE: i32 = 98;
+
+/| Linux `EADDRNOTAVAIL` cannot assign requested address (`99`).
+pub const EADDRNOTAVAIL: i32 = 99;
+
+/| Linux `ENETDOWN` network is down (`100`).
+pub const ENETDOWN: i32 = 100;
+
+/| Linux `ENETUNREACH` network is unreachable (`101`).
+pub const ENETUNREACH: i32 = 101;
+
+/| Linux `ECONNABORTED` software caused connection abort (`103`).
+pub const ECONNABORTED: i32 = 103;
+
+/| Linux `ECONNRESET` connection reset by peer (`104`).
+pub const ECONNRESET: i32 = 104;
+
+/| Linux `ENOBUFS` no buffer space available (`105`).
+pub const ENOBUFS: i32 = 105;
+
+/| Linux `EISCONN` transport endpoint is already connected (`106`).
+pub const EISCONN: i32 = 106;
+
+/| Linux `ENOTCONN` transport endpoint is not connected (`107`).
+pub const ENOTCONN: i32 = 107;
 
 /| Linux `ETIMEDOUT` connection or wait timed out (`110`).
 pub const ETIMEDOUT: i32 = 110;
 
+/| Linux `ECONNREFUSED` connection refused (`111`).
+pub const ECONNREFUSED: i32 = 111;
+
+/| Linux `EHOSTUNREACH` no route to host (`113`).
+pub const EHOSTUNREACH: i32 = 113;
+
+/| Linux `EALREADY` operation already in progress (`114`).
+pub const EALREADY: i32 = 114;
+
+/| Linux `EINPROGRESS` operation now in progress (`115`).
+pub const EINPROGRESS: i32 = 115;
+
 /| Linux `ESTALE` stale file handle (`116`).
 pub const ESTALE: i32 = 116;
+
+/| Linux `ECANCELED` operation canceled (`125`).
+pub const ECANCELED: i32 = 125;
+
+/| `futex` compare-and-sleep operation (`0`).
+pub const FUTEX_WAIT: i32 = 0;
+
+/| `futex` wake up to `val` waiters (`1`).
+pub const FUTEX_WAKE: i32 = 1;
+
+/| Process-private `FUTEX_WAIT | FUTEX_PRIVATE_FLAG` skipping `mmap_sem` (`128`).
+pub const FUTEX_WAIT_PRIVATE: i32 = 128;
+
+/| Process-private `FUTEX_WAKE | FUTEX_PRIVATE_FLAG` skipping `mmap_sem` (`129`).
+pub const FUTEX_WAKE_PRIVATE: i32 = 129;
+
+/| `getrandom` fail with `EAGAIN` if entropy pool is not yet initialized (`0x0001`).
+pub const GRND_NONBLOCK: u32 = 0x0001;
+
+/| `getrandom` legacy `/dev/random` flag (`0x0002`).
+pub const GRND_RANDOM: u32 = 0x0002;
+
+/| `sysconf` `_SC_NPROCESSORS_ONLN` online logical CPU count selector (`84` on `glibc`/`musl`).
+pub const SC_NPROCESSORS_ONLN: i32 = 84;
+
+/| Unspecified socket address family (`0`).
+pub const AF_UNSPEC: i32 = 0;
+
+/| Unix-domain local IPC socket family (`1`).
+pub const AF_UNIX: i32 = 1;
+
+/| IPv4 socket address family (`2`).
+pub const AF_INET: i32 = 2;
+
+/| IPv6 socket address family (`10` on Linux).
+pub const AF_INET6: i32 = 10;
+
+/| Reliable byte-stream socket type (`1`).
+pub const SOCK_STREAM: i32 = 1;
+
+/| Connectionless datagram socket type (`2`).
+pub const SOCK_DGRAM: i32 = 2;
+
+/| Atomic non-blocking socket creation flag (`0o4000`).
+pub const SOCK_NONBLOCK: i32 = 0o4000;
+
+/| Atomic close-on-exec socket creation flag (`0o2_000_000`).
+pub const SOCK_CLOEXEC: i32 = 0o2_000_000;
+
+/| Dummy IPv4 protocol level (`0`).
+pub const IPPROTO_IP: i32 = 0;
+
+/| Transmission Control Protocol number (`6`).
+pub const IPPROTO_TCP: i32 = 6;
+
+/| User Datagram Protocol number (`17`).
+pub const IPPROTO_UDP: i32 = 17;
+
+/| IPv6 protocol level (`41`).
+pub const IPPROTO_IPV6: i32 = 41;
+
+/| Socket-level option level (`1` on Linux).
+pub const SOL_SOCKET: i32 = 1;
+
+/| Allow local address reuse (`2`).
+pub const SO_REUSEADDR: i32 = 2;
+
+/| Retrieve and clear pending asynchronous socket error (`4`).
+pub const SO_ERROR: i32 = 4;
+
+/| Enable periodic TCP keep-alive probes (`9`).
+pub const SO_KEEPALIVE: i32 = 9;
+
+/| Allow multiple sockets bound to identical `(ip, port)` (`15`).
+pub const SO_REUSEPORT: i32 = 15;
+
+/| Disable Nagle packet coalescing (`1`).
+pub const TCP_NODELAY: i32 = 1;
+
+/| Restrict `AF_INET6` socket to IPv6 traffic only when non-zero (`26` on Linux).
+pub const IPV6_V6ONLY: i32 = 26;
+
+/| Peek at incoming socket data without consuming it (`0x02`).
+pub const MSG_PEEK: i32 = 0x02;
+
+/| Per-call non-blocking `recv`/`send` modifier (`0x40`).
+pub const MSG_DONTWAIT: i32 = 0x40;
+
+/| Suppress `SIGPIPE` generation on broken-pipe socket sends (`0x4000`).
+pub const MSG_NOSIGNAL: i32 = 0x4000;
+
+/| `shutdown` disable further receives (`0`).
+pub const SHUT_RD: i32 = 0;
+
+/| `shutdown` disable further sends (`1`).
+pub const SHUT_WR: i32 = 1;
+
+/| `shutdown` disable both receives and sends (`2`).
+pub const SHUT_RDWR: i32 = 2;
+
+/| `epoll_create1` atomic close-on-exec flag (`0o2_000_000`).
+pub const EPOLL_CLOEXEC: i32 = 0o2_000_000;
+
+/| `epoll_ctl` register target descriptor (`1`).
+pub const EPOLL_CTL_ADD: i32 = 1;
+
+/| `epoll_ctl` deregister target descriptor (`2`).
+pub const EPOLL_CTL_DEL: i32 = 2;
+
+/| `epoll_ctl` update registered event mask (`3`).
+pub const EPOLL_CTL_MOD: i32 = 3;
+
+/| `epoll` readable readiness bit (`0x0001`).
+pub const EPOLLIN: u32 = 0x0001;
+
+/| `epoll` writable readiness bit (`0x0004`).
+pub const EPOLLOUT: u32 = 0x0004;
+
+/| `epoll` error condition bit (`0x0008`).
+pub const EPOLLERR: u32 = 0x0008;
+
+/| `epoll` hangup condition bit (`0x0010`).
+pub const EPOLLHUP: u32 = 0x0010;
+
+/| `epoll` peer half-closed stream write side (`0x2000`).
+pub const EPOLLRDHUP: u32 = 0x2000;
+
+/| `epoll` auto-disarm interest after first event delivery (`1 << 30`).
+pub const EPOLLONESHOT: u32 = 1_u32 << 30;
+
+/| `epoll` edge-triggered notification mode (`1 << 31`).
+pub const EPOLLET: u32 = 1_u32 << 31;
+
+/| `eventfd` atomic close-on-exec flag (`0o2_000_000`).
+pub const EFD_CLOEXEC: i32 = 0o2_000_000;
+
+/| `eventfd` non-blocking mode flag (`0o4000`).
+pub const EFD_NONBLOCK: i32 = 0o4000;
+
+/| `timerfd_create` atomic close-on-exec flag (`0o2_000_000`).
+pub const TFD_CLOEXEC: i32 = 0o2_000_000;
+
+/| `timerfd_create` non-blocking mode flag (`0o4000`).
+pub const TFD_NONBLOCK: i32 = 0o4000;
+
+/| `timerfd_settime` interpret `it_value` as an absolute clock deadline (`1`).
+pub const TFD_TIMER_ABSTIME: i32 = 1;
 
 /| Default `dlsym` lookup handle searching the global dynamic symbol scope (`0`).
 pub const RTLD_DEFAULT: *mut opaque = @default_init[*mut opaque]();
 
 // ------------------------------------- PUBLIC API --------------------------------------
+@cfg(not (target.arch == "aarch64"))
+impl LinuxEpollEvent {
+    /| Constructs a 12-byte `x86_64` `LinuxEpollEvent` splitting `user_data` across `data_lo` and `data_hi`.
+    @inline @no_alloc @no_panic @no_block
+    pub fn new(events: u32, user_data: u64) -> Self {
+        Self {
+            events,
+            data_lo: user_data as u32,
+            data_hi: (user_data >> 32) as u32,
+        }
+    }
+
+    /| Reconstructs the 64-bit `user_data` correlation token from `data_lo` and `data_hi`.
+    @inline @no_alloc @no_panic @no_block
+    pub fn user_data(self) -> u64 {
+        (self.data_lo as u64) | ((self.data_hi as u64) << 32)
+    }
+}
+
+@cfg(target.arch == "aarch64")
+impl LinuxEpollEvent {
+    /| Constructs a 16-byte `aarch64` `LinuxEpollEvent` storing `user_data` in `data_u64`.
+    @inline @no_alloc @no_panic @no_block
+    pub fn new(events: u32, user_data: u64) -> Self {
+        Self {
+            events,
+            pad0: 0,
+            data_u64: user_data,
+        }
+    }
+
+    /| Returns the 64-bit `user_data` correlation token stored in `data_u64`.
+    @inline @no_alloc @no_panic @no_block
+    pub fn user_data(self) -> u64 {
+        self.data_u64
+    }
+}
+
 /| Returns the hosted `main` `argc` count captured at startup.
 @link(name: "_cx_rt_get_argc")
 pub extern "C" fn linux_rt_get_argc() -> i32;
@@ -925,7 +1255,7 @@ pub extern "C" fn linux_spawnattr_destroy(attr_ptr: *mut PosixSpawnAttr) -> i32;
 @link(name: "posix_spawnattr_setflags")
 pub extern "C" fn linux_spawnattr_setflags(attr_ptr: *mut PosixSpawnAttr, spawn_flags: i16) -> i32;
 
-/| POSIX `posix_spawn(...)` direct executable child-process creation prototype.
+/| POSIX `posix_spawn(…)` direct executable child-process creation prototype.
 @link(name: "posix_spawn")
 pub extern "C" fn linux_posix_spawn(
     pid_out: *mut i32,
@@ -936,7 +1266,7 @@ pub extern "C" fn linux_posix_spawn(
     envp_ptrs: *mut *mut u8,
 ) -> i32;
 
-/| POSIX `posix_spawnp(...)` `PATH`-searching child-process creation prototype.
+/| POSIX `posix_spawnp(…)` `PATH`-searching child-process creation prototype.
 @link(name: "posix_spawnp")
 pub extern "C" fn linux_posix_spawnp(
     pid_out: *mut i32,
@@ -1010,6 +1340,192 @@ pub unsafe fn linux_sys_renameat2(
 ) -> isize {
     linux_syscall(SYS_RENAMEAT2, old_dir_fd, old_path_ptr, new_dir_fd, new_path_ptr, rename_flags)
 }
+
+/| Typed wrapper invoking `SYS_getrandom(buf_out, buf_len, flags)` directly in the kernel.
+@inline @no_alloc @no_panic
+pub unsafe fn linux_sys_getrandom(buf_out: *mut u8, buf_len: usize, flags: u32) -> isize {
+    linux_syscall(SYS_GETRANDOM, buf_out, buf_len, flags)
+}
+
+/| Typed wrapper invoking `SYS_futex(uaddr, futex_op, expected_val, timeout_ptr, 0, 0)`.
+@inline @no_alloc @no_panic
+pub unsafe fn linux_sys_futex(
+    uaddr: *u32,
+    futex_op: i32,
+    expected_val: u32,
+    timeout_ptr: *PosixTimespec,
+) -> isize {
+    linux_syscall(SYS_FUTEX, uaddr, futex_op, expected_val, timeout_ptr, 0_usize, 0_u32)
+}
+
+/| POSIX `pthread_create(thread_out, attr_ptr, start_fn, arg_ptr)` worker thread spawn prototype.
+@link(name: "pthread_create") @link_lib("pthread")
+pub extern "C" fn linux_pthread_create(
+    thread_out: *mut usize,
+    attr_ptr: *PosixPthreadAttr,
+    start_fn: PosixThreadStartFn,
+    arg_ptr: *mut opaque,
+) -> i32;
+
+/| POSIX `pthread_join(thread_id, retval_out)` worker thread join prototype.
+@link(name: "pthread_join") @link_lib("pthread")
+pub extern "C" fn linux_pthread_join(thread_id: usize, retval_out: *mut *mut opaque) -> i32;
+
+/| POSIX `pthread_detach(thread_id)` worker thread detach prototype.
+@link(name: "pthread_detach") @link_lib("pthread")
+pub extern "C" fn linux_pthread_detach(thread_id: usize) -> i32;
+
+/| POSIX `sched_yield()` scheduler timeslice yield prototype.
+@link(name: "sched_yield")
+pub extern "C" fn linux_sched_yield() -> i32;
+
+/| POSIX `sysconf(name_code)` runtime configuration query prototype (`SC_NPROCESSORS_ONLN`).
+@link(name: "sysconf")
+pub extern "C" fn linux_sysconf(name_code: i32) -> isize;
+
+/| Linux `socket(domain, sock_type, protocol)` descriptor creation prototype (`SOCK_NONBLOCK | SOCK_CLOEXEC`).
+@link(name: "socket")
+pub extern "C" fn linux_socket(domain: i32, sock_type: i32, protocol: i32) -> i32;
+
+/| Linux `socketpair(domain, sock_type, protocol, sv_out)` connected socket pair prototype.
+@link(name: "socketpair")
+pub extern "C" fn linux_socketpair(
+    domain: i32,
+    sock_type: i32,
+    protocol: i32,
+    sv_out: *mut i32,
+) -> i32;
+
+/| POSIX `bind(sock_fd, addr_ptr, addr_len)` local address binding prototype.
+@link(name: "bind")
+pub extern "C" fn linux_bind(sock_fd: i32, addr_ptr: *opaque, addr_len: u32) -> i32;
+
+/| POSIX `listen(sock_fd, backlog)` passive TCP listener setup prototype.
+@link(name: "listen")
+pub extern "C" fn linux_listen(sock_fd: i32, backlog: i32) -> i32;
+
+/| Linux `accept4(sock_fd, addr_out, addr_len_inout, flags)` atomic non-blocking/cloexec accept prototype.
+@link(name: "accept4")
+pub extern "C" fn linux_accept4(
+    sock_fd: i32,
+    addr_out: *mut opaque,
+    addr_len_inout: *mut u32,
+    flags: i32,
+) -> i32;
+
+/| POSIX `connect(sock_fd, addr_ptr, addr_len)` remote endpoint connection prototype.
+@link(name: "connect")
+pub extern "C" fn linux_connect(sock_fd: i32, addr_ptr: *opaque, addr_len: u32) -> i32;
+
+/| POSIX `recv(sock_fd, buf_out, buf_len, flags)` stream/datagram receive prototype.
+@link(name: "recv")
+pub extern "C" fn linux_recv(sock_fd: i32, buf_out: *mut u8, buf_len: usize, flags: i32) -> isize;
+
+/| POSIX `send(sock_fd, buf_ptr, buf_len, flags)` stream/datagram transmit prototype (`MSG_NOSIGNAL`).
+@link(name: "send")
+pub extern "C" fn linux_send(sock_fd: i32, buf_ptr: *u8, buf_len: usize, flags: i32) -> isize;
+
+/| POSIX `recvfrom(…)` datagram receive with source address prototype.
+@link(name: "recvfrom")
+pub extern "C" fn linux_recvfrom(
+    sock_fd: i32,
+    buf_out: *mut u8,
+    buf_len: usize,
+    flags: i32,
+    src_addr_out: *mut opaque,
+    addr_len_inout: *mut u32,
+) -> isize;
+
+/| POSIX `sendto(…)` datagram transmit to destination address prototype.
+@link(name: "sendto")
+pub extern "C" fn linux_sendto(
+    sock_fd: i32,
+    buf_ptr: *u8,
+    buf_len: usize,
+    flags: i32,
+    dest_addr_ptr: *opaque,
+    addr_len: u32,
+) -> isize;
+
+/| POSIX `setsockopt(…)` socket option configuration prototype.
+@link(name: "setsockopt")
+pub extern "C" fn linux_setsockopt(
+    sock_fd: i32,
+    level: i32,
+    opt_name: i32,
+    opt_val_ptr: *opaque,
+    opt_len: u32,
+) -> i32;
+
+/| POSIX `getsockopt(…)` socket option query prototype (`SO_ERROR`).
+@link(name: "getsockopt")
+pub extern "C" fn linux_getsockopt(
+    sock_fd: i32,
+    level: i32,
+    opt_name: i32,
+    opt_val_out: *mut opaque,
+    opt_len_inout: *mut u32,
+) -> i32;
+
+/| POSIX `getsockname(sock_fd, addr_out, addr_len_inout)` bound local address query prototype.
+@link(name: "getsockname")
+pub extern "C" fn linux_getsockname(
+    sock_fd: i32,
+    addr_out: *mut opaque,
+    addr_len_inout: *mut u32,
+) -> i32;
+
+/| POSIX `getpeername(sock_fd, addr_out, addr_len_inout)` connected peer address query prototype.
+@link(name: "getpeername")
+pub extern "C" fn linux_getpeername(
+    sock_fd: i32,
+    addr_out: *mut opaque,
+    addr_len_inout: *mut u32,
+) -> i32;
+
+/| POSIX `shutdown(sock_fd, how)` half-duplex socket close prototype.
+@link(name: "shutdown")
+pub extern "C" fn linux_shutdown(sock_fd: i32, how: i32) -> i32;
+
+/| Linux `epoll_create1(flags)` readiness multiplexer creation prototype (`EPOLL_CLOEXEC`).
+@link(name: "epoll_create1")
+pub extern "C" fn linux_epoll_create1(flags: i32) -> i32;
+
+/| Linux `epoll_ctl(epfd, ctl_op, target_fd, event_ptr)` interest registration prototype.
+@link(name: "epoll_ctl")
+pub extern "C" fn linux_epoll_ctl(
+    epfd: i32,
+    ctl_op: i32,
+    target_fd: i32,
+    event_ptr: *LinuxEpollEvent,
+) -> i32;
+
+/| Linux `epoll_pwait(epfd, events_out, max_events, timeout_ms, sigmask_ptr)` wait prototype.
+@link(name: "epoll_pwait")
+pub extern "C" fn linux_epoll_pwait(
+    epfd: i32,
+    events_out: *mut LinuxEpollEvent,
+    max_events: i32,
+    timeout_ms: i32,
+    sigmask_ptr: *opaque,
+) -> i32;
+
+/| Linux `eventfd(init_val, flags)` cross-thread wakeup counter descriptor prototype.
+@link(name: "eventfd")
+pub extern "C" fn linux_eventfd(init_val: u32, flags: i32) -> i32;
+
+/| Linux `timerfd_create(clock_id, flags)` sub-millisecond timer descriptor prototype.
+@link(name: "timerfd_create")
+pub extern "C" fn linux_timerfd_create(clock_id: i32, flags: i32) -> i32;
+
+/| Linux `timerfd_settime(timer_fd, flags, new_value_ptr, old_value_out)` timer arm/disarm prototype.
+@link(name: "timerfd_settime")
+pub extern "C" fn linux_timerfd_settime(
+    timer_fd: i32,
+    flags: i32,
+    new_value_ptr: *LinuxItimerspec,
+    old_value_out: *mut LinuxItimerspec,
+) -> i32;
 
 /| POSIX `_exit(status_code)` C-ABI prototype (`unistd.h`).
 @link(name: "_exit")

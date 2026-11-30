@@ -6971,6 +6971,20 @@ pub fn lintDefBodyW0202(
     if (!sym_idx.isNone() and sym_idx.asInt() < checker.sym_table.countSymbols()) {
         if (checker.isSymbolCfgDisabled(sym_idx)) return;
         const sym_rec = checker.sym_table.getSymbol(sym_idx).*;
+        if (sym_rec.kind == .module_sym) {
+            if (!sym_rec.target_scope.isNone() and
+                checker.sym_table.scope_arena.getScope(sym_rec.target_scope).file_id == checker.file_id)
+            {
+                for (checker.sym_table.getOwnerDefMembers(def_id)) |cand_sym_idx| {
+                    const cand_sym = checker.sym_table.getSymbol(cand_sym_idx).*;
+                    if (cand_sym.owner_def_id != def_id or cand_sym.is_derived) continue;
+                    if (cand_sym.kind != .fn_sym and cand_sym.kind != .const_sym) continue;
+                    if (checker.isSymbolCfgDisabled(cand_sym_idx)) continue;
+                    try lintSingleItemBodyAst(checker, cand_sym_idx, cand_sym.ast_node, &suppressed_headers, sink_opt);
+                }
+            }
+            return;
+        }
         const target_ast = if (!item_ast_node.isNone()) item_ast_node else sym_rec.ast_node;
         try lintSingleItemBodyAst(checker, sym_idx, target_ast, &suppressed_headers, sink_opt);
         return;

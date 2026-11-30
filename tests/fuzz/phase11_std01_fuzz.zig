@@ -41,7 +41,7 @@ const CORE_MODULE_PATHS = [_][]const u8{
     "core/async.cx",
 };
 
-/// Canonical mounted `stdlib/cx/` source file paths (`11` files).
+/// Canonical mounted `stdlib/cx/` source file paths (`16` files).
 const CX_STDLIB_PATHS = [_][]const u8{
     "stdlib/cx/mod.cx",
     "stdlib/cx/mem.cx",
@@ -54,6 +54,11 @@ const CX_STDLIB_PATHS = [_][]const u8{
     "stdlib/cx/env.cx",
     "stdlib/cx/fs.cx",
     "stdlib/cx/process.cx",
+    "stdlib/cx/async.cx",
+    "stdlib/cx/crypto.cx",
+    "stdlib/cx/http.cx",
+    "stdlib/cx/net.cx",
+    "stdlib/cx/sync.cx",
 };
 
 // -------------------------------------- INTERNALS --------------------------------------
@@ -137,6 +142,11 @@ fn mountStdCoreAndCxIntoDb(
     try db.bindExternalModule(cx_mod_fid, "env", cx_fids[8]);
     try db.bindExternalModule(cx_mod_fid, "fs", cx_fids[9]);
     try db.bindExternalModule(cx_mod_fid, "process", cx_fids[10]);
+    try db.bindExternalModule(cx_mod_fid, "async", cx_fids[11]);
+    try db.bindExternalModule(cx_mod_fid, "crypto", cx_fids[12]);
+    try db.bindExternalModule(cx_mod_fid, "http", cx_fids[13]);
+    try db.bindExternalModule(cx_mod_fid, "net", cx_fids[14]);
+    try db.bindExternalModule(cx_mod_fid, "sync", cx_fids[15]);
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------

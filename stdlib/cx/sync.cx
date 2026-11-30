@@ -1,0 +1,1266 @@
+/# OS-Futex Blocking Synchronization, Once Init, and WaitGroups (`cx.sync`)
+/#
+/# Implements 4-byte `AtomicU32`-backed `Mutex`, phase-fair `RwLock`, sequence `Condvar`, `Once`,
+/# `WaitGroup`, cross-platform `futex` wait/wake wrappers, and `hardware_concurrency` (`STD-03` §1.2, §2.3).
+/#
+/# Blocking paths carry `@std_cap_boundary(emits: [blocking_sync], …)` for compile-time `@no_block`
+/# verification (`E0322`) and route through `context.reactor` (`SIM_OP_FUTEX`) under `--sim`.
+
+pub use core.atomic.{
+    AtomicBool,
+    AtomicU32,
+    AtomicU64,
+    AtomicUsize,
+    MemoryOrder,
+    Ordering,
+    fence,
+};
+
+use core.async.{
+    IoSubmission,
+    Reactor,
+    ReactorCtx,
+    SIM_OP_FUTEX,
+    SIM_UNHANDLED_SENTINEL,
+};
+use cx.time.{Duration, Instant, NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SEC};
+
+// ---------------------------------------- TYPES ----------------------------------------
+/| Typed C-ABI callback overlay matching the first four words of `ReactorVTable`.
+@repr(C)
+struct FutexReactorSlots {
+    /| Unused monotonic clock slot (`word 0`).
+    monotonic_ns: usize,
+    /| Unused wall-clock slot (`word 1`).
+    wall_epoch_ns: usize,
+    /| Unused PRNG byte-fill slot (`word 2`).
+    fill_rng: usize,
+    /| Optional synchronous/simulated I/O and futex submission callback (`word 3`: `submit_io`).
+    submit_io: (extern "C" fn(*mut opaque, *IoSubmission) -> i64)?,
+}
+
+/| 4-byte Ulrich Drepper 3-state OS-futex mutual exclusion lock (`0 = UNLOCKED`, `1 = LOCKED`, `2 = CONTENDED`).
+@repr(C, align: 4)
+pub struct Mutex {
+    /| Backing 3-state atomic lock word.
+    state: AtomicU32,
+}
+
+/| 8-byte writer-preferring OS-futex reader-writer lock (`Critique H-01` dual-word lost-wake-free design).
+@repr(C, align: 4)
+pub struct RwLock {
+    /| Packed reader count (`bits 0..29`), `READERS_WAITING` (`bit 30`), and `WRITERS_WAITING` (`bit 31`).
+    state: AtomicU32,
+    /| Monotonic writer wakeup generation counter eliminating reader-unlock/writer-park race windows.
+    writer_wake_seq: AtomicU32,
+}
+
+/| 4-byte sequence-counted OS-futex condition variable paired with `&Mutex`.
+@repr(C, align: 4)
+pub struct Condvar {
+    /| Monotonic notification sequence counter incremented prior to each futex wake.
+    seq: AtomicU32,
+}
+
+/| 4-byte one-time initialization gate (`0 = INCOMPLETE`, `1 = RUNNING`, `2 = COMPLETE`) with unwind reset.
+@repr(C, align: 4)
+pub struct Once {
+    /| Backing initialization lifecycle state word.
+    state: AtomicU32,
+}
+
+/| Multi-producer barrier counting active tasks (`packed_state`) paired with a race-free generation `futex_word`.
+@repr(C, align: 8)
+pub struct WaitGroup {
+    /| Packed `(has_waiters: u64 << 32) | count: u32` state word.
+    packed_state: AtomicU64,
+    /| Monotonic generation futex word incremented on every `1 -> 0` batch completion (`Critique H-01`).
+    futex_word: AtomicU32,
+}
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| `SIM_OP_FUTEX` sub-flag requesting an unbounded compare-and-wait (`0`).
+const FUTEX_SIM_WAIT: u8 = 0;
+
+/| `SIM_OP_FUTEX` sub-flag requesting a bounded-timeout compare-and-wait (`1`).
+const FUTEX_SIM_WAIT_TIMEOUT: u8 = 1;
+
+/| `SIM_OP_FUTEX` sub-flag waking a single parked waiter (`2`).
+const FUTEX_SIM_WAKE_ONE: u8 = 2;
+
+/| `SIM_OP_FUTEX` sub-flag broadcasting wakeup to all parked waiters (`3`).
+const FUTEX_SIM_WAKE_ALL: u8 = 3;
+
+/| `Mutex` unlocked state (`0`).
+const MUTEX_UNLOCKED: u32 = 0;
+
+/| `Mutex` uncontended locked state (`1` – zero kernel wakeups required on unlock).
+const MUTEX_LOCKED: u32 = 1;
+
+/| `Mutex` contended locked state (`2` – `unlock` must invoke `futex.wake_one`).
+const MUTEX_CONTENDED: u32 = 2;
+
+/| Bounded user-space `spin_loop_hint()` iterations on uncontended `MUTEX_LOCKED` before kernel park (`32`).
+const MUTEX_SPIN_LIMIT: u32 = 32;
+
+/| `RwLock` low 30-bit active-reader / exclusive-writer mask (`0x3FFF_FFFF`).
+const RW_READER_MASK: u32 = 0x3FFF_FFFF_u32;
+
+/| `RwLock` sentinel stored in `RW_READER_MASK` when an exclusive writer holds the lock (`0x3FFF_FFFF`).
+const RW_WRITE_LOCKED: u32 = 0x3FFF_FFFF_u32;
+
+/| `RwLock` flag indicating one or more readers are parked on `state` (`1 << 30`).
+const RW_READERS_WAITING: u32 = 0x4000_0000_u32;
+
+/| `RwLock` flag indicating one or more writers are parked on `writer_wake_seq` (`1 << 31`).
+const RW_WRITERS_WAITING: u32 = 0x8000_0000_u32;
+
+/| `Once` initial state prior to any successful `call_once` invocation (`0`).
+const ONCE_INCOMPLETE: u32 = 0;
+
+/| `Once` active state while one thread executes `init_fn` (`1`).
+const ONCE_RUNNING: u32 = 1;
+
+/| `Once` terminal state after `init_fn` completes normally (`2`).
+const ONCE_COMPLETE: u32 = 2;
+
+/| Low 32-bit active task counter mask inside `WaitGroup.packed_state`.
+const WG_COUNT_MASK: u64 = 0xFFFF_FFFF_u64;
+
+/| Idempotent flag (`1 << 32`) asserted in `WaitGroup.packed_state` when waiters may be parked.
+const WG_HAS_WAITERS: u64 = 1_u64 << 32_u64;
+
+/| Maximum Win32 `WaitOnAddress` finite chunk (`0xFFFF_FFFE ms`, avoiding `INFINITE_TIMEOUT = 0xFFFF_FFFF`).
+@cfg(target.os == "windows")
+const WIN32_FUTEX_MAX_CHUNK_MS: u32 = 0xFFFF_FFFE_u32;
+
+/| Maximum Darwin `__ulock_wait` microsecond chunk (`u32.MAX = 4_294_967_295 us`).
+@cfg(target.os == "macos")
+const DARWIN_ULOCK_MAX_CHUNK_US: u32 = 0xFFFF_FFFF_u32;
+
+/| WASI Preview 1 `ERRNO_INTR` (`27`) returned when `poll_oneoff` is interrupted.
+@cfg(target.os == "wasi")
+const WASI_ERRNO_INTR_FUTEX: u16 = 27;
+
+// -------------------------------------- INTERNALS --------------------------------------
+// -------------------- Reactor Futex Bridge --------------------
+/| Extracts the active `FutexReactorSlots` pointer from `context.reactor` (`null` when unset).
+fn active_futex_reactor_slots() -> *FutexReactorSlots {
+    let reactor_handle: Reactor = context.reactor;
+    reactor_handle.vtable as *FutexReactorSlots
+}
+
+/| Extracts the active mutable state pointer from `context.reactor_ctx` (`null` when unset).
+fn active_futex_reactor_ctx() -> *mut opaque {
+    let reactor_ctx: ReactorCtx = context.reactor_ctx;
+    reactor_ctx.state
+}
+
+/| Submits a `SIM_OP_FUTEX` request to `context.reactor` when active, returning `SIM_UNHANDLED_SENTINEL` on host.
+fn try_submit_sim_futex(
+    uaddr: *u32,
+    expected: u32,
+    op_flags: u8,
+    timeout_ns: u64,
+    /,
+) -> i64 {
+    let slots_ptr: *FutexReactorSlots = active_futex_reactor_slots();
+    if slots_ptr.is_null() {
+        return SIM_UNHANDLED_SENTINEL;
+    }
+    let submit_opt = unsafe {
+        slots_ptr.*.submit_io
+    };
+    if submit_opt is .Some(submit_cb) {
+        var sub = IoSubmission {
+            kind: SIM_OP_FUTEX,
+            flags: op_flags,
+            worker_id: 0_u16,
+            fd_or_handle: -1,
+            offset_or_ns: timeout_ns,
+            buf_ptr: uaddr as *mut u8,
+            buf_len: 4_u32,
+            slot_index: expected,
+        };
+        return unsafe {
+            submit_cb(active_futex_reactor_ctx(), &raw mut sub)
+        };
+    }
+    SIM_UNHANDLED_SENTINEL
+}
+
+/| Routes an unbounded 32-bit futex wait through `context.reactor` (`--sim`) or the host OS kernel.
+@std_cap_boundary(emits: [blocking_sync], clears: [
+    ffi,
+    unsafe_op,
+    alloc,
+    may_panic,
+    clock,
+    indirect_opaque,
+],)
+@no_alloc @no_panic
+fn futex_wait_impl(addr: &AtomicU32, expected: u32, /) {
+    let uaddr = (&raw addr.*) as *u32;
+    if try_submit_sim_futex(uaddr, expected, FUTEX_SIM_WAIT, u64.MAX) != SIM_UNHANDLED_SENTINEL {
+        return;
+    }
+    if addr.load(order: .Acquire) != expected {
+        return;
+    }
+    host_futex_wait_unbounded(uaddr, expected);
+}
+
+/| Routes a bounded-timeout 32-bit futex wait through `context.reactor` (`--sim`) or the host OS kernel.
+@expect(bool-predicate-naming, reason: "interior-mutable timed wait returns false on timeout")
+@std_cap_boundary(emits: [blocking_sync], clears: [
+    ffi,
+    unsafe_op,
+    alloc,
+    may_panic,
+    clock,
+    indirect_opaque,
+],)
+@no_alloc @no_panic
+fn futex_wait_timeout_impl(addr: &AtomicU32, expected: u32, timeout: Duration, /) -> bool {
+    let uaddr = (&raw addr.*) as *u32;
+    let sim_rc: i64 = try_submit_sim_futex(
+        uaddr,
+        expected,
+        FUTEX_SIM_WAIT_TIMEOUT,
+        timeout.as_nanos(),
+    );
+    if sim_rc != SIM_UNHANDLED_SENTINEL {
+        return sim_rc >= 0_i64;
+    }
+    if addr.load(order: .Acquire) != expected {
+        return true;
+    }
+    if timeout.is_zero() {
+        return false;
+    }
+    has_futex_woken_before_timeout(uaddr, expected, timeout)
+}
+
+/| Routes a single-waiter 32-bit futex wake through `context.reactor` (`--sim`) or the host OS kernel.
+@std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync, indirect_opaque])
+@inline @no_alloc @no_panic @no_block
+fn futex_wake_one_impl(addr: &AtomicU32, /) {
+    let uaddr = (&raw addr.*) as *u32;
+    if try_submit_sim_futex(uaddr, 0_u32, FUTEX_SIM_WAKE_ONE, 0_u64) != SIM_UNHANDLED_SENTINEL {
+        return;
+    }
+    host_futex_wake_one(uaddr);
+}
+
+/| Routes a broadcast 32-bit futex wake through `context.reactor` (`--sim`) or the host OS kernel.
+@std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync, indirect_opaque])
+@inline @no_alloc @no_panic @no_block
+fn futex_wake_all_impl(addr: &AtomicU32, /) {
+    let uaddr = (&raw addr.*) as *u32;
+    if try_submit_sim_futex(uaddr, 0_u32, FUTEX_SIM_WAKE_ALL, 0_u64) != SIM_UNHANDLED_SENTINEL {
+        return;
+    }
+    host_futex_wake_all(uaddr);
+}
+
+// ------------------- Host OS Futex Backends -------------------
+/| Parks on `FUTEX_WAIT_PRIVATE` on Linux while `*uaddr == expected`.
+@cfg(target.os == "linux")
+fn host_futex_wait_unbounded(uaddr: *u32, expected: u32, /) {
+    unsafe {
+        _ = core.sys.linux.linux_sys_futex(
+            uaddr,
+            core.sys.linux.FUTEX_WAIT_PRIVATE,
+            expected,
+            @default_init[*core.sys.linux.PosixTimespec](),
+        );
+    }
+}
+
+/| Parks on XNU `__ulock_wait` on macOS while `*uaddr == expected`.
+@cfg(target.os == "macos")
+fn host_futex_wait_unbounded(uaddr: *u32, expected: u32, /) {
+    let ulock_op: u32 = core.sys.macos.UL_COMPARE_AND_WAIT
+        | core.sys.macos.ULF_NO_ERRNO
+        | core.sys.macos.ULF_WAIT_WORKQ_DATA_CONTENTION;
+    unsafe {
+        _ = core.sys.macos.darwin_ulock_wait(
+            ulock_op,
+            uaddr as *opaque,
+            expected as u64,
+            0_u32,
+        );
+    }
+}
+
+/| Parks on Win32 `WaitOnAddress` on Windows while `*uaddr == expected`.
+@cfg(target.os == "windows")
+fn host_futex_wait_unbounded(uaddr: *u32, expected: u32, /) {
+    let expected_copy: u32 = expected;
+    unsafe {
+        _ = core.sys.windows.win32_wait_on_address(
+            uaddr as *opaque,
+            (&raw expected_copy) as *opaque,
+            4_usize,
+            core.sys.windows.INFINITE_TIMEOUT,
+        );
+    }
+}
+
+/| Yields cooperatively on single-threaded `wasm32-wasi` when `*uaddr == expected`.
+@cfg(target.os == "wasi")
+fn host_futex_wait_unbounded(uaddr: *u32, expected: u32, /) {
+    let cur_val: u32 = unsafe {
+        @atomic_load(uaddr, 2_u8)
+    };
+    if cur_val == expected {
+        unsafe {
+            _ = core.sys.wasi.wasi_sched_yield();
+        }
+    }
+}
+
+/| Emits a spin hint on freestanding targets when `*uaddr == expected`.
+@cfg(target.os == "freestanding")
+fn host_futex_wait_unbounded(uaddr: *u32, expected: u32, /) {
+    let cur_val: u32 = unsafe {
+        @atomic_load(uaddr, 2_u8)
+    };
+    if cur_val == expected {
+        unsafe {
+            @atomic_fence(0_u8);
+        }
+    }
+}
+
+/| Parks on Linux `FUTEX_WAIT_PRIVATE` up to relative `timeout`, returning `false` on `ETIMEDOUT`.
+@cfg(target.os == "linux")
+fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration, /) -> bool {
+    let raw_ns: u64 = timeout.as_nanos();
+    let rel_ts = core.sys.linux.PosixTimespec {
+        tv_sec: (raw_ns / NANOS_PER_SEC) as i64,
+        tv_nsec: (raw_ns % NANOS_PER_SEC) as i64,
+    };
+    let rc: isize = unsafe {
+        core.sys.linux.linux_sys_futex(
+            uaddr,
+            core.sys.linux.FUTEX_WAIT_PRIVATE,
+            expected,
+            &raw rel_ts,
+        )
+    };
+    if rc >= 0 {
+        return true;
+    }
+    let errno_ptr: *mut i32 = unsafe {
+        core.sys.linux.linux_errno_location()
+    };
+    if errno_ptr.is_null() {
+        return true;
+    }
+    let err_code: i32 = unsafe {
+        errno_ptr.*
+    };
+    err_code != core.sys.linux.ETIMEDOUT
+}
+
+/| Parks on Darwin `__ulock_wait` in `u32` microsecond chunks up to `timeout`, returning `false` on timeout.
+@cfg(target.os == "macos")
+fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration, /) -> bool {
+    let ulock_op: u32 = core.sys.macos.UL_COMPARE_AND_WAIT
+        | core.sys.macos.ULF_NO_ERRNO
+        | core.sys.macos.ULF_WAIT_WORKQ_DATA_CONTENTION;
+    let deadline: Instant = Instant.now().saturating_add(timeout);
+    var remaining: Duration = timeout;
+    while not remaining.is_zero() {
+        if unsafe {
+            @atomic_load(uaddr, 2_u8)
+        }
+            != expected {
+            return true;
+        }
+        let rem_us: u64 = (remaining.as_nanos() +| (NANOS_PER_MICRO - 1_u64)) / NANOS_PER_MICRO;
+        let chunk_us: u32 = if rem_us == 0_u64 => 1_u32
+            else if rem_us > (DARWIN_ULOCK_MAX_CHUNK_US as u64) => DARWIN_ULOCK_MAX_CHUNK_US
+            else rem_us as u32;
+        let rc: i32 = unsafe {
+            core.sys.macos.darwin_ulock_wait(
+                ulock_op,
+                uaddr as *opaque,
+                expected as u64,
+                chunk_us,
+            )
+        };
+        if rc >= 0 {
+            return true;
+        }
+        if rc != (0 - core.sys.macos.ETIMEDOUT) and rc != (0 - core.sys.macos.EINTR) {
+            return true;
+        }
+        remaining = deadline.duration_since(Instant.now());
+    }
+    unsafe {
+        @atomic_load(uaddr, 2_u8)
+    }
+        != expected
+}
+
+/| Parks on Win32 `WaitOnAddress` in `<= 0xFFFF_FFFE ms` chunks up to `timeout`, returning `false` on timeout.
+@cfg(target.os == "windows")
+fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration, /) -> bool {
+    let expected_copy: u32 = expected;
+    let deadline: Instant = Instant.now().saturating_add(timeout);
+    var remaining: Duration = timeout;
+    while not remaining.is_zero() {
+        if unsafe {
+            @atomic_load(uaddr, 2_u8)
+        }
+            != expected {
+            return true;
+        }
+        let rem_ms: u64 = (remaining.as_nanos() +| (NANOS_PER_MILLI - 1_u64)) / NANOS_PER_MILLI;
+        let chunk_ms: u32 = if rem_ms == 0_u64 => 1_u32
+            else if rem_ms > (WIN32_FUTEX_MAX_CHUNK_MS as u64) => WIN32_FUTEX_MAX_CHUNK_MS
+            else rem_ms as u32;
+        let ok_rc: i32 = unsafe {
+            core.sys.windows.win32_wait_on_address(
+                uaddr as *opaque,
+                (&raw expected_copy) as *opaque,
+                4_usize,
+                chunk_ms,
+            )
+        };
+        if ok_rc != 0 {
+            return true;
+        }
+        let last_err: u32 = unsafe {
+            core.sys.windows.win32_get_last_error()
+        };
+        if last_err != core.sys.windows.ERROR_TIMEOUT {
+            return true;
+        }
+        remaining = deadline.duration_since(Instant.now());
+    }
+    unsafe {
+        @atomic_load(uaddr, 2_u8)
+    }
+        != expected
+}
+
+/| Sleeps up to `timeout` on `wasm32-wasi` when `*uaddr == expected`, returning `false` on timeout.
+@cfg(target.os == "wasi")
+fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration, /) -> bool {
+    if unsafe {
+        @atomic_load(uaddr, 2_u8)
+    }
+        != expected {
+        return true;
+    }
+    let deadline: Instant = Instant.now().saturating_add(timeout);
+    var remaining: Duration = timeout;
+    while not remaining.is_zero() {
+        let sub = core.sys.wasi.WasiSubscription {
+            userdata: 0_u64,
+            event_tag: core.sys.wasi.WASI_EVENTTYPE_CLOCK,
+            pad0: [0_u8; 7],
+            clock_or_fd: core.sys.wasi.WasiSubscriptionClock {
+                clock_id: core.sys.wasi.WASI_CLOCKID_MONOTONIC,
+                pad0: 0_u32,
+                timeout: remaining.as_nanos(),
+                precision: 1_000_u64,
+                flags: 0_u16,
+                pad1: [0_u16; 3],
+            },
+        };
+        var evt = core.sys.wasi.WasiEvent {
+            userdata: 0_u64,
+            error_code: 0_u16,
+            event_type: 0_u8,
+            pad0: [0_u8; 5],
+            nbytes: 0_u64,
+            rw_flags: 0_u16,
+            pad1: [0_u16; 3],
+        };
+        var nevents: usize = 0;
+        let poll_rc: u16 = unsafe {
+            core.sys.wasi.wasi_poll_oneoff(&raw sub, &raw mut evt, 1_usize, &raw mut nevents)
+        };
+        if poll_rc != WASI_ERRNO_INTR_FUTEX
+            and (
+                poll_rc != core.sys.wasi.WASI_ERRNO_SUCCESS
+                    or nevents == 0_usize
+                    or evt.error_code != WASI_ERRNO_INTR_FUTEX
+            ) {
+            break;
+        }
+        remaining = deadline.duration_since(Instant.now());
+    }
+    unsafe {
+        @atomic_load(uaddr, 2_u8)
+    }
+        != expected
+}
+
+/| Checks `*uaddr != expected` on freestanding targets lacking a host timer.
+@cfg(target.os == "freestanding")
+fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration, /) -> bool {
+    _ = timeout;
+    unsafe {
+        @atomic_load(uaddr, 2_u8)
+    }
+        != expected
+}
+
+/| Wakes up to one thread parked on `uaddr` via Linux `FUTEX_WAKE_PRIVATE`.
+@cfg(target.os == "linux")
+fn host_futex_wake_one(uaddr: *u32, /) {
+    unsafe {
+        _ = core.sys.linux.linux_sys_futex(
+            uaddr,
+            core.sys.linux.FUTEX_WAKE_PRIVATE,
+            1_u32,
+            @default_init[*core.sys.linux.PosixTimespec](),
+        );
+    }
+}
+
+/| Wakes up to one thread parked on `uaddr` via XNU `__ulock_wake`.
+@cfg(target.os == "macos")
+fn host_futex_wake_one(uaddr: *u32, /) {
+    unsafe {
+        _ = core.sys.macos.darwin_ulock_wake(
+            core.sys.macos.UL_COMPARE_AND_WAIT | core.sys.macos.ULF_NO_ERRNO,
+            uaddr as *opaque,
+            0_u64,
+        );
+    }
+}
+
+/| Wakes up to one thread parked on `uaddr` via Win32 `WakeByAddressSingle`.
+@cfg(target.os == "windows")
+fn host_futex_wake_one(uaddr: *u32, /) {
+    unsafe {
+        core.sys.windows.win32_wake_by_address_single(uaddr as *opaque);
+    }
+}
+
+/| No-op single-waiter futex wake on single-threaded `wasm32-wasi`.
+@cfg(target.os == "wasi")
+fn host_futex_wake_one(uaddr: *u32, /) {
+    _ = uaddr;
+}
+
+/| No-op single-waiter futex wake on freestanding targets.
+@cfg(target.os == "freestanding")
+fn host_futex_wake_one(uaddr: *u32, /) {
+    _ = uaddr;
+}
+
+/| Wakes all threads parked on `uaddr` via Linux `FUTEX_WAKE_PRIVATE` (`i32.MAX`).
+@cfg(target.os == "linux")
+fn host_futex_wake_all(uaddr: *u32, /) {
+    unsafe {
+        _ = core.sys.linux.linux_sys_futex(
+            uaddr,
+            core.sys.linux.FUTEX_WAKE_PRIVATE,
+            i32.MAX as u32,
+            @default_init[*core.sys.linux.PosixTimespec](),
+        );
+    }
+}
+
+/| Wakes all threads parked on `uaddr` via XNU `__ulock_wake` (`ULF_WAKE_ALL`).
+@cfg(target.os == "macos")
+fn host_futex_wake_all(uaddr: *u32, /) {
+    unsafe {
+        _ = core.sys.macos.darwin_ulock_wake(
+            core.sys.macos.UL_COMPARE_AND_WAIT
+                | core.sys.macos.ULF_NO_ERRNO
+                | core.sys.macos.ULF_WAKE_ALL,
+            uaddr as *opaque,
+            0_u64,
+        );
+    }
+}
+
+/| Wakes all threads parked on `uaddr` via Win32 `WakeByAddressAll`.
+@cfg(target.os == "windows")
+fn host_futex_wake_all(uaddr: *u32, /) {
+    unsafe {
+        core.sys.windows.win32_wake_by_address_all(uaddr as *opaque);
+    }
+}
+
+/| No-op broadcast futex wake on single-threaded `wasm32-wasi`.
+@cfg(target.os == "wasi")
+fn host_futex_wake_all(uaddr: *u32, /) {
+    _ = uaddr;
+}
+
+/| No-op broadcast futex wake on freestanding targets.
+@cfg(target.os == "freestanding")
+fn host_futex_wake_all(uaddr: *u32, /) {
+    _ = uaddr;
+}
+
+// ----------------- Host Hardware Concurrency ------------------
+/| Queries `sysconf(_SC_NPROCESSORS_ONLN)` on Linux, clamping invalid/zero results to `>= 1`.
+@cfg(target.os == "linux")
+fn host_hardware_concurrency() -> u32 {
+    let raw_cpus: isize = unsafe {
+        core.sys.linux.linux_sysconf(core.sys.linux.SC_NPROCESSORS_ONLN)
+    };
+    if raw_cpus <= 1 {
+        return 1_u32;
+    }
+    if raw_cpus > (0xFFFF_u32 as isize) {
+        return 0xFFFF_u32;
+    }
+    raw_cpus as u32
+}
+
+/| Queries `sysconf(_SC_NPROCESSORS_ONLN)` on macOS, clamping invalid/zero results to `>= 1`.
+@cfg(target.os == "macos")
+fn host_hardware_concurrency() -> u32 {
+    let raw_cpus: isize = unsafe {
+        core.sys.macos.darwin_sysconf(core.sys.macos.SC_NPROCESSORS_ONLN)
+    };
+    if raw_cpus <= 1 {
+        return 1_u32;
+    }
+    if raw_cpus > (0xFFFF_u32 as isize) {
+        return 0xFFFF_u32;
+    }
+    raw_cpus as u32
+}
+
+/| Queries `GetSystemInfo` (`dwNumberOfProcessors`) on Windows, clamping zero results to `>= 1`.
+@cfg(target.os == "windows")
+fn host_hardware_concurrency() -> u32 {
+    var sys_info = @default_init[core.sys.windows.Win32SystemInfo]();
+    unsafe {
+        core.sys.windows.win32_get_system_info(&raw mut sys_info);
+    }
+    if sys_info.number_of_processors >= 1_u32 => sys_info.number_of_processors else 1_u32
+}
+
+/| Returns `1` logical processor on single-threaded `wasm32-wasi`.
+@cfg(target.os == "wasi")
+fn host_hardware_concurrency() -> u32 = 1_u32;
+
+/| Returns `1` logical processor on freestanding targets.
+@cfg(target.os == "freestanding")
+fn host_hardware_concurrency() -> u32 = 1_u32;
+
+// ------------------------------------- PUBLIC API --------------------------------------
+/| Low-level OS and `SimReactor` 32-bit futex park/wake primitives (`STD-03` §2.3).
+pub mod futex {
+    /| Atomically parks the calling thread while `addr` holds `expected` (`E0322` inside `@no_block`).
+    @std_cap_boundary(emits: [blocking_sync], clears: [ffi, unsafe_op]) @no_alloc @no_panic
+    pub fn wait(addr: &AtomicU32, expected: u32, /) {
+        futex_wait_impl(addr, expected);
+    }
+
+    /| Atomically parks while `addr` holds `expected` up to `timeout`, returning `false` on timeout.
+    @expect(bool-predicate-naming, reason: "interior-mutable timed wait returns false on timeout")
+    @std_cap_boundary(emits: [blocking_sync], clears: [ffi, unsafe_op])
+    @no_alloc @no_panic
+    pub fn wait_timeout(addr: &AtomicU32, expected: u32, timeout: Duration, /) -> bool {
+        futex_wait_timeout_impl(addr, expected, timeout)
+    }
+
+    /| Wakes up to one thread parked in `futex.wait` / `futex.wait_timeout` on `addr`.
+    @std_cap_boundary(clears: [ffi, unsafe_op]) @inline @no_alloc @no_panic @no_block
+    pub fn wake_one(addr: &AtomicU32, /) {
+        futex_wake_one_impl(addr);
+    }
+
+    /| Wakes all threads parked in `futex.wait` / `futex.wait_timeout` on `addr`.
+    @std_cap_boundary(clears: [ffi, unsafe_op]) @inline @no_alloc @no_panic @no_block
+    pub fn wake_all(addr: &AtomicU32, /) {
+        futex_wake_all_impl(addr);
+    }
+}
+
+/| Emits a low-power speculative spin-wait hint for bounded contention loops.
+@std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic @no_block
+pub fn spin_loop_hint() {
+    unsafe {
+        @atomic_fence(0_u8);
+    }
+}
+
+/| Returns the number of online logical processors available to the process (`>= 1`).
+@std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
+@no_alloc @no_panic @no_block
+pub fn hardware_concurrency() -> u32 {
+    host_hardware_concurrency()
+}
+
+// --------------------------- Mutex ----------------------------
+impl Mutex {
+    /| Constructs an unlocked 4-byte `Mutex`.
+    @no_alloc @no_panic @no_block
+    pub fn new() -> Mutex = Mutex { state: AtomicU32.new(MUTEX_UNLOCKED) };
+
+    /| Attempts to acquire `self` without blocking, returning `true` on success.
+    @inline @no_alloc @no_panic @no_block
+    pub fn try_lock(&self) -> bool {
+        self.state.compare_exchange(
+            MUTEX_UNLOCKED,
+            MUTEX_LOCKED,
+            success: .Acquire,
+            failure: .Relaxed,
+        ) is .Ok(_)
+    }
+
+    /| Acquires `self`, spinning briefly before parking on the OS futex (`E0322` inside `@no_block`).
+    @std_cap_boundary(emits: [blocking_sync]) @no_alloc @no_panic
+    pub fn lock(&self) {
+        if self.try_lock() {
+            return;
+        }
+        var spins: u32 = 0;
+        while spins < MUTEX_SPIN_LIMIT {
+            let cur_state: u32 = self.state.load(order: .Relaxed);
+            if cur_state == MUTEX_UNLOCKED {
+                if self.try_lock() {
+                    return;
+                }
+            } else if cur_state == MUTEX_CONTENDED {
+                break;
+            }
+            spin_loop_hint();
+            spins += 1_u32;
+        }
+        if self.state.swap(MUTEX_CONTENDED, order: .Acquire) == MUTEX_UNLOCKED {
+            return;
+        }
+        while self.state.swap(MUTEX_CONTENDED, order: .Acquire) != MUTEX_UNLOCKED {
+            futex_wait_impl(&self.state, MUTEX_CONTENDED);
+        }
+    }
+
+    /| Releases `self` and wakes one parked waiter when contention was observed.
+    @inline @no_alloc @no_panic @no_block
+    pub fn unlock(&self) {
+        if self.state.swap(MUTEX_UNLOCKED, order: .Release) == MUTEX_CONTENDED {
+            futex_wake_one_impl(&self.state);
+        }
+    }
+
+    /| Executes `body` under `self`, guaranteeing `self.unlock()` on normal return and unwind.
+    pub fn with_lock[R](&self, body: || -> R, /) -> R {
+        self.lock();
+        defer self.unlock();
+        body()
+    }
+}
+
+impl AutoDrop for Mutex {
+    /| Preserves move-only address identity so OS futex words are never copied by value.
+    @no_alloc @no_panic
+    pub fn drop(&mut self) {
+        _ = self;
+    }
+}
+
+impl Default for Mutex {
+    /| Returns an unlocked `Mutex`.
+    @no_alloc @no_panic
+    pub fn default() -> Mutex = Mutex.new();
+}
+
+// --------------------------- RwLock ---------------------------
+impl RwLock {
+    /| Constructs an unlocked 8-byte `RwLock`.
+    @no_alloc @no_panic @no_block
+    pub fn new() -> RwLock {
+        RwLock {
+            state: AtomicU32.new(0_u32),
+            writer_wake_seq: AtomicU32.new(0_u32),
+        }
+    }
+
+    /| Attempts to acquire a shared read lock without blocking (failing when writers hold or await `self`).
+    @no_alloc @no_panic @no_block
+    pub fn try_read_lock(&self) -> bool {
+        var cur_state: u32 = self.state.load(order: .Relaxed);
+        loop {
+            let readers: u32 = cur_state & RW_READER_MASK;
+            if (cur_state & RW_WRITERS_WAITING) != 0_u32 or readers >= RW_WRITE_LOCKED - 1_u32 {
+                return false;
+            }
+            match self.state.compare_exchange(
+                cur_state,
+                cur_state +% 1_u32,
+                success: .Acquire,
+                failure: .Relaxed,
+            ) {
+                .Ok(_) => return true,
+                .Err(actual) => {
+                    cur_state = actual;
+                },
+            }
+        }
+    }
+
+    /| Acquires a shared read lock, parking on `self.state` while an active or queued writer has priority.
+    @std_cap_boundary(emits: [blocking_sync]) @no_alloc @no_panic
+    pub fn read_lock(&self) {
+        var cur_state: u32 = self.state.load(order: .Relaxed);
+        loop {
+            let readers: u32 = cur_state & RW_READER_MASK;
+            if (cur_state & RW_WRITERS_WAITING) == 0_u32 and readers < RW_WRITE_LOCKED - 1_u32 {
+                match self.state.compare_exchange(
+                    cur_state,
+                    cur_state +% 1_u32,
+                    success: .Acquire,
+                    failure: .Relaxed,
+                ) {
+                    .Ok(_) => return,
+                    .Err(actual) => {
+                        cur_state = actual;
+                        continue;
+                    },
+                }
+            }
+            let observed_with_flag: u32 = cur_state | RW_READERS_WAITING;
+            if cur_state != observed_with_flag {
+                match self.state.compare_exchange(
+                    cur_state,
+                    observed_with_flag,
+                    success: .Relaxed,
+                    failure: .Relaxed,
+                ) {
+                    .Ok(_) => {},
+                    .Err(actual) => {
+                        cur_state = actual;
+                        continue;
+                    },
+                }
+            }
+            futex_wait_impl(&self.state, observed_with_flag);
+            cur_state = self.state.load(order: .Relaxed);
+        }
+    }
+
+    /| Releases a shared read lock and wakes queued writers when the final active reader exits.
+    @inline @no_alloc @no_panic @no_block
+    pub fn read_unlock(&self) {
+        let prev_state: u32 = self.state.fetch_sub(1_u32, order: .AcqRel);
+        if (prev_state & RW_READER_MASK) == 1_u32 and (prev_state & RW_WRITERS_WAITING) != 0_u32 {
+            _ = self.writer_wake_seq.fetch_add(1_u32, order: .Release);
+            futex_wake_all_impl(&self.writer_wake_seq);
+        }
+    }
+
+    /| Attempts to acquire an exclusive write lock without blocking.
+    @inline @no_alloc @no_panic @no_block
+    pub fn try_write_lock(&self) -> bool {
+        self.state.compare_exchange(
+            0_u32,
+            RW_WRITE_LOCKED,
+            success: .Acquire,
+            failure: .Relaxed,
+        ) is .Ok(_)
+    }
+
+    /| Acquires an exclusive write lock using `Critique H-01` sequence-rechecked writer parking.
+    @std_cap_boundary(emits: [blocking_sync]) @no_alloc @no_panic
+    pub fn write_lock(&self) {
+        if self.try_write_lock() {
+            return;
+        }
+        loop {
+            let cur_state: u32 = self.state.load(order: .Acquire);
+            if (cur_state & RW_READER_MASK) == 0_u32 {
+                let desired_locked: u32 = (cur_state & ~RW_WRITERS_WAITING) | RW_WRITE_LOCKED;
+                if self.state.compare_exchange(
+                    cur_state,
+                    desired_locked,
+                    success: .Acquire,
+                    failure: .Relaxed,
+                ) is .Ok(_) {
+                    return;
+                }
+                continue;
+            }
+            // [1] Ensure `RW_WRITERS_WAITING` is asserted on `self.state`:
+            if (cur_state & RW_WRITERS_WAITING) == 0_u32
+                and self.state.compare_exchange(
+                    cur_state,
+                    cur_state | RW_WRITERS_WAITING,
+                    success: .AcqRel,
+                    failure: .Acquire,
+                ) is .Err(_) {
+                continue;
+            }
+            // [2] Snapshot `writer_wake_seq` strictly prior to re-reading `self.state`:
+            let observed_seq: u32 = self.writer_wake_seq.load(order: .Acquire);
+            // [3] Re-check `self.state` so a concurrent last-reader unlock is never missed:
+            let recheck_state: u32 = self.state.load(order: .Acquire);
+            if (recheck_state & RW_READER_MASK) == 0_u32
+                or (recheck_state & RW_WRITERS_WAITING) == 0_u32 {
+                continue;
+            }
+            futex_wait_impl(&self.writer_wake_seq, observed_seq);
+        }
+    }
+
+    /| Releases an exclusive write lock, prioritizing waiting writers before waking waiting readers.
+    @no_alloc @no_panic @no_block
+    pub fn write_unlock(&self) {
+        var cur_state: u32 = self.state.load(order: .Relaxed);
+        loop {
+            let has_writers: bool = (cur_state & RW_WRITERS_WAITING) != 0_u32;
+            let has_readers: bool = (cur_state & RW_READERS_WAITING) != 0_u32;
+            let next_state: u32 = if has_writers => cur_state & RW_READERS_WAITING else 0_u32;
+            match self.state.compare_exchange(
+                cur_state,
+                next_state,
+                success: .Release,
+                failure: .Relaxed,
+            ) {
+                .Ok(_) => {
+                    if has_writers {
+                        _ = self.writer_wake_seq.fetch_add(1_u32, order: .Release);
+                        futex_wake_all_impl(&self.writer_wake_seq);
+                    } else if has_readers {
+                        futex_wake_all_impl(&self.state);
+                    }
+                    return;
+                },
+                .Err(actual) => {
+                    cur_state = actual;
+                },
+            }
+        }
+    }
+
+    /| Executes `body` under a shared read lock, guaranteeing `self.read_unlock()` on exit.
+    pub fn with_read[R](&self, body: || -> R, /) -> R {
+        self.read_lock();
+        defer self.read_unlock();
+        body()
+    }
+
+    /| Executes `body` under an exclusive write lock, guaranteeing `self.write_unlock()` on exit.
+    pub fn with_write[R](&self, body: || -> R, /) -> R {
+        self.write_lock();
+        defer self.write_unlock();
+        body()
+    }
+}
+
+impl AutoDrop for RwLock {
+    /| Preserves move-only address identity so OS futex words are never copied by value.
+    @no_alloc @no_panic
+    pub fn drop(&mut self) {
+        _ = self;
+    }
+}
+
+impl Default for RwLock {
+    /| Returns an unlocked `RwLock`.
+    @no_alloc @no_panic
+    pub fn default() -> RwLock = RwLock.new();
+}
+
+// -------------------------- Condvar ---------------------------
+impl Condvar {
+    /| Constructs a fresh 4-byte `Condvar`.
+    @no_alloc @no_panic @no_block
+    pub fn new() -> Condvar = Condvar { seq: AtomicU32.new(0_u32) };
+
+    /| Atomically unlocks `mutex`, parks until notified, and re-acquires `mutex` before returning.
+    @std_cap_boundary(emits: [blocking_sync]) @no_alloc @no_panic
+    pub fn wait(&self, mutex: &Mutex, /) {
+        let observed_seq: u32 = self.seq.load(order: .Acquire);
+        mutex.unlock();
+        defer mutex.lock();
+        futex_wait_impl(&self.seq, observed_seq);
+    }
+
+    /| Atomically unlocks `mutex`, parks up to `timeout` (`false` on timeout), and re-acquires `mutex`.
+    @expect(bool-predicate-naming, reason: "interior-mutable timed wait returns false on timeout")
+    @std_cap_boundary(emits: [blocking_sync])
+    @no_alloc @no_panic
+    pub fn wait_timeout(&self, mutex: &Mutex, timeout: Duration, /) -> bool {
+        let observed_seq: u32 = self.seq.load(order: .Acquire);
+        mutex.unlock();
+        defer mutex.lock();
+        futex_wait_timeout_impl(&self.seq, observed_seq, timeout)
+    }
+
+    /| Increments the notification sequence and wakes up to one waiting thread.
+    @inline @no_alloc @no_panic @no_block
+    pub fn notify_one(&self) {
+        _ = self.seq.fetch_add(1_u32, order: .Release);
+        futex_wake_one_impl(&self.seq);
+    }
+
+    /| Increments the notification sequence and wakes all currently waiting threads.
+    @inline @no_alloc @no_panic @no_block
+    pub fn notify_all(&self) {
+        _ = self.seq.fetch_add(1_u32, order: .Release);
+        futex_wake_all_impl(&self.seq);
+    }
+}
+
+impl AutoDrop for Condvar {
+    /| Preserves move-only address identity so OS futex words are never copied by value.
+    @no_alloc @no_panic
+    pub fn drop(&mut self) {
+        _ = self;
+    }
+}
+
+impl Default for Condvar {
+    /| Returns a fresh `Condvar`.
+    @no_alloc @no_panic
+    pub fn default() -> Condvar = Condvar.new();
+}
+
+// ---------------------------- Once ----------------------------
+impl Once {
+    /| Constructs an incomplete 4-byte `Once` gate.
+    @no_alloc @no_panic @no_block
+    pub fn new() -> Once = Once { state: AtomicU32.new(ONCE_INCOMPLETE) };
+
+    /| Returns `true` once a `call_once` initializer has completed normally on `self`.
+    @no_alloc @no_panic @no_block
+    pub fn is_completed(&self) -> bool = self.state.load(order: .Acquire) == ONCE_COMPLETE;
+
+    /| Executes `init_fn` at most once; resets `1 -> 0` and wakes waiters if `init_fn` unwinds.
+    @std_cap_boundary(emits: [blocking_sync])
+    pub fn call_once(&self, init_fn: ||, /) {
+        if self.is_completed() {
+            return;
+        }
+        loop {
+            match self.state.compare_exchange(
+                ONCE_INCOMPLETE,
+                ONCE_RUNNING,
+                success: .Acquire,
+                failure: .Acquire,
+            ) {
+                .Ok(_) => {
+                    var did_complete = false;
+                    defer {
+                        let terminal_state: u32 = if did_complete => ONCE_COMPLETE
+                            else ONCE_INCOMPLETE;
+                        self.state.store(terminal_state, order: .Release);
+                        futex_wake_all_impl(&self.state);
+                    }
+                    init_fn();
+                    did_complete = true;
+                    return;
+                },
+                .Err(observed) => {
+                    if observed == ONCE_COMPLETE {
+                        return;
+                    }
+                    futex_wait_impl(&self.state, ONCE_RUNNING);
+                },
+            }
+        }
+    }
+}
+
+impl AutoDrop for Once {
+    /| Preserves move-only address identity so OS futex words are never copied by value.
+    @no_alloc @no_panic
+    pub fn drop(&mut self) {
+        _ = self;
+    }
+}
+
+impl Default for Once {
+    /| Returns an incomplete `Once` gate.
+    @no_alloc @no_panic
+    pub fn default() -> Once = Once.new();
+}
+
+// ------------------------- WaitGroup --------------------------
+impl WaitGroup {
+    /| Constructs an empty `WaitGroup` with count `0`.
+    @no_alloc @no_panic @no_block
+    pub fn new() -> WaitGroup {
+        WaitGroup {
+            packed_state: AtomicU64.new(0_u64),
+            futex_word: AtomicU32.new(0_u32),
+        }
+    }
+
+    /| Adds `delta` (`default: 1`) to the active task counter.
+    @no_alloc @no_panic @no_block
+    pub fn add(&self, delta: u32 = 1, /) {
+        if delta == 0_u32 {
+            return;
+        }
+        var cur_packed: u64 = self.packed_state.load(order: .Relaxed);
+        loop {
+            let cur_count = (cur_packed & WG_COUNT_MASK) as u32;
+            let next_count: u32 = cur_count +| delta;
+            let next_packed: u64 = (cur_packed & WG_HAS_WAITERS) | (next_count as u64);
+            match self.packed_state.compare_exchange(
+                cur_packed,
+                next_packed,
+                success: .AcqRel,
+                failure: .Relaxed,
+            ) {
+                .Ok(_) => return,
+                .Err(actual) => {
+                    cur_packed = actual;
+                },
+            }
+        }
+    }
+
+    /| Decrements the active task counter by `1`, advancing `futex_word` and waking waiters when reaching `0`.
+    @no_alloc @no_panic @no_block
+    pub fn done(&self) {
+        var cur_packed: u64 = self.packed_state.load(order: .Relaxed);
+        loop {
+            let cur_count = (cur_packed & WG_COUNT_MASK) as u32;
+            debug_assert(cur_count > 0_u32, "WaitGroup.done called with zero active tasks");
+            if cur_count == 0_u32 {
+                return;
+            }
+            let next_packed: u64 = if cur_count == 1_u32 => 0_u64 else cur_packed -% 1_u64;
+            match self.packed_state.compare_exchange(
+                cur_packed,
+                next_packed,
+                success: .AcqRel,
+                failure: .Relaxed,
+            ) {
+                .Ok(_) => {
+                    if cur_count == 1_u32 {
+                        _ = self.futex_word.fetch_add(1_u32, order: .Release);
+                        if (cur_packed & WG_HAS_WAITERS) != 0_u64 {
+                            futex_wake_all_impl(&self.futex_word);
+                        }
+                    }
+                    return;
+                },
+                .Err(actual) => {
+                    cur_packed = actual;
+                },
+            }
+        }
+    }
+
+    /| Blocks until the active task counter reaches `0` (`Critique H-01` pre-CAS generation load).
+    @std_cap_boundary(emits: [blocking_sync]) @no_alloc @no_panic
+    pub fn wait(&self) {
+        loop {
+            // [1] Load `futex_word` generation strictly prior to inspecting or flagging `packed_state`:
+            let observed_gen: u32 = self.futex_word.load(order: .Acquire);
+            let cur_packed: u64 = self.packed_state.load(order: .Acquire);
+            if (cur_packed & WG_COUNT_MASK) == 0_u64 {
+                return;
+            }
+            if (cur_packed & WG_HAS_WAITERS) == 0_u64
+                and self.packed_state.compare_exchange(
+                    cur_packed,
+                    cur_packed | WG_HAS_WAITERS,
+                    success: .AcqRel,
+                    failure: .Acquire,
+                ) is .Err(_) {
+                continue;
+            }
+            futex_wait_impl(&self.futex_word, observed_gen);
+        }
+    }
+}
+
+impl AutoDrop for WaitGroup {
+    /| Preserves move-only address identity so OS futex words are never copied by value.
+    @no_alloc @no_panic
+    pub fn drop(&mut self) {
+        _ = self;
+    }
+}
+
+impl Default for WaitGroup {
+    /| Returns an empty `WaitGroup`.
+    @no_alloc @no_panic
+    pub fn default() -> WaitGroup = WaitGroup.new();
+}
+
+// ---------------------------------------- TESTS ----------------------------------------
+test "Mutex, RwLock, Condvar, Once, WaitGroup, and hardware_concurrency invariants" {
+    assert(@size_of[Mutex]() == 4_usize);
+    assert(@size_of[RwLock]() == 8_usize);
+    assert(@size_of[Condvar]() == 4_usize);
+    assert(@size_of[Once]() == 4_usize);
+    assert(not @implements[Mutex, TrivialDrop]());
+    assert(not @implements[RwLock, TrivialDrop]());
+    assert(not @implements[Condvar, TrivialDrop]());
+    assert(not @implements[Once, TrivialDrop]());
+    assert(not @implements[WaitGroup, TrivialDrop]());
+    assert(hardware_concurrency() >= 1_u32);
+
+    let mutex = Mutex.new();
+    assert(mutex.try_lock());
+    assert(not mutex.try_lock());
+    mutex.unlock();
+
+    var counter: i32 = 0;
+    let computed: i32 = mutex.with_lock(|| -> i32 {
+        counter += 21;
+        counter * 2
+    });
+    assert(computed == 42);
+    assert(mutex.try_lock());
+    mutex.unlock();
+
+    let rw = RwLock.new();
+    assert(rw.try_read_lock());
+    assert(rw.try_read_lock());
+    assert(not rw.try_write_lock());
+    rw.read_unlock();
+    rw.read_unlock();
+
+    let write_res: i32 = rw.with_write(|| -> i32 {
+        assert(not rw.try_read_lock());
+        99
+    });
+    assert(write_res == 99);
+    assert(
+        rw.with_read(|| -> i32 {
+            7
+        })
+            == 7,
+    );
+
+    let cond = Condvar.new();
+    mutex.lock();
+    assert(not cond.wait_timeout(&mutex, Duration.ZERO));
+    mutex.unlock();
+    cond.notify_one();
+    cond.notify_all();
+
+    let once_gate = Once.new();
+    var init_runs: u32 = 0;
+    assert(not once_gate.is_completed());
+    once_gate.call_once(|| {
+        init_runs += 1_u32;
+    });
+    once_gate.call_once(|| {
+        init_runs += 10_u32;
+    });
+    assert(once_gate.is_completed());
+    assert(init_runs == 1_u32);
+
+    let wg = WaitGroup.new();
+    wg.wait();
+    wg.add(2);
+    wg.done();
+    wg.done();
+    wg.wait();
+    wg.add(1);
+    wg.done();
+    wg.wait();
+}

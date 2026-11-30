@@ -4078,7 +4078,7 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
     defer session.deinit();
     session.bindInternalPointers();
 
-    // [1] Initialize workspace (`core` + all 11 `stdlib/cx/*.cx` files + `src/app.cx`), `didOpen` all 6 `STD-02`
+    // [1] Initialize workspace (`core` + all 16 `stdlib/cx/*.cx` files + `src/app.cx`), `didOpen` all 6 `STD-02`
     // modules + `src/app.cx`, verify `semanticTokens/full` on all 7 files, and verify clean `0`-diagnostic `app.cx`:
     var turn_1: std.ArrayListUnmanaged(u8) = .empty;
     defer turn_1.deinit(allocator);
@@ -4136,7 +4136,7 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
         try std.testing.expect(std.mem.indexOf(u8, frame, "-32603") == null);
     }
 
-    // Confirm `core/root.cx` and all 11 `stdlib/cx/*.cx` modules are mounted inside `session`:
+    // Confirm `core/root.cx` and all 16 `stdlib/cx/*.cx` modules are mounted inside `session`:
     const expected_mounted_std = [_][]const u8{
         "core/root.cx",
         "stdlib/cx/mod.cx",
@@ -4150,6 +4150,11 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
         "stdlib/cx/env.cx",
         "stdlib/cx/fs.cx",
         "stdlib/cx/process.cx",
+        "stdlib/cx/async.cx",
+        "stdlib/cx/crypto.cx",
+        "stdlib/cx/http.cx",
+        "stdlib/cx/net.cx",
+        "stdlib/cx/sync.cx",
     };
     for (expected_mounted_std) |std_rel_path| {
         const std_fid = try session.vfs.resolveOrCreatePath(io, std_rel_path, .std_core);
@@ -6030,4 +6035,675 @@ test "test_lsp_std_core_test_diagnostics_catch_binder_hover_and_numeric_unit_tok
 
     const clean_diag_frame = findFrameByIdFragment(out.frames, "\"id\":10").?;
     try std.testing.expect(std.mem.indexOf(u8, clean_diag_frame, "\"items\":[]") != null);
+}
+
+test "test_lsp_phase11_std03_modules_hover_def_refs_rename_and_incremental_didchange" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const PosHelper = struct {
+        const LineChar = struct {
+            line: u32,
+            character: u32,
+        };
+
+        /// Converts a UTF-8 byte offset inside `text` to a zero-based `(line, character)` pair.
+        fn byteOffsetToLineChar(text: []const u8, target_byte: usize) LineChar {
+            var line_idx: u32 = 0;
+            var col_idx: u32 = 0;
+            var idx: usize = 0;
+            while (idx < target_byte and idx < text.len) : (idx += 1) {
+                if (text[idx] == '\n') {
+                    line_idx += 1;
+                    col_idx = 0;
+                } else if (text[idx] != '\r') {
+                    col_idx += 1;
+                }
+            }
+            return .{ .line = line_idx, .character = col_idx };
+        }
+
+        /// Locates `needle` + `inner_offset` inside `haystack` as a zero-based `(line, character)` pair.
+        fn locateOffset(haystack: []const u8, needle: []const u8, inner_offset: usize) LineChar {
+            const found_idx = std.mem.indexOf(u8, haystack, needle).?;
+            return byteOffsetToLineChar(haystack, found_idx + inner_offset);
+        }
+
+        /// Counts non-overlapping occurrences of `needle` inside `haystack`.
+        fn countOccurrences(haystack: []const u8, needle: []const u8) usize {
+            var count: usize = 0;
+            var cursor: usize = 0;
+            while (std.mem.indexOfPos(u8, haystack, cursor, needle)) |hit_pos| {
+                count += 1;
+                cursor = hit_pos + needle.len;
+            }
+            return count;
+        }
+
+        /// Validates non-empty, strictly monotonic non-overlapping semantic tokens + `/#` & `/|` 2-byte markers.
+        fn verifyModuleSemanticTokens(sem_tokens: []const u32, source_text: []const u8) !void {
+            try std.testing.expect(sem_tokens.len >= 20);
+            try std.testing.expectEqual(@as(usize, 0), sem_tokens.len % 5);
+
+            var line_starts: std.ArrayListUnmanaged(usize) = .empty;
+            defer line_starts.deinit(std.testing.allocator);
+            try line_starts.append(std.testing.allocator, 0);
+            for (source_text, 0..) |byte_val, byte_i| {
+                if (byte_val == '\n') {
+                    try line_starts.append(std.testing.allocator, byte_i + 1);
+                }
+            }
+
+            var abs_line: u32 = 0;
+            var abs_col: u32 = 0;
+            var prev_line_end: u32 = 0;
+            var has_prev_tok = false;
+            var saw_mod_doc_marker = false;
+            var saw_item_doc_marker = false;
+            var tok_cursor: usize = 0;
+            while (tok_cursor + 5 <= sem_tokens.len) : (tok_cursor += 5) {
+                const delta_line = sem_tokens[tok_cursor];
+                const delta_col = sem_tokens[tok_cursor + 1];
+                const tok_len = sem_tokens[tok_cursor + 2];
+                const tok_type = sem_tokens[tok_cursor + 3];
+                const tok_mods = sem_tokens[tok_cursor + 4];
+                try std.testing.expect(tok_len > 0);
+
+                if (delta_line > 0) {
+                    abs_line += delta_line;
+                    abs_col = delta_col;
+                } else {
+                    if (has_prev_tok) {
+                        try std.testing.expect(abs_col + delta_col >= prev_line_end);
+                    }
+                    abs_col += delta_col;
+                }
+                prev_line_end = abs_col + tok_len;
+                has_prev_tok = true;
+
+                if (tok_len == 2 and tok_type == 15 and (tok_mods & (1 << 8)) != 0 and
+                    abs_line < line_starts.items.len)
+                {
+                    const start_byte = line_starts.items[abs_line] + abs_col;
+                    if (start_byte + 2 <= source_text.len) {
+                        const marker_slice = source_text[start_byte .. start_byte + 2];
+                        if (std.mem.eql(u8, marker_slice, "/#")) saw_mod_doc_marker = true;
+                        if (std.mem.eql(u8, marker_slice, "/|")) saw_item_doc_marker = true;
+                    }
+                }
+            }
+            try std.testing.expect(saw_mod_doc_marker);
+            try std.testing.expect(saw_item_doc_marker);
+        }
+    };
+
+    const ws_dir = try createTempWorkspaceDir(allocator, io, "phase11_std03");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        allocator.free(ws_dir);
+    }
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "corex.toml",
+        "[package]\nname = \"lsp-phase11-std03\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    );
+    const ws_root_cx =
+        "/# Workspace Root\n" ++
+        "/#\n" ++
+        "/# Mounts the `STD-03` verification module `app`.\n\n" ++
+        "/| End-to-end `STD-03` application probe module.\n" ++
+        "pub mod app;\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/root.cx", ws_root_cx);
+
+    const app_cx =
+        "/# Phase 11.2b STD-03 Workspace Integration Fixture\n" ++
+        "/#\n" ++
+        "/# Exercises `cx.crypto`, `cx.sync`, `cx.async`, `cx.net`, and `cx.http` under `corex lsp`.\n\n" ++
+        "use cx.async;\n" ++
+        "use cx.crypto.blake3;\n" ++
+        "use cx.http.Client;\n" ++
+        "use cx.net.{AddrParseError, CertBundle, Ipv4Addr};\n" ++
+        "use cx.sync.Mutex;\n\n" ++
+        "// ---------------------------------------- TYPES ----------------------------------------\n" ++
+        "/| Transport execution mode for verified package fetches.\n" ++
+        "@derive(Copy, Equatable, Clone, Debug)\n" ++
+        "pub enum ProbeMode {\n" ++
+        "    /| Exercises local digest, futex, and root-bundle invariants without dialing sockets.\n" ++
+        "    Hermetic,\n" ++
+        "    /| Exercises full loopback networking.\n" ++
+        "    Loopback,\n" ++
+        "}\n\n" ++
+        "/| Execution policy for verified HTTP/TLS probes.\n" ++
+        "@derive(Copy, Clone, Debug)\n" ++
+        "pub struct ProbePolicy {\n" ++
+        "    /| Selected execution mode.\n" ++
+        "    pub mode: ProbeMode,\n" ++
+        "    /| Retry budget on transient failure.\n" ++
+        "    pub max_attempts: u32,\n" ++
+        "}\n\n" ++
+        "// -------------------------------------- INTERNALS --------------------------------------\n" ++
+        "/| Normalizes zero port hints to standard HTTPS port 443.\n" ++
+        "fn clamp_port(raw_port: u16, /) -> u16 {\n" ++
+        "    if raw_port == 0_u16 => 443_u16 else raw_port\n" ++
+        "}\n\n" ++
+        "// ------------------------------------- PUBLIC API --------------------------------------\n" ++
+        "/| Returns the default offline probe policy.\n" ++
+        "@no_alloc @no_panic @no_block\n" ++
+        "pub fn default_probe_policy() -> ProbePolicy {\n" ++
+        "    ProbePolicy { mode: .Hermetic, max_attempts: 3_u32 }\n" ++
+        "}\n\n" ++
+        "/| Returns the default loopback HTTPS port.\n" ++
+        "@no_alloc @no_panic @no_block\n" ++
+        "pub fn default_https_port() -> u16 {\n" ++
+        "    clamp_port(8443_u16)\n" ++
+        "}\n\n" ++
+        "/| Runs an end-to-end `STD-03` probe across crypto, sync, async, net, and http types.\n" ++
+        "pub fn run_std03_probe(\n" ++
+        "    policy: ProbePolicy,\n" ++
+        "    endpoint: str,\n" ++
+        "    payload: &[u8],\n" ++
+        "    port_hint: u16,\n" ++
+        "    /,\n" ++
+        ") -> usize!AddrParseError {\n" ++
+        "    let host_ip: Ipv4Addr = Ipv4Addr.parse(endpoint)?;\n" ++
+        "    let port_num: u16 = clamp_port(port_hint);\n" ++
+        "    let workers: u32 = async.bounded_worker_count();\n" ++
+        "    let gate = Mutex.new();\n" ++
+        "    gate.lock();\n" ++
+        "    gate.unlock();\n\n" ++
+        "    let digest_len: usize = blake3.hash(payload).len();\n" ++
+        "    if policy.max_attempts > 0_u32 {\n" ++
+        "        Client.with_roots(CertBundle.new()).close();\n" ++
+        "    }\n" ++
+        "    if policy.mode == .Hermetic {\n" ++
+        "        return .Ok(digest_len +| (workers as usize) +| (port_num as usize));\n" ++
+        "    }\n" ++
+        "    .Ok(digest_len +| (host_ip.to_be_u32() as usize))\n" ++
+        "}\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/app.cx", app_cx);
+
+    const ws_uri = try resolvePathToFileUri(allocator, io, ws_dir);
+    defer allocator.free(ws_uri);
+    const app_path = try std.fmt.allocPrint(allocator, "{s}/src/app.cx", .{ws_dir});
+    defer allocator.free(app_path);
+    const app_uri = try resolvePathToFileUri(allocator, io, app_path);
+    defer allocator.free(app_uri);
+
+    const std03_paths = [_][]const u8{
+        "stdlib/cx/crypto.cx",
+        "stdlib/cx/sync.cx",
+        "stdlib/cx/async.cx",
+        "stdlib/cx/net.cx",
+        "stdlib/cx/http.cx",
+    };
+    var std03_uris: [std03_paths.len][]u8 = undefined;
+    var std03_sources: [std03_paths.len][]u8 = undefined;
+    var loaded_std03: usize = 0;
+    defer {
+        var rel_i: usize = 0;
+        while (rel_i < loaded_std03) : (rel_i += 1) {
+            allocator.free(std03_uris[rel_i]);
+            allocator.free(std03_sources[rel_i]);
+        }
+    }
+    for (std03_paths, 0..) |mod_rel_path, mod_i| {
+        std03_uris[mod_i] = try resolvePathToFileUri(allocator, io, mod_rel_path);
+        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
+            io,
+            mod_rel_path,
+            allocator,
+            .limited(4 * 1024 * 1024),
+        );
+        defer allocator.free(raw_bytes);
+        var lf_buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer lf_buf.deinit(allocator);
+        try lf_buf.ensureTotalCapacity(allocator, raw_bytes.len);
+        for (raw_bytes) |ch_byte| {
+            if (ch_byte != '\r') lf_buf.appendAssumeCapacity(ch_byte);
+        }
+        std03_sources[mod_i] = try lf_buf.toOwnedSlice(allocator);
+        loaded_std03 += 1;
+    }
+
+    var session = try lsp_server.LspSession.init(allocator, io, null, null, .{ .is_internal_core = true });
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    // [1] Initialize workspace (`core` + all 16 `stdlib/cx/*.cx` files + `src/app.cx`), `didOpen` all 5 `STD-03`
+    // modules + `src/app.cx`, verify `semanticTokens/full` on all 6 files, and verify clean `0`-diagnostic `app.cx`:
+    var turn_1: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn_1.deinit(allocator);
+    {
+        const init_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{" ++
+                "\"rootUri\":\"{s}\",\"capabilities\":{{\"general\":{{\"positionEncodings\":[\"utf-8\"]}}," ++
+                "\"textDocument\":{{\"diagnostic\":{{}}}}}}}}}}",
+            .{ws_uri},
+        );
+        defer allocator.free(init_req);
+        try appendLspFrame(allocator, &turn_1, init_req);
+    }
+    try appendLspFrame(allocator, &turn_1, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    for (std03_uris, std03_sources) |mod_uri, mod_src| {
+        try appendDidOpenFrame(allocator, &turn_1, mod_uri, 1, mod_src);
+    }
+    try appendDidOpenFrame(allocator, &turn_1, app_uri, 1, app_cx);
+
+    // Request `semanticTokens/full` (`#10..#14` for the 5 `STD-03` modules, `#15` for `src/app.cx`) + `#16` pull diags:
+    for (std03_uris, 0..) |mod_uri, mod_i| {
+        const sem_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/semanticTokens/full\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{ 10 + mod_i, mod_uri },
+        );
+        defer allocator.free(sem_req);
+        try appendLspFrame(allocator, &turn_1, sem_req);
+    }
+    {
+        const app_sem_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"textDocument/semanticTokens/full\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{app_uri},
+        );
+        defer allocator.free(app_sem_req);
+        try appendLspFrame(allocator, &turn_1, app_sem_req);
+
+        const app_diag_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{app_uri},
+        );
+        defer allocator.free(app_diag_req);
+        try appendLspFrame(allocator, &turn_1, app_diag_req);
+    }
+
+    var out_1 = try executeSessionTranscript(allocator, &session, turn_1.items);
+    defer out_1.deinit(allocator);
+    for (out_1.frames) |frame| {
+        try std.testing.expect(std.mem.indexOf(u8, frame, "-32603") == null);
+    }
+
+    // Verify `semanticTokens/full` across all 5 `STD-03` modules + `src/app.cx` and clean `src/app.cx` diagnostics:
+    for (std03_sources, 0..) |mod_src, mod_i| {
+        var id_frag_buf: [24]u8 = undefined;
+        const id_frag = try std.fmt.bufPrint(&id_frag_buf, "\"id\":{d}", .{10 + mod_i});
+        const sem_frame = findFrameByIdFragment(out_1.frames, id_frag).?;
+        const sem_tokens = try extractJsonU32Array(allocator, sem_frame, "\"data\":[");
+        defer allocator.free(sem_tokens);
+        try PosHelper.verifyModuleSemanticTokens(sem_tokens, mod_src);
+    }
+    const app_sem_v1_frame = findFrameByIdFragment(out_1.frames, "\"id\":15").?;
+    const app_v1_res_id = try allocator.dupe(u8, extractResultIdSlice(app_sem_v1_frame).?);
+    defer allocator.free(app_v1_res_id);
+    {
+        const app_sem_tokens = try extractJsonU32Array(allocator, app_sem_v1_frame, "\"data\":[");
+        defer allocator.free(app_sem_tokens);
+        try PosHelper.verifyModuleSemanticTokens(app_sem_tokens, app_cx);
+    }
+    const app_diag_v1 = findFrameByIdFragment(out_1.frames, "\"id\":16").?;
+    try std.testing.expect(std.mem.indexOf(u8, app_diag_v1, "\"items\":[]") != null);
+
+    // [2] Verify `hover`, cross-module `definition` into `stdlib/cx/{crypto,sync,async,net,http}.cx`,
+    // `references`, and `prepareRename` + `rename` (`F2`) across local, param, field, variant, and fn:
+    const blake3_hash_pos = PosHelper.locateOffset(app_cx, "blake3.hash(", "blake3.".len + 1);
+    const mutex_new_pos = PosHelper.locateOffset(app_cx, "Mutex.new()", "Mutex.".len + 1);
+    const bounded_workers_pos = PosHelper.locateOffset(app_cx, "async.bounded_worker_count()", "async.".len + 3);
+    const ipv4_parse_pos = PosHelper.locateOffset(app_cx, "Ipv4Addr.parse(", "Ipv4Addr.".len + 2);
+    const client_with_roots_pos = PosHelper.locateOffset(app_cx, "Client.with_roots(", "Client.".len + 2);
+    const client_ty_pos = PosHelper.locateOffset(app_cx, "Client.with_roots(", 2);
+
+    const local_ren_pos = PosHelper.locateOffset(app_cx, "let digest_len: usize", "let ".len + 2);
+    const param_ren_pos = PosHelper.locateOffset(app_cx, "fn clamp_port(raw_port: u16", "fn clamp_port(".len + 2);
+    const field_ren_pos = PosHelper.locateOffset(app_cx, "pub max_attempts: u32", "pub ".len + 2);
+    const variant_ren_pos = PosHelper.locateOffset(app_cx, "    Hermetic,\n", "    ".len + 2);
+    const fn_ren_pos = PosHelper.locateOffset(app_cx, "fn clamp_port(", "fn ".len + 2);
+
+    var turn_2: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn_2.deinit(allocator);
+
+    const hover_positions = [_]PosHelper.LineChar{
+        blake3_hash_pos,
+        mutex_new_pos,
+        bounded_workers_pos,
+        ipv4_parse_pos,
+        client_with_roots_pos,
+        client_ty_pos,
+    };
+    for (hover_positions, 0..) |h_pos, h_i| {
+        const req_json = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ 20 + h_i, app_uri, h_pos.line, h_pos.character },
+        );
+        defer allocator.free(req_json);
+        try appendLspFrame(allocator, &turn_2, req_json);
+    }
+
+    const def_positions = [_]PosHelper.LineChar{
+        blake3_hash_pos,
+        mutex_new_pos,
+        bounded_workers_pos,
+        ipv4_parse_pos,
+        client_with_roots_pos,
+    };
+    for (def_positions, 0..) |d_pos, d_i| {
+        const req_json = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/definition\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ 30 + d_i, app_uri, d_pos.line, d_pos.character },
+        );
+        defer allocator.free(req_json);
+        try appendLspFrame(allocator, &turn_2, req_json);
+    }
+
+    const rename_specs = [_]struct {
+        pos: PosHelper.LineChar,
+        placeholder: []const u8,
+        new_name: []const u8,
+    }{
+        .{ .pos = local_ren_pos, .placeholder = "digest_len", .new_name = "hash_bytes_len" },
+        .{ .pos = param_ren_pos, .placeholder = "raw_port", .new_name = "hint_port" },
+        .{ .pos = field_ren_pos, .placeholder = "max_attempts", .new_name = "retry_cap" },
+        .{ .pos = variant_ren_pos, .placeholder = "Hermetic", .new_name = "OfflineOnly" },
+        .{ .pos = fn_ren_pos, .placeholder = "clamp_port", .new_name = "normalize_port" },
+    };
+    for (rename_specs, 0..) |r_spec, r_i| {
+        const refs_json = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/references\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}," ++
+                "\"context\":{{\"includeDeclaration\":true}}}}}}",
+            .{ 40 + r_i, app_uri, r_spec.pos.line, r_spec.pos.character },
+        );
+        defer allocator.free(refs_json);
+        try appendLspFrame(allocator, &turn_2, refs_json);
+
+        const prep_json = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/prepareRename\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ 50 + r_i, app_uri, r_spec.pos.line, r_spec.pos.character },
+        );
+        defer allocator.free(prep_json);
+        try appendLspFrame(allocator, &turn_2, prep_json);
+
+        const ren_json = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/rename\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}," ++
+                "\"newName\":\"{s}\"}}}}",
+            .{ 60 + r_i, app_uri, r_spec.pos.line, r_spec.pos.character, r_spec.new_name },
+        );
+        defer allocator.free(ren_json);
+        try appendLspFrame(allocator, &turn_2, ren_json);
+    }
+
+    var out_2 = try executeSessionTranscript(allocator, &session, turn_2.items);
+    defer out_2.deinit(allocator);
+    for (out_2.frames) |frame| {
+        try std.testing.expect(std.mem.indexOf(u8, frame, "-32603") == null);
+        try std.testing.expect(std.mem.indexOf(u8, frame, "\"error\":") == null);
+    }
+
+    // Assert `hover` signatures, `/|` docstrings, and `DR-17` capability/contract footers:
+    const h_blake3 = findFrameByIdFragment(out_2.frames, "\"id\":20").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_blake3, "fn hash") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_blake3, "BLAKE3 digest") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_blake3, "**stack:**") != null);
+
+    const h_mutex = findFrameByIdFragment(out_2.frames, "\"id\":21").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_mutex, "fn new() -> Mutex") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_mutex, "unlocked 4-byte") != null);
+
+    const h_workers = findFrameByIdFragment(out_2.frames, "\"id\":22").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_workers, "fn bounded_worker_count() -> u32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_workers, "worker thread count") != null);
+
+    const h_ipv4 = findFrameByIdFragment(out_2.frames, "\"id\":23").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_ipv4, "fn parse") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_ipv4, "LeadingZeroOctet") != null);
+
+    const h_with_roots = findFrameByIdFragment(out_2.frames, "\"id\":24").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_with_roots, "fn with_roots") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_with_roots, "CertBundle") != null);
+
+    const h_client_ty = findFrameByIdFragment(out_2.frames, "\"id\":25").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_client_ty, "@linear pub struct Client") != null);
+
+    // Assert `definition` jumps from `src/app.cx` directly into all 5 `stdlib/cx/{crypto,sync,async,net,http}.cx` URIs:
+    for (std03_uris, 0..) |expected_uri, d_i| {
+        var id_buf: [24]u8 = undefined;
+        const id_frag = try std.fmt.bufPrint(&id_buf, "\"id\":{d}", .{30 + d_i});
+        const def_frame = findFrameByIdFragment(out_2.frames, id_frag).?;
+        try std.testing.expect(std.mem.indexOf(u8, def_frame, expected_uri) != null);
+    }
+
+    // Assert `references` (`3` hits each), `prepareRename`, and `rename` (`3` edits each) across all 5 symbol kinds:
+    for (rename_specs, 0..) |r_spec, r_i| {
+        var ref_id_buf: [24]u8 = undefined;
+        const ref_frame = findFrameByIdFragment(
+            out_2.frames,
+            try std.fmt.bufPrint(&ref_id_buf, "\"id\":{d}", .{40 + r_i}),
+        ).?;
+        try std.testing.expectEqual(@as(usize, 3), PosHelper.countOccurrences(ref_frame, app_uri));
+
+        var prep_id_buf: [24]u8 = undefined;
+        const prep_frame = findFrameByIdFragment(
+            out_2.frames,
+            try std.fmt.bufPrint(&prep_id_buf, "\"id\":{d}", .{50 + r_i}),
+        ).?;
+        var ph_buf: [64]u8 = undefined;
+        const ph_needle = try std.fmt.bufPrint(&ph_buf, "\"placeholder\":\"{s}\"", .{r_spec.placeholder});
+        try std.testing.expect(std.mem.indexOf(u8, prep_frame, ph_needle) != null);
+
+        var ren_id_buf: [24]u8 = undefined;
+        const ren_frame = findFrameByIdFragment(
+            out_2.frames,
+            try std.fmt.bufPrint(&ren_id_buf, "\"id\":{d}", .{60 + r_i}),
+        ).?;
+        var new_text_buf: [64]u8 = undefined;
+        const new_text_needle = try std.fmt.bufPrint(&new_text_buf, "\"newText\":\"{s}\"", .{r_spec.new_name});
+        try std.testing.expectEqual(@as(usize, 3), PosHelper.countOccurrences(ren_frame, new_text_needle));
+    }
+
+    // [3] Incremental ranged `textDocument/didChange` break-and-restore resilience (mid-signature & mid-body):
+    const sig_del_needle = ": u16";
+    const sig_del_byte = std.mem.indexOf(u8, app_cx, "fn clamp_port(raw_port: u16").? +
+        "fn clamp_port(raw_port".len;
+    const sig_del_start = PosHelper.byteOffsetToLineChar(app_cx, sig_del_byte);
+    const sig_del_end = PosHelper.byteOffsetToLineChar(app_cx, sig_del_byte + sig_del_needle.len);
+
+    const body_del_needle = "blake3.hash(payload).len()";
+    const body_del_byte = std.mem.indexOf(u8, app_cx, body_del_needle).?;
+    const body_del_start = PosHelper.byteOffsetToLineChar(app_cx, body_del_byte);
+    const body_del_end = PosHelper.byteOffsetToLineChar(app_cx, body_del_byte + body_del_needle.len);
+
+    var turn_3: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn_3.deinit(allocator);
+
+    // `v2`: Ranged deletion mid-signature (`fn clamp_port(raw_port, /)`) + live queries + `v3` restore:
+    const break_sig_frames = [_][]const u8{
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\",\"version\":2}}," ++
+                "\"contentChanges\":[{{\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}}," ++
+                "\"end\":{{\"line\":{d},\"character\":{d}}}}},\"text\":\"\"}}]}}}}",
+            .{ app_uri, sig_del_start.line, sig_del_start.character, sig_del_end.line, sig_del_end.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{app_uri},
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"textDocument/semanticTokens/full/delta\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"previousResultId\":\"{s}\"}}}}",
+            .{ app_uri, app_v1_res_id },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":72,\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ app_uri, ipv4_parse_pos.line, ipv4_parse_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":73,\"method\":\"textDocument/definition\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ app_uri, ipv4_parse_pos.line, ipv4_parse_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":74,\"method\":\"textDocument/prepareRename\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ app_uri, local_ren_pos.line, local_ren_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\",\"version\":3}}," ++
+                "\"contentChanges\":[{{\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}}," ++
+                "\"end\":{{\"line\":{d},\"character\":{d}}}}},\"text\":\"{s}\"}}]}}}}",
+            .{
+                app_uri,
+                sig_del_start.line,
+                sig_del_start.character,
+                sig_del_start.line,
+                sig_del_start.character,
+                sig_del_needle,
+            },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":75,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{app_uri},
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":76,\"method\":\"textDocument/semanticTokens/full\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{app_uri},
+        ),
+    };
+    defer for (break_sig_frames) |owned_f| allocator.free(owned_f);
+    for (break_sig_frames) |f_json| try appendLspFrame(allocator, &turn_3, f_json);
+
+    var out_3 = try executeSessionTranscript(allocator, &session, turn_3.items);
+    defer out_3.deinit(allocator);
+    for (out_3.frames) |frame| {
+        try std.testing.expect(std.mem.indexOf(u8, frame, "-32603") == null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_3.frames, "\"id\":70").?, "\"items\":[{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_3.frames, "\"id\":71").?, "\"result\":{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_3.frames, "\"id\":72").?, "fn parse") != null);
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_3.frames, "\"id\":73").?, std03_uris[3]) != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, findFrameByIdFragment(out_3.frames, "\"id\":74").?, "\"placeholder\":\"digest_len\"") != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_3.frames, "\"id\":75").?, "\"items\":[]") != null);
+
+    const app_v3_res_id = try allocator.dupe(
+        u8,
+        extractResultIdSlice(findFrameByIdFragment(out_3.frames, "\"id\":76").?).?,
+    );
+    defer allocator.free(app_v3_res_id);
+
+    // `v4`: Ranged deletion mid-body (`let digest_len: usize = ;`) + live queries + `v5` restore + shutdown:
+    var turn_4: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn_4.deinit(allocator);
+    const break_body_frames = [_][]const u8{
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\",\"version\":4}}," ++
+                "\"contentChanges\":[{{\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}}," ++
+                "\"end\":{{\"line\":{d},\"character\":{d}}}}},\"text\":\"\"}}]}}}}",
+            .{ app_uri, body_del_start.line, body_del_start.character, body_del_end.line, body_del_end.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":80,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{app_uri},
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"textDocument/semanticTokens/full/delta\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"previousResultId\":\"{s}\"}}}}",
+            .{ app_uri, app_v3_res_id },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":82,\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ app_uri, bounded_workers_pos.line, bounded_workers_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":83,\"method\":\"textDocument/definition\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ app_uri, client_with_roots_pos.line, client_with_roots_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":84,\"method\":\"textDocument/prepareRename\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ app_uri, fn_ren_pos.line, fn_ren_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\",\"version\":5}}," ++
+                "\"contentChanges\":[{{\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}}," ++
+                "\"end\":{{\"line\":{d},\"character\":{d}}}}},\"text\":\"{s}\"}}]}}}}",
+            .{
+                app_uri,
+                body_del_start.line,
+                body_del_start.character,
+                body_del_start.line,
+                body_del_start.character,
+                body_del_needle,
+            },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":85,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{app_uri},
+        ),
+    };
+    defer for (break_body_frames) |owned_f| allocator.free(owned_f);
+    for (break_body_frames) |f_json| try appendLspFrame(allocator, &turn_4, f_json);
+    try appendLspFrame(allocator, &turn_4, "{\"jsonrpc\":\"2.0\",\"id\":86,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &turn_4, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var out_4 = try executeSessionTranscript(allocator, &session, turn_4.items);
+    defer out_4.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), out_4.exit_code);
+    for (out_4.frames) |frame| {
+        try std.testing.expect(std.mem.indexOf(u8, frame, "-32603") == null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":80").?, "\"items\":[{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":81").?, "\"result\":{") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":82").?, "fn bounded_worker_count() -> u32") != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":83").?, std03_uris[4]) != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":84").?, "\"placeholder\":\"clamp_port\"") != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":85").?, "\"items\":[]") != null);
 }

@@ -26,9 +26,9 @@ const TargetSpec = corex.TargetSpec;
 
 /// Mounted `FileId` handles for `core/**/*.cx`, `stdlib/cx/*.cx`, and `cx.__std02_fuzz_probe`.
 const FuzzStdBundle = struct {
-    /// Fixed storage for `26` mounted `FileId`s (`14` `core` + `11` `cx` + `1` probe).
+    /// Fixed storage for `31` mounted `FileId`s (`14` `core` + `16` `cx` + `1` probe).
     storage: [CORE_MODULE_PATHS.len + CX_STDLIB_PATHS.len + 1]FileId = undefined,
-    /// Active `FileId` count (`26`).
+    /// Active `FileId` count (`31`).
     count: usize = 0,
     /// `FileId` of `stdlib/cx/__std02_fuzz_probe.cx`.
     probe_fid: FileId = .none,
@@ -59,18 +59,23 @@ const CORE_MODULE_PATHS = [_][]const u8{
     "core/async.cx",
 };
 
-/// Canonical mounted `stdlib/cx/` source file paths (`11` files).
+/// Canonical mounted `stdlib/cx/` source file paths (`16` files).
 const CX_STDLIB_PATHS = [_][]const u8{
     "stdlib/cx/mod.cx",
+    "stdlib/cx/async.cx",
     "stdlib/cx/col.cx",
+    "stdlib/cx/crypto.cx",
     "stdlib/cx/env.cx",
     "stdlib/cx/fs.cx",
+    "stdlib/cx/http.cx",
     "stdlib/cx/io.cx",
     "stdlib/cx/math.cx",
     "stdlib/cx/mem.cx",
+    "stdlib/cx/net.cx",
     "stdlib/cx/path.cx",
     "stdlib/cx/process.cx",
     "stdlib/cx/str.cx",
+    "stdlib/cx/sync.cx",
     "stdlib/cx/time.cx",
 };
 
@@ -170,16 +175,21 @@ fn mountStdAndFuzzProbeIntoDb(
     const cx_mod_fid = bundle.storage[cx_base];
     try db.registerRootModule("cx", cx_mod_fid);
     try db.registerCxStdlibPreludeRoot(cx_mod_fid);
-    try db.bindExternalModule(cx_mod_fid, "col", bundle.storage[cx_base + 1]);
-    try db.bindExternalModule(cx_mod_fid, "env", bundle.storage[cx_base + 2]);
-    try db.bindExternalModule(cx_mod_fid, "fs", bundle.storage[cx_base + 3]);
-    try db.bindExternalModule(cx_mod_fid, "io", bundle.storage[cx_base + 4]);
-    try db.bindExternalModule(cx_mod_fid, "math", bundle.storage[cx_base + 5]);
-    try db.bindExternalModule(cx_mod_fid, "mem", bundle.storage[cx_base + 6]);
-    try db.bindExternalModule(cx_mod_fid, "path", bundle.storage[cx_base + 7]);
-    try db.bindExternalModule(cx_mod_fid, "process", bundle.storage[cx_base + 8]);
-    try db.bindExternalModule(cx_mod_fid, "str", bundle.storage[cx_base + 9]);
-    try db.bindExternalModule(cx_mod_fid, "time", bundle.storage[cx_base + 10]);
+    try db.bindExternalModule(cx_mod_fid, "async", bundle.storage[cx_base + 1]);
+    try db.bindExternalModule(cx_mod_fid, "col", bundle.storage[cx_base + 2]);
+    try db.bindExternalModule(cx_mod_fid, "crypto", bundle.storage[cx_base + 3]);
+    try db.bindExternalModule(cx_mod_fid, "env", bundle.storage[cx_base + 4]);
+    try db.bindExternalModule(cx_mod_fid, "fs", bundle.storage[cx_base + 5]);
+    try db.bindExternalModule(cx_mod_fid, "http", bundle.storage[cx_base + 6]);
+    try db.bindExternalModule(cx_mod_fid, "io", bundle.storage[cx_base + 7]);
+    try db.bindExternalModule(cx_mod_fid, "math", bundle.storage[cx_base + 8]);
+    try db.bindExternalModule(cx_mod_fid, "mem", bundle.storage[cx_base + 9]);
+    try db.bindExternalModule(cx_mod_fid, "net", bundle.storage[cx_base + 10]);
+    try db.bindExternalModule(cx_mod_fid, "path", bundle.storage[cx_base + 11]);
+    try db.bindExternalModule(cx_mod_fid, "process", bundle.storage[cx_base + 12]);
+    try db.bindExternalModule(cx_mod_fid, "str", bundle.storage[cx_base + 13]);
+    try db.bindExternalModule(cx_mod_fid, "sync", bundle.storage[cx_base + 14]);
+    try db.bindExternalModule(cx_mod_fid, "time", bundle.storage[cx_base + 15]);
 
     const probe_idx = CORE_MODULE_PATHS.len + CX_STDLIB_PATHS.len;
     const probe_fid = FileId.fromInt(base_file_id + @as(u32, @intCast(probe_idx)));
