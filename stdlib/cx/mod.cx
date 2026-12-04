@@ -2,13 +2,19 @@
 /#
 /# Defines CoreX's implicitly imported comparison, hashing, lifecycle, and zero-allocation
 /# formatting traits alongside `FmtWriter`, `FmtArg`, `Context`, `assert`, `panic`, and `dbg`,
-/# while mounting `cx.{async, col, crypto, env, fs, http, io, math, mem, net, path, process, str, sync, time}`.
+/# while mounting `cx.{async, bench, cli, col, crypto, env, fs, http, io, math, mem, net, path, process, serde, str, sync, test, time}`.
 /#
 /# Every prelude descriptor (`Ordering`, `FmtSpec`, `FmtWriter`, `FmtArg`, `SourceLoc`) is an
 /# unboxed `Copy` value with zero pre-`main` static constructors across native and `wasm32` targets.
 
 /| Structured cooperative async runtime, deterministic `SimReactor`, and channels (`cx.async`).
 pub mod async;
+
+/| Statistical `1.4826 * MAD` benchmarking, peak-memory metering, and baselines (`cx.bench`).
+pub mod bench;
+
+/| Monochrome terminal UI, diagnostics, Myers diffs, and `@no_alloc` CLI parsing (`cx.cli`).
+pub mod cli;
 
 /| Contiguous, ring, generational, and SIMD/SWAR SwissTable collections (`cx.col`).
 pub mod col;
@@ -43,11 +49,17 @@ pub mod path;
 /| Injection-hardened child process spawning, pipes, and exit status (`cx.process`).
 pub mod process;
 
+/| Zero-copy SIMD JSON, lossless `#soa` TOML v1.1.0, and LEB128 binary codecs (`cx.serde`).
+pub mod serde;
+
 /| 24-byte SSO `String`, UTF-8/Unicode tries, and zero-allocation formatters (`cx.str`).
 pub mod str;
 
 /| OS-futex blocking synchronization, `Once` gates, and `WaitGroup` barriers (`cx.sync`).
 pub mod sync;
+
+/| Rich assertions, `.snap` snapshots, deterministic `sim`, and `SanCov` fuzzing (`cx.test`).
+pub mod test;
 
 /| Overflow-free monotonic `Instant`, `Duration`, and Unix-epoch `SystemTime` clocks (`cx.time`).
 pub mod time;

@@ -1454,8 +1454,9 @@ const BUILTIN_ATTR_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     .{
         "bench",
         HoverDocSpec{
-            .signature = "@bench(…)",
-            .summary = "Configures statistical microbenchmark execution parameters on a `bench` item.",
+            .signature = "@bench(warmup_ms: u64 = …, measurement_ms: u64 = …, sample_count: u32 = …, " ++
+                "min_iters: u64 = …, outlier_z_threshold: f64 = …, ignore: bool | str = …)",
+            .summary = "Configures statistical microbenchmark execution parameters on a `bench` item (`STD-04`).",
         },
     },
     .{
@@ -1532,7 +1533,8 @@ const BUILTIN_ATTR_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         "derive",
         HoverDocSpec{
             .signature = "@derive(Trait1, Trait2, …)",
-            .summary = "Synthesizes compile-time trait impls (`Copy`, `Clone`, `Equatable`, `Comparable`, `Hash`, `Debug`, `Default`, `From`).",
+            .summary = "Synthesizes compile-time trait impls (`Copy`, `Clone`, `Equatable`, `Comparable`, `Hash`, " ++
+                "`Debug`, `Default`, `From`, `Serialize`, `Deserialize`, `Arbitrary`).",
         },
     },
     .{
@@ -1690,6 +1692,13 @@ const BUILTIN_ATTR_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         },
     },
     .{
+        "no_fuzz_instrument",
+        HoverDocSpec{
+            .signature = "@no_fuzz_instrument",
+            .summary = "Suppresses SanitizerCoverage 8-bit counter and comparison hooks on a fuzz runtime function or `impl` block.",
+        },
+    },
+    .{
         "no_panic",
         HoverDocSpec{
             .signature = "@no_panic",
@@ -1811,8 +1820,9 @@ const BUILTIN_ATTR_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     .{
         "test",
         HoverDocSpec{
-            .signature = "@test(…)",
-            .summary = "Configures deterministic simulation (`--sim`), timeout, or property-testing options on a `test` item.",
+            .signature = "@test(should_panic: bool | str = …, ignore: bool | str = …, " ++
+                "timeout_ms: u64 = …, sim_liveness: bool = …, prop_runs: u32 = …)",
+            .summary = "Configures panic expectation, skip status, timeout, `--sim` liveness, or property runs on a `test` item.",
         },
     },
     .{
@@ -2038,7 +2048,7 @@ const BUILTIN_PRIM_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     },
 });
 
-/// $O(1)$ hover documentation catalog for all 71 canonical compiler `@intrinsic` operations.
+/// $O(1)$ hover documentation catalog for all canonical compiler `@intrinsic` operations.
 const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     .{
         "align_of",
@@ -2108,6 +2118,13 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         HoverDocSpec{
             .signature = "@bit_cast[Dst, Src](val: Src) -> Dst",
             .summary = "Reinterprets the bit pattern of `val` as `Dst`; statically verifies `@size_of[Src]() == @size_of[Dst]()` and bit validity.",
+        },
+    },
+    .{
+        "black_box",
+        HoverDocSpec{
+            .signature = "@black_box[T](val: own T) -> T",
+            .summary = "Optimization barrier preventing constant folding, dead-code elimination, or loop-invariant hoisting of `val`.",
         },
     },
     .{
@@ -2513,7 +2530,7 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         "tls_alloc_state",
         HoverDocSpec{
             .signature = "@tls_alloc_state() -> *mut opaque",
-            .summary = "Returns the zero-initialized 256-byte thread-local `System` allocator bin state pointer.",
+            .summary = "Returns the zero-initialized 384-byte thread-local `System` allocator bin state pointer.",
         },
     },
     .{
@@ -2552,6 +2569,13 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         },
     },
     .{
+        "type_info_id",
+        HoverDocSpec{
+            .signature = "@type_info_id(comptime id: MetaId) -> TypeInfo",
+            .summary = "Resolves a `cx.meta.MetaId` handle back into its compile-time `TypeInfo` structural reflection mirror.",
+        },
+    },
+    .{
         "type_name",
         HoverDocSpec{
             .signature = "@type_name[T]() -> str",
@@ -2584,12 +2608,22 @@ comptime {
             @compileError("Missing LSP hover documentation for @" ++ attr_key);
         }
     }
+    for (BUILTIN_ATTR_HOVER_MAP.keys()) |hover_attr_key| {
+        if (!type_system.BUILTIN_ATTRIBUTE_MAP.has(hover_attr_key)) {
+            @compileError("Unknown LSP hover attribute @" ++ hover_attr_key);
+        }
+    }
     if (INTRINSIC_HOVER_MAP.keys().len != type_system.INTRINSIC_NAME_MAP.keys().len) {
         @compileError("INTRINSIC_HOVER_MAP drifted from type_system.INTRINSIC_NAME_MAP");
     }
     for (type_system.INTRINSIC_NAME_MAP.keys()) |intr_key| {
         if (!INTRINSIC_HOVER_MAP.has(intr_key)) {
             @compileError("Missing LSP hover documentation for @" ++ intr_key);
+        }
+    }
+    for (INTRINSIC_HOVER_MAP.keys()) |hover_intr_key| {
+        if (!type_system.INTRINSIC_NAME_MAP.has(hover_intr_key)) {
+            @compileError("Unknown LSP hover intrinsic @" ++ hover_intr_key);
         }
     }
 }
@@ -11933,7 +11967,7 @@ fn populateDotTargetCompletions(
                 }
             }
 
-            // `@derive(Equatable, Comparable, Hash, Debug, Clone)` synthesized methods:
+            // `@derive(Equatable, Comparable, Hash, Debug, Clone, Serialize)` synthesized methods:
             if (nom_sym.derive_mask.has_equatable) {
                 try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                     .label = "eq",
@@ -11963,6 +11997,14 @@ fn populateDotTargetCompletions(
                     .label = "debug",
                     .kind = 2,
                     .detail = "fn(&self) -> str",
+                    .sort_tier = 1,
+                });
+            }
+            if (nom_sym.derive_mask.has_serialize and !nom_sym.contract_flags.is_secret) {
+                try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
+                    .label = "serialize",
+                    .kind = 2,
+                    .detail = "fn(&self, ser: &mut Serializer, /) -> unit!SerdeError",
                     .sort_tier = 1,
                 });
             }

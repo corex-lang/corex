@@ -22,7 +22,7 @@ use cx.fs.{
     file_sentinel_write,
     file_sentinel_write_vectored,
 };
-use cx.mem.{Arena, Layout, System};
+use cx.mem.{Arena, Layout, System, enter_alloc_exempt, exit_alloc_exempt};
 use cx.str.{String, is_valid_utf8};
 
 // ---------------------------------------- TYPES ----------------------------------------
@@ -494,7 +494,7 @@ const BUF_WRITER_LINE_BUF_FLAG: u32 = 0x8000_0000_u32;
 /| Alignment (`16 B`) used for `System`-owned `BufReader` / `BufWriter` buffers.
 const OWNED_IO_BUF_ALIGN: usize = 16;
 
-/| Byte offset (`224`) inside the `256 B` `@tls_alloc_state()` block reserved for `StdioTlsHeader`.
+/| Byte offset (`224`) inside the `384 B` `@tls_alloc_state()` block reserved for `StdioTlsHeader`.
 const STDIO_TLS_OFFSET: usize = 224;
 
 /| Low-bit tag on `StdoutLock.lock_token` distinguishing `stderr` (`1`) from `stdout` (`0`).
@@ -1303,6 +1303,8 @@ fn ensure_stdio_slab(hdr: &mut StdioTlsHeader, /) -> *mut StdioSlab {
     if not hdr.slab_ptr.is_null() {
         return hdr.slab_ptr;
     }
+    enter_alloc_exempt();
+    defer exit_alloc_exempt();
     if System.alloc_pages(@size_of[StdioSlab]()) is .Ok(raw_pages) {
         let mapped_slab = raw_pages as *mut StdioSlab;
         hdr.slab_ptr = mapped_slab;

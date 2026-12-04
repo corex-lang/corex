@@ -681,7 +681,7 @@ pub const MirIntrinsicKind = enum(u16) {
     ctx_next_rng_seed = 76,
     /// `@tls_scratch_ptr() -> *mut opaque` (`extra_args = []`, `64 B` zero-init TLS).
     tls_scratch_ptr = 77,
-    /// `@tls_alloc_state() -> *mut opaque` (`extra_args = []`, `256 B` zero-init TLS).
+    /// `@tls_alloc_state() -> *mut opaque` (`extra_args = []`, `384 B` zero-init TLS).
     tls_alloc_state = 78,
     /// `@fmt_write(writer, args) -> unit!FmtError` (`extra_args = [writer_mut_ref, fmt_args]`).
     fmt_write = 79,
@@ -763,6 +763,22 @@ pub const MirIntrinsicKind = enum(u16) {
     async_current_waker = 117,
     /// `park_if_eq(word, expected) -> Future[unit]` (`extra_args = [word, expected]`).
     async_park_if_eq = 118,
+    /// `@black_box[T](val: own T) -> T` optimization/constant-folding barrier (`extra_args = [val]`).
+    black_box = 119,
+    /// `@type_info[T]() -> TypeInfo` (`operands.lhs = TypeId.asInt()`, `operands.rhs = 0`).
+    refl_type_info = 120,
+    /// `@type_info_id(id) -> TypeInfo` / `MetaId.type_info(self)` (`extra_args = [id_val]`).
+    refl_type_info_id = 121,
+    /// `{TypeInfo,FieldInfo,VariantInfo}.get_attr[A](&self) -> A?` (`extra_args = [schema_ty_val, kind_val, recv_ref_val]`).
+    refl_get_attr = 122,
+    /// `TypeInfo.as_struct(&self) -> StructInfo` (`extra_args = [recv_ref_val]`).
+    refl_as_struct = 123,
+    /// `TypeInfo.as_enum(&self) -> EnumInfo` (`extra_args = [recv_ref_val]`).
+    refl_as_enum = 124,
+    /// Materializes `FieldInfo` mirror constant (`operands.lhs = owner_ty.asInt()`, `operands.rhs = field_ordinal`).
+    refl_field_info = 125,
+    /// Materializes `VariantInfo` mirror constant (`operands.lhs = owner_ty.asInt()`, `operands.rhs = variant_ordinal`).
+    refl_variant_info = 126,
 
     /// Returns `true` when `self` is a structured async / coroutine runtime intrinsic (`DR-08`, `STD-03`).
     pub inline fn isAsyncRuntimeOp(self: MirIntrinsicKind) bool {
@@ -797,10 +813,20 @@ pub const MirIntrinsicKind = enum(u16) {
         return self == .drop_if_live;
     }
 
-    /// Returns `true` when `operands.lhs` encodes a reflected `TypeId` (`size_of`, `align_of`, `type_name`, `implements`, `int_*`).
+    /// Returns `true` when `operands.lhs` encodes a reflected `TypeId` (`size_of`, `align_of`, `type_name`, `implements`, `int_*`, `refl_*`).
     pub inline fn hasTypeIdInLhs(self: MirIntrinsicKind) bool {
         return switch (self) {
-            .size_of, .align_of, .type_name, .implements, .int_min, .int_max, .int_bits => true,
+            .size_of,
+            .align_of,
+            .type_name,
+            .implements,
+            .int_min,
+            .int_max,
+            .int_bits,
+            .refl_type_info,
+            .refl_field_info,
+            .refl_variant_info,
+            => true,
             else => false,
         };
     }
@@ -869,6 +895,7 @@ pub const MirIntrinsicKind = enum(u16) {
             .sys_mmap,
             .sys_munmap,
             .wasm_memory_grow,
+            .black_box,
             => true,
             else => false,
         };
@@ -1367,6 +1394,10 @@ pub const MirBody = struct {
     is_sast_default_probe: bool = false,
     /// `true` when lowered from a standalone `subscript` arm solely for Phase 6 `mir_sast` verification.
     is_sast_subscript_probe: bool = false,
+    /// `true` when this generic template uses structural reflection or type-dependent `comptime` (`STD-04`).
+    has_reflective_comptime: bool = false,
+    /// `true` when annotated `@no_fuzz_instrument` to suppress SanitizerCoverage hooks (`STD-04`).
+    is_no_fuzz_instrument: bool = false,
     /// Owning `DefId` attributed for SAST summary roll-up on synthetic `is_sast_*_probe` bodies.
     sast_owner_def_id: DefId = .NONE,
     /// Owning `SymbolIndex` attributed for SAST summary roll-up on synthetic `is_sast_*_probe` bodies.
@@ -1472,6 +1503,8 @@ pub const MirBody = struct {
             .is_sast_elaborated = self.is_sast_elaborated,
             .is_sast_default_probe = self.is_sast_default_probe,
             .is_sast_subscript_probe = self.is_sast_subscript_probe,
+            .has_reflective_comptime = self.has_reflective_comptime,
+            .is_no_fuzz_instrument = self.is_no_fuzz_instrument,
             .sast_owner_def_id = self.sast_owner_def_id,
             .sast_owner_symbol = self.sast_owner_symbol,
         };
@@ -5359,6 +5392,26 @@ const MirLowerer = struct {
                 }, tok);
             },
             .int_val => |ival| {
+                const unwrapped_int_ty = self.pool.unwrapUnderlyingType(val_ty);
+                if (!unwrapped_int_ty.isError() and self.pool.getNode(unwrapped_int_ty).tag == .struct_ty) {
+                    const s_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(self.pool.getNode(unwrapped_int_ty).rhs));
+                    if (std.mem.eql(u8, s_sym.name_text, "MetaId")) {
+                        const c_idx = try self.body.appendConst(.{ .int_val = ival });
+                        const raw_vid = try self.ssa.emitInst(self.cur_bb, .{
+                            .op = .const_scalar,
+                            .type_id = .u32_ty,
+                            .operands = .{ .lhs = c_idx, .rhs = 0 },
+                        }, tok);
+                        const ex_start: u32 = @intCast(self.body.extra_args.items.len);
+                        try self.body.extra_args.append(self.body.allocator, raw_vid.asInt());
+                        return self.ssa.emitInst(self.cur_bb, .{
+                            .op = .aggregate_make,
+                            .aux_u16 = @backingInt(AggregateKind.struct_agg),
+                            .type_id = val_ty,
+                            .operands = .{ .lhs = ex_start, .rhs = 1 },
+                        }, tok);
+                    }
+                }
                 const c_idx = try self.body.appendConst(.{ .int_val = ival });
                 return self.ssa.emitInst(self.cur_bb, .{
                     .op = .const_scalar,
@@ -5440,7 +5493,7 @@ const MirLowerer = struct {
             },
             .variant => |var_val| {
                 const sum_ty = if (!var_val.type_id.isError()) var_val.type_id else val_ty;
-                const extra_start: u32 = @intCast(self.body.extra_args.items.len);
+                var extra_start: u32 = @intCast(self.body.extra_args.items.len);
                 var elem_len: u32 = 0;
                 if (var_val.payload_const_idx != NONE_U32 and
                     var_val.payload_const_idx < self.hir_store.const_pool.items.len)
@@ -5451,6 +5504,7 @@ const MirLowerer = struct {
                         payload_ty,
                         tok,
                     );
+                    extra_start = @intCast(self.body.extra_args.items.len);
                     try self.body.extra_args.append(self.body.allocator, payload_val.asInt());
                     elem_len = 1;
                 }
@@ -5465,6 +5519,16 @@ const MirLowerer = struct {
                 }, tok);
             },
             .type_info_mirror => |ti| {
+                const unwrapped_val_ty = self.pool.unwrapUnderlyingType(val_ty);
+                if (!unwrapped_val_ty.isError() and self.pool.getNode(unwrapped_val_ty).tag == .struct_ty) {
+                    return self.ssa.emitInst(self.cur_bb, .{
+                        .op = .intrinsic_op,
+                        .flags = .{ .is_synthetic = true },
+                        .aux_u16 = @backingInt(MirIntrinsicKind.refl_type_info),
+                        .type_id = val_ty,
+                        .operands = .{ .lhs = ti.reflected_ty.toU32(), .rhs = 0 },
+                    }, tok);
+                }
                 const c_idx = try self.body.appendConst(.{ .int_val = @as(i128, ti.reflected_ty.toU32()) });
                 return self.ssa.emitInst(self.cur_bb, .{
                     .op = .const_scalar,
@@ -5473,6 +5537,16 @@ const MirLowerer = struct {
                 }, tok);
             },
             .field_info_mirror => |fi| {
+                const unwrapped_val_ty = self.pool.unwrapUnderlyingType(val_ty);
+                if (!unwrapped_val_ty.isError() and self.pool.getNode(unwrapped_val_ty).tag == .struct_ty) {
+                    return self.ssa.emitInst(self.cur_bb, .{
+                        .op = .intrinsic_op,
+                        .flags = .{ .is_synthetic = true },
+                        .aux_u16 = @backingInt(MirIntrinsicKind.refl_field_info),
+                        .type_id = val_ty,
+                        .operands = .{ .lhs = fi.owner_ty.toU32(), .rhs = fi.field_ordinal },
+                    }, tok);
+                }
                 const c_idx = try self.body.appendConst(.{ .int_val = @as(i128, fi.field_ordinal) });
                 return self.ssa.emitInst(self.cur_bb, .{
                     .op = .const_scalar,
@@ -5481,6 +5555,16 @@ const MirLowerer = struct {
                 }, tok);
             },
             .variant_info_mirror => |vi| {
+                const unwrapped_val_ty = self.pool.unwrapUnderlyingType(val_ty);
+                if (!unwrapped_val_ty.isError() and self.pool.getNode(unwrapped_val_ty).tag == .struct_ty) {
+                    return self.ssa.emitInst(self.cur_bb, .{
+                        .op = .intrinsic_op,
+                        .flags = .{ .is_synthetic = true },
+                        .aux_u16 = @backingInt(MirIntrinsicKind.refl_variant_info),
+                        .type_id = val_ty,
+                        .operands = .{ .lhs = vi.owner_ty.toU32(), .rhs = vi.variant_ordinal },
+                    }, tok);
+                }
                 const c_idx = try self.body.appendConst(.{ .int_val = @as(i128, vi.variant_ordinal) });
                 return self.ssa.emitInst(self.cur_bb, .{
                     .op = .const_scalar,
@@ -5506,6 +5590,13 @@ const MirLowerer = struct {
             return switch (ordinal) {
                 0 => .u32_ty,
                 1, 2 => .u16_ty,
+                else => .unit_ty,
+            };
+        }
+        if (unwrapped == .bencher_ty) {
+            return switch (ordinal) {
+                0 => self.pool.internRawPtr(.opaque_ty, true) catch .usize_ty,
+                1 => .usize_ty,
                 else => .unit_ty,
             };
         }
@@ -7270,6 +7361,9 @@ const MirLowerer = struct {
                 .soa_vec_reserve,
                 .soa_vec_as_slice,
                 .soa_vec_col_slice,
+                .refl_type_info_id,
+                .refl_as_struct,
+                .refl_as_enum,
                 => blk_std01_int: {
                     const mir_kind: MirIntrinsicKind = switch (internal_kind) {
                         .scalar_clz => .scalar_clz,
@@ -7292,6 +7386,9 @@ const MirLowerer = struct {
                         .soa_vec_reserve => .soa_vec_reserve,
                         .soa_vec_as_slice => .soa_vec_as_slice,
                         .soa_vec_col_slice => .soa_vec_col_slice,
+                        .refl_type_info_id => .refl_type_info_id,
+                        .refl_as_struct => .refl_as_struct,
+                        .refl_as_enum => .refl_as_enum,
                         else => unreachable,
                     };
                     break :blk_std01_int self.ssa.emitInst(self.cur_bb, .{
@@ -7305,6 +7402,29 @@ const MirLowerer = struct {
                         .aux_u16 = @backingInt(mir_kind),
                         .type_id = node.type_id,
                         .operands = .{ .lhs = args_start, .rhs = @intCast(lowered_vals.items.len) },
+                    }, tok);
+                },
+                .refl_get_attr => blk_refl_attr: {
+                    const schema_ty_raw = if (type_len >= 1 and extra_base + 2 < self.hir_store.extra_data.items.len)
+                        self.hir_store.extra_data.items[extra_base + 2]
+                    else
+                        TypeId.unit_ty.asInt();
+                    const schema_const_idx = try self.body.appendConst(.{ .int_val = @as(i128, schema_ty_raw) });
+                    const schema_val = try self.ssa.emitInst(self.cur_bb, .{
+                        .op = .const_scalar,
+                        .flags = .{ .is_synthetic = true },
+                        .type_id = .u32_ty,
+                        .operands = .{ .lhs = schema_const_idx, .rhs = 0 },
+                    }, tok);
+                    const attr_args_start: u32 = @intCast(self.body.extra_args.items.len);
+                    try self.body.extra_args.append(self.body.allocator, schema_val.asInt());
+                    try self.body.extra_args.appendSlice(self.body.allocator, lowered_vals.items);
+                    break :blk_refl_attr self.ssa.emitInst(self.cur_bb, .{
+                        .op = .intrinsic_op,
+                        .flags = .{ .is_synthetic = true },
+                        .aux_u16 = @backingInt(MirIntrinsicKind.refl_get_attr),
+                        .type_id = node.type_id,
+                        .operands = .{ .lhs = attr_args_start, .rhs = @intCast(1 + lowered_vals.items.len) },
                     }, tok);
                 },
             };
@@ -7394,7 +7514,7 @@ const MirLowerer = struct {
                     .operands = .{ .lhs = args_start, .rhs = @intCast(lowered_vals.items.len) },
                 }, tok);
             },
-            .size_of, .align_of, .type_name => {
+            .size_of, .align_of, .type_name, .type_info => {
                 const type_arg_raw = if (type_len >= 1 and extra_base + 2 < self.hir_store.extra_data.items.len)
                     self.hir_store.extra_data.items[extra_base + 2]
                 else
@@ -7403,6 +7523,7 @@ const MirLowerer = struct {
                     .size_of => .size_of,
                     .align_of => .align_of,
                     .type_name => .type_name,
+                    .type_info => .refl_type_info,
                     else => unreachable,
                 };
                 return self.ssa.emitInst(self.cur_bb, .{
@@ -7410,6 +7531,27 @@ const MirLowerer = struct {
                     .aux_u16 = @backingInt(mir_kind),
                     .type_id = node.type_id,
                     .operands = .{ .lhs = type_arg_raw, .rhs = 0 },
+                }, tok);
+            },
+            .type_info_id => {
+                const args_start: u32 = @intCast(self.body.extra_args.items.len);
+                try self.body.extra_args.appendSlice(self.body.allocator, lowered_vals.items);
+                return self.ssa.emitInst(self.cur_bb, .{
+                    .op = .intrinsic_op,
+                    .aux_u16 = @backingInt(MirIntrinsicKind.refl_type_info_id),
+                    .type_id = node.type_id,
+                    .operands = .{ .lhs = args_start, .rhs = @intCast(lowered_vals.items.len) },
+                }, tok);
+            },
+            .black_box => {
+                const args_start: u32 = @intCast(self.body.extra_args.items.len);
+                try self.body.extra_args.appendSlice(self.body.allocator, lowered_vals.items);
+                return self.ssa.emitInst(self.cur_bb, .{
+                    .op = .intrinsic_op,
+                    .flags = .{ .has_side_effects = true, .is_unsafe = node.flags.is_unsafe },
+                    .aux_u16 = @backingInt(MirIntrinsicKind.black_box),
+                    .type_id = node.type_id,
+                    .operands = .{ .lhs = args_start, .rhs = @intCast(lowered_vals.items.len) },
                 }, tok);
             },
             .as_bytes, .bit_cast, .from_bytes, .view_bytes => {
@@ -10587,6 +10729,7 @@ const MirLowerer = struct {
         const unwrapped = self.pool.unwrapUnderlyingType(agg_ty);
         if (unwrapped == .source_loc_ty) return 4;
         if (unwrapped == .fmt_spec_ty) return 3;
+        if (unwrapped == .bencher_ty) return 2;
         const node = self.pool.getNode(unwrapped);
         switch (node.tag) {
             .tuple_ty => return self.pool.getTupleElements(unwrapped).len,
@@ -11891,6 +12034,8 @@ const MirLowerer = struct {
         self.body.is_derived = fn_meta.is_derived;
         self.body.is_sast_default_probe = fn_meta.is_sast_default_probe;
         self.body.is_sast_subscript_probe = is_sast_sub;
+        self.body.has_reflective_comptime = fn_meta.has_reflective_comptime;
+        self.body.is_no_fuzz_instrument = fn_meta.is_no_fuzz_instrument;
         if (fn_meta.is_subscript) {
             for (self.hir_store.functions.items, 0..) |cand_meta, cand_idx| {
                 if (cand_meta.body_hir == fn_meta.body_hir and
@@ -12736,6 +12881,18 @@ fn resolveVerifierFieldType(
             else => null,
         };
     }
+    if (unwrapped == .bencher_ty) {
+        return switch (ordinal) {
+            0 => pool.lookupSimpleExisting(
+                .raw_ptr_ty,
+                .{ .is_copy = true, .is_sized = true },
+                TypeId.opaque_ty.toU32(),
+                1,
+            ) orelse .usize_ty,
+            1 => .usize_ty,
+            else => null,
+        };
+    }
     const node = pool.getNode(unwrapped);
     switch (node.tag) {
         .tuple_ty => {
@@ -13416,6 +13573,17 @@ fn verifyV6ContextAndClosureEscape(
                             if (!tainted_local[pl.base]) {
                                 tainted_local[pl.base] = true;
                                 has_changed = true;
+                            }
+                        }
+                    },
+                    .intrinsic_op => {
+                        const ikind: MirIntrinsicKind = @fromBackingInt(inst.aux_u16);
+                        if (ikind == .black_box and inst.operands.rhs >= 1 and
+                            inst.operands.lhs < body.extra_args.items.len)
+                        {
+                            const src_v = body.extra_args.items[inst.operands.lhs];
+                            if (src_v < tainted_val.len and tainted_val[src_v]) {
+                                is_now_tainted = true;
                             }
                         }
                     },

@@ -247,6 +247,8 @@ pub const FnRegionSummary = extern struct {
     pub const INFERRED_THREAD_LOCAL_BIT: u16 = 1 << 12;
     /// High-bit flag in `inferred_effects_bits` / `direct_effects_bits` tracking `!Send` / `!Sync` `Future` frame state.
     pub const INFERRED_ASYNC_NON_SEND_BIT: u16 = 1 << 13;
+    /// High-bit flag in `inferred_effects_bits` / `direct_effects_bits` tracking unrouted raw host FFI calls (`W0332`).
+    pub const INFERRED_RAW_SIM_BYPASS_BIT: u16 = 1 << 14;
 
     comptime {
         std.debug.assert(@sizeOf(FnRegionSummary) == 40);
@@ -4053,7 +4055,7 @@ fn isSimulationTargetBody(
                 const lf = syn_ctx.cst.getNode(CstNodeIndex.fromInt(@intCast(lc)));
                 if (lf.subtree_size <= 1 and !lf.token.isNone() and lf.token.asInt() < syn_ctx.tokens.countTokens()) {
                     const lex = symbol_resolver.extractTokenSlice(syn_ctx.source, syn_ctx.tokens, lf.token);
-                    if (std.mem.eql(u8, lex, "sim")) {
+                    if (std.mem.eql(u8, lex, "sim") or std.mem.eql(u8, lex, "sim_liveness")) {
                         has_test_or_sim = true;
                         has_sim_ident = true;
                     } else if (std.mem.eql(u8, lex, "test")) {
@@ -4209,6 +4211,26 @@ fn emitNondeterministicSimSourceW0332(
                 q_tail += 1;
             }
         }
+    }
+
+    if ((sum.inferred_effects_bits & FnRegionSummary.INFERRED_RAW_SIM_BYPASS_BIT) != 0) {
+        var first_call_tok: TokenIndex = .none;
+        for (store.getEdges(slot_idx)) |edge| {
+            first_call_tok = edge.site_token;
+            break;
+        }
+        const prim_span = resolveTokenSpan(body.file_id, first_call_tok, config, decl_span);
+        try emitSastDiag(
+            sink,
+            .w0332_nondeterministic_sim_source,
+            .warning,
+            prim_span,
+            "deterministic simulation test reaches raw host FFI bypassing `sim_seam`",
+            "nondeterministic host FFI call reachable in simulation test",
+            if (!first_call_tok.isNone()) .{ .span = decl_span, .label = "simulation test declared here", .style = .secondary } else null,
+            null,
+            "route clock, PRNG, and concurrency operations through `context` (`sim_seam` `ReactorVTable`)",
+        );
     }
 }
 
@@ -4487,6 +4509,35 @@ fn isOwnedArenaType(pool: *const InternPool, sym_table: *const SymbolTable, type
     if (sym_idx.isNone() or sym_idx.asInt() >= sym_table.symbols.items.len) return false;
     const sym_name = sym_table.getSymbol(sym_idx).name_text;
     return ARENA_TYPE_NAME_MAP.has(sym_name) or std.mem.eql(u8, sym_name, "FixedBuffer");
+}
+
+/// Returns `true` if `sym_idx` is a genuine `Arena` / `BumpArena` / `FixedBuffer` lifecycle method (`W0308`).
+fn isArenaLifecycleMethodSymbol(
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    sym_idx: SymbolIndex,
+) bool {
+    if (sym_idx.isNone() or sym_idx.asInt() >= sym_table.symbols.items.len) return false;
+    const sym = sym_table.getSymbol(sym_idx).*;
+    if (!ARENA_LIFECYCLE_METHOD_MAP.has(sym.name_text)) return false;
+    const sig = pool.getFnSignatureView(sym.type_id) orelse return true;
+    if (std.mem.eql(u8, sym.name_text, "new") or
+        std.mem.eql(u8, sym.name_text, "with_capacity") or
+        std.mem.eql(u8, sym.name_text, "init"))
+    {
+        var ret_ty = pool.unwrapUnderlyingType(sig.ret_ty);
+        if (!ret_ty.isError() and !ret_ty.isPrimitiveOrSentinel()) {
+            const ret_node = pool.getNode(ret_ty);
+            if (ret_node.tag == .result_ty or ret_node.tag == .optional_ty) {
+                ret_ty = pool.unwrapUnderlyingType(TypeId.fromInt(ret_node.lhs));
+            }
+        }
+        return isArenaType(pool, sym_table, ret_ty);
+    }
+    if (sig.paramCount() >= 1) {
+        return isArenaType(pool, sym_table, sig.getParamType(0));
+    }
+    return false;
 }
 
 /// Returns `true` if `type_id` (peeling `&` / `&mut`) is `Pool` or `PoolAllocator`.
@@ -13044,9 +13095,7 @@ fn runPass2TypestateNllAndDrops(
         const pre_term = body.blocks.items[pre_bb_idx].terminator;
         if (pre_term.kind != .call or pre_term.cond_or_val >= body.calls.items.len) continue;
         const pre_call = body.calls.items[pre_term.cond_or_val];
-        const is_lifecycle_call = !pre_call.direct_symbol.isNone() and
-            pre_call.direct_symbol.asInt() < sym_table.symbols.items.len and
-            ARENA_LIFECYCLE_METHOD_MAP.has(sym_table.getSymbol(pre_call.direct_symbol).name_text);
+        const is_lifecycle_call = isArenaLifecycleMethodSymbol(pool, sym_table, pre_call.direct_symbol);
         if (is_lifecycle_call) continue;
         for (0..pre_call.args_len) |arg_i| {
             const mode = body.call_arg_modes.items[pre_call.modes_start + arg_i];
@@ -14479,9 +14528,7 @@ fn runPass2TypestateNllAndDrops(
             );
 
             // [a] Mark `Arena` locals used if invoked with non-lifecycle allocation methods (`W0308`):
-            const is_lifecycle_call = !call_site.direct_symbol.isNone() and
-                call_site.direct_symbol.asInt() < sym_table.symbols.items.len and
-                ARENA_LIFECYCLE_METHOD_MAP.has(sym_table.getSymbol(call_site.direct_symbol).name_text);
+            const is_lifecycle_call = isArenaLifecycleMethodSymbol(pool, sym_table, call_site.direct_symbol);
             if (!is_lifecycle_call) {
                 for (0..call_site.args_len) |arg_i| {
                     const mode = body.call_arg_modes.items[call_site.modes_start + arg_i];
@@ -22860,7 +22907,8 @@ fn runPass3SummaryContractsAndSandbox(
                     config,
                 )) |ext_sum| {
                     ext_eff = ext_sum.inferredEffects();
-                    direct_concurrency_bits |= (ext_sum.inferred_effects_bits & FnRegionSummary.INFERRED_THREAD_LOCAL_BIT);
+                    direct_concurrency_bits |= (ext_sum.inferred_effects_bits &
+                        (FnRegionSummary.INFERRED_THREAD_LOCAL_BIT | FnRegionSummary.INFERRED_RAW_SIM_BYPASS_BIT));
                     for (0..cs.args_len) |arg_i| {
                         if (arg_i < 16 and ((ext_sum.forwarded_cb_mask >> @intCast(arg_i)) & 1) != 0) {
                             const mode = body.call_arg_modes.items[cs.modes_start + arg_i];
@@ -23064,7 +23112,9 @@ fn runPass3SummaryContractsAndSandbox(
                     )) |ext_sum| {
                         ext_eff = ext_sum.inferredEffects();
                         direct_concurrency_bits |= (ext_sum.inferred_effects_bits &
-                            (FnRegionSummary.INFERRED_THREAD_LOCAL_BIT | FnRegionSummary.INFERRED_ASYNC_NON_SEND_BIT));
+                            (FnRegionSummary.INFERRED_THREAD_LOCAL_BIT |
+                                FnRegionSummary.INFERRED_ASYNC_NON_SEND_BIT |
+                                FnRegionSummary.INFERRED_RAW_SIM_BYPASS_BIT));
                     }
                     direct_eff = direct_eff.unionWith(ext_eff);
                     if (!ext_def.isNone()) {
@@ -23088,6 +23138,9 @@ fn runPass3SummaryContractsAndSandbox(
             computeOwnStackFrameBytes(body, pool, sym_table);
         if (has_non_send_async_state) {
             direct_concurrency_bits |= FnRegionSummary.INFERRED_ASYNC_NON_SEND_BIT;
+        }
+        if (!contracts.is_std_cap_boundary and findDirectRawSimBypassInBody(body, sym_table) != null) {
+            direct_concurrency_bits |= FnRegionSummary.INFERRED_RAW_SIM_BYPASS_BIT;
         }
         summaries[slot_usize].forwarded_cb_mask = cb_mask;
         summaries[slot_usize].setDirectEffects(direct_eff);

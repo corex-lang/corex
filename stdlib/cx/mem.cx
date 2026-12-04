@@ -91,8 +91,8 @@ pub(pkg) struct SlabHeader {
     pub prev: *mut SlabHeader,
     /| Total mapped byte capacity of this slab (including `SlabHeader`).
     pub cap: u32,
-    /| Reserved alignment padding (`0`).
-    pub _pad: u32 = 0,
+    /| `1` when this slab was metered in `AllocTelemetryTls` at allocation time, else `0`.
+    pub is_metered: u32 = 0,
 }
 
 /| Singly linked header for `> 32 KiB` or over-aligned dedicated OS page mappings.
@@ -100,7 +100,7 @@ pub(pkg) struct SlabHeader {
 pub(pkg) struct BypassHeader {
     /| Previous dedicated bypass mapping in LIFO allocation order.
     pub prev: *mut BypassHeader,
-    /| Total page-rounded byte length passed to `System.alloc_pages`.
+    /| Total `64 KiB`-aligned byte length (`bit 0` = `1` when metered in `AllocTelemetryTls`).
     pub map_bytes: usize,
 }
 
@@ -169,6 +169,8 @@ struct PoolSlabHeader {
     pub data_off: usize,
     /| Exclusive byte offset past the final slot (`hdr_off + items_n * stride`).
     pub slots_end: usize,
+    /| `1` when this `Pool` slab was metered in `AllocTelemetryTls` at allocation time, else `0`.
+    pub is_metered: u8 = 0,
 }
 
 /| Intrusive freelist link stored at offset `0` of vacant `Pool[T]` and `System` slots.
@@ -194,7 +196,7 @@ pub struct Pool[T] {
 /| Stack or static slice bump allocator usable inside `@no_alloc` functions (`32 B` on 64-bit, `Copy`).
 @repr(C, align: 8) @derive(Copy)
 pub struct FixedBuffer {
-    /| Non-null `FIXED_BUFFER_HDR_SENTINEL` (`0x1`) tag at offset `0` enabling `as_handle()`.
+    /| Intrusive `*AllocatorHeader` vtable pointer at offset `0` (`@tls_alloc_state() + 352`).
     header: *AllocatorHeader,
     /| Base pointer of caller-provided backing byte slice.
     buf: *mut u8,
@@ -227,6 +229,64 @@ struct SystemTlsState {
     bump_rem: [u16; SYS_BIN_COUNT],
     /| Intrusive doubly linked list head of all live `PoolSlabHeader` slabs on this thread.
     pool_slab_head: *mut PoolSlabHeader,
+}
+
+/| Thread-local allocation metering and `SimFault` countdown state at `@tls_alloc_state() + 256..384` (`STD-04`).
+@repr(C, align: 8)
+pub struct AllocTelemetryTls {
+    /| Active telemetry mode (`0 = Off`, `1 = BenchMeter`, `2 = SimFault`).
+    pub mode: u8 = 0,
+    /| Re-entrancy exemption counter suppressing lazy TLS singleton and hook allocations (`> 0` = exempt).
+    pub exempt_depth: u8 = 0,
+    /| Explicit alignment padding before 8-byte `u64` counters (`258..264`).
+    pub _pad: [u8; 6] = [0_u8; 6],
+    /| Monotonic allocation sequence index incremented before every metered allocation (`264..272`).
+    pub alloc_seq: u64 = 0,
+    /| Target `alloc_seq` failing deterministically with `AllocError.OutOfMemory` (`u64.MAX` when inactive).
+    pub fail_alloc_idx: u64 = 0,
+    /| Cumulative successful metered allocation count (`280..288`).
+    pub cumulative_allocs: u64 = 0,
+    /| Cumulative successful metered bytes requested/mapped (`288..296`).
+    pub cumulative_bytes: u64 = 0,
+    /| Currently live `System` heap block count (`296..304`).
+    pub live_system_blocks: u64 = 0,
+    /| Currently live `Arena` / `Pool` / `System.alloc_pages` OS slab count (`304..312`).
+    pub live_arena_slabs: u64 = 0,
+    /| Currently live metered byte total across `System` blocks and `Arena`/`Pool` slabs (`312..320`).
+    pub live_bytes: u64 = 0,
+    /| High-water mark of `live_bytes` observed since the last telemetry reset (`320..328`).
+    pub peak_live_bytes: u64 = 0,
+    /| Opaque context pointer forwarded to `on_alloc_event` (`328..336` on 64-bit).
+    pub hook_ctx: *mut opaque,
+    /| Optional pre-allocation hook `(ctx, source_kind, alloc_seq, byte_len) -> allow_alloc`.
+    pub on_alloc_event: (fn(*mut opaque, u8, u64, usize) -> bool)? = .None,
+}
+
+/| Copyable snapshot of thread-local `AllocTelemetryTls` counters (`STD-04` §3.2, §3.4, §4).
+@repr(C) @derive(Copy, Equatable, Clone, Debug, Default)
+pub struct AllocStats {
+    /| Active telemetry mode (`0 = Off`, `1 = BenchMeter`, `2 = SimFault`).
+    pub mode: u8 = 0,
+    /| Active re-entrancy exemption depth at snapshot time.
+    pub exempt_depth: u8 = 0,
+    /| Explicit alignment padding matching `AllocTelemetryTls` layout.
+    pub _pad: [u8; 6] = [0_u8; 6],
+    /| Monotonic allocation sequence index (`0` proves zero heap/slab allocations occurred).
+    pub alloc_seq: u64 = 0,
+    /| Configured `SimFault` target `alloc_seq` (`u64.MAX` when inactive).
+    pub fail_alloc_idx: u64 = 0,
+    /| Cumulative successful metered allocation count.
+    pub cumulative_allocs: u64 = 0,
+    /| Cumulative successful metered bytes allocated.
+    pub cumulative_bytes: u64 = 0,
+    /| Currently live `System` heap block count (`0` required at leak-check exit).
+    pub live_system_blocks: u64 = 0,
+    /| Currently live `Arena` / `Pool` / page-slab count (`0` required at leak-check exit).
+    pub live_arena_slabs: u64 = 0,
+    /| Currently live metered byte total.
+    pub live_bytes: u64 = 0,
+    /| Peak live metered byte high-water mark (`Arena` slabs + `System` blocks).
+    pub peak_live_bytes: u64 = 0,
 }
 
 // ----------------- Wire Views & Byte Cursors ------------------
@@ -290,10 +350,411 @@ const SYS_MAX_BIN_BYTES: usize = 32_768_usize;
 /| Maximum alignment (`4 KiB`) guaranteed directly by OS `mmap` without over-aligned prefix padding.
 const SYS_OS_MIN_PAGE_ALIGN: usize = 4_096_usize;
 
-/| Non-null odd sentinel (`0x1`, unreachable by `@align(8) AllocatorHeader`) identifying `FixedBuffer`.
-const FIXED_BUFFER_HDR_SENTINEL: usize = 1_usize;
+/| Fixed byte offset (`352`) inside the `384 B` `@tls_alloc_state()` block storing `FixedBuffer`'s `AllocatorHeader`.
+const FIXED_BUFFER_TLS_VTABLE_OFFSET: usize = 352_usize;
+
+/| Fixed byte offset (`256`) inside the `384 B` `@tls_alloc_state()` block reserved for `AllocTelemetryTls`.
+const ALLOC_TELEMETRY_TLS_OFFSET: usize = 256_usize;
+
+/| Telemetry mode `0`: disabled (`O(1)` single-byte TLS load fast path).
+pub const ALLOC_MODE_OFF: u8 = 0_u8;
+
+/| Telemetry mode `1`: `cx.bench` allocation/byte/peak-memory metering without fault injection.
+pub const ALLOC_MODE_BENCH_METER: u8 = 1_u8;
+
+/| Telemetry mode `2`: `cx.test.sim` deterministic `fail_alloc_idx` OOM countdown & leak tracking.
+pub const ALLOC_MODE_SIM_FAULT: u8 = 2_u8;
+
+/| Allocation event source tag `0`: `System` general-heap block allocation.
+pub const ALLOC_SOURCE_SYSTEM: u8 = 0_u8;
+
+/| Allocation event source tag `1`: `Arena` / `Pool` / `System.alloc_pages` virtual page slab mapping.
+pub const ALLOC_SOURCE_ARENA_SLAB: u8 = 1_u8;
 
 // -------------------------------------- INTERNALS --------------------------------------
+// ---------------- Allocator Telemetry Helpers -----------------
+impl AllocTelemetryTls {
+    /| Returns a pointer to thread-local `AllocTelemetryTls` at `@tls_alloc_state() + 256` (`null` if uninitialized).
+    @cfg(not (target.os == .Freestanding))
+    @std_cap_boundary(clears: [unsafe_op])
+    @inline @no_alloc @no_panic
+    fn tls_ptr() -> *mut Self {
+        let base_raw = @tls_alloc_state() as *mut u8;
+        if base_raw.is_null() {
+            return @default_init[*mut Self]();
+        }
+        unsafe {
+            base_raw.add(256_usize) as *mut Self
+        }
+    }
+
+    /| Returns `null` on `wasm32-unknown-freestanding` where host telemetry TLS is inactive.
+    @cfg(target.os == .Freestanding) @inline(always)
+    fn tls_ptr() -> *mut Self = @default_init[*mut Self]();
+
+    /| Returns `true` when `arena_ptr` aliases `Context` ping-pong scratch slot `0` or `1` in `@tls_scratch_ptr()`.
+    @cfg(not (target.os == .Freestanding))
+    @std_cap_boundary(clears: [unsafe_op])
+    @inline @no_alloc @no_panic
+    fn is_tls_scratch_arena(arena_ptr: *Arena, /) -> bool {
+        let pair_raw = @tls_scratch_ptr() as *Arena;
+        if pair_raw.is_null() or arena_ptr.is_null() {
+            return false;
+        }
+        let slot0_addr = pair_raw as usize;
+        let slot1_addr = unsafe {
+            pair_raw.add(1_usize)
+        } as usize;
+        let cand_addr = arena_ptr as usize;
+        cand_addr == slot0_addr or cand_addr == slot1_addr
+    }
+
+    /| Returns `true` on hosted OS/WASI targets where `AllocTelemetryTls` hooks are active.
+    @cfg(not (target.os == .Freestanding)) @inline(always)
+    fn has_hosted_telemetry() -> bool = true;
+
+    /| Returns `false` on `wasm32-unknown-freestanding`, folding out hosted telemetry branches in `Pass D4`.
+    @cfg(target.os == .Freestanding) @inline(always)
+    fn has_hosted_telemetry() -> bool = false;
+
+    /| Freestanding no-op scratch check (`0` host test/bench TLS overhead).
+    @cfg(target.os == .Freestanding) @inline(always)
+    fn is_tls_scratch_arena(_arena_ptr: *Arena, /) -> bool = false;
+
+    /| Increments thread-local `AllocTelemetryTls.exempt_depth` (saturating at `u8.MAX`).
+    @cfg(not (target.os == .Freestanding))
+    @std_cap_boundary(clears: [unsafe_op])
+    @inline @no_alloc @no_panic
+    fn enter_exempt() {
+        let ptr: *mut Self = Self.tls_ptr();
+        if ptr.is_null() {
+            return;
+        }
+        let tls: &mut Self = unsafe {
+            &mut ptr.*
+        };
+        if tls.exempt_depth < u8.MAX {
+            tls.exempt_depth = tls.exempt_depth +% 1_u8;
+        }
+    }
+
+    /| Freestanding zero-code-size exemption enter hook.
+    @cfg(target.os == .Freestanding) @inline(always)
+    fn enter_exempt() {}
+
+    /| Decrements thread-local `AllocTelemetryTls.exempt_depth` (saturating at `0`).
+    @cfg(not (target.os == .Freestanding))
+    @std_cap_boundary(clears: [unsafe_op])
+    @inline @no_alloc @no_panic
+    fn exit_exempt() {
+        let ptr: *mut Self = Self.tls_ptr();
+        if ptr.is_null() {
+            return;
+        }
+        let tls: &mut Self = unsafe {
+            &mut ptr.*
+        };
+        if tls.exempt_depth > 0_u8 {
+            tls.exempt_depth = tls.exempt_depth -% 1_u8;
+        }
+    }
+
+    /| Freestanding zero-code-size exemption exit hook.
+    @cfg(target.os == .Freestanding) @inline(always)
+    fn exit_exempt() {}
+
+    /| Evaluates single-load fast path, increments `alloc_seq`, invokes `on_alloc_event`, and injects `SimFault` OOM.
+    @cfg(not (target.os == .Freestanding))
+    @std_cap_boundary(clears: [unsafe_op, alloc, may_panic, indirect_opaque, blocking_sync])
+    @inline @no_alloc @no_panic
+    fn pre_alloc(source_kind: u8, byte_len: usize, /) -> bool!AllocError {
+        let ptr: *mut Self = Self.tls_ptr();
+        if ptr.is_null() {
+            return .Ok(false);
+        }
+        let tls: &mut Self = unsafe {
+            &mut ptr.*
+        };
+        if tls.mode == 0_u8 or tls.exempt_depth != 0_u8 {
+            return .Ok(false);
+        }
+        let cur_seq: u64 = tls.alloc_seq;
+        tls.alloc_seq = cur_seq +% 1_u64;
+        var allow_alloc = true;
+        if tls.on_alloc_event is .Some(event_cb) {
+            if tls.exempt_depth < u8.MAX {
+                tls.exempt_depth = tls.exempt_depth +% 1_u8;
+            }
+            let ctx_ptr: *mut opaque = tls.hook_ctx;
+            allow_alloc = event_cb(ctx_ptr, source_kind, cur_seq, byte_len);
+            let after_ptr: *mut Self = Self.tls_ptr();
+            if not after_ptr.is_null() {
+                let tls_after: &mut Self = unsafe {
+                    &mut after_ptr.*
+                };
+                if tls_after.exempt_depth > 0_u8 {
+                    tls_after.exempt_depth = tls_after.exempt_depth -% 1_u8;
+                }
+                if (tls_after.mode == 2_u8 and cur_seq == tls_after.fail_alloc_idx)
+                    or not allow_alloc {
+                    return .Err(.OutOfMemory);
+                }
+                return .Ok(true);
+            }
+        }
+        if (tls.mode == 2_u8 and cur_seq == tls.fail_alloc_idx) or not allow_alloc {
+            return .Err(.OutOfMemory);
+        }
+        .Ok(true)
+    }
+
+    /| Freestanding zero-code-size telemetry pre-hook (`wasm32-unknown-freestanding`).
+    @cfg(target.os == .Freestanding) @inline(always)
+    fn pre_alloc(_source_kind: u8, _byte_len: usize, /) -> bool!AllocError = .Ok(false);
+
+    /| Records a completed metered allocation into cumulative, live, and peak `AllocTelemetryTls` counters.
+    @cfg(not (target.os == .Freestanding))
+    @std_cap_boundary(clears: [unsafe_op])
+    @inline @no_alloc @no_panic
+    fn record_alloc_success(source_kind: u8, byte_len: usize, /) {
+        let ptr: *mut Self = Self.tls_ptr();
+        if ptr.is_null() {
+            return;
+        }
+        let tls: &mut Self = unsafe {
+            &mut ptr.*
+        };
+        let delta_u64 = byte_len as u64;
+        tls.cumulative_allocs = tls.cumulative_allocs +% 1_u64;
+        tls.cumulative_bytes = tls.cumulative_bytes +% delta_u64;
+        if source_kind == 0_u8 {
+            tls.live_system_blocks = tls.live_system_blocks +% 1_u64;
+        } else {
+            tls.live_arena_slabs = tls.live_arena_slabs +% 1_u64;
+        }
+        tls.live_bytes = tls.live_bytes +% delta_u64;
+        if tls.live_bytes > tls.peak_live_bytes {
+            tls.peak_live_bytes = tls.live_bytes;
+        }
+    }
+
+    /| Freestanding zero-code-size allocation counter hook.
+    @cfg(target.os == .Freestanding) @inline(always)
+    fn record_alloc_success(_source_kind: u8, _byte_len: usize, /) {}
+
+    /| Records an in-place `System` `realloc` / `resize` byte growth without changing `live_system_blocks`.
+    @cfg(not (target.os == .Freestanding))
+    @std_cap_boundary(clears: [unsafe_op])
+    @inline @no_alloc @no_panic
+    fn record_in_place_grow(delta_bytes: usize, /) {
+        let ptr: *mut Self = Self.tls_ptr();
+        if ptr.is_null() {
+            return;
+        }
+        let tls: &mut Self = unsafe {
+            &mut ptr.*
+        };
+        let delta_u64 = delta_bytes as u64;
+        tls.cumulative_allocs = tls.cumulative_allocs +% 1_u64;
+        tls.cumulative_bytes = tls.cumulative_bytes +% delta_u64;
+        tls.live_bytes = tls.live_bytes +% delta_u64;
+        if tls.live_bytes > tls.peak_live_bytes {
+            tls.peak_live_bytes = tls.live_bytes;
+        }
+    }
+
+    /| Freestanding zero-code-size in-place growth hook.
+    @cfg(target.os == .Freestanding) @inline(always)
+    fn record_in_place_grow(_delta_bytes: usize, /) {}
+
+    /| Records an in-place `System` `realloc` / `resize` byte shrink when telemetry is active.
+    @cfg(not (target.os == .Freestanding))
+    @std_cap_boundary(clears: [unsafe_op])
+    @inline @no_alloc @no_panic
+    fn record_in_place_shrink(delta_bytes: usize, /) {
+        let ptr: *mut Self = Self.tls_ptr();
+        if ptr.is_null() {
+            return;
+        }
+        let tls: &mut Self = unsafe {
+            &mut ptr.*
+        };
+        if tls.mode == 0_u8 or tls.exempt_depth != 0_u8 {
+            return;
+        }
+        tls.live_bytes = tls.live_bytes -| (delta_bytes as u64);
+    }
+
+    /| Freestanding zero-code-size in-place shrink hook.
+    @cfg(target.os == .Freestanding) @inline(always)
+    fn record_in_place_shrink(_delta_bytes: usize, /) {}
+
+    /| Decrements live block/slab and `live_bytes` counters when telemetry is active and unexempted.
+    @cfg(not (target.os == .Freestanding))
+    @std_cap_boundary(clears: [unsafe_op])
+    @inline @no_alloc @no_panic
+    fn record_dealloc(source_kind: u8, byte_len: usize, /) {
+        let ptr: *mut Self = Self.tls_ptr();
+        if ptr.is_null() {
+            return;
+        }
+        let tls: &mut Self = unsafe {
+            &mut ptr.*
+        };
+        if tls.mode == 0_u8 or tls.exempt_depth != 0_u8 {
+            return;
+        }
+        if source_kind == 0_u8 {
+            tls.live_system_blocks = tls.live_system_blocks -| 1_u64;
+        } else {
+            tls.live_arena_slabs = tls.live_arena_slabs -| 1_u64;
+        }
+        tls.live_bytes = tls.live_bytes -| (byte_len as u64);
+    }
+
+    /| Freestanding zero-code-size deallocation counter hook.
+    @cfg(target.os == .Freestanding) @inline(always)
+    fn record_dealloc(_source_kind: u8, _byte_len: usize, /) {}
+
+    /| Maps an `Arena` slab on hosted targets, encoding `is_metered` into bit `0` of the `64 KiB`-aligned pointer.
+    @cfg(not (target.os == .Freestanding))
+    @std_cap_boundary(clears: [unsafe_op, may_panic])
+    @no_panic
+    fn alloc_arena_pages(
+        arena_ptr: *Arena,
+        is_first_slab: bool,
+        byte_len: usize,
+        /,
+    ) -> *mut u8!AllocError {
+        let is_scratch_singleton: bool = is_first_slab and Self.is_tls_scratch_arena(arena_ptr);
+        if is_scratch_singleton {
+            Self.enter_exempt();
+        }
+        let is_metered: bool = Self.pre_alloc(1_u8, byte_len) catch |err_val| {
+            if is_scratch_singleton {
+                Self.exit_exempt();
+            }
+            return .Err(err_val);
+        };
+        let raw_slab: *mut u8 = os_alloc_pages(byte_len) catch |err_val| {
+            if is_scratch_singleton {
+                Self.exit_exempt();
+            }
+            return .Err(err_val);
+        };
+        if is_scratch_singleton {
+            Self.exit_exempt();
+        }
+        if is_metered {
+            Self.record_alloc_success(1_u8, byte_len);
+            return .Ok(((raw_slab as usize) | 1_usize) as *mut u8);
+        }
+        .Ok(raw_slab)
+    }
+
+    /| Maps an `Arena` slab directly via `os_alloc_pages` on `wasm32-unknown-freestanding`.
+    @cfg(target.os == .Freestanding)
+    @inline(always)
+    @std_cap_boundary(clears: [unsafe_op, may_panic])
+    @no_panic
+    fn alloc_arena_pages(
+        _arena_ptr: *Arena,
+        _is_first_slab: bool,
+        byte_len: usize,
+        /,
+    ) -> *mut u8!AllocError = os_alloc_pages(byte_len);
+
+    /| Clears bit `0` (`is_metered`) from a hosted `alloc_arena_pages` pointer.
+    @cfg(not (target.os == .Freestanding)) @inline(always)
+    fn untag_arena_ptr(tagged_ptr: *mut u8, /) -> *mut u8 =
+        ((tagged_ptr as usize) & (usize.MAX -% 1_usize)) as *mut u8;
+
+    /| Identity pointer pass-through on `wasm32-unknown-freestanding`.
+    @cfg(target.os == .Freestanding) @inline(always)
+    fn untag_arena_ptr(tagged_ptr: *mut u8, /) -> *mut u8 = tagged_ptr;
+
+    /| Extracts bit `0` (`is_metered`) from a hosted `alloc_arena_pages` pointer.
+    @cfg(not (target.os == .Freestanding)) @inline(always)
+    fn arena_metered_u32(tagged_ptr: *mut u8, /) -> u32 = ((tagged_ptr as usize) & 1_usize) as u32;
+
+    /| Constant `0` metered flag on `wasm32-unknown-freestanding`.
+    @cfg(target.os == .Freestanding) @inline(always)
+    fn arena_metered_u32(_tagged_ptr: *mut u8, /) -> u32 = 0_u32;
+
+    /| Releases `Arena` bypass and slab chains with hosted telemetry accounting.
+    @cfg(not (target.os == .Freestanding))
+    @std_cap_boundary(clears: [unsafe_op, may_panic])
+    @no_panic
+    fn release_arena_chains(first_slab: *mut SlabHeader, bypass_head: *mut BypassHeader, /) {
+        var cur_bypass: *mut BypassHeader = bypass_head;
+        while not cur_bypass.is_null() {
+            let next_bypass: *mut BypassHeader = unsafe {
+                cur_bypass.*.prev
+            };
+            let tagged_bytes: usize = unsafe {
+                cur_bypass.*.map_bytes
+            };
+            let map_len: usize = tagged_bytes & (usize.MAX -% 1_usize);
+            os_free_pages(cur_bypass as *mut u8, map_len);
+            if (tagged_bytes & 1_usize) != 0_usize {
+                Self.record_dealloc(1_u8, map_len);
+            }
+            cur_bypass = next_bypass;
+        }
+        var cur_slab: *mut SlabHeader = first_slab;
+        while not cur_slab.is_null() {
+            let next_slab: *mut SlabHeader = unsafe {
+                cur_slab.*.next
+            };
+            let cap_bytes = unsafe {
+                cur_slab.*.cap
+            } as usize;
+            let was_metered: u32 = unsafe {
+                cur_slab.*.is_metered
+            };
+            os_free_pages(cur_slab as *mut u8, cap_bytes);
+            if was_metered != 0_u32 {
+                Self.record_dealloc(1_u8, cap_bytes);
+            }
+            cur_slab = next_slab;
+        }
+    }
+
+    /| Releases `Arena` bypass and slab chains directly on `wasm32-unknown-freestanding`.
+    @cfg(target.os == .Freestanding)
+    @inline(always)
+    @std_cap_boundary(clears: [unsafe_op, may_panic])
+    @no_panic
+    fn release_arena_chains(first_slab: *mut SlabHeader, bypass_head: *mut BypassHeader, /) {
+        var cur_bypass: *mut BypassHeader = bypass_head;
+        while not cur_bypass.is_null() {
+            let next_bypass: *mut BypassHeader = unsafe {
+                cur_bypass.*.prev
+            };
+            os_free_pages(
+                cur_bypass as *mut u8,
+                unsafe {
+                    cur_bypass.*.map_bytes
+                },
+            );
+            cur_bypass = next_bypass;
+        }
+        var cur_slab: *mut SlabHeader = first_slab;
+        while not cur_slab.is_null() {
+            let next_slab: *mut SlabHeader = unsafe {
+                cur_slab.*.next
+            };
+            os_free_pages(
+                cur_slab as *mut u8,
+                unsafe {
+                    cur_slab.*.cap
+                } as usize,
+            );
+            cur_slab = next_slab;
+        }
+    }
+}
+
 // --------------- System Size-Class & Page Heap ----------------
 /| Computes `ceil(log2(val))` for `val >= 2`, or `0` when `val <= 1`.
 fn ceil_log2_usize(val: usize, /) -> u32 {
@@ -301,13 +762,6 @@ fn ceil_log2_usize(val: usize, /) -> u32 {
         return 0_u32;
     }
     usize.BITS -% (val -% 1_usize).leading_zeros()
-}
-
-/| Computes the `0..11` `System` size-class index for `needed in 1..=32_768`.
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-fn system_bin_index(needed: usize, /) -> usize {
-    let clamped: usize = if needed <= 16_usize => 16_usize else needed;
-    (ceil_log2_usize(clamped) -% SYS_MIN_BIN_LOG2) as usize
 }
 
 /| Allocates zero-filled `64 KiB`-granularity OS virtual pages on native / WASI targets.
@@ -401,151 +855,6 @@ fn os_free_pages(ptr: *mut u8, byte_len: usize, /) {
         node_ptr.* = PoolFreeNode { next: slot_ptr.* };
         slot_ptr.* = node_ptr;
     }
-}
-
-/| Allocates `layout` from `System`'s 12 thread-local power-of-two bins (`16 B .. 32 KiB`) or OS pages.
-@std_cap_boundary(clears: [unsafe_op, may_panic]) @no_panic
-fn system_alloc(layout: Layout, /) -> *mut u8!AllocError {
-    if layout.alignment > SYS_OS_MIN_PAGE_ALIGN {
-        let hdr_sz: usize = @size_of[OverAlignedHeader]();
-        let overhead: usize = hdr_sz +% (layout.alignment -% 1_usize);
-        if layout.size > (isize.MAX as usize) -| overhead {
-            return .Err(.OutOfMemory);
-        }
-        let map_bytes: usize = align_up(layout.size +% overhead, PAGE_GRANULARITY)
-            orelse return .Err(.OutOfMemory);
-        let raw_base: *mut u8 = os_alloc_pages(map_bytes)?;
-        let aligned_addr: usize = align_up((raw_base as usize) +% hdr_sz, layout.alignment)
-            orelse {
-                os_free_pages(raw_base, map_bytes);
-                return .Err(.OutOfMemory);
-            };
-        let hdr_ptr = (aligned_addr -% hdr_sz) as *mut OverAlignedHeader;
-        if hdr_ptr.is_null() {
-            os_free_pages(raw_base, map_bytes);
-            return .Err(.OutOfMemory);
-        }
-        unsafe {
-            hdr_ptr.* = OverAlignedHeader {
-                raw_base,
-                map_bytes,
-            };
-        }
-        return .Ok(aligned_addr as *mut u8);
-    }
-    let needed: usize = if layout.size > layout.alignment => layout.size else layout.alignment;
-    if needed <= SYS_MAX_BIN_BYTES {
-        let cls: usize = system_bin_index(needed);
-        let slot_sz: usize = 16_usize << (cls & 15_usize);
-        let state_ptr = @tls_alloc_state() as *mut SystemTlsState;
-        if state_ptr.is_null() {
-            return .Err(.OutOfMemory);
-        }
-        let state: &mut SystemTlsState = unsafe {
-            &mut state_ptr.*
-        };
-        let free_node: *mut PoolFreeNode = state.free_heads[cls];
-        if not free_node.is_null() {
-            state.free_heads[cls] = unsafe {
-                free_node.*.next
-            };
-            return .Ok(free_node as *mut u8);
-        }
-        if (state.bump_rem[cls] as usize) >= slot_sz {
-            let out_ptr: *mut u8 = state.bump_cur[cls];
-            state.bump_cur[cls] = unsafe {
-                out_ptr.add(slot_sz)
-            };
-            state.bump_rem[cls] = state.bump_rem[cls] -% (slot_sz as u16);
-            return .Ok(out_ptr);
-        }
-        let page_ptr: *mut u8 = os_alloc_pages(PAGE_GRANULARITY)?;
-        state.bump_cur[cls] = unsafe {
-            page_ptr.add(slot_sz)
-        };
-        state.bump_rem[cls] = (PAGE_GRANULARITY -% slot_sz) as u16;
-        return .Ok(page_ptr);
-    }
-    os_alloc_pages(layout.size)
-}
-
-/| Checks whether `ptr` in `System` can resize in place from `old_layout` to `new_size`.
-@std_cap_boundary(clears: [unsafe_op, may_panic]) @inline @no_alloc @no_panic
-fn system_resize(ptr: *mut u8, old_layout: Layout, new_size: usize, /) -> bool {
-    if ptr.is_null() or new_size == 0_usize {
-        return false;
-    }
-    if old_layout.alignment > SYS_OS_MIN_PAGE_ALIGN {
-        let hdr_ptr = ((ptr as usize) -% @size_of[OverAlignedHeader]()) as *OverAlignedHeader;
-        if hdr_ptr.is_null() {
-            return false;
-        }
-        let hdr: OverAlignedHeader = unsafe {
-            hdr_ptr.*
-        };
-        let prefix_used: usize = (ptr as usize) -% (hdr.raw_base as usize);
-        if new_size > hdr.map_bytes -| prefix_used {
-            return false;
-        }
-        let needed_map: usize = align_up(prefix_used +% new_size, PAGE_GRANULARITY)
-            orelse return false;
-        return needed_map == hdr.map_bytes;
-    }
-    let old_needed: usize = if old_layout.size > old_layout.alignment => old_layout.size
-        else old_layout.alignment;
-    let new_needed: usize = if new_size > old_layout.alignment => new_size else old_layout.alignment;
-    if old_needed <= SYS_MAX_BIN_BYTES {
-        if new_needed > SYS_MAX_BIN_BYTES {
-            return false;
-        }
-        return system_bin_index(new_needed) == system_bin_index(old_needed);
-    }
-    if new_needed <= SYS_MAX_BIN_BYTES {
-        return false;
-    }
-    let old_pages: usize = align_up(old_layout.size, PAGE_GRANULARITY) orelse return false;
-    let new_pages: usize = align_up(new_size, PAGE_GRANULARITY) orelse return false;
-    new_pages == old_pages
-}
-
-/| Returns `ptr` to `System`'s `16 B .. 32 KiB` thread-local bin or unmaps OS pages.
-@std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
-fn system_dealloc(ptr: *mut u8, layout: Layout, /) {
-    if ptr.is_null() or layout.size == 0_usize {
-        return;
-    }
-    if layout.alignment > SYS_OS_MIN_PAGE_ALIGN {
-        let hdr_ptr = ((ptr as usize) -% @size_of[OverAlignedHeader]()) as *OverAlignedHeader;
-        if hdr_ptr.is_null() {
-            return;
-        }
-        let hdr: OverAlignedHeader = unsafe {
-            hdr_ptr.*
-        };
-        os_free_pages(hdr.raw_base, hdr.map_bytes);
-        return;
-    }
-    let needed: usize = if layout.size > layout.alignment => layout.size else layout.alignment;
-    if needed <= SYS_MAX_BIN_BYTES {
-        let cls: usize = system_bin_index(needed);
-        let state_ptr = @tls_alloc_state() as *mut SystemTlsState;
-        if state_ptr.is_null() {
-            return;
-        }
-        let node_ptr = ptr as *mut PoolFreeNode;
-        if node_ptr.is_null() {
-            return;
-        }
-        let state: &mut SystemTlsState = unsafe {
-            &mut state_ptr.*
-        };
-        unsafe {
-            node_ptr.* = PoolFreeNode { next: state.free_heads[cls] };
-        }
-        state.free_heads[cls] = node_ptr;
-        return;
-    }
-    os_free_pages(ptr, layout.size);
 }
 
 /| Links newly mapped `slab_hdr` at the head of this thread's active `PoolSlabHeader` list.
@@ -854,6 +1163,18 @@ fn fixed_buffer_dealloc_cb(ctx: *mut opaque, ptr: *mut u8, layout: Layout) {
     fb_ref.dealloc(ptr, layout);
 }
 
+/| Loads the vtable `*AllocatorHeader` from a custom `GeneralAllocator` `raw_tagged_ptr` (`null` if invalid).
+@inline(always) @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+fn read_custom_allocator_header(raw_tagged_ptr: usize, /) -> *AllocatorHeader {
+    let hdr_slot = raw_tagged_ptr as **AllocatorHeader;
+    if hdr_slot.is_null() {
+        return @default_init[*AllocatorHeader]();
+    }
+    unsafe {
+        hdr_slot.*
+    }
+}
+
 // ------------------------------------- PUBLIC API --------------------------------------
 // ---------------- Layouts & Allocator Handles -----------------
 impl Layout {
@@ -949,20 +1270,11 @@ impl AllocatorHandle {
             return arena_ref.alloc_raw(valid_layout);
         }
         if self.raw_tagged_ptr == 0_usize {
-            return system_alloc(valid_layout);
+            return System.alloc_metered(valid_layout);
         }
-        let hdr_slot = self.raw_tagged_ptr as **AllocatorHeader;
-        if hdr_slot.is_null() {
-            return .Err(.OutOfMemory);
-        }
-        let header_ptr: *AllocatorHeader = unsafe {
-            hdr_slot.*
-        };
+        let header_ptr: *AllocatorHeader = read_custom_allocator_header(self.raw_tagged_ptr);
         if header_ptr.is_null() {
             return .Err(.OutOfMemory);
-        }
-        if (header_ptr as usize) == FIXED_BUFFER_HDR_SENTINEL {
-            return fixed_buffer_alloc_cb(self.raw_tagged_ptr as *mut opaque, valid_layout);
         }
         let alloc_cb = unsafe {
             header_ptr.*.alloc_fn
@@ -999,25 +1311,11 @@ impl AllocatorHandle {
             },
             .GeneralAllocator => {
                 if self.raw_tagged_ptr == 0_usize {
-                    return system_resize(ptr, old_layout, new_size);
+                    return System.resize_metered(ptr, old_layout, new_size);
                 }
-                let hdr_slot = self.raw_tagged_ptr as **AllocatorHeader;
-                if hdr_slot.is_null() {
-                    return false;
-                }
-                let header_ptr: *AllocatorHeader = unsafe {
-                    hdr_slot.*
-                };
+                let header_ptr: *AllocatorHeader = read_custom_allocator_header(self.raw_tagged_ptr);
                 if header_ptr.is_null() {
                     return false;
-                }
-                if (header_ptr as usize) == FIXED_BUFFER_HDR_SENTINEL {
-                    return fixed_buffer_resize_cb(
-                        self.raw_tagged_ptr as *mut opaque,
-                        ptr,
-                        old_layout,
-                        new_size,
-                    );
                 }
                 let resize_cb = unsafe {
                     header_ptr.*.resize_fn
@@ -1049,27 +1347,26 @@ impl AllocatorHandle {
         if old_layout.size == 0_usize or ptr.is_null() {
             return self.alloc(new_layout);
         }
-        if self.resize_in_place(ptr, old_layout, new_size) {
+        if AllocTelemetryTls.has_hosted_telemetry() and self.raw_tagged_ptr == 0_usize {
+            if System.can_resize_in_place(ptr, old_layout, new_size) {
+                if new_size > old_layout.size {
+                    let delta: usize = new_size -% old_layout.size;
+                    let is_metered: bool = AllocTelemetryTls.pre_alloc(0_u8, delta)?;
+                    if is_metered {
+                        AllocTelemetryTls.record_in_place_grow(delta);
+                    }
+                } else if new_size < old_layout.size {
+                    AllocTelemetryTls.record_in_place_shrink(old_layout.size -% new_size);
+                }
+                return .Ok(ptr);
+            }
+        } else if self.resize_in_place(ptr, old_layout, new_size) {
             return .Ok(ptr);
         }
         if self.tag() == .GeneralAllocator and self.raw_tagged_ptr != 0_usize {
-            let hdr_slot = self.raw_tagged_ptr as **AllocatorHeader;
-            if hdr_slot.is_null() {
-                return .Err(.OutOfMemory);
-            }
-            let header_ptr: *AllocatorHeader = unsafe {
-                hdr_slot.*
-            };
+            let header_ptr: *AllocatorHeader = read_custom_allocator_header(self.raw_tagged_ptr);
             if header_ptr.is_null() {
                 return .Err(.OutOfMemory);
-            }
-            if (header_ptr as usize) == FIXED_BUFFER_HDR_SENTINEL {
-                return fixed_buffer_realloc_cb(
-                    self.raw_tagged_ptr as *mut opaque,
-                    ptr,
-                    old_layout,
-                    new_size,
-                );
             }
             let realloc_cb = unsafe {
                 header_ptr.*.realloc_fn
@@ -1102,21 +1399,11 @@ impl AllocatorHandle {
             return;
         }
         if self.raw_tagged_ptr == 0_usize {
-            system_dealloc(ptr, layout);
+            System.dealloc_metered(ptr, layout);
             return;
         }
-        let hdr_slot = self.raw_tagged_ptr as **AllocatorHeader;
-        if hdr_slot.is_null() {
-            return;
-        }
-        let header_ptr: *AllocatorHeader = unsafe {
-            hdr_slot.*
-        };
+        let header_ptr: *AllocatorHeader = read_custom_allocator_header(self.raw_tagged_ptr);
         if header_ptr.is_null() {
-            return;
-        }
-        if (header_ptr as usize) == FIXED_BUFFER_HDR_SENTINEL {
-            fixed_buffer_dealloc_cb(self.raw_tagged_ptr as *mut opaque, ptr, layout);
             return;
         }
         let dealloc_cb = unsafe {
@@ -1166,8 +1453,12 @@ impl Arena {
             ),
             PAGE_GRANULARITY,
         ) orelse return .Err(.OutOfMemory);
-        let raw_slab: *mut u8 = os_alloc_pages(needed_slab)?;
-        let hdr = raw_slab as *mut SlabHeader;
+        let tagged_slab: *mut u8 = AllocTelemetryTls.alloc_arena_pages(
+            @default_init[*Arena](),
+            false,
+            needed_slab,
+        )?;
+        let hdr = AllocTelemetryTls.untag_arena_ptr(tagged_slab) as *mut SlabHeader;
         if hdr.is_null() {
             return .Err(.OutOfMemory);
         }
@@ -1176,7 +1467,7 @@ impl Arena {
                 next: @default_init[*mut SlabHeader](),
                 prev: @default_init[*mut SlabHeader](),
                 cap: needed_slab as u32,
-                _pad: 0_u32,
+                is_metered: AllocTelemetryTls.arena_metered_u32(tagged_slab),
             };
         }
         .Ok(
@@ -1243,13 +1534,22 @@ impl Arena {
             }
             let map_bytes: usize = align_up(hdr_aligned + layout.size, PAGE_GRANULARITY)
                 orelse return .Err(.OutOfMemory);
-            let raw_page: *mut u8 = os_alloc_pages(map_bytes)?;
+            let tagged_page: *mut u8 = AllocTelemetryTls.alloc_arena_pages(
+                @default_init[*Arena](),
+                false,
+                map_bytes,
+            )?;
+            let raw_page: *mut u8 = AllocTelemetryTls.untag_arena_ptr(tagged_page);
             let bypass = raw_page as *mut BypassHeader;
             if bypass.is_null() {
                 return .Err(.OutOfMemory);
             }
             unsafe {
-                bypass.* = BypassHeader { prev: self.bypass_head, map_bytes };
+                bypass.* = BypassHeader {
+                    prev: self.bypass_head,
+                    map_bytes: map_bytes
+                        | (AllocTelemetryTls.arena_metered_u32(tagged_page) as usize),
+                };
             }
             self.bypass_head = bypass;
             return .Ok(
@@ -1297,8 +1597,12 @@ impl Arena {
             }
         }
 
-        let raw_slab: *mut u8 = os_alloc_pages(eff_cap)?;
-        let hdr = raw_slab as *mut SlabHeader;
+        let tagged_slab: *mut u8 = AllocTelemetryTls.alloc_arena_pages(
+            &raw self.*,
+            self.first_slab.is_null(),
+            eff_cap,
+        )?;
+        let hdr = AllocTelemetryTls.untag_arena_ptr(tagged_slab) as *mut SlabHeader;
         if hdr.is_null() {
             return .Err(.OutOfMemory);
         }
@@ -1307,7 +1611,7 @@ impl Arena {
                 next: @default_init[*mut SlabHeader](),
                 prev: self.current_slab,
                 cap: eff_cap as u32,
-                _pad: 0_u32,
+                is_metered: AllocTelemetryTls.arena_metered_u32(tagged_slab),
             };
             if not self.current_slab.is_null() {
                 self.current_slab.*.next = hdr;
@@ -1341,11 +1645,19 @@ impl Arena {
             let prev_bypass: *mut BypassHeader = unsafe {
                 node.*.prev
             };
-            let map_len: usize = unsafe {
+            let tagged_bytes: usize = unsafe {
                 node.*.map_bytes
             };
             self.bypass_head = prev_bypass;
-            os_free_pages(node as *mut u8, map_len);
+            if AllocTelemetryTls.has_hosted_telemetry() {
+                let map_len: usize = tagged_bytes & (usize.MAX -% 1_usize);
+                os_free_pages(node as *mut u8, map_len);
+                if (tagged_bytes & 1_usize) != 0_usize {
+                    AllocTelemetryTls.record_dealloc(1_u8, map_len);
+                }
+            } else {
+                os_free_pages(node as *mut u8, tagged_bytes);
+            }
         }
         if cp.slab_ptr.is_null() {
             let first: *mut SlabHeader = self.first_slab;
@@ -1401,33 +1713,7 @@ impl Arena {
     @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_panic
     pub fn release(own self) {
         let Arena { first_slab, bypass_head, .. } = self;
-
-        var cur_bypass: *mut BypassHeader = bypass_head;
-        while not cur_bypass.is_null() {
-            let next_bypass: *mut BypassHeader = unsafe {
-                cur_bypass.*.prev
-            };
-            os_free_pages(
-                cur_bypass as *mut u8,
-                unsafe {
-                    cur_bypass.*.map_bytes
-                },
-            );
-            cur_bypass = next_bypass;
-        }
-        var cur_slab: *mut SlabHeader = first_slab;
-        while not cur_slab.is_null() {
-            let next_slab: *mut SlabHeader = unsafe {
-                cur_slab.*.next
-            };
-            os_free_pages(
-                cur_slab as *mut u8,
-                unsafe {
-                    cur_slab.*.cap
-                } as usize,
-            );
-            cur_slab = next_slab;
-        }
+        AllocTelemetryTls.release_arena_chains(first_slab, bypass_head);
     }
 
     /| Fallibly allocates a single `T` inside `self` and initializes it with `value`.
@@ -1732,10 +2018,14 @@ impl[T] Pool[T] {
         let slots_end: usize = hdr_off + items_n * stride;
         let map_bytes: usize = align_up(slots_end, PAGE_GRANULARITY)
             orelse return .Err(.OutOfMemory);
+        let is_metered: bool = AllocTelemetryTls.pre_alloc(1_u8, map_bytes)?;
         let raw_slab: *mut u8 = os_alloc_pages(map_bytes)?;
         let slab_hdr = raw_slab as *mut PoolSlabHeader;
         if slab_hdr.is_null() {
             return .Err(.OutOfMemory);
+        }
+        if is_metered {
+            AllocTelemetryTls.record_alloc_success(1_u8, map_bytes);
         }
         unsafe {
             slab_hdr.* = PoolSlabHeader {
@@ -1745,6 +2035,7 @@ impl[T] Pool[T] {
                 map_bytes,
                 data_off: hdr_off,
                 slots_end,
+                is_metered: if is_metered => 1_u8 else 0_u8,
             };
         }
         tls_register_pool_slab(slab_hdr);
@@ -1854,19 +2145,48 @@ impl[T] Pool[T] {
             let map_len: usize = unsafe {
                 cur_slab.*.map_bytes
             };
+            let was_metered: u8 = unsafe {
+                cur_slab.*.is_metered
+            };
             tls_unregister_pool_slab(cur_slab);
             os_free_pages(cur_slab as *mut u8, map_len);
+            if was_metered != 0_u8 {
+                AllocTelemetryTls.record_dealloc(1_u8, map_len);
+            }
             cur_slab = prev_slab;
         }
     }
 }
 
 impl FixedBuffer {
-    /| Wraps `backing` in a stack/static bump allocator tagged with `FIXED_BUFFER_HDR_SENTINEL` (`0` TLS writes).
-    @inline @no_alloc @no_panic
+    /| Wraps `backing` in a stack/static bump allocator publishing its `AllocatorHeader` at `@tls_alloc_state() + 352`.
+    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
     pub fn init(backing: &mut [u8], /) -> Self {
+        @compile_assert(
+            ALLOC_TELEMETRY_TLS_OFFSET + @size_of[AllocTelemetryTls]()
+                <= FIXED_BUFFER_TLS_VTABLE_OFFSET
+                and FIXED_BUFFER_TLS_VTABLE_OFFSET + @size_of[AllocatorHeader]() <= 384_usize,
+        );
+        var hdr_ptr: *AllocatorHeader = @default_init[*AllocatorHeader]();
+        let tls_base = @tls_alloc_state() as *mut u8;
+        if not tls_base.is_null() {
+            let vtable_slot = unsafe {
+                tls_base.add(FIXED_BUFFER_TLS_VTABLE_OFFSET)
+            } as *mut AllocatorHeader;
+            if not vtable_slot.is_null() {
+                unsafe {
+                    vtable_slot.* = AllocatorHeader {
+                        alloc_fn: fixed_buffer_alloc_cb,
+                        resize_fn: fixed_buffer_resize_cb,
+                        realloc_fn: fixed_buffer_realloc_cb,
+                        dealloc_fn: fixed_buffer_dealloc_cb,
+                    };
+                }
+                hdr_ptr = vtable_slot as *AllocatorHeader;
+            }
+        }
         Self {
-            header: FIXED_BUFFER_HDR_SENTINEL as *AllocatorHeader,
+            header: hdr_ptr,
             buf: backing.as_mut_ptr(),
             cap: backing.len(),
             used: 0_usize,
@@ -1973,20 +2293,369 @@ impl Allocator for FixedBuffer {
 }
 
 impl System {
+    /| Computes the `0..11` `System` size-class index for `needed in 1..=32_768`.
+    @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+    fn bin_index(needed: usize, /) -> usize {
+        let clamped: usize = if needed <= 16_usize => 16_usize else needed;
+        (ceil_log2_usize(clamped) -% SYS_MIN_BIN_LOG2) as usize
+    }
+
+    /| Allocates `layout` from `System`'s 12 thread-local power-of-two bins (`16 B .. 32 KiB`) or OS pages (unmetered).
+    @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_panic
+    fn alloc_unmetered(layout: Layout, /) -> *mut u8!AllocError {
+        if layout.alignment > SYS_OS_MIN_PAGE_ALIGN {
+            let hdr_sz: usize = @size_of[OverAlignedHeader]();
+            let overhead: usize = hdr_sz +% (layout.alignment -% 1_usize);
+            if layout.size > (isize.MAX as usize) -| overhead {
+                return .Err(.OutOfMemory);
+            }
+            let map_bytes: usize = align_up(layout.size +% overhead, PAGE_GRANULARITY)
+                orelse return .Err(.OutOfMemory);
+            let raw_base: *mut u8 = os_alloc_pages(map_bytes)?;
+            if align_up((raw_base as usize) +% hdr_sz, layout.alignment) is .Some(aligned_addr) {
+                let hdr_ptr = (aligned_addr -% hdr_sz) as *mut OverAlignedHeader;
+                if not hdr_ptr.is_null() {
+                    unsafe {
+                        hdr_ptr.* = OverAlignedHeader {
+                            raw_base,
+                            map_bytes,
+                        };
+                    }
+                    return .Ok(aligned_addr as *mut u8);
+                }
+            }
+            os_free_pages(raw_base, map_bytes);
+            return .Err(.OutOfMemory);
+        }
+        let needed: usize = if layout.size > layout.alignment => layout.size else layout.alignment;
+        if needed <= SYS_MAX_BIN_BYTES {
+            let cls: usize = Self.bin_index(needed);
+            let slot_sz: usize = 16_usize << (cls & 15_usize);
+            let state_ptr = @tls_alloc_state() as *mut SystemTlsState;
+            if state_ptr.is_null() {
+                return .Err(.OutOfMemory);
+            }
+            let state: &mut SystemTlsState = unsafe {
+                &mut state_ptr.*
+            };
+            let free_node: *mut PoolFreeNode = state.free_heads[cls];
+            if not free_node.is_null() {
+                state.free_heads[cls] = unsafe {
+                    free_node.*.next
+                };
+                if AllocTelemetryTls.has_hosted_telemetry() {
+                    unsafe {
+                        @memset(free_node as *mut opaque, 0_u8, slot_sz);
+                    }
+                }
+                return .Ok(free_node as *mut u8);
+            }
+            if (state.bump_rem[cls] as usize) >= slot_sz {
+                let out_ptr: *mut u8 = state.bump_cur[cls];
+                state.bump_cur[cls] = unsafe {
+                    out_ptr.add(slot_sz)
+                };
+                state.bump_rem[cls] = state.bump_rem[cls] -% (slot_sz as u16);
+                return .Ok(out_ptr);
+            }
+            let page_ptr: *mut u8 = os_alloc_pages(PAGE_GRANULARITY)?;
+            state.bump_cur[cls] = unsafe {
+                page_ptr.add(slot_sz)
+            };
+            state.bump_rem[cls] = (PAGE_GRANULARITY -% slot_sz) as u16;
+            return .Ok(page_ptr);
+        }
+        os_alloc_pages(layout.size)
+    }
+
+    /| Allocates `layout` from `System` with `AllocTelemetryTls` metering and `SimFault` countdown support.
+    @cfg(not (target.os == .Freestanding)) @inline(always)
+    fn alloc_metered(layout: Layout, /) -> *mut u8!AllocError {
+        if layout.alignment > SYS_OS_MIN_PAGE_ALIGN {
+            let hdr_sz: usize = @size_of[OverAlignedHeader]();
+            let overhead: usize = hdr_sz +% (layout.alignment -% 1_usize);
+            if layout.size > (isize.MAX as usize) -| overhead {
+                return .Err(.OutOfMemory);
+            }
+        }
+        let is_metered: bool = AllocTelemetryTls.pre_alloc(0_u8, layout.size)?;
+        let out_ptr: *mut u8 = Self.alloc_unmetered(layout)?;
+        if is_metered {
+            AllocTelemetryTls.record_alloc_success(0_u8, layout.size);
+        }
+        .Ok(out_ptr)
+    }
+
+    /| Allocates `layout` directly via `Self.alloc_unmetered` on `wasm32-unknown-freestanding`.
+    @cfg(target.os == .Freestanding) @inline(always)
+    fn alloc_metered(layout: Layout, /) -> *mut u8!AllocError = Self.alloc_unmetered(layout);
+
+    /| Pure geometry check testing whether `ptr` in `System` fits `new_size` in its existing bin or page mapping.
+    @std_cap_boundary(clears: [unsafe_op, may_panic]) @inline @no_alloc @no_panic
+    fn can_resize_in_place(ptr: *mut u8, old_layout: Layout, new_size: usize, /) -> bool {
+        if ptr.is_null() or new_size == 0_usize {
+            return false;
+        }
+        if old_layout.alignment > SYS_OS_MIN_PAGE_ALIGN {
+            let hdr_ptr = ((ptr as usize) -% @size_of[OverAlignedHeader]()) as *OverAlignedHeader;
+            if hdr_ptr.is_null() {
+                return false;
+            }
+            let hdr: OverAlignedHeader = unsafe {
+                hdr_ptr.*
+            };
+            let prefix_used: usize = (ptr as usize) -% (hdr.raw_base as usize);
+            return new_size <= hdr.map_bytes -| prefix_used
+                and align_up(prefix_used +% new_size, PAGE_GRANULARITY) == .Some(hdr.map_bytes);
+        }
+        let old_needed: usize = if old_layout.size > old_layout.alignment => old_layout.size
+            else old_layout.alignment;
+        let new_needed: usize = if new_size > old_layout.alignment => new_size
+            else old_layout.alignment;
+        if old_needed <= SYS_MAX_BIN_BYTES or new_needed <= SYS_MAX_BIN_BYTES {
+            return old_needed <= SYS_MAX_BIN_BYTES
+                and new_needed <= SYS_MAX_BIN_BYTES
+                and Self.bin_index(new_needed) == Self.bin_index(old_needed);
+        }
+        if align_up(old_layout.size, PAGE_GRANULARITY) is .Some(old_pages) {
+            return align_up(new_size, PAGE_GRANULARITY) == .Some(old_pages);
+        }
+        false
+    }
+
+    /| Checks whether `ptr` in `System` can resize in place from `old_layout` to `new_size`, updating telemetry.
+    @cfg(not (target.os == .Freestanding)) @inline(always)
+    fn resize_metered(ptr: *mut u8, old_layout: Layout, new_size: usize, /) -> bool {
+        if not Self.can_resize_in_place(ptr, old_layout, new_size) {
+            return false;
+        }
+        if new_size > old_layout.size {
+            let delta: usize = new_size -% old_layout.size;
+            let is_metered: bool = AllocTelemetryTls.pre_alloc(0_u8, delta) catch {
+                return false;
+            };
+            if is_metered {
+                AllocTelemetryTls.record_in_place_grow(delta);
+            }
+        } else if new_size < old_layout.size {
+            AllocTelemetryTls.record_in_place_shrink(old_layout.size -% new_size);
+        }
+        true
+    }
+
+    /| Checks whether `ptr` in `System` can resize in place directly on `wasm32-unknown-freestanding`.
+    @cfg(target.os == .Freestanding) @inline(always)
+    fn resize_metered(ptr: *mut u8, old_layout: Layout, new_size: usize, /) -> bool =
+        Self.can_resize_in_place(ptr, old_layout, new_size);
+
+    /| Returns `ptr` to `System`'s `16 B .. 32 KiB` thread-local bin or unmaps OS pages.
+    @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
+    fn dealloc_metered(ptr: *mut u8, layout: Layout, /) {
+        if ptr.is_null() or layout.size == 0_usize {
+            return;
+        }
+        if layout.alignment > SYS_OS_MIN_PAGE_ALIGN {
+            let hdr_ptr = ((ptr as usize) -% @size_of[OverAlignedHeader]()) as *OverAlignedHeader;
+            if hdr_ptr.is_null() {
+                return;
+            }
+            let hdr: OverAlignedHeader = unsafe {
+                hdr_ptr.*
+            };
+            os_free_pages(hdr.raw_base, hdr.map_bytes);
+            AllocTelemetryTls.record_dealloc(0_u8, layout.size);
+            return;
+        }
+        let needed: usize = if layout.size > layout.alignment => layout.size else layout.alignment;
+        if needed <= SYS_MAX_BIN_BYTES {
+            let cls: usize = Self.bin_index(needed);
+            let state_ptr = @tls_alloc_state() as *mut SystemTlsState;
+            if state_ptr.is_null() {
+                return;
+            }
+            let node_ptr = ptr as *mut PoolFreeNode;
+            if node_ptr.is_null() {
+                return;
+            }
+            let state: &mut SystemTlsState = unsafe {
+                &mut state_ptr.*
+            };
+            unsafe {
+                node_ptr.* = PoolFreeNode { next: state.free_heads[cls] };
+            }
+            state.free_heads[cls] = node_ptr;
+            AllocTelemetryTls.record_dealloc(0_u8, layout.size);
+            return;
+        }
+        os_free_pages(ptr, layout.size);
+        AllocTelemetryTls.record_dealloc(0_u8, layout.size);
+    }
+
     /| Returns the canonical zero-overhead `AllocatorHandle` for `System` (`AllocatorHandle.SYSTEM`).
     @no_alloc @no_panic
     pub fn handle() -> AllocatorHandle = HANDLE_SYSTEM;
 
     /| Maps zero-initialized `64 KiB`-granularity virtual memory pages directly from the OS / Wasm host.
+    @std_cap_boundary(clears: [may_panic]) @no_panic
     pub fn alloc_pages(byte_len: usize, /) -> *mut u8!AllocError {
-        os_alloc_pages(byte_len)
+        if not AllocTelemetryTls.has_hosted_telemetry() {
+            return os_alloc_pages(byte_len);
+        }
+        if byte_len == 0_usize or byte_len > (isize.MAX as usize) {
+            return .Err(.InvalidLayout);
+        }
+        let map_len: usize = align_up(byte_len, PAGE_GRANULARITY) orelse return .Err(.OutOfMemory);
+        let is_metered: bool = AllocTelemetryTls.pre_alloc(1_u8, map_len)?;
+        let out_ptr: *mut u8 = os_alloc_pages(map_len)?;
+        if is_metered {
+            AllocTelemetryTls.record_alloc_success(1_u8, map_len);
+        }
+        .Ok(out_ptr)
     }
 
     /| Releases `64 KiB`-granularity virtual memory pages back to the OS / Wasm bigpage freelist.
-    @no_panic
+    @no_alloc @no_panic
     pub fn free_pages(ptr: *mut u8, byte_len: usize, /) {
-        os_free_pages(ptr, byte_len);
+        if ptr.is_null() or byte_len == 0_usize {
+            return;
+        }
+        if not AllocTelemetryTls.has_hosted_telemetry() {
+            os_free_pages(ptr, byte_len);
+            return;
+        }
+        if align_up(byte_len, PAGE_GRANULARITY) is .Some(map_len) {
+            os_free_pages(ptr, map_len);
+            AllocTelemetryTls.record_dealloc(1_u8, map_len);
+        }
     }
+}
+
+// --------------- Allocator Telemetry & SimFault ---------------
+/| Enables `BenchMeter` (`mode = 1`) allocation/byte/peak-memory tracking and resets counters to `0`.
+@std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+pub fn enable_alloc_telemetry() {
+    let tls_ptr: *mut AllocTelemetryTls = AllocTelemetryTls.tls_ptr();
+    if tls_ptr.is_null() {
+        return;
+    }
+    let tls: &mut AllocTelemetryTls = unsafe {
+        &mut tls_ptr.*
+    };
+    tls.alloc_seq = 0_u64;
+    tls.fail_alloc_idx = u64.MAX;
+    tls.cumulative_allocs = 0_u64;
+    tls.cumulative_bytes = 0_u64;
+    tls.live_system_blocks = 0_u64;
+    tls.live_arena_slabs = 0_u64;
+    tls.live_bytes = 0_u64;
+    tls.peak_live_bytes = 0_u64;
+    tls.hook_ctx = @default_init[*mut opaque]();
+    tls.on_alloc_event = .None;
+    tls.mode = ALLOC_MODE_BENCH_METER;
+}
+
+/| Disables thread-local allocation telemetry and `SimFault` hooks (`mode = 0` single-load fast path).
+@std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+pub fn disable_alloc_telemetry() {
+    let tls_ptr: *mut AllocTelemetryTls = AllocTelemetryTls.tls_ptr();
+    if tls_ptr.is_null() {
+        return;
+    }
+    let tls: &mut AllocTelemetryTls = unsafe {
+        &mut tls_ptr.*
+    };
+    tls.mode = ALLOC_MODE_OFF;
+    tls.fail_alloc_idx = u64.MAX;
+    tls.hook_ctx = @default_init[*mut opaque]();
+    tls.on_alloc_event = .None;
+}
+
+/| Zeroes thread-local allocation counters while preserving the active `mode` and `SimFault` hook configuration.
+@std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+pub fn reset_alloc_telemetry() {
+    let tls_ptr: *mut AllocTelemetryTls = AllocTelemetryTls.tls_ptr();
+    if tls_ptr.is_null() {
+        return;
+    }
+    let tls: &mut AllocTelemetryTls = unsafe {
+        &mut tls_ptr.*
+    };
+    tls.alloc_seq = 0_u64;
+    if tls.mode != ALLOC_MODE_SIM_FAULT {
+        tls.fail_alloc_idx = u64.MAX;
+    }
+    tls.cumulative_allocs = 0_u64;
+    tls.cumulative_bytes = 0_u64;
+    tls.live_system_blocks = 0_u64;
+    tls.live_arena_slabs = 0_u64;
+    tls.live_bytes = 0_u64;
+    tls.peak_live_bytes = 0_u64;
+}
+
+/| Reads a copyable `AllocStats` snapshot of the current thread's `AllocTelemetryTls` counters.
+@std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+pub fn snapshot_alloc_telemetry() -> AllocStats {
+    let tls_ptr: *mut AllocTelemetryTls = AllocTelemetryTls.tls_ptr();
+    if tls_ptr.is_null() {
+        return AllocStats { .. };
+    }
+    let tls: &AllocTelemetryTls = unsafe {
+        &tls_ptr.*
+    };
+    AllocStats {
+        mode: tls.mode,
+        exempt_depth: tls.exempt_depth,
+        _pad: [0_u8; 6],
+        alloc_seq: tls.alloc_seq,
+        fail_alloc_idx: tls.fail_alloc_idx,
+        cumulative_allocs: tls.cumulative_allocs,
+        cumulative_bytes: tls.cumulative_bytes,
+        live_system_blocks: tls.live_system_blocks,
+        live_arena_slabs: tls.live_arena_slabs,
+        live_bytes: tls.live_bytes,
+        peak_live_bytes: tls.peak_live_bytes,
+    }
+}
+
+/| Configures `SimFault` (`mode = 2`) countdown OOM injection at `fail_alloc_idx` (`u64.MAX` for calibration).
+@std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+pub fn configure_sim_fault_allocator(
+    fail_alloc_idx: u64,
+    /,
+    *,
+    hook_ctx: *mut opaque = @default_init[*mut opaque](),
+    on_alloc_event: (fn(*mut opaque, u8, u64, usize) -> bool)? = .None,
+) {
+    let tls_ptr: *mut AllocTelemetryTls = AllocTelemetryTls.tls_ptr();
+    if tls_ptr.is_null() {
+        return;
+    }
+    let tls: &mut AllocTelemetryTls = unsafe {
+        &mut tls_ptr.*
+    };
+    tls.alloc_seq = 0_u64;
+    tls.fail_alloc_idx = fail_alloc_idx;
+    tls.cumulative_allocs = 0_u64;
+    tls.cumulative_bytes = 0_u64;
+    tls.live_system_blocks = 0_u64;
+    tls.live_arena_slabs = 0_u64;
+    tls.live_bytes = 0_u64;
+    tls.peak_live_bytes = 0_u64;
+    tls.hook_ctx = hook_ctx;
+    tls.on_alloc_event = on_alloc_event;
+    tls.mode = ALLOC_MODE_SIM_FAULT;
+}
+
+/| Enters a thread-local telemetry exemption scope so lazy runtime singletons do not shift `alloc_seq`.
+@inline @no_alloc @no_panic
+pub fn enter_alloc_exempt() {
+    AllocTelemetryTls.enter_exempt();
+}
+
+/| Exits a thread-local telemetry exemption scope previously entered via `enter_alloc_exempt()`.
+@inline @no_alloc @no_panic
+pub fn exit_alloc_exempt() {
+    AllocTelemetryTls.exit_exempt();
 }
 
 // ----------------- Wire Views & Byte Cursors ------------------
@@ -2215,4 +2884,20 @@ impl ByteCursor {
         }
         .Err(.MisalignedPtr)
     }
+}
+
+// ---------------------------------------- MAIN -----------------------------------------
+comptime {
+    @compile_assert(
+        @size_of[SystemTlsState]() <= 224_usize,
+        "SystemTlsState must fit within @tls_alloc_state() bytes 0..224",
+    );
+    @compile_assert(
+        ALLOC_TELEMETRY_TLS_OFFSET + @size_of[AllocTelemetryTls]() <= 384_usize,
+        "AllocTelemetryTls must fit within @tls_alloc_state() bytes 256..384",
+    );
+    @compile_assert(
+        @align_of[AllocTelemetryTls]() == 8_usize,
+        "AllocTelemetryTls must maintain 8-byte alignment across 64-bit and wasm32",
+    );
 }

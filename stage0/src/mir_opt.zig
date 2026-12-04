@@ -207,6 +207,8 @@ pub const MirOptConfig = struct {
     sast_sink: ?*DiagnosticSink = null,
     /// Optional full `mir_sast.SastConfig` override for Pass `D0`.
     sast_config: ?mir_sast.SastConfig = null,
+    /// Optional `CompilerDb` for HIR-level reflective specialization in Pass `D5` (`STD-04`).
+    compiler_db: ?*query_db.CompilerDb = null,
 };
 
 /// Output artifact produced by `optimizeMirModule` (`CompilerDb` stage `optimize_mir_module`).
@@ -1881,6 +1883,21 @@ const BodyDefMap = struct {
         return body_map;
     }
 
+    /// Inserts `cand` at `idx` into `self` if its `def_id` / `symbol_index` is not already mapped.
+    fn insert(
+        self: *BodyDefMap,
+        allocator: std.mem.Allocator,
+        cand: *const MirBody,
+        idx: usize,
+    ) !void {
+        if (!cand.def_id.isNone() and !self.def_to_body.contains(cand.def_id.asInt())) {
+            try self.def_to_body.put(allocator, cand.def_id.asInt(), idx);
+        }
+        if (!cand.symbol_index.isNone() and !self.sym_to_body.contains(cand.symbol_index.asInt())) {
+            try self.sym_to_body.put(allocator, cand.symbol_index.asInt(), idx);
+        }
+    }
+
     /// Releases backing hash map storage.
     fn deinit(self: *BodyDefMap, allocator: std.mem.Allocator) void {
         self.def_to_body.deinit(allocator);
@@ -1896,15 +1913,16 @@ const BodyDefMap = struct {
     ) ?usize {
         if (!sym_idx.isNone()) {
             if (self.sym_to_body.get(sym_idx.asInt())) |idx| return idx;
+            if (sym_idx.asInt() < sym_table.symbols.items.len) {
+                const sym_def = sym_table.getSymbol(sym_idx).def_id;
+                if (!sym_def.isNone()) {
+                    return self.def_to_body.get(sym_def.asInt());
+                }
+            }
+            return null;
         }
         if (!def_id.isNone()) {
             if (self.def_to_body.get(def_id.asInt())) |idx| return idx;
-        }
-        if (!sym_idx.isNone() and sym_idx.asInt() < sym_table.symbols.items.len) {
-            const sym_def = sym_table.getSymbol(sym_idx).def_id;
-            if (!sym_def.isNone()) {
-                return self.def_to_body.get(sym_def.asInt());
-            }
         }
         return null;
     }
@@ -1981,6 +1999,7 @@ fn runPassD1InlineAlways(
                 const callee_idx = body_map.lookup(cs.direct_def_id, cs.direct_symbol, sym_table) orelse
                     continue;
                 if (directives[callee_idx] != .inline_always) continue;
+                if (bodies[caller_idx].is_no_fuzz_instrument != bodies[callee_idx].is_no_fuzz_instrument) continue;
                 if (bodies[callee_idx].is_async or mir_async.hasBodyAsyncOperations(&bodies[callee_idx])) continue;
                 // Do not inline unspecialized generic templates prior to `D5`:
                 if (isGenericTemplateBody(&bodies[callee_idx], null, sym_table)) continue;
@@ -2960,6 +2979,7 @@ fn isGenericTemplateBody(
     maybe_pool: ?*const InternPool,
     sym_table: *const SymbolTable,
 ) bool {
+    if (body.has_reflective_comptime) return true;
     if (maybe_pool) |pool| {
         if (hasGenericVarsInType(pool, body.ret_ty)) return true;
         for (body.locals.items) |loc| {
@@ -3070,6 +3090,17 @@ fn inferPlaceTypeInBody(
                     cur_ty = switch (proj.payload) {
                         0 => .u32_ty,
                         1, 2 => .u16_ty,
+                        else => .err_ty,
+                    };
+                } else if (cur_ty == .bencher_ty) {
+                    cur_ty = switch (proj.payload) {
+                        0 => pool.lookupSimpleExisting(
+                            .raw_ptr_ty,
+                            .{ .is_copy = true, .is_sized = true },
+                            TypeId.opaque_ty.toU32(),
+                            1,
+                        ) orelse .usize_ty,
+                        1 => .usize_ty,
                         else => .err_ty,
                     };
                 } else if (node.tag == .tuple_ty) {
@@ -3683,6 +3714,19 @@ fn resolveOptCompositeFieldStep(
             else => null,
         };
     }
+    if (comp_ty == .bencher_ty) {
+        const ptr_ty = pool.lookupSimpleExisting(
+            .raw_ptr_ty,
+            .{ .is_copy = true, .is_sized = true },
+            TypeId.opaque_ty.toU32(),
+            1,
+        ) orelse .usize_ty;
+        return switch (field_ordinal) {
+            0 => .{ .byte_offset = 0, .field_ty = ptr_ty },
+            1 => .{ .byte_offset = target_layout.ptr_byte_size, .field_ty = .usize_ty },
+            else => null,
+        };
+    }
     const node = pool.getNode(comp_ty);
     switch (node.tag) {
         .tuple_ty => {
@@ -3826,7 +3870,8 @@ fn evalMonomorphizedImplements(
 }
 
 /// Redirects prototype-only trait method calls (`Hasher.write_u64`, `Hash.hash`, `Equatable.eq`, `Comparable.cmp`,
-/// `Default.default`, `Display.fmt`, etc.) inside a monomorphized `spec` body to their concrete `impl` method.
+/// `Default.default`, `FromCliStr.parse_cli_str`, `Serialize.serialize`, `Deserialize.deserialize`, `Arbitrary.arbitrary`,
+/// `Display.fmt`, etc.) inside a monomorphized `spec` body to their concrete `impl` method (`STD-04` Trap 1B).
 fn resolveMonomorphizedTraitMethodCall(
     spec: *MirBody,
     sub_cs: *mir.MirCallSite,
@@ -3834,75 +3879,70 @@ fn resolveMonomorphizedTraitMethodCall(
     sym_table: *const SymbolTable,
 ) void {
     if (sub_cs.direct_symbol.isNone() or sub_cs.direct_symbol.asInt() >= sym_table.symbols.items.len) return;
-    const proto_sym = sym_table.getSymbol(sub_cs.direct_symbol).*;
-    if (proto_sym.kind != .fn_sym) return;
-
-    var is_trait_proto = false;
-    for (sym_table.symbols.items) |cand_sym| {
-        if (cand_sym.kind == .trait_sym and cand_sym.target_scope == proto_sym.scope_id) {
-            is_trait_proto = true;
-            break;
+    var arg_ty_buf: [32]TypeId = undefined;
+    const arg_cap = @min(@as(usize, sub_cs.args_len), arg_ty_buf.len);
+    for (0..arg_cap) |arg_i| {
+        if (sub_cs.modes_start + arg_i >= spec.call_arg_modes.items.len or
+            sub_cs.args_start + arg_i >= spec.extra_args.items.len)
+        {
+            arg_ty_buf[arg_i] = .err_ty;
+            continue;
+        }
+        const mode = spec.call_arg_modes.items[sub_cs.modes_start + arg_i];
+        const word = spec.extra_args.items[sub_cs.args_start + arg_i];
+        if (mode == .let_mode or mode == .sink_mode) {
+            arg_ty_buf[arg_i] = if (word < spec.insts.len)
+                spec.getInst(MirValueId.fromInt(word)).type_id
+            else
+                .err_ty;
+        } else {
+            arg_ty_buf[arg_i] = inferPlaceTypeInBody(spec, PlaceId.fromInt(word), pool, sym_table);
         }
     }
-    if (!is_trait_proto) return;
 
-    const raw_recv_ty: TypeId = if (sub_cs.args_len >= 1 and
-        sub_cs.modes_start < spec.call_arg_modes.items.len and
-        sub_cs.args_start < spec.extra_args.items.len)
-    blk_recv: {
-        const mode0 = spec.call_arg_modes.items[sub_cs.modes_start];
-        const word0 = spec.extra_args.items[sub_cs.args_start];
-        if (mode0 == .let_mode or mode0 == .sink_mode) {
-            if (word0 < spec.insts.len) {
-                break :blk_recv spec.getInst(MirValueId.fromInt(word0)).type_id;
-            }
-            break :blk_recv TypeId.err_ty;
-        }
-        break :blk_recv inferPlaceTypeInBody(spec, PlaceId.fromInt(word0), pool, sym_table);
-    } else sub_cs.ret_ty;
+    var impl_targs: [16]TypeId = undefined;
+    const resolved = type_system.resolveConcreteTraitMethodImpl(
+        pool,
+        sym_table,
+        sub_cs.direct_symbol,
+        arg_ty_buf[0..arg_cap],
+        sub_cs.ret_ty,
+        &impl_targs,
+    ) orelse return;
 
-    if (raw_recv_ty.isError()) return;
-    var unwrapped_recv = pool.unwrapUnderlyingType(raw_recv_ty);
-    const recv_outer = pool.getNode(unwrapped_recv);
-    if (recv_outer.tag == .ref_ty or recv_outer.tag == .mut_ref_ty) {
-        unwrapped_recv = pool.unwrapUnderlyingType(TypeId.fromInt(recv_outer.lhs));
-    }
-    if (unwrapped_recv.isError() or hasGenericVarsInType(pool, unwrapped_recv)) return;
-
-    var target_scope: mem_foundation.ScopeId = .none;
-    const recv_node = pool.getNode(unwrapped_recv);
-    if (recv_node.tag == .struct_ty or recv_node.tag == .enum_ty or recv_node.tag == .union_ty) {
-        const nom_sym_idx = SymbolIndex.fromInt(recv_node.rhs);
-        if (!nom_sym_idx.isNone() and nom_sym_idx.asInt() < sym_table.symbols.items.len) {
-            target_scope = sym_table.getSymbol(nom_sym_idx).target_scope;
-        }
-    } else {
-        target_scope = sym_table.getBuiltinTypeMemberScope(unwrapped_recv);
-    }
-    if (target_scope.isNone()) return;
-
-    const impl_sym_idx = sym_table.lookupInScopeDirect(
-        target_scope,
-        proto_sym.name,
-        symbol_resolver.NamespaceMask.VALUE_ONLY,
-    );
-    if (impl_sym_idx.isNone()) return;
-    const impl_sym = sym_table.getSymbol(impl_sym_idx).*;
-    if (impl_sym.kind != .fn_sym) return;
+    const impl_sym = sym_table.getSymbol(resolved.impl_sym_idx).*;
     if (pool.getFnSignatureView(impl_sym.type_id)) |impl_sig| {
         if (impl_sig.paramCount() != sub_cs.args_len) return;
     }
 
-    sub_cs.direct_symbol = impl_sym_idx;
-    sub_cs.direct_def_id = impl_sym.def_id;
+    sub_cs.direct_symbol = resolved.impl_sym_idx;
+    sub_cs.direct_def_id = resolved.impl_def_id;
     sub_cs.is_callee_contextless = impl_sym.flags.is_comptime or impl_sym.flags.is_builtin;
     if (!sub_cs.callee_val.isNone() and sub_cs.callee_val.asInt() < spec.insts.len) {
         var cal_inst = spec.getInst(sub_cs.callee_val);
         if (cal_inst.op == .fn_addr) {
-            cal_inst.operands.lhs = impl_sym.def_id.asInt();
-            cal_inst.operands.rhs = impl_sym_idx.asInt();
+            cal_inst.operands.lhs = resolved.impl_def_id.asInt();
+            cal_inst.operands.rhs = resolved.impl_sym_idx.asInt();
             spec.insts.set(sub_cs.callee_val.asInt(), cal_inst);
         }
+    }
+    if (resolved.type_args_len > 0) {
+        const old_start = sub_cs.type_args_start;
+        const old_len: usize = sub_cs.type_args_len;
+        const new_len: usize = @as(usize, resolved.type_args_len) + old_len;
+        if (spec.extra_args.ensureUnusedCapacity(spec.allocator, new_len)) |_| {
+            const new_start: u32 = @intCast(spec.extra_args.items.len);
+            for (0..resolved.type_args_len) |ti| {
+                spec.extra_args.appendAssumeCapacity(impl_targs[ti].toU32());
+            }
+            if (old_len > 0 and old_start + old_len <= new_start) {
+                for (0..old_len) |oi| {
+                    spec.extra_args.appendAssumeCapacity(spec.extra_args.items[old_start + oi]);
+                }
+            }
+            sub_cs.type_args_start = new_start;
+            sub_cs.type_args_len = @intCast(new_len);
+        } else |_| {}
     }
 }
 
@@ -4691,7 +4731,54 @@ fn redirectAsyncFutureMakeSite(
     }
 }
 
-/// Hashes `(raw_def, raw_sym)` canonically without `SymbolTable` slot-order dependence.
+/// Canonical slot-order-independent identity of a direct callee `(DefId, SymbolIndex)` pair.
+const CanonicalCalleeId = union(enum) {
+    /// Top-level or monomorphized definition uniquely identified by `DefId`.
+    unique_def: DefId,
+    /// Nested `impl`/`trait`/nominal member (`sym.def_id == .NONE`) identified by structural coordinates.
+    sub_item: struct {
+        /// Enclosing item `DefId` (`owner_def_id` or fallback `raw_def`).
+        owner_def: DefId,
+        /// `SymbolKind` discriminant.
+        kind: symbol_resolver.SymbolKind,
+        /// Declaring `FileId`.
+        file_id: FileId,
+        /// Ordinal within enclosing scope.
+        member_ordinal: u16,
+        /// Canonical UTF-8 identifier slice.
+        name_text: []const u8,
+    },
+};
+
+/// Resolves `(raw_def, raw_sym)` to a canonical `CanonicalCalleeId` satisfying `a == b => hash(a) == hash(b)`.
+fn resolveCanonicalCalleeId(
+    raw_def: DefId,
+    raw_sym: SymbolIndex,
+    sym_table: *const SymbolTable,
+    interner: ?*const StringInterner,
+) CanonicalCalleeId {
+    if (!raw_sym.isNone() and raw_sym.asInt() < sym_table.symbols.items.len) {
+        const sym = sym_table.getSymbol(raw_sym).*;
+        if (!sym.def_id.isNone()) {
+            return .{ .unique_def = sym.def_id };
+        }
+        return .{
+            .sub_item = .{
+                .owner_def = if (!raw_def.isNone()) raw_def else sym.owner_def_id,
+                .kind = sym.kind,
+                .file_id = sym.decl_span.file_id,
+                .member_ordinal = sym.member_ordinal,
+                .name_text = if (interner) |str_pool|
+                    (if (!sym.name.isNone()) str_pool.get(sym.name) else sym.name_text)
+                else
+                    sym.name_text,
+            },
+        };
+    }
+    return .{ .unique_def = raw_def };
+}
+
+/// Hashes `(raw_def, raw_sym)` canonically without `SymbolTable` slot-order or byte-offset dependence.
 fn hashCalleeTargetCanonical(
     hasher: *std.hash.Wyhash,
     raw_def: u32,
@@ -4699,33 +4786,24 @@ fn hashCalleeTargetCanonical(
     sym_table: *const SymbolTable,
     interner: ?*const StringInterner,
 ) void {
-    var canon_def = DefId.fromInt(raw_def);
-    const sym_idx = SymbolIndex.fromInt(raw_sym);
-    if (canon_def.isNone() and !sym_idx.isNone() and sym_idx.asInt() < sym_table.symbols.items.len) {
-        const sym = sym_table.getSymbol(sym_idx).*;
-        if (!sym.def_id.isNone()) {
-            canon_def = sym.def_id;
-        } else {
-            const zero_def: u32 = DefId.NONE.asInt();
-            hasher.update(std.mem.asBytes(&zero_def));
-            hasher.update(&[_]u8{@backingInt(sym.kind)});
-            const file_raw = sym.decl_span.file_id.asInt();
+    switch (resolveCanonicalCalleeId(DefId.fromInt(raw_def), SymbolIndex.fromInt(raw_sym), sym_table, interner)) {
+        .unique_def => |def_id| {
+            hasher.update(&[_]u8{0});
+            const def_bits = def_id.asInt();
+            hasher.update(std.mem.asBytes(&def_bits));
+        },
+        .sub_item => |sub| {
+            hasher.update(&[_]u8{ 1, @backingInt(sub.kind) });
+            const owner_bits = sub.owner_def.asInt();
+            hasher.update(std.mem.asBytes(&owner_bits));
+            const file_raw = sub.file_id.asInt();
             hasher.update(std.mem.asBytes(&file_raw));
-            hasher.update(std.mem.asBytes(&sym.member_ordinal));
-            if (interner) |str_pool| {
-                const text = str_pool.get(sym.name);
-                const text_len: u32 = @intCast(text.len);
-                hasher.update(std.mem.asBytes(&text_len));
-                hasher.update(text);
-            } else {
-                const name_raw = sym.name.asInt();
-                hasher.update(std.mem.asBytes(&name_raw));
-            }
-            return;
-        }
+            hasher.update(std.mem.asBytes(&sub.member_ordinal));
+            const text_len: u32 = @intCast(sub.name_text.len);
+            hasher.update(std.mem.asBytes(&text_len));
+            hasher.update(sub.name_text);
+        },
     }
-    const def_bits = canon_def.asInt();
-    hasher.update(std.mem.asBytes(&def_bits));
 }
 
 /// Compares two callee `(DefId, SymbolIndex)` targets canonically without `SymbolTable` slot-order sensitivity.
@@ -4736,30 +4814,22 @@ fn isCalleeTargetEqual(
     sym_b: SymbolIndex,
     sym_table: *const SymbolTable,
 ) bool {
-    var canon_a = def_a;
-    if (canon_a.isNone() and !sym_a.isNone() and sym_a.asInt() < sym_table.symbols.items.len) {
-        canon_a = sym_table.getSymbol(sym_a).def_id;
-    }
-    var canon_b = def_b;
-    if (canon_b.isNone() and !sym_b.isNone() and sym_b.asInt() < sym_table.symbols.items.len) {
-        canon_b = sym_table.getSymbol(sym_b).def_id;
-    }
-    if (!canon_a.isNone() or !canon_b.isNone()) {
-        return canon_a == canon_b;
-    }
-    if (sym_a == sym_b) return true;
-    if (sym_a.isNone() or sym_b.isNone() or
-        sym_a.asInt() >= sym_table.symbols.items.len or
-        sym_b.asInt() >= sym_table.symbols.items.len)
-    {
-        return false;
-    }
-    const rec_a = sym_table.getSymbol(sym_a).*;
-    const rec_b = sym_table.getSymbol(sym_b).*;
-    return rec_a.kind == rec_b.kind and
-        rec_a.decl_span.file_id == rec_b.decl_span.file_id and
-        rec_a.member_ordinal == rec_b.member_ordinal and
-        rec_a.name == rec_b.name;
+    const id_a = resolveCanonicalCalleeId(def_a, sym_a, sym_table, null);
+    const id_b = resolveCanonicalCalleeId(def_b, sym_b, sym_table, null);
+    return switch (id_a) {
+        .unique_def => |ua| switch (id_b) {
+            .unique_def => |ub| !ua.isNone() and ua == ub,
+            .sub_item => false,
+        },
+        .sub_item => |sa| switch (id_b) {
+            .unique_def => false,
+            .sub_item => |sb| sa.owner_def == sb.owner_def and
+                sa.kind == sb.kind and
+                sa.file_id == sb.file_id and
+                sa.member_ordinal == sb.member_ordinal and
+                std.mem.eql(u8, sa.name_text, sb.name_text),
+        },
+    };
 }
 
 /// Computes a 64-bit `Wyhash(0)` digest of all projected field byte offsets, interior field shapes,
@@ -5024,6 +5094,8 @@ const MonoDedupEntry = struct {
     offsets_and_callees: u64,
     /// `true` when `specialized_body_idx` is a stackless coroutine (`SpecKey` exact-type dedup only).
     is_async_body: bool = false,
+    /// `true` when `specialized_body_idx` is `AutoDrop.drop` glue or reflective (`TypeId` identity required).
+    is_drop_glue: bool = false,
 };
 
 /// Runs Tarjan's Strongly Connected Components (SCC) algorithm bottom-up over `bodies` to infer
@@ -5180,10 +5252,12 @@ fn promoteContextlessTarjanScc(
 fn specializeClosureTemplateRecursive(
     allocator: std.mem.Allocator,
     clos_tmpl_idx: usize,
-    templates: []const MirBody,
-    tmpl_map: *const BodyDefMap,
+    templates: *std.ArrayListUnmanaged(MirBody),
+    tmpl_map: *BodyDefMap,
     concrete_bodies: *std.ArrayListUnmanaged(MirBody),
+    concrete_map: *BodyDefMap,
     dedup_entries: *std.ArrayListUnmanaged(MonoDedupEntry),
+    seen_drop_types: *std.AutoHashMapUnmanaged(u32, void),
     worklist: *std.ArrayListUnmanaged(MonoWorkItem),
     subst: *const std.AutoHashMapUnmanaged(u32, TypeId),
     ordered_vars: []const u32,
@@ -5197,10 +5271,13 @@ fn specializeClosureTemplateRecursive(
     instance_count: *u32,
     dedup_merged_out: *u32,
 ) anyerror!DefId {
-    const clos_tmpl = &templates[clos_tmpl_idx];
-    if (depth > MAX_MONOMORPH_DEPTH + 8) return clos_tmpl.def_id;
+    const clos_def_id = templates.items[clos_tmpl_idx].def_id;
+    const clos_sym_idx = templates.items[clos_tmpl_idx].symbol_index;
+    const clos_name = templates.items[clos_tmpl_idx].name;
+    const clos_is_async = templates.items[clos_tmpl_idx].is_async;
+    if (depth > MAX_MONOMORPH_DEPTH + 8) return clos_def_id;
 
-    const tmpl_key: u64 = (@as(u64, clos_tmpl.def_id.asInt()) << 32) | @as(u64, clos_tmpl.symbol_index.asInt());
+    const tmpl_key: u64 = (@as(u64, clos_def_id.asInt()) << 32) | @as(u64, clos_sym_idx.asInt());
     for (dedup_entries.items) |entry| {
         if (entry.template_key != tmpl_key or entry.param_type_ids.len != ordered_vars.len) continue;
         var is_exact = true;
@@ -5216,7 +5293,7 @@ fn specializeClosureTemplateRecursive(
         }
     }
 
-    var spec = try clos_tmpl.clone(allocator);
+    var spec = try templates.items[clos_tmpl_idx].clone(allocator);
     errdefer spec.deinit();
 
     spec.ret_ty = try substituteMirType(allocator, pool, spec.ret_ty, subst, 0);
@@ -5258,7 +5335,9 @@ fn specializeClosureTemplateRecursive(
                         templates,
                         tmpl_map,
                         concrete_bodies,
+                        concrete_map,
                         dedup_entries,
+                        seen_drop_types,
                         worklist,
                         subst,
                         ordered_vars,
@@ -5429,6 +5508,25 @@ fn specializeClosureTemplateRecursive(
         }
         resolveMonomorphizedTraitMethodCall(&spec, sub_cs, pool, sym_table);
     }
+    if (config.compiler_db) |db| {
+        try ensureCrossDefCalleesLoadedInD5(
+            allocator,
+            db,
+            &spec,
+            true,
+            templates,
+            tmpl_map,
+            concrete_bodies,
+            concrete_map,
+            pool,
+            sym_table,
+            config,
+            sink,
+            seen_drop_types,
+            worklist,
+            depth + 1,
+        );
+    }
     try rewriteMonomorphizedCopyCloneCalls(allocator, &spec, pool, sym_table);
 
     try runPassD2ReachableConstFold(allocator, &spec, pool, sym_table, config, sink);
@@ -5465,21 +5563,22 @@ fn specializeClosureTemplateRecursive(
     instance_count.* += 1;
     const spec_def = DefId.fromInt(next_synth_def_raw.*);
     next_synth_def_raw.* += 1;
-    if (spec.sast_owner_symbol.isNone() and !clos_tmpl.symbol_index.isNone()) {
-        spec.sast_owner_symbol = clos_tmpl.symbol_index;
+    if (spec.sast_owner_symbol.isNone() and !clos_sym_idx.isNone()) {
+        spec.sast_owner_symbol = clos_sym_idx;
     }
-    if (spec.sast_owner_def_id.isNone() and !clos_tmpl.def_id.isNone()) {
-        spec.sast_owner_def_id = clos_tmpl.def_id;
+    if (spec.sast_owner_def_id.isNone() and !clos_def_id.isNone()) {
+        spec.sast_owner_def_id = clos_def_id;
     }
     spec.def_id = spec_def;
     spec.symbol_index = .none;
     var name_buf: [128]u8 = undefined;
-    const base_name = if (clos_tmpl.name != .empty) interner.get(clos_tmpl.name) else "closure";
+    const base_name = if (clos_name != .empty) interner.get(clos_name) else "closure";
     const mangled = std.fmt.bufPrint(&name_buf, "{s}$mono{d}", .{ base_name, instance_count.* }) catch base_name;
     spec.name = try interner.intern(mangled);
 
     const new_body_idx = concrete_bodies.items.len;
     try concrete_bodies.append(allocator, spec);
+    try concrete_map.insert(allocator, &concrete_bodies.items[new_body_idx], new_body_idx);
     try dedup_entries.append(allocator, .{
         .template_key = tmpl_key,
         .specialized_body_idx = new_body_idx,
@@ -5489,7 +5588,7 @@ fn specializeClosureTemplateRecursive(
         .param_shapes = p_shapes,
         .param_semantics = p_sems,
         .offsets_and_callees = offsets_callees,
-        .is_async_body = clos_tmpl.is_async,
+        .is_async_body = clos_is_async,
     });
     try enqueueBodyGenericWorkItems(
         allocator,
@@ -5499,10 +5598,164 @@ fn specializeClosureTemplateRecursive(
         pool,
         tmpl_map,
         sym_table,
-        null,
+        seen_drop_types,
         worklist,
     );
     return spec_def;
+}
+
+/// Collects concrete `TypeId`s bound to `tmpl_sym_idx`'s canonical generic parameters from `subst` (`STD-04`).
+fn collectCanonicalTemplateTypeArgs(
+    allocator: std.mem.Allocator,
+    pool: *InternPool,
+    sym_table: *const SymbolTable,
+    tmpl_def_id: DefId,
+    tmpl_sym_idx: SymbolIndex,
+    subst: *const std.AutoHashMapUnmanaged(u32, TypeId),
+    ordered_vars: []const u32,
+    out_targs: *std.ArrayListUnmanaged(TypeId),
+) !void {
+    const resolved_sym = if (!tmpl_sym_idx.isNone())
+        tmpl_sym_idx
+    else if (!tmpl_def_id.isNone())
+        (sym_table.def_to_symbol.get(tmpl_def_id.asInt()) orelse .none)
+    else
+        .none;
+    if (!resolved_sym.isNone() and resolved_sym.asInt() < sym_table.symbols.items.len) {
+        const tmpl_sym = sym_table.getSymbol(resolved_sym).*;
+        if (!tmpl_sym.scope_id.isNone()) {
+            const enc_kind = sym_table.scope_arena.getScope(tmpl_sym.scope_id).kind;
+            if (enc_kind == .nominal_type_scope or enc_kind == .trait_scope or enc_kind == .impl_scope) {
+                for (sym_table.getScopeMembers(tmpl_sym.scope_id)) |mem_idx| {
+                    const mem_sym = sym_table.getSymbol(mem_idx).*;
+                    if (mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) {
+                        try out_targs.append(allocator, subst.get(mem_sym.type_id.toU32()) orelse mem_sym.type_id);
+                    } else if (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()) {
+                        const len_key = try pool.internSymbolicArray(.unit_ty, mem_sym.name, false);
+                        try out_targs.append(allocator, subst.get(len_key.toU32()) orelse .unit_ty);
+                    }
+                }
+            }
+        }
+        if (!tmpl_sym.target_scope.isNone()) {
+            for (sym_table.getScopeMembers(tmpl_sym.target_scope)) |mem_idx| {
+                const mem_sym = sym_table.getSymbol(mem_idx).*;
+                if (mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) {
+                    try out_targs.append(allocator, subst.get(mem_sym.type_id.toU32()) orelse mem_sym.type_id);
+                } else if (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()) {
+                    const len_key = try pool.internSymbolicArray(.unit_ty, mem_sym.name, false);
+                    try out_targs.append(allocator, subst.get(len_key.toU32()) orelse .unit_ty);
+                }
+            }
+        }
+    }
+    if (out_targs.items.len == 0 and ordered_vars.len > 0) {
+        for (ordered_vars) |var_raw| {
+            try out_targs.append(allocator, subst.get(var_raw) orelse .unit_ty);
+        }
+    }
+}
+
+/// Pulls cross-definition generic templates (and concrete callees of reflective specializations) from `CompilerDb`
+/// into `templates` / `concrete_bodies` on demand during Pass `D5` (`STD-04`).
+fn ensureCrossDefCalleesLoadedInD5(
+    allocator: std.mem.Allocator,
+    db: *query_db.CompilerDb,
+    caller_body: *const MirBody,
+    is_pulling_concrete: bool,
+    templates: *std.ArrayListUnmanaged(MirBody),
+    tmpl_map: *BodyDefMap,
+    concrete_bodies: *std.ArrayListUnmanaged(MirBody),
+    concrete_map: *BodyDefMap,
+    pool: *InternPool,
+    sym_table: *const SymbolTable,
+    config: MirOptConfig,
+    sink: ?*DiagnosticSink,
+    seen_drop_types: *std.AutoHashMapUnmanaged(u32, void),
+    worklist: *std.ArrayListUnmanaged(MonoWorkItem),
+    depth: u32,
+) !void {
+    for (caller_body.calls.items) |cs| {
+        if (tmpl_map.lookup(cs.direct_def_id, cs.direct_symbol, sym_table) != null) continue;
+        if (concrete_map.lookup(cs.direct_def_id, cs.direct_symbol, sym_table) != null) continue;
+
+        const target_sym_idx = if (!cs.direct_symbol.isNone())
+            cs.direct_symbol
+        else if (!cs.direct_def_id.isNone())
+            (sym_table.def_to_symbol.get(cs.direct_def_id.asInt()) orelse .none)
+        else
+            .none;
+        const owner_def: DefId = if (!target_sym_idx.isNone() and
+            target_sym_idx.asInt() < sym_table.symbols.items.len)
+        blk_od: {
+            const c_sym = sym_table.getSymbol(target_sym_idx).*;
+            if (c_sym.flags.is_comptime or c_sym.flags.is_builtin or c_sym.kind != .fn_sym) continue;
+            if (!c_sym.owner_def_id.isNone()) break :blk_od c_sym.owner_def_id;
+            if (!cs.direct_def_id.isNone()) break :blk_od cs.direct_def_id;
+            break :blk_od c_sym.def_id;
+        } else cs.direct_def_id;
+        if (owner_def.isNone()) continue;
+
+        const elab_bodies = db.getComptimeElaboratedMirBodies(owner_def) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => continue,
+        };
+        for (elab_bodies) |*src_b| {
+            if (isComptimeOnlyBody(src_b, sym_table, config)) continue;
+            if (tmpl_map.lookup(src_b.def_id, src_b.symbol_index, sym_table) != null) continue;
+            if (concrete_map.lookup(src_b.def_id, src_b.symbol_index, sym_table) != null) continue;
+            const is_tmpl = isGenericTemplateBody(src_b, pool, sym_table);
+            if (is_tmpl) {
+                var cloned_t = try src_b.clone(allocator);
+                errdefer cloned_t.deinit();
+                const t_idx = templates.items.len;
+                try templates.append(allocator, cloned_t);
+                try tmpl_map.insert(allocator, &templates.items[t_idx], t_idx);
+            } else if (is_pulling_concrete) {
+                var cloned_c = try src_b.clone(allocator);
+                errdefer cloned_c.deinit();
+                try runPassD2ReachableConstFold(allocator, &cloned_c, pool, sym_table, config, sink);
+                try runPassD3StripGhostInstructions(allocator, &cloned_c);
+                try runPassD4BranchFoldAndPrune(allocator, &cloned_c);
+                const c_idx = concrete_bodies.items.len;
+                try concrete_bodies.append(allocator, cloned_c);
+                try concrete_map.insert(allocator, &concrete_bodies.items[c_idx], c_idx);
+                if (depth < MAX_MONOMORPH_DEPTH) {
+                    var scan_copy = try concrete_bodies.items[c_idx].clone(allocator);
+                    defer scan_copy.deinit();
+                    try ensureCrossDefCalleesLoadedInD5(
+                        allocator,
+                        db,
+                        &scan_copy,
+                        true,
+                        templates,
+                        tmpl_map,
+                        concrete_bodies,
+                        concrete_map,
+                        pool,
+                        sym_table,
+                        config,
+                        sink,
+                        seen_drop_types,
+                        worklist,
+                        depth + 1,
+                    );
+                }
+                try enqueueBodyGenericWorkItems(
+                    allocator,
+                    &concrete_bodies.items[c_idx],
+                    c_idx,
+                    depth,
+                    pool,
+                    tmpl_map,
+                    sym_table,
+                    seen_drop_types,
+                    worklist,
+                );
+            }
+        }
+    }
 }
 
 /// Pass `D5`: FIFO worklist monomorphization (`MAX_MONOMORPH_DEPTH = 64`, `MAX_MONOMORPH_INSTANCES = 65,536`),
@@ -5542,9 +5795,11 @@ fn runPassD5MonomorphizeAndPromote(
     }
     in_bodies.clearRetainingCapacity();
 
-    if (templates.items.len > 0) {
+    if (templates.items.len > 0 or config.compiler_db != null) {
         var tmpl_map = try BodyDefMap.initFromBodies(allocator, templates.items);
         defer tmpl_map.deinit(allocator);
+        var concrete_map = try BodyDefMap.initFromBodies(allocator, concrete_bodies.items);
+        defer concrete_map.deinit(allocator);
 
         var worklist: std.ArrayListUnmanaged(MonoWorkItem) = .empty;
         defer worklist.deinit(allocator);
@@ -5561,6 +5816,29 @@ fn runPassD5MonomorphizeAndPromote(
 
         var seen_drop_types: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer seen_drop_types.deinit(allocator);
+
+        if (config.compiler_db) |db| {
+            const initial_conc_len = concrete_bodies.items.len;
+            for (0..initial_conc_len) |c_idx| {
+                try ensureCrossDefCalleesLoadedInD5(
+                    allocator,
+                    db,
+                    &concrete_bodies.items[c_idx],
+                    false,
+                    &templates,
+                    &tmpl_map,
+                    &concrete_bodies,
+                    &concrete_map,
+                    pool,
+                    sym_table,
+                    config,
+                    sink,
+                    &seen_drop_types,
+                    &worklist,
+                    1,
+                );
+            }
+        }
 
         // Seed worklist with all generic `.call`, `async_future_make`, and `AutoDrop` sites from concrete root bodies:
         for (concrete_bodies.items, 0..) |*cb_ptr, c_idx| {
@@ -5895,8 +6173,153 @@ fn runPassD5MonomorphizeAndPromote(
                 );
             }
 
-            // Clone and specialize `tmpl`:
-            var spec = try tmpl.clone(allocator);
+            const tmpl_def_id = templates.items[tmpl_idx].def_id;
+            const tmpl_sym_idx = templates.items[tmpl_idx].symbol_index;
+            const tmpl_is_refl = templates.items[tmpl_idx].has_reflective_comptime;
+            const tmpl_is_async = templates.items[tmpl_idx].is_async;
+            const tmpl_name = templates.items[tmpl_idx].name;
+
+            // Clone and specialize `tmpl` (re-lowering HIR via `CompilerDb.buildSpecializedDefMirBundle` when reflective):
+            var spec: MirBody = blk_spec_init: {
+                if (tmpl_is_refl) {
+                    if (config.compiler_db) |db| {
+                        var concrete_targs: std.ArrayListUnmanaged(TypeId) = .empty;
+                        defer concrete_targs.deinit(allocator);
+                        try collectCanonicalTemplateTypeArgs(
+                            allocator,
+                            pool,
+                            sym_table,
+                            tmpl_def_id,
+                            tmpl_sym_idx,
+                            &subst,
+                            ordered_vars.items,
+                            &concrete_targs,
+                        );
+                        const spec_bundle = db.buildSpecializedDefMirBundle(
+                            tmpl_def_id,
+                            tmpl_sym_idx,
+                            concrete_targs.items,
+                            config.target_layout,
+                            sink,
+                        ) catch |spec_err| switch (spec_err) {
+                            error.MonomorphDepthExceeded => continue,
+                            else => return spec_err,
+                        };
+                        if (spec_bundle.bodies.items.len > 0) {
+                            var primary_i: usize = spec_bundle.bodies.items.len - 1;
+                            for (spec_bundle.bodies.items, 0..) |*sb, sbi| {
+                                if (!tmpl_sym_idx.isNone() and sb.symbol_index == tmpl_sym_idx) {
+                                    primary_i = sbi;
+                                    break;
+                                }
+                            }
+                            var clos_def_remap: std.AutoHashMapUnmanaged(u32, DefId) = .empty;
+                            defer clos_def_remap.deinit(allocator);
+                            for (spec_bundle.bodies.items, 0..) |*sb, sbi| {
+                                if (sbi == primary_i) continue;
+                                const fresh_clos_def = DefId.fromInt(next_synth_def_raw);
+                                next_synth_def_raw += 1;
+                                if (!sb.def_id.isNone()) {
+                                    try clos_def_remap.put(allocator, sb.def_id.asInt(), fresh_clos_def);
+                                }
+                            }
+                            for (spec_bundle.bodies.items, 0..) |*sb, sbi| {
+                                if (sbi == primary_i) continue;
+                                var clos_clone = try sb.clone(allocator);
+                                errdefer clos_clone.deinit();
+                                if (clos_def_remap.count() > 0) {
+                                    for (0..clos_clone.insts.len) |ci_i| {
+                                        var c_inst = clos_clone.insts.get(ci_i);
+                                        if (c_inst.op == .aggregate_make) {
+                                            const ak: mir.AggregateKind = @fromBackingInt(
+                                                @intCast(@as(u8, @truncate(c_inst.aux_u16))),
+                                            );
+                                            if (ak == .closure_make) {
+                                                if (clos_def_remap.get(c_inst.operands.lhs)) |mapped_cdef| {
+                                                    c_inst.operands.lhs = mapped_cdef.asInt();
+                                                    clos_clone.insts.set(ci_i, c_inst);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                try rewriteMonomorphizedUnionAsBytesInsts(allocator, &clos_clone, pool, sym_table);
+                                for (clos_clone.calls.items) |*sub_cs| {
+                                    resolveMonomorphizedTraitMethodCall(&clos_clone, sub_cs, pool, sym_table);
+                                }
+                                try ensureCrossDefCalleesLoadedInD5(
+                                    allocator,
+                                    db,
+                                    &clos_clone,
+                                    true,
+                                    &templates,
+                                    &tmpl_map,
+                                    &concrete_bodies,
+                                    &concrete_map,
+                                    pool,
+                                    sym_table,
+                                    config,
+                                    sink,
+                                    &seen_drop_types,
+                                    &worklist,
+                                    item.depth + 1,
+                                );
+                                try rewriteMonomorphizedCopyCloneCalls(allocator, &clos_clone, pool, sym_table);
+                                try runPassD2ReachableConstFold(allocator, &clos_clone, pool, sym_table, config, sink);
+                                try runPassD3StripGhostInstructions(allocator, &clos_clone);
+                                try runPassD4BranchFoldAndPrune(allocator, &clos_clone);
+                                const fresh_clos_def = if (!sb.def_id.isNone())
+                                    (clos_def_remap.get(sb.def_id.asInt()) orelse blk_fc: {
+                                        const fallback_def = DefId.fromInt(next_synth_def_raw);
+                                        next_synth_def_raw += 1;
+                                        break :blk_fc fallback_def;
+                                    })
+                                else blk_fc2: {
+                                    const fallback_def = DefId.fromInt(next_synth_def_raw);
+                                    next_synth_def_raw += 1;
+                                    break :blk_fc2 fallback_def;
+                                };
+                                clos_clone.def_id = fresh_clos_def;
+                                clos_clone.symbol_index = .none;
+                                const c_body_idx = concrete_bodies.items.len;
+                                try concrete_bodies.append(allocator, clos_clone);
+                                try concrete_map.insert(allocator, &concrete_bodies.items[c_body_idx], c_body_idx);
+                                try enqueueBodyGenericWorkItems(
+                                    allocator,
+                                    &concrete_bodies.items[c_body_idx],
+                                    c_body_idx,
+                                    item.depth + 1,
+                                    pool,
+                                    &tmpl_map,
+                                    sym_table,
+                                    &seen_drop_types,
+                                    &worklist,
+                                );
+                            }
+                            var prim_clone = try spec_bundle.bodies.items[primary_i].clone(allocator);
+                            errdefer prim_clone.deinit();
+                            if (clos_def_remap.count() > 0) {
+                                for (0..prim_clone.insts.len) |pi_i| {
+                                    var p_inst = prim_clone.insts.get(pi_i);
+                                    if (p_inst.op == .aggregate_make) {
+                                        const ak: mir.AggregateKind = @fromBackingInt(
+                                            @intCast(@as(u8, @truncate(p_inst.aux_u16))),
+                                        );
+                                        if (ak == .closure_make) {
+                                            if (clos_def_remap.get(p_inst.operands.lhs)) |mapped_cdef| {
+                                                p_inst.operands.lhs = mapped_cdef.asInt();
+                                                prim_clone.insts.set(pi_i, p_inst);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            break :blk_spec_init prim_clone;
+                        }
+                    }
+                }
+                break :blk_spec_init try templates.items[tmpl_idx].clone(allocator);
+            };
             errdefer spec.deinit();
 
             spec.ret_ty = try substituteMirType(allocator, pool, spec.ret_ty, &subst, 0);
@@ -5935,10 +6358,12 @@ fn runPassD5MonomorphizeAndPromote(
                             const clos_def = try specializeClosureTemplateRecursive(
                                 allocator,
                                 clos_tmpl_idx,
-                                templates.items,
+                                &templates,
                                 &tmpl_map,
                                 &concrete_bodies,
+                                &concrete_map,
                                 &dedup_entries,
+                                &seen_drop_types,
                                 &worklist,
                                 &subst,
                                 ordered_vars.items,
@@ -6116,6 +6541,27 @@ fn runPassD5MonomorphizeAndPromote(
                     }
                 }
                 resolveMonomorphizedTraitMethodCall(&spec, sub_cs, pool, sym_table);
+            }
+            if (config.compiler_db) |db| {
+                try ensureCrossDefCalleesLoadedInD5(
+                    allocator,
+                    db,
+                    &spec,
+                    true,
+                    &templates,
+                    &tmpl_map,
+                    &concrete_bodies,
+                    &concrete_map,
+                    pool,
+                    sym_table,
+                    config,
+                    sink,
+                    &seen_drop_types,
+                    &worklist,
+                    item.depth + 1,
+                );
+            }
+            for (spec.calls.items) |sub_cs| {
                 if (tmpl_map.lookup(sub_cs.direct_def_id, sub_cs.direct_symbol, sym_table) != null) {
                     has_nested_generic_call = true;
                 }
@@ -6136,7 +6582,7 @@ fn runPassD5MonomorphizeAndPromote(
             errdefer allocator.free(p_sems);
 
             var shape_hasher = std.hash.Wyhash.init(0);
-            const tmpl_key: u64 = (@as(u64, tmpl.def_id.asInt()) << 32) | @as(u64, tmpl.symbol_index.asInt());
+            const tmpl_key: u64 = (@as(u64, tmpl_def_id.asInt()) << 32) | @as(u64, tmpl_sym_idx.asInt());
             shape_hasher.update(std.mem.asBytes(&tmpl_key));
             for (ordered_vars.items, 0..) |var_raw, vi| {
                 const conc_ty = subst.get(var_raw) orelse .unit_ty;
@@ -6173,7 +6619,8 @@ fn runPassD5MonomorphizeAndPromote(
                     matched_def = entry.specialized_def_id;
                     break;
                 }
-                if (item.is_drop_glue or
+                if (tmpl_is_refl or
+                    item.is_drop_glue or
                     item.is_async_future_make or
                     spec.is_async or
                     entry.is_async_body or
@@ -6207,7 +6654,7 @@ fn runPassD5MonomorphizeAndPromote(
                 }
             }
 
-            const is_async_spec = item.is_async_future_make or tmpl.is_async;
+            const is_async_spec = item.is_async_future_make or tmpl_is_async;
             if (matched_def) |canon_def| {
                 spec.deinit();
                 allocator.free(p_type_ids);
@@ -6264,11 +6711,11 @@ fn runPassD5MonomorphizeAndPromote(
                 next_synth_def_raw += 1;
                 break :blk_sdef out_def;
             };
-            if (spec.sast_owner_symbol.isNone() and !tmpl.symbol_index.isNone()) {
-                spec.sast_owner_symbol = tmpl.symbol_index;
+            if (spec.sast_owner_symbol.isNone() and !tmpl_sym_idx.isNone()) {
+                spec.sast_owner_symbol = tmpl_sym_idx;
             }
-            if (spec.sast_owner_def_id.isNone() and !tmpl.def_id.isNone()) {
-                spec.sast_owner_def_id = tmpl.def_id;
+            if (spec.sast_owner_def_id.isNone() and !tmpl_def_id.isNone()) {
+                spec.sast_owner_def_id = tmpl_def_id;
             }
             spec.def_id = spec_def;
             spec.symbol_index = .none;
@@ -6277,8 +6724,8 @@ fn runPassD5MonomorphizeAndPromote(
                 spec.is_contextless = false;
             }
             var name_buf: [128]u8 = undefined;
-            const base_name = if (tmpl.name != .empty)
-                interner.get(tmpl.name)
+            const base_name = if (tmpl_name != .empty)
+                interner.get(tmpl_name)
             else if (is_async_spec)
                 "async_anon"
             else
@@ -6291,6 +6738,7 @@ fn runPassD5MonomorphizeAndPromote(
 
             const new_body_idx = concrete_bodies.items.len;
             try concrete_bodies.append(allocator, spec);
+            try concrete_map.insert(allocator, &concrete_bodies.items[new_body_idx], new_body_idx);
             try dedup_entries.append(allocator, .{
                 .template_key = tmpl_key,
                 .specialized_body_idx = new_body_idx,
@@ -6301,6 +6749,7 @@ fn runPassD5MonomorphizeAndPromote(
                 .param_semantics = p_sems,
                 .offsets_and_callees = offsets_callees,
                 .is_async_body = is_async_spec,
+                .is_drop_glue = item.is_drop_glue or tmpl_is_refl,
             });
 
             if (item.is_async_future_make) {
@@ -6366,7 +6815,7 @@ fn runPassD5MonomorphizeAndPromote(
 
                 for (0..dedup_entries.items.len) |i| {
                     const entry_a = dedup_entries.items[i];
-                    if (entry_a.is_async_body or is_removed_entry[entry_a.specialized_body_idx]) continue;
+                    if (entry_a.is_async_body or entry_a.is_drop_glue or is_removed_entry[entry_a.specialized_body_idx]) continue;
                     const digest_a = computeFieldOffsetsAndCalleesDigest(
                         &concrete_bodies.items[entry_a.specialized_body_idx],
                         pool,
@@ -6376,7 +6825,7 @@ fn runPassD5MonomorphizeAndPromote(
                     );
                     for ((i + 1)..dedup_entries.items.len) |j| {
                         const entry_b = dedup_entries.items[j];
-                        if (entry_b.is_async_body or is_removed_entry[entry_b.specialized_body_idx]) continue;
+                        if (entry_b.is_async_body or entry_b.is_drop_glue or is_removed_entry[entry_b.specialized_body_idx]) continue;
                         if (entry_a.template_key != entry_b.template_key or
                             entry_a.param_shapes.len != entry_b.param_shapes.len)
                         {
@@ -6569,6 +7018,7 @@ fn runPassR1CostModelInliner(
                     continue;
                 const dir = directives[callee_idx];
                 if (dir == .inline_never) continue;
+                if (bodies[caller_idx].is_no_fuzz_instrument != bodies[callee_idx].is_no_fuzz_instrument) continue;
                 if (bodies[callee_idx].is_async or mir_async.hasBodyAsyncOperations(&bodies[callee_idx])) continue;
                 if (shouldSkipSyncInlineIntoAsyncCaller(
                     &bodies[caller_idx],
@@ -8867,6 +9317,7 @@ fn computeMirBodyStructuralHashWithInterner(
         @intFromBool(body.is_derived),
         @intFromBool(body.is_ghost_stripped),
         @intFromBool(body.is_async),
+        @intFromBool(body.is_no_fuzz_instrument),
         target_layout.ptr_byte_size,
         target_layout.cache_line_align_log2,
         target_layout.simd_align_log2,
@@ -9354,6 +9805,7 @@ pub fn isMirBodyStructurallyEqual(
         body_a.is_derived != body_b.is_derived or
         body_a.is_ghost_stripped != body_b.is_ghost_stripped or
         body_a.is_async != body_b.is_async or
+        body_a.is_no_fuzz_instrument != body_b.is_no_fuzz_instrument or
         body_a.locals.items.len != body_b.locals.items.len or
         body_a.loop_contracts.items.len != body_b.loop_contracts.items.len)
     {
@@ -9920,6 +10372,18 @@ pub fn isMirBodyStructurallyEqual(
     return true;
 }
 
+/// Returns `true` when `body` is a `Drop.drop` / `AutoDrop.drop` destructor body (`drop` or `*.drop[$monoN]`),
+/// which backends (`MirVm`, `C99`, `LLVM`) match by exact parameter `TypeId` rather than `direct_def_id`.
+fn isDropGlueBody(interner: *const StringInterner, body: *const MirBody) bool {
+    if (body.name == .empty) return false;
+    const fn_name = interner.get(body.name);
+    const base_fn_name = if (std.mem.indexOfScalar(u8, fn_name, '$')) |dollar_idx|
+        fn_name[0..dollar_idx]
+    else
+        fn_name;
+    return std.mem.eql(u8, base_fn_name, "drop") or std.mem.endsWith(u8, base_fn_name, ".drop");
+}
+
 /// Pass `R6`: `Wyhash(0)` structural Identical Code Folding (ICF) backed by full deterministic
 /// `isMirBodyStructurallyEqual`.
 fn runPassR6StructuralIcf(
@@ -9982,11 +10446,13 @@ fn runPassR6StructuralIcf(
 
     for (0..count) |i| {
         if (is_folded_away[i] or bodies.items[i].is_async) continue;
+        if (isDropGlueBody(interner, &bodies.items[i])) continue;
         const canon_def = bodies.items[i].def_id;
         if (canon_def.isNone() or addr_taken_defs.contains(canon_def.asInt())) continue;
 
         for ((i + 1)..count) |j| {
             if (is_folded_away[j] or bodies.items[j].is_async or hashes[i] != hashes[j]) continue;
+            if (isDropGlueBody(interner, &bodies.items[j])) continue;
             const cand_def = bodies.items[j].def_id;
             if (cand_def.isNone() or addr_taken_defs.contains(cand_def.asInt())) continue;
 
@@ -10071,6 +10537,145 @@ fn verifyAllConcreteBodiesMode(
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
+
+/// Returns `true` if `body` still contains unresolved generic/reflective template parameters.
+pub fn bodyIsGenericTemplate(
+    body: *const MirBody,
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+) bool {
+    return isGenericTemplateBody(body, pool, sym_table);
+}
+
+/// Unifies a direct `MirCallSite` against `tmpl` and writes concrete `TypeId` arguments into `out_targs` (`false` if still abstract).
+pub fn inferDirectCallConcreteTypeArgs(
+    allocator: std.mem.Allocator,
+    caller_body: *const MirBody,
+    call_idx: usize,
+    tmpl: *const MirBody,
+    pool: *InternPool,
+    sym_table: *const SymbolTable,
+    out_targs: *std.ArrayListUnmanaged(TypeId),
+) !bool {
+    if (call_idx >= caller_body.calls.items.len) return false;
+    var subst: std.AutoHashMapUnmanaged(u32, TypeId) = .empty;
+    defer subst.deinit(allocator);
+    var ordered_vars: std.ArrayListUnmanaged(u32) = .empty;
+    defer ordered_vars.deinit(allocator);
+
+    const cs_snapshot = caller_body.calls.items[call_idx];
+    if (cs_snapshot.type_args_len > 0 and
+        cs_snapshot.type_args_start + cs_snapshot.type_args_len <= caller_body.extra_args.items.len)
+    {
+        var tmpl_sym_idx = tmpl.symbol_index;
+        if (tmpl_sym_idx.isNone() and !tmpl.def_id.isNone()) {
+            tmpl_sym_idx = sym_table.def_to_symbol.get(tmpl.def_id.asInt()) orelse .none;
+        }
+        if (!tmpl_sym_idx.isNone() and tmpl_sym_idx.asInt() < sym_table.symbols.items.len) {
+            const tmpl_sym = sym_table.getSymbol(tmpl_sym_idx).*;
+            var owner_param_count: usize = 0;
+            var fn_param_count: usize = 0;
+            if (!tmpl_sym.scope_id.isNone()) {
+                const enc_kind = sym_table.scope_arena.getScope(tmpl_sym.scope_id).kind;
+                if (enc_kind == .nominal_type_scope or enc_kind == .trait_scope or enc_kind == .impl_scope) {
+                    for (sym_table.getScopeMembers(tmpl_sym.scope_id)) |mem_idx| {
+                        const mem_sym = sym_table.getSymbol(mem_idx).*;
+                        if ((mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) or
+                            (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()))
+                        {
+                            owner_param_count += 1;
+                        }
+                    }
+                }
+            }
+            if (!tmpl_sym.target_scope.isNone()) {
+                for (sym_table.getScopeMembers(tmpl_sym.target_scope)) |mem_idx| {
+                    const mem_sym = sym_table.getSymbol(mem_idx).*;
+                    if ((mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) or
+                        (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()))
+                    {
+                        fn_param_count += 1;
+                    }
+                }
+            }
+
+            var tp_ord: usize = 0;
+            const include_owner = owner_param_count > 0 and
+                (cs_snapshot.type_args_len == owner_param_count + fn_param_count or
+                    (fn_param_count == 0 and cs_snapshot.type_args_len >= owner_param_count));
+            if (include_owner and !tmpl_sym.scope_id.isNone()) {
+                for (sym_table.getScopeMembers(tmpl_sym.scope_id)) |mem_idx| {
+                    const mem_sym = sym_table.getSymbol(mem_idx).*;
+                    if (tp_ord >= cs_snapshot.type_args_len) break;
+                    if (mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) {
+                        const call_ta = TypeId.fromInt(caller_body.extra_args.items[cs_snapshot.type_args_start + tp_ord]);
+                        tp_ord += 1;
+                        try unifyTemplateTypeBinding(allocator, pool, mem_sym.type_id, call_ta, &subst, &ordered_vars, 0);
+                    } else if (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()) {
+                        const call_ta = TypeId.fromInt(caller_body.extra_args.items[cs_snapshot.type_args_start + tp_ord]);
+                        tp_ord += 1;
+                        const len_key = try pool.internSymbolicArray(.unit_ty, mem_sym.name, false);
+                        if (!subst.contains(len_key.toU32())) {
+                            try subst.put(allocator, len_key.toU32(), call_ta);
+                            try ordered_vars.append(allocator, len_key.toU32());
+                        }
+                    }
+                }
+            }
+            if (!tmpl_sym.target_scope.isNone()) {
+                for (sym_table.getScopeMembers(tmpl_sym.target_scope)) |mem_idx| {
+                    const mem_sym = sym_table.getSymbol(mem_idx).*;
+                    if (tp_ord >= cs_snapshot.type_args_len) break;
+                    if (mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) {
+                        const call_ta = TypeId.fromInt(caller_body.extra_args.items[cs_snapshot.type_args_start + tp_ord]);
+                        tp_ord += 1;
+                        try unifyTemplateTypeBinding(allocator, pool, mem_sym.type_id, call_ta, &subst, &ordered_vars, 0);
+                    } else if (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()) {
+                        const call_ta = TypeId.fromInt(caller_body.extra_args.items[cs_snapshot.type_args_start + tp_ord]);
+                        tp_ord += 1;
+                        const len_key = try pool.internSymbolicArray(.unit_ty, mem_sym.name, false);
+                        if (!subst.contains(len_key.toU32())) {
+                            try subst.put(allocator, len_key.toU32(), call_ta);
+                            try ordered_vars.append(allocator, len_key.toU32());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const arg_n = @min(@as(usize, cs_snapshot.args_len), tmpl.param_count);
+    for (0..arg_n) |ai| {
+        if (1 + ai >= tmpl.locals.items.len or
+            cs_snapshot.modes_start + ai >= caller_body.call_arg_modes.items.len or
+            cs_snapshot.args_start + ai >= caller_body.extra_args.items.len) break;
+        const tmpl_p_ty = tmpl.locals.items[1 + ai].type_id;
+        const mode = caller_body.call_arg_modes.items[cs_snapshot.modes_start + ai];
+        const word = caller_body.extra_args.items[cs_snapshot.args_start + ai];
+        const caller_arg_ty = if (mode == .let_mode or mode == .sink_mode)
+            caller_body.getInst(MirValueId.fromInt(word)).type_id
+        else
+            inferPlaceTypeInBody(caller_body, PlaceId.fromInt(word), pool, sym_table);
+        try unifyTemplateTypeBinding(allocator, pool, tmpl_p_ty, caller_arg_ty, &subst, &ordered_vars, 0);
+    }
+    try unifyTemplateTypeBinding(allocator, pool, tmpl.ret_ty, cs_snapshot.ret_ty, &subst, &ordered_vars, 0);
+
+    try collectCanonicalTemplateTypeArgs(
+        allocator,
+        pool,
+        sym_table,
+        tmpl.def_id,
+        tmpl.symbol_index,
+        &subst,
+        ordered_vars.items,
+        out_targs,
+    );
+    if (out_targs.items.len == 0) return false;
+    for (out_targs.items) |ta_ty| {
+        if (ta_ty.isError() or hasGenericVarsInType(pool, ta_ty)) return false;
+    }
+    return true;
+}
 
 /// Read-only O(N) audit of explicit `@inline` and `@inline(always)` functions for `W0501` (`inlining-budget-exceeded`)
 /// during `corex check` / `CompilerDb.verifySastMir` without cloning or splicing bodies (`DR-25` §2.2).

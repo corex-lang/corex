@@ -235,6 +235,8 @@ pub const CrossLinkOptions = struct {
     link_mode: LinkMode = .auto,
     /// `true` in `--release` builds (enables `-Oz` and `--strip-all` on WebAssembly targets).
     is_release_mode: bool = false,
+    /// `true` when `--fuzz` `SanitizerCoverage` instrumentation disables linker ICF.
+    is_fuzz_instrumented: bool = false,
     /// `true` when DWARF v5 debug line tables are present (`-Wl,--compress-debug-sections=zstd` on Linux ELF).
     has_dwarf_tables: bool = false,
     /// `true` to omit standard C startup / `libc` (`-nostdlib`, automatic on `wasm32-unknown-freestanding`).
@@ -1346,7 +1348,9 @@ fn populateEmbeddedWasmLldArgs(
         try appendSentineledZ(allocator, owned_z, "--no-entry");
     }
     try appendSentineledZ(allocator, owned_z, "--gc-sections");
-    if (options.is_release_mode) {
+    if (options.is_fuzz_instrumented) {
+        try appendSentineledZ(allocator, owned_z, "--icf=none");
+    } else if (options.is_release_mode) {
         try appendSentineledZ(allocator, owned_z, "--icf=safe");
         if (!options.has_dwarf_tables) {
             try appendSentineledZ(allocator, owned_z, "--strip-all");
@@ -1391,7 +1395,11 @@ fn populateEmbeddedCoffLldArgs(
         if (options.artifact_kind == .shared_library) "/DLL" else "/SUBSYSTEM:CONSOLE",
     );
     try appendSentineledZ(allocator, owned_z, "/OPT:REF");
-    try appendSentineledZ(allocator, owned_z, "/OPT:ICF");
+    try appendSentineledZ(
+        allocator,
+        owned_z,
+        if (options.is_fuzz_instrumented) "/OPT:NOICF" else "/OPT:ICF",
+    );
     try appendSentineledZ(allocator, owned_z, "/BREPRO");
     try appendSentineledZ(allocator, owned_z, "/DEBUG:NONE");
     if (options.entry_symbol) |entry_sym| {

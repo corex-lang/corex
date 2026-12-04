@@ -2171,7 +2171,7 @@ fn lintGetterPrefixNoiseW0206(
     if (fn_sym.kind != .fn_sym or fn_sym.flags.is_extern or fn_sym.flags.is_prototype_only) return;
     if (fn_sym.contract_flags.is_export or fn_sym.contract_flags.has_link_name or
         fn_sym.contract_flags.has_link_section or fn_sym.extra_flags.is_constructor or
-        fn_sym.extra_flags.is_test)
+        fn_sym.extra_flags.is_test or fn_sym.extra_flags.is_bench)
     {
         return;
     }

@@ -387,8 +387,8 @@ pub const SymbolKind = enum(u8) {
     extern_static_sym = 21,
 };
 
-/// 1-byte bit-packed mask of compiler-synthesized `@derive(…)` traits (`DR-05` §2.3 & `STD-01` §1).
-pub const DeriveMask = packed struct(u8) {
+/// 2-byte bit-packed mask of compiler-synthesized `@derive(…)` traits (`DR-05` §2.3, `STD-01` §1 & `STD-04` §4).
+pub const DeriveMask = packed struct(u16) {
     /// `@derive(Equatable)` (`fn eq(&self, other: &Self) -> bool`).
     has_equatable: bool = false,
     /// `@derive(Hash)` (`fn hash[H: Hasher](&self, state: &mut H, /)` or `fn hash(&self) -> u64`).
@@ -405,15 +405,22 @@ pub const DeriveMask = packed struct(u8) {
     has_comparable: bool = false,
     /// `@derive(Default)` (`fn default() -> Self`).
     has_default: bool = false,
+    /// `@derive(Serialize)` (`fn serialize(&self, ser: &mut Serializer, /) -> unit!SerdeError`, `STD-04`).
+    has_serialize: bool = false,
+    /// `@derive(Deserialize)` (`fn deserialize(de: &mut Deserializer, /) -> Self!SerdeError`, `STD-04`).
+    has_deserialize: bool = false,
+    /// `@derive(Arbitrary)` (`fn arbitrary(cursor: &mut ChoiceCursor, /) -> Self!ArbitraryError`, `STD-04`).
+    has_arbitrary: bool = false,
+    /// Reserved spare bits (`0`).
+    _reserved: u5 = 0,
 
     comptime {
-        std.debug.assert(@sizeOf(DeriveMask) == 1);
+        std.debug.assert(@sizeOf(DeriveMask) == 2);
     }
 
     /// Returns `true` if at least one built-in `@derive` trait is requested.
     pub inline fn hasAny(self: DeriveMask) bool {
-        return self.has_equatable or self.has_hash or self.has_debug or self.has_clone or
-            self.has_from or self.has_copy or self.has_comparable or self.has_default;
+        return (@as(u16, @bitCast(self)) != 0);
     }
 };
 
@@ -484,6 +491,24 @@ pub const SymbolLayoutInlineFlags = packed struct(u8) {
 
     comptime {
         std.debug.assert(@sizeOf(SymbolLayoutInlineFlags) == 1);
+    }
+};
+
+/// 1-byte bit-packed sanitizer/coverage instrumentation and field metadata flags on `SymbolRecord` (`STD-04`).
+pub const SymbolExtraFlags = packed struct(u8) {
+    /// `true` when annotated with `@no_fuzz_instrument` (`disable_sanitizer_instrumentation`).
+    is_no_fuzz_instrument: bool = false,
+    /// `true` when a `.field_sym` declares an inline `= DefaultExpr` initializer.
+    has_field_default: bool = false,
+    /// `true` when a `.field_sym` or `.enum_variant_sym` carries `@serde(…, skip: true)`.
+    has_serde_skip: bool = false,
+    /// `true` when a `.type_param_sym` declares an explicit `: ConstraintExpr` bound.
+    has_explicit_bound: bool = false,
+    /// Reserved spare bits (`0`).
+    _reserved: u4 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(SymbolExtraFlags) == 1);
     }
 };
 
@@ -726,6 +751,8 @@ pub const SymbolRecord = struct {
     is_derived: bool = false,
     /// Packed alignment cap (`packed: 1|2|4|8|16`), `@inline` mode, and `fn` value reification flags (`DR-24`).
     layout_inline_flags: SymbolLayoutInlineFlags = .{},
+    /// Sanitizer/fuzzer instrumentation directives (`@no_fuzz_instrument`, `STD-04`).
+    sym_extra_flags: SymbolExtraFlags = .{},
     /// Optional enclosing `impl` CST node carrying `@cfg(…)` (`CstNodeIndex.none` when absent).
     enclosing_cfg_cst: CstNodeIndex = .none,
 
@@ -1139,6 +1166,8 @@ const HeaderAttrKind = enum(u8) {
     no_alloc,
     /// `@no_block` non-blocking effect contract (`DR-17`).
     no_block,
+    /// `@no_fuzz_instrument` sanitizer coverage opt-out attribute (`STD-04` §3).
+    no_fuzz_instrument,
     /// `@no_panic` panic-free effect contract (`DR-17`).
     no_panic,
     /// Retired `@noalloc` spelling emitting `E0225` with `@no_alloc` fix (`ADR-22D`).
@@ -1596,6 +1625,7 @@ const HEADER_ATTR_MAP = std.StaticStringMap(HeaderAttrKind).initComptime(.{
     .{ "must_use", .must_use },
     .{ "no_alloc", .no_alloc },
     .{ "no_block", .no_block },
+    .{ "no_fuzz_instrument", .no_fuzz_instrument },
     .{ "no_panic", .no_panic },
     .{ "noalloc", .noalloc },
     .{ "noinline", .noinline_attr },
@@ -1696,14 +1726,17 @@ pub const ALLOW_LINT_NAME_MAP = std.StaticStringMap(AllowLintMask).initComptime(
 
 /// $O(1)$ static lookup map from built-in `@derive` trait identifiers to `DeriveMask` bits.
 const DERIVE_TRAIT_MAP = std.StaticStringMap(DeriveMask).initComptime(.{
+    .{ "Arbitrary", DeriveMask{ .has_arbitrary = true } },
     .{ "Clone", DeriveMask{ .has_clone = true } },
     .{ "Comparable", DeriveMask{ .has_comparable = true } },
     .{ "Copy", DeriveMask{ .has_copy = true } },
     .{ "Debug", DeriveMask{ .has_debug = true } },
     .{ "Default", DeriveMask{ .has_default = true } },
+    .{ "Deserialize", DeriveMask{ .has_deserialize = true } },
     .{ "Equatable", DeriveMask{ .has_equatable = true } },
     .{ "From", DeriveMask{ .has_from = true } },
     .{ "Hash", DeriveMask{ .has_hash = true } },
+    .{ "Serialize", DeriveMask{ .has_serialize = true } },
 });
 
 /// Sandbox-bypass attributes strictly forbidden inside external packages (`PackageId >= 2`, `E0327`).
@@ -2551,6 +2584,7 @@ fn collectItemSliceInScopeWithOrdinal(
                     .explicit_align_log2_plus1 = header_meta.explicit_align_log2_plus1,
                     .has_cfg_attr = header_meta.has_cfg_attr,
                     .layout_inline_flags = header_meta.layout_inline_flags,
+                    .sym_extra_flags = header_meta.sym_extra_flags,
                 }, diagnostic_sink);
                 try sym_table.applyItemHeaderLintAndDeprecation(defined_sym_idx, member_scope, &header_meta);
 
@@ -2635,6 +2669,7 @@ fn collectItemSliceInScopeWithOrdinal(
                     .explicit_align_log2_plus1 = header_meta.explicit_align_log2_plus1,
                     .has_cfg_attr = header_meta.has_cfg_attr,
                     .layout_inline_flags = header_meta.layout_inline_flags,
+                    .sym_extra_flags = header_meta.sym_extra_flags,
                 }, diagnostic_sink);
                 try sym_table.applyItemHeaderLintAndDeprecation(defined_sym_idx, variant_scope, &header_meta);
 
@@ -2825,6 +2860,7 @@ fn collectItemSliceInScopeWithOrdinal(
                     .explicit_align_log2_plus1 = header_meta.explicit_align_log2_plus1,
                     .has_cfg_attr = header_meta.has_cfg_attr,
                     .layout_inline_flags = header_meta.layout_inline_flags,
+                    .sym_extra_flags = header_meta.sym_extra_flags,
                 }, diagnostic_sink);
                 try sym_table.applyItemHeaderLintAndDeprecation(defined_sym_idx, bf_member_scope, &header_meta);
 
@@ -2874,6 +2910,7 @@ fn collectItemSliceInScopeWithOrdinal(
                     .explicit_align_log2_plus1 = header_meta.explicit_align_log2_plus1,
                     .has_cfg_attr = header_meta.has_cfg_attr,
                     .layout_inline_flags = header_meta.layout_inline_flags,
+                    .sym_extra_flags = header_meta.sym_extra_flags,
                 }, diagnostic_sink);
                 try sym_table.applyItemHeaderLintAndDeprecation(defined_sym_idx, .none, &header_meta);
             },
@@ -2922,6 +2959,7 @@ fn collectItemSliceInScopeWithOrdinal(
                     .explicit_align_log2_plus1 = header_meta.explicit_align_log2_plus1,
                     .has_cfg_attr = header_meta.has_cfg_attr,
                     .layout_inline_flags = header_meta.layout_inline_flags,
+                    .sym_extra_flags = header_meta.sym_extra_flags,
                 }, diagnostic_sink);
 
                 try sym_table.applyItemHeaderLintAndDeprecation(defined_sym_idx, .none, &header_meta);
@@ -2995,6 +3033,7 @@ fn collectItemSliceInScopeWithOrdinal(
                     .explicit_align_log2_plus1 = header_meta.explicit_align_log2_plus1,
                     .has_cfg_attr = header_meta.has_cfg_attr,
                     .layout_inline_flags = header_meta.layout_inline_flags,
+                    .sym_extra_flags = header_meta.sym_extra_flags,
                 }, diagnostic_sink);
 
                 try sym_table.applyItemHeaderLintAndDeprecation(defined_sym_idx, .none, &header_meta);
@@ -3173,6 +3212,7 @@ fn collectItemSliceInScopeWithOrdinal(
                     .explicit_align_log2_plus1 = header_meta.explicit_align_log2_plus1,
                     .has_cfg_attr = header_meta.has_cfg_attr,
                     .layout_inline_flags = header_meta.layout_inline_flags,
+                    .sym_extra_flags = header_meta.sym_extra_flags,
                 }, diagnostic_sink);
 
                 try sym_table.applyItemHeaderLintAndDeprecation(defined_sym_idx, .none, &header_meta);
@@ -3238,6 +3278,7 @@ fn collectItemSliceInScopeWithOrdinal(
                     .max_stack_bytes = header_meta.max_stack_bytes,
                     .has_cfg_attr = header_meta.has_cfg_attr,
                     .layout_inline_flags = header_meta.layout_inline_flags,
+                    .sym_extra_flags = header_meta.sym_extra_flags,
                 }, diagnostic_sink);
 
                 try sym_table.applyItemHeaderLintAndDeprecation(defined_sym_idx, .none, &header_meta);
@@ -3280,7 +3321,8 @@ fn collectItemSliceInScopeWithOrdinal(
                 );
                 const post_sym_len = sym_table.symbols.items.len;
                 if (header_meta.has_cfg_attr or !impl_target.trait_sym_idx.isNone() or
-                    !header_meta.allow_mask.isEmpty() or header_meta.has_deprecated_meta)
+                    !header_meta.allow_mask.isEmpty() or header_meta.has_deprecated_meta or
+                    header_meta.sym_extra_flags.is_no_fuzz_instrument)
                 {
                     var sym_i = pre_sym_len;
                     while (sym_i < post_sym_len) : (sym_i += 1) {
@@ -3290,6 +3332,9 @@ fn collectItemSliceInScopeWithOrdinal(
                             if (header_meta.has_cfg_attr) {
                                 added_sym.has_cfg_attr = true;
                                 added_sym.enclosing_cfg_cst = item_cst;
+                            }
+                            if (header_meta.sym_extra_flags.is_no_fuzz_instrument) {
+                                added_sym.sym_extra_flags.is_no_fuzz_instrument = true;
                             }
                             if (!impl_target.trait_sym_idx.isNone() and added_sym.kind == .fn_sym) {
                                 try sym_table.impl_method_trait.put(
@@ -3743,6 +3788,39 @@ pub const UseLeafBindingRecord = struct {
     is_exempt_underscore: bool = false,
 };
 
+/// Cached `InternPool` `TypeId`s for the 8 built-in `cx.meta` reflection mirror types (`STD-04`).
+pub const ReflectionMirrorTypeIds = struct {
+    /// Cached `cx.meta.MetaId` `TypeId`.
+    meta_id_ty: mem_foundation.TypeId = .err_ty,
+    /// Cached `cx.meta.PrimKind` `TypeId`.
+    prim_kind_ty: mem_foundation.TypeId = .err_ty,
+    /// Cached `cx.meta.FieldInfo` `TypeId`.
+    field_info_ty: mem_foundation.TypeId = .err_ty,
+    /// Cached `cx.meta.StructInfo` `TypeId`.
+    struct_info_ty: mem_foundation.TypeId = .err_ty,
+    /// Cached `cx.meta.VariantInfo` `TypeId`.
+    variant_info_ty: mem_foundation.TypeId = .err_ty,
+    /// Cached `cx.meta.EnumInfo` `TypeId`.
+    enum_info_ty: mem_foundation.TypeId = .err_ty,
+    /// Cached `cx.meta.TypeKind` `TypeId`.
+    type_kind_ty: mem_foundation.TypeId = .err_ty,
+    /// Cached `cx.meta.TypeInfo` `TypeId`.
+    type_info_ty: mem_foundation.TypeId = .err_ty,
+
+    /// Looks up one of the 8 reflection mirror `TypeId`s by name, returning `.err_ty` when unpopulated.
+    pub fn byName(self: ReflectionMirrorTypeIds, name: []const u8) mem_foundation.TypeId {
+        if (std.mem.eql(u8, name, "TypeInfo")) return self.type_info_ty;
+        if (std.mem.eql(u8, name, "StructInfo")) return self.struct_info_ty;
+        if (std.mem.eql(u8, name, "FieldInfo")) return self.field_info_ty;
+        if (std.mem.eql(u8, name, "EnumInfo")) return self.enum_info_ty;
+        if (std.mem.eql(u8, name, "VariantInfo")) return self.variant_info_ty;
+        if (std.mem.eql(u8, name, "TypeKind")) return self.type_kind_ty;
+        if (std.mem.eql(u8, name, "PrimKind")) return self.prim_kind_ty;
+        if (std.mem.eql(u8, name, "MetaId")) return self.meta_id_ty;
+        return .err_ty;
+    }
+};
+
 /// Unified symbol table owning `ScopeArena`, `SymbolRecord` storage, `OverloadSet`s, and module maps.
 pub const SymbolTable = struct {
     /// Backing allocator for symbol records, scope maps, and overload sets.
@@ -3823,6 +3901,8 @@ pub const SymbolTable = struct {
     prelude_scope: ScopeId = .none,
     /// Lazily populated `cx.meta` reflection module `ScopeId` (`DR-05` §3.3 & `DR-21` `ADR-21B`).
     cx_meta_scope: ScopeId = .none,
+    /// Cached `TypeId`s of the 8 built-in `cx.meta` reflection mirror types (`STD-04`).
+    reflection_mirror_types: ReflectionMirrorTypeIds = .{},
     /// Lazily resolved or synthesized `cx` unified standard library root `ScopeId` (`DR-21` `ADR-21B`).
     cx_root_scope: ScopeId = .none,
     /// Root module `ScopeId` of `stdlib/cx/mod.cx` supplying `cx` prelude exports to non-`core` files (`STD-01`).
@@ -4005,6 +4085,7 @@ pub const SymbolTable = struct {
         self.trait_alias_by_scope_and_target.clearRetainingCapacity();
         self.scope_arena.resetRetainingCapacity();
         self.cx_meta_scope = .none;
+        self.reflection_mirror_types = .{};
         self.cx_root_scope = .none;
         self.cx_prelude_scope = .none;
         self.prim_inherent_scopes = @splat(.none);
@@ -4234,10 +4315,11 @@ pub const SymbolTable = struct {
     /// Returns a `CfgEnv` scoped to `file_id`'s `PackageId` (pruning `test` mode on `PackageId >= 2`).
     pub fn resolveCfgEnvForFile(self: *const SymbolTable, file_id: FileId) CfgEnv {
         var file_cfg = self.cfg_env;
+        const prev_owner_pkg = file_cfg.owner_pkg_id;
         const pkg_id = self.getFilePackageId(file_id);
         file_cfg.owner_pkg_id = pkg_id;
         file_cfg.sym_table_features = self;
-        if (pkg_id != .root) {
+        if (pkg_id != .root and !(pkg_id == .std_core and prev_owner_pkg == .std_core and self.is_including_tests)) {
             file_cfg.is_test_mode = false;
         }
         return file_cfg;
@@ -4500,13 +4582,10 @@ pub const SymbolTable = struct {
 
     /// Lazily populates `cx.meta` and its 8 value-based reflection mirror stubs (`DR-05` §3.3 & `DR-21`).
     pub fn ensureCxMetaScope(self: *SymbolTable, interner: *StringInterner) anyerror!ScopeId {
-        if (!self.cx_meta_scope.isNone()) return self.cx_meta_scope;
-
         const root_scope = if (!self.cx_root_scope.isNone())
             self.cx_root_scope
         else
             try self.ensureCxRootScope(interner);
-        if (!self.cx_meta_scope.isNone()) return self.cx_meta_scope;
 
         const meta_sym_id = try interner.intern("meta");
         const existing_meta = self.lookupInScopeDirect(
@@ -4514,6 +4593,24 @@ pub const SymbolTable = struct {
             meta_sym_id,
             NamespaceMask.VALUE_ONLY,
         );
+        if (!self.cx_meta_scope.isNone()) {
+            if (existing_meta.isNone()) {
+                _ = try self.defineSymbol(.{
+                    .name = meta_sym_id,
+                    .name_text = interner.get(meta_sym_id),
+                    .kind = .module_sym,
+                    .namespace = .value_ns,
+                    .visibility = .public,
+                    .flags = .{ .is_pub = true, .is_used = true, .is_builtin = true },
+                    .scope_id = root_scope,
+                    .target_scope = self.cx_meta_scope,
+                }, null);
+            } else if (self.getSymbol(existing_meta).flags.is_builtin) {
+                self.getSymbolMut(existing_meta).target_scope = self.cx_meta_scope;
+            }
+            return self.cx_meta_scope;
+        }
+
         const meta_scope = if (!existing_meta.isNone() and
             !self.getSymbol(existing_meta).target_scope.isNone())
             self.getSymbol(existing_meta).target_scope
@@ -4570,9 +4667,6 @@ pub const SymbolTable = struct {
     /// Synchronizes `cx_prelude_scope`, `cx_root_scope`, and `prelude_scope`'s `cx` binding after `mod.cx` re-collection.
     pub fn syncCxPreludeScope(self: *SymbolTable, interner: *StringInterner, new_scope: ScopeId) anyerror!void {
         if (new_scope.isNone()) return;
-        if (self.cx_root_scope != new_scope) {
-            self.cx_meta_scope = .none;
-        }
         self.cx_prelude_scope = new_scope;
         _ = try self.ensureCxRootScope(interner);
     }
@@ -5740,6 +5834,63 @@ pub const SymbolTable = struct {
         return .none;
     }
 
+    /// Lazily populates `Bencher.{state_ptr, batch_iters}` on first `.bencher_ty` member access (`STD-04`).
+    pub fn ensureBencherBuiltinFields(
+        self: *SymbolTable,
+        interner: *StringInterner,
+        state_ptr_ty: TypeId,
+    ) std.mem.Allocator.Error!void {
+        const member_scope = self.getBuiltinTypeMemberScope(.bencher_ty);
+        if (member_scope.isNone()) return;
+        const state_ptr_name = try interner.intern("state_ptr");
+        const existing_sp = self.lookupInScopeDirect(member_scope, state_ptr_name, NamespaceMask.VALUE_ONLY);
+        if (!existing_sp.isNone()) {
+            if (self.getSymbol(existing_sp).type_id.isError() and !state_ptr_ty.isError()) {
+                self.getSymbolMut(existing_sp).type_id = state_ptr_ty;
+            }
+            return;
+        }
+        const state_ptr_idx = try self.appendSymbol(.{
+            .name = state_ptr_name,
+            .name_text = interner.get(state_ptr_name),
+            .kind = .field_sym,
+            .namespace = .value_ns,
+            .visibility = .pub_pkg,
+            .flags = .{ .is_used = true, .is_builtin = true },
+            .scope_id = member_scope,
+            .type_id = state_ptr_ty,
+            .member_ordinal = 0,
+        });
+        try self.scoped_map.put(
+            self.allocator,
+            packScopedSymbolKey(member_scope, state_ptr_name, .value_ns),
+            state_ptr_idx,
+        );
+        const batch_iters_name = try interner.intern("batch_iters");
+        const batch_iters_idx = try self.appendSymbol(.{
+            .name = batch_iters_name,
+            .name_text = interner.get(batch_iters_name),
+            .kind = .field_sym,
+            .namespace = .value_ns,
+            .visibility = .public,
+            .flags = .{ .is_pub = true, .is_used = true, .is_builtin = true },
+            .scope_id = member_scope,
+            .type_id = .usize_ty,
+            .member_ordinal = 1,
+        });
+        try self.scoped_map.put(
+            self.allocator,
+            packScopedSymbolKey(member_scope, batch_iters_name, .value_ns),
+            batch_iters_idx,
+        );
+        const gop_members = try self.scope_members.getOrPutValue(
+            self.allocator,
+            member_scope.asInt(),
+            .empty,
+        );
+        try gop_members.value_ptr.insertSlice(self.allocator, 0, &.{ state_ptr_idx, batch_iters_idx });
+    }
+
     /// Looks up a type `SymbolIndex` inside `cx.<submod_name>` (or `core.<submod_name>`) in $O(1)$.
     pub fn lookupCxSubmoduleSymbol(
         self: *const SymbolTable,
@@ -5895,6 +6046,16 @@ pub const SymbolTable = struct {
             sym_idx;
 
         if (sym.flags.is_builtin) {
+            if (sym.visibility == .pub_pkg) {
+                const caller_pkg_id: PackageId = if (!caller_scope.isNone() and
+                    caller_scope.asInt() < self.scope_arena.countScopes())
+                    self.scope_arena.getScope(caller_scope).pkg_id
+                else
+                    .std_core;
+                if (caller_pkg_id != .std_core) {
+                    return .{ .private_error = resolved_idx };
+                }
+            }
             return .{ .found = resolved_idx };
         }
         const decl_scope = self.scope_arena.getScope(sym.scope_id);
@@ -6811,6 +6972,8 @@ pub const ItemHeaderMetadata = struct {
     has_cfg_attr: bool = false,
     /// Packed alignment cap (`packed: 1|2|4|8|16`), `@inline` mode, and `@cold`/`@noinline` flags (`DR-24`).
     layout_inline_flags: SymbolLayoutInlineFlags = .{},
+    /// Sanitizer/fuzzer instrumentation directives (`@no_fuzz_instrument`, `STD-04`).
+    sym_extra_flags: SymbolExtraFlags = .{},
     /// `true` if `@trusted` appears on this item or `extern` block header (`DR-10` §2.3).
     is_trusted: bool = false,
     /// `true` if `@thread_local` appears on this `extern static` item header (`DR-10`).
@@ -8849,6 +9012,7 @@ fn extractItemHeaderMetadataWithInterner(
                                 },
                                 .no_panic => meta.contract_flags.is_no_panic = true,
                                 .no_block => meta.contract_flags.is_no_block = true,
+                                .no_fuzz_instrument => meta.sym_extra_flags.is_no_fuzz_instrument = true,
                                 .cold => {
                                     meta.extra_flags.is_noinline = true;
                                     meta.layout_inline_flags.has_cold_or_noinline_attr = true;
@@ -9088,8 +9252,8 @@ fn extractItemHeaderMetadataWithInterner(
                                                 const trait_lex = extractTokenSlice(source, token_buffer, arg_leaf.token);
                                                 if (DERIVE_TRAIT_MAP.get(trait_lex)) |trait_bit| {
                                                     meta.derive_mask = @bitCast(
-                                                        @as(u8, @bitCast(meta.derive_mask)) |
-                                                            @as(u8, @bitCast(trait_bit)),
+                                                        @as(u16, @bitCast(meta.derive_mask)) |
+                                                            @as(u16, @bitCast(trait_bit)),
                                                     );
                                                 }
                                             }
@@ -11474,8 +11638,9 @@ fn resolveImplTargetScope(
                         } else {
                             sym_table.markLexicalSymbolUsed(enclosing_scope, trait_id, found_trait);
                         }
-                        if (sym_table.getSymbol(found_trait).kind == .trait_sym) {
-                            trait_sym_idx = found_trait;
+                        const unwrapped_trait = sym_table.unwrapAliasSymbolIdx(found_trait);
+                        if (!unwrapped_trait.isNone() and sym_table.getSymbol(unwrapped_trait).kind == .trait_sym) {
+                            trait_sym_idx = unwrapped_trait;
                         }
                     },
                     else => {},
@@ -11515,8 +11680,9 @@ fn resolveImplTargetScope(
                 } else sym_table.lookupLexical(enclosing_scope, target_sym_id, NamespaceMask.TYPE_ONLY);
                 switch (lookup) {
                     .found => |raw_sym_idx| {
-                        var sym_idx = raw_sym_idx;
-                        const raw_sym = sym_table.getSymbol(raw_sym_idx).*;
+                        const unwrapped_target = sym_table.unwrapAliasSymbolIdx(raw_sym_idx);
+                        var sym_idx = if (!unwrapped_target.isNone()) unwrapped_target else raw_sym_idx;
+                        const raw_sym = sym_table.getSymbol(sym_idx).*;
                         if (raw_sym.has_cfg_attr and !raw_sym.scope_id.isNone()) {
                             const impl_cfg_env = sym_table.resolveCfgEnvForFile(file_id);
                             const is_impl_active = if (!item_cst.isNone())
@@ -11796,6 +11962,23 @@ fn collectStructOrBitFieldMembersWithDefaults(
             if (!field_tok.isNone()) {
                 const field_name = extractTokenSlice(source, token_buffer, field_tok);
                 if (field_name.len > 0) {
+                    var has_field_default = false;
+                    var direct_cur = cursor + 1;
+                    while (direct_cur < field_end) {
+                        const direct_sub = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(direct_cur)));
+                        if (direct_sub.subtree_size > 1) {
+                            direct_cur += direct_sub.subtree_size;
+                            continue;
+                        }
+                        if (!direct_sub.flags.is_missing_or_injected and !direct_sub.token.isNone() and
+                            direct_sub.token.asInt() < token_buffer.countTokens() and
+                            token_buffer.getToken(direct_sub.token).kind == .eq)
+                        {
+                            has_field_default = true;
+                            break;
+                        }
+                        direct_cur += 1;
+                    }
                     const field_sym = try interner.intern(field_name);
                     const is_field_dep = has_field_dep and field_dep_meta.is_deprecated;
                     const field_sym_idx = try sym_table.defineSymbol(.{
@@ -11811,6 +11994,9 @@ fn collectStructOrBitFieldMembersWithDefaults(
                         .extra_flags = .{
                             .is_deprecated = is_field_dep,
                             .is_non_null = has_field_non_null,
+                        },
+                        .sym_extra_flags = .{
+                            .has_field_default = has_field_default,
                         },
                         .scope_id = member_scope,
                         .owner_def_id = owner_def_id,

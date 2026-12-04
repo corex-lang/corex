@@ -65,7 +65,7 @@ const CORE_MODULE_PATHS = [_][]const u8{
     "core/async.cx",
 };
 
-/// Canonical mounted `stdlib/cx/` source file paths (`16` files).
+/// Canonical mounted `stdlib/cx/` source file paths (`20` files).
 const CX_STDLIB_PATHS = [_][]const u8{
     "stdlib/cx/mod.cx",
     "stdlib/cx/async.cx",
@@ -83,6 +83,10 @@ const CX_STDLIB_PATHS = [_][]const u8{
     "stdlib/cx/str.cx",
     "stdlib/cx/sync.cx",
     "stdlib/cx/time.cx",
+    "stdlib/cx/bench.cx",
+    "stdlib/cx/cli.cx",
+    "stdlib/cx/serde.cx",
+    "stdlib/cx/test.cx",
 };
 
 /// Monotonic atomic counter guaranteeing collision-free `.zig-cache/std02_gates_tmp_*` directories.
@@ -200,6 +204,10 @@ fn mountStdCoreAndCxIntoDb(
     try db.bindExternalModule(cx_mod_fid, "str", bundle.storage[cx_base + 13]);
     try db.bindExternalModule(cx_mod_fid, "sync", bundle.storage[cx_base + 14]);
     try db.bindExternalModule(cx_mod_fid, "time", bundle.storage[cx_base + 15]);
+    try db.bindExternalModule(cx_mod_fid, "bench", bundle.storage[cx_base + 16]);
+    try db.bindExternalModule(cx_mod_fid, "cli", bundle.storage[cx_base + 17]);
+    try db.bindExternalModule(cx_mod_fid, "serde", bundle.storage[cx_base + 18]);
+    try db.bindExternalModule(cx_mod_fid, "test", bundle.storage[cx_base + 19]);
 
     bundle.count = CORE_MODULE_PATHS.len + CX_STDLIB_PATHS.len;
     if (probe_src_opt) |probe_src| {

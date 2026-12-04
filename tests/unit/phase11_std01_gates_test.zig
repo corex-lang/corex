@@ -69,7 +69,7 @@ const CORE_MODULE_PATHS = [_][]const u8{
     "core/async.cx",
 };
 
-/// Canonical mounted `stdlib/cx/` source file paths (`16` files).
+/// Canonical mounted `stdlib/cx/` source file paths (`20` files).
 const CX_STDLIB_PATHS = [_][]const u8{
     "stdlib/cx/mod.cx",
     "stdlib/cx/mem.cx",
@@ -87,6 +87,10 @@ const CX_STDLIB_PATHS = [_][]const u8{
     "stdlib/cx/http.cx",
     "stdlib/cx/net.cx",
     "stdlib/cx/sync.cx",
+    "stdlib/cx/bench.cx",
+    "stdlib/cx/cli.cx",
+    "stdlib/cx/serde.cx",
+    "stdlib/cx/test.cx",
 };
 
 /// All 10 mandatory Gate-4 hot functions from `STD-01.md` §3.3 #4.
@@ -201,6 +205,10 @@ fn mountStdCoreAndCxIntoDb(
     try db.bindExternalModule(cx_mod_fid, "http", cx_fids[13]);
     try db.bindExternalModule(cx_mod_fid, "net", cx_fids[14]);
     try db.bindExternalModule(cx_mod_fid, "sync", cx_fids[15]);
+    try db.bindExternalModule(cx_mod_fid, "bench", cx_fids[16]);
+    try db.bindExternalModule(cx_mod_fid, "cli", cx_fids[17]);
+    try db.bindExternalModule(cx_mod_fid, "serde", cx_fids[18]);
+    try db.bindExternalModule(cx_mod_fid, "test", cx_fids[19]);
 
     return cx_fids;
 }

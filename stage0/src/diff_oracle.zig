@@ -239,6 +239,7 @@ fn executeVmTierOnDb(
             .target_layout = host_spec.asTargetLayout(),
             .workspace_root = if (options.workspace_root) |ws_root| ws_root else db.workspace_root,
             .io = options.io,
+            .environ_map = options.environ_map,
             .virtual_files = if (options.virtual_files) |vfs_map| vfs_map else db.virtual_files,
             .file_tokens = &file_tokens,
             .compiler_db = db,
@@ -304,6 +305,11 @@ fn executeVmTierOnDb(
             has_trapped = true;
             exit_code = 101;
             return_scalar_i64 = 0;
+            if (options.diagnostic_sink) |ext_sink| {
+                for (vm_sink.asSlice()) |diag_item| {
+                    ext_sink.emit(diag_item) catch {};
+                }
+            }
         },
     }
 

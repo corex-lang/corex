@@ -88,6 +88,8 @@ const ShimOp = enum(u16) {
     win_get_overlapped_result,
     win_cancel_io_ex,
     win_get_console_mode,
+    win_set_console_mode,
+    win_get_console_screen_buffer_info,
     win_get_file_type,
     win_query_performance_counter,
     win_query_performance_frequency,
@@ -217,6 +219,7 @@ const ShimOp = enum(u16) {
     posix_kill,
     posix_syscall,
     posix_exit,
+    crt_atexit,
     posix_getentropy,
     posix_arc4random_buf,
     posix_ulock_wait,
@@ -678,6 +681,8 @@ const win32 = if (builtin.os.tag == .windows) struct {
     extern "kernel32" fn GetOverlappedResult(handle: *anyopaque, ov: *anyopaque, xfer: *u32, wait_f: i32) callconv(.winapi) i32;
     extern "kernel32" fn CancelIoEx(handle: *anyopaque, ov: ?*const anyopaque) callconv(.winapi) i32;
     extern "kernel32" fn GetConsoleMode(handle: *anyopaque, mode_out: *u32) callconv(.winapi) i32;
+    extern "kernel32" fn SetConsoleMode(handle: *anyopaque, mode_flags: u32) callconv(.winapi) i32;
+    extern "kernel32" fn GetConsoleScreenBufferInfo(handle: *anyopaque, info_out: [*]u8) callconv(.winapi) i32;
     extern "kernel32" fn GetFileType(handle: *anyopaque) callconv(.winapi) u32;
     extern "kernel32" fn QueryPerformanceCounter(out: *i64) callconv(.winapi) i32;
     extern "kernel32" fn QueryPerformanceFrequency(out: *i64) callconv(.winapi) i32;
@@ -817,6 +822,7 @@ const darwin_c = if (builtin.os.tag == .macos) struct {
     extern "c" fn ftruncate(fd: c_int, sz: i64) c_int;
     extern "c" fn fchmod(fd: c_int, mode: u16) c_int;
     extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
+    extern "c" fn ioctl(fd: c_int, req: c_ulong, ...) c_int;
     extern "c" fn fsync(fd: c_int) c_int;
     extern "c" fn close(fd: c_int) c_int;
     extern "c" fn renameat(old_fd: c_int, old_p: [*:0]const u8, new_fd: c_int, new_p: [*:0]const u8) c_int;
@@ -968,6 +974,7 @@ const SHIM_OP_MAP = std.StaticStringMap(ShimOp).initComptime(.{
     .{ "FreeEnvironmentStringsW", .win_free_environment_strings_w },
     .{ "GetCommandLineW", .win_get_command_line_w },
     .{ "GetConsoleMode", .win_get_console_mode },
+    .{ "GetConsoleScreenBufferInfo", .win_get_console_screen_buffer_info },
     .{ "GetCurrentDirectoryW", .win_get_current_directory_w },
     .{ "GetCurrentProcessId", .win_get_current_process_id },
     .{ "GetEnvironmentStringsW", .win_get_environment_strings_w },
@@ -1008,6 +1015,7 @@ const SHIM_OP_MAP = std.StaticStringMap(ShimOp).initComptime(.{
     .{ "ReplaceFileW", .win_replace_file_w },
     .{ "RtlNtStatusToDosError", .win_rtl_nt_status_to_dos_error },
     .{ "SearchPathW", .win_search_path_w },
+    .{ "SetConsoleMode", .win_set_console_mode },
     .{ "SetCurrentDirectoryW", .win_set_current_directory_w },
     .{ "SetEndOfFile", .win_set_end_of_file },
     .{ "SetEnvironmentVariableW", .win_set_environment_variable_w },
@@ -1044,12 +1052,14 @@ const SHIM_OP_MAP = std.StaticStringMap(ShimOp).initComptime(.{
     .{ "__ulock_wait", .posix_ulock_wait },
     .{ "__ulock_wait2", .posix_ulock_wait2 },
     .{ "__ulock_wake", .posix_ulock_wake },
+    .{ "_crt_atexit", .crt_atexit },
     .{ "_cx_rt_get_argc", .rt_get_argc },
     .{ "_cx_rt_get_argv", .rt_get_argv },
     .{ "_exit", .posix_exit },
     .{ "accept", .net_accept },
     .{ "accept4", .posix_accept4 },
     .{ "arc4random_buf", .posix_arc4random_buf },
+    .{ "atexit", .crt_atexit },
     .{ "bind", .net_bind },
     .{ "chdir", .posix_chdir },
     .{ "clock_gettime", .posix_clock_gettime },
@@ -2496,6 +2506,47 @@ fn evalWindowsHostOp(
             if (ok != 0) try writeVmU32(vm, argPtr(vm, frame_idx, call_site, 1), mode);
             return try retSigned(vm, ret_ty, ok);
         },
+        .win_set_console_mode => {
+            const handle_ptr = argPtr(vm, frame_idx, call_site, 0);
+            if (handle_ptr.alloc_id == vm.dangling_empty_alloc and
+                (handle_ptr.byte_offset == STD_OUT_TOKEN or
+                    handle_ptr.byte_offset == STD_ERR_TOKEN or
+                    handle_ptr.byte_offset == STD_IN_TOKEN))
+            {
+                sys_st.win_last_error = 6;
+                return try retSigned(vm, ret_ty, 0);
+            }
+            const os_h = resolveWinOsHandle(vm, handle_ptr) orelse {
+                sys_st.win_last_error = 6;
+                return try retSigned(vm, ret_ty, 0);
+            };
+            const mode_flags: u32 = @truncate(try argU64(vm, frame_idx, call_site, 1));
+            const ok = win32.SetConsoleMode(os_h, mode_flags);
+            sys_st.win_last_error = win32.GetLastError();
+            return try retSigned(vm, ret_ty, ok);
+        },
+        .win_get_console_screen_buffer_info => {
+            const handle_ptr = argPtr(vm, frame_idx, call_site, 0);
+            if (handle_ptr.alloc_id == vm.dangling_empty_alloc and
+                (handle_ptr.byte_offset == STD_OUT_TOKEN or
+                    handle_ptr.byte_offset == STD_ERR_TOKEN or
+                    handle_ptr.byte_offset == STD_IN_TOKEN))
+            {
+                sys_st.win_last_error = 6;
+                return try retSigned(vm, ret_ty, 0);
+            }
+            const os_h = resolveWinOsHandle(vm, handle_ptr) orelse {
+                sys_st.win_last_error = 6;
+                return try retSigned(vm, ret_ty, 0);
+            };
+            var csbi_bytes: [22]u8 align(2) = @splat(0);
+            const ok = win32.GetConsoleScreenBufferInfo(os_h, &csbi_bytes);
+            sys_st.win_last_error = win32.GetLastError();
+            if (ok != 0) {
+                try vm.writeScalarBytes(argPtr(vm, frame_idx, call_site, 1), 0, &csbi_bytes);
+            }
+            return try retSigned(vm, ret_ty, ok);
+        },
         .win_get_file_type => {
             const h_ptr = argPtr(vm, frame_idx, call_site, 0);
             if (h_ptr.alloc_id == vm.dangling_empty_alloc and
@@ -2546,6 +2597,31 @@ fn evalWindowsHostOp(
             return retPtr(.{ .alloc_id = sys_st.cmdline_w_alloc, .byte_offset = 0 });
         },
         .win_get_environment_strings_w => {
+            if (vm.options.environ_map) |env_map| {
+                var block_units: std.ArrayListUnmanaged(u16) = .empty;
+                defer block_units.deinit(vm.allocator);
+                var env_it = env_map.iterator();
+                while (env_it.next()) |env_kv| {
+                    const key_u16 = std.unicode.wtf8ToWtf16LeAlloc(vm.allocator, env_kv.key_ptr.*) catch
+                        return error.OutOfMemory;
+                    defer vm.allocator.free(key_u16);
+                    const val_u16 = std.unicode.wtf8ToWtf16LeAlloc(vm.allocator, env_kv.value_ptr.*) catch
+                        return error.OutOfMemory;
+                    defer vm.allocator.free(val_u16);
+                    block_units.appendSlice(vm.allocator, key_u16) catch return error.OutOfMemory;
+                    block_units.append(vm.allocator, '=') catch return error.OutOfMemory;
+                    block_units.appendSlice(vm.allocator, val_u16) catch return error.OutOfMemory;
+                    block_units.append(vm.allocator, 0) catch return error.OutOfMemory;
+                }
+                if (block_units.items.len == 0) {
+                    block_units.append(vm.allocator, 0) catch return error.OutOfMemory;
+                }
+                block_units.append(vm.allocator, 0) catch return error.OutOfMemory;
+                const aid = try vm.allocMemory(block_units.items.len * 2, 1, true, false, false, 0, span);
+                const out_ptr = SymbolicPtr{ .alloc_id = aid, .byte_offset = 0 };
+                try writeVmWideUnits(vm, out_ptr, block_units.items);
+                return retPtr(out_ptr);
+            }
             const raw_env = win32.GetEnvironmentStringsW() orelse return retPtr(SymbolicPtr.NULL);
             defer _ = win32.FreeEnvironmentStringsW(raw_env);
             var len_units: usize = 0;
@@ -2573,6 +2649,23 @@ fn evalWindowsHostOp(
             const out_ptr = argPtr(vm, frame_idx, call_site, 1);
             const cap_w: u32 = @truncate(try argU64(vm, frame_idx, call_site, 2));
             if (cap_w > 65_536) return error.ResourceLimitExceeded;
+            if (vm.options.environ_map) |env_map| {
+                if (std.unicode.wtf16LeToWtf8Alloc(vm.allocator, key_w)) |key_wtf8| {
+                    defer vm.allocator.free(key_wtf8);
+                    if (env_map.get(key_wtf8)) |mapped_val| {
+                        const val_w = std.unicode.wtf8ToWtf16LeAllocZ(vm.allocator, mapped_val) catch
+                            return error.OutOfMemory;
+                        defer vm.allocator.free(val_w);
+                        sys_st.win_last_error = 0;
+                        const val_units: u32 = @intCast(val_w.len);
+                        if (out_ptr.alloc_id.isNullOrNone() or cap_w == 0 or val_units + 1 > cap_w) {
+                            return try retUnsigned(vm, ret_ty, val_units + 1);
+                        }
+                        try writeVmWideUnits(vm, out_ptr, val_w[0 .. val_w.len + 1]);
+                        return try retUnsigned(vm, ret_ty, val_units);
+                    }
+                } else |_| {}
+            }
             if (out_ptr.alloc_id.isNullOrNone() or cap_w == 0) {
                 const req = win32.GetEnvironmentVariableW(key_w.ptr, null, 0);
                 sys_st.win_last_error = win32.GetLastError();
@@ -5091,6 +5184,15 @@ fn evalPosixHostOp(
             if (sys_st.posix_env_ptrs.get(key_z)) |cached_ptr| {
                 return retPtr(cached_ptr);
             }
+            if (vm.options.environ_map) |env_map| {
+                if (env_map.get(key_z)) |mapped_val| {
+                    const owned_key = vm.allocator.dupe(u8, key_z) catch return error.OutOfMemory;
+                    errdefer vm.allocator.free(owned_key);
+                    const vm_str = try allocVmCString(vm, mapped_val, span);
+                    sys_st.posix_env_ptrs.put(vm.allocator, owned_key, vm_str) catch return error.OutOfMemory;
+                    return retPtr(vm_str);
+                }
+            }
             if (builtin.os.tag == .linux) {
                 if (try lookupLinuxHostEnvAlloc(vm.allocator, key_z)) |host_val| {
                     defer vm.allocator.free(host_val);
@@ -5120,6 +5222,8 @@ fn evalPosixHostOp(
             if (overwrite == 0) {
                 if (sys_st.posix_env_ptrs.get(key_z)) |existing_ptr| {
                     if (!existing_ptr.alloc_id.isNullOrNone()) return try retSigned(vm, ret_ty, 0);
+                } else if (vm.options.environ_map != null and vm.options.environ_map.?.contains(key_z)) {
+                    return try retSigned(vm, ret_ty, 0);
                 } else if (builtin.os.tag == .linux) {
                     if (try lookupLinuxHostEnvAlloc(vm.allocator, key_z)) |existing_host| {
                         vm.allocator.free(existing_host);
@@ -5149,6 +5253,9 @@ fn evalPosixHostOp(
                 sys_st.posix_env_ptrs.put(vm.allocator, owned_key, SymbolicPtr.NULL) catch return error.OutOfMemory;
             }
             if (builtin.os.tag == .macos) _ = darwin_c.unsetenv(key_z.ptr);
+            return try retSigned(vm, ret_ty, 0);
+        },
+        .crt_atexit => {
             return try retSigned(vm, ret_ty, 0);
         },
         .posix_writev => {
@@ -5293,11 +5400,46 @@ fn evalPosixHostOp(
             return null;
         },
         .posix_ioctl => {
+            const fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
+            const req_code: u64 = try argU64(vm, frame_idx, call_site, 1);
+            if (fd <= 2) {
+                _ = try setVmErrno(vm, 25, span);
+                return try retSigned(vm, ret_ty, -1);
+            }
+            const is_tiocgwinsz = (builtin.os.tag == .linux and req_code == 0x5413) or
+                (builtin.os.tag == .macos and req_code == 0x4008_7468);
+            if (is_tiocgwinsz and call_site.args_len >= 3) {
+                var winsize_words: [4]u16 = .{ 0, 0, 0, 0 };
+                const rc: i64 = if (builtin.os.tag == .linux)
+                    try finishLinuxSyscall(
+                        vm,
+                        std.os.linux.ioctl(fd, @truncate(req_code), @intFromPtr(&winsize_words)),
+                        span,
+                    )
+                else if (builtin.os.tag == .macos) blk_mac: {
+                    const mac_res = darwin_c.ioctl(fd, @intCast(req_code), &winsize_words);
+                    if (mac_res < 0) _ = try setVmErrno(vm, darwin_c.__error().*, span);
+                    break :blk_mac mac_res;
+                } else return null;
+                if (rc == 0) {
+                    try vm.writeScalarBytes(
+                        argPtr(vm, frame_idx, call_site, 2),
+                        0,
+                        std.mem.asBytes(&winsize_words),
+                    );
+                }
+                return try retSigned(vm, ret_ty, rc);
+            }
             if (builtin.os.tag == .linux) {
-                const fd: i32 = @truncate(try argI64(vm, frame_idx, call_site, 0));
-                const req: u32 = @truncate(try argU64(vm, frame_idx, call_site, 1));
-                const arg_val: usize = if (call_site.args_len >= 3) @intCast(try argU64(vm, frame_idx, call_site, 2)) else 0;
-                const rc = try finishLinuxSyscall(vm, std.os.linux.ioctl(fd, req, arg_val), span);
+                const arg_val: usize = if (call_site.args_len >= 3)
+                    @intCast(try argU64(vm, frame_idx, call_site, 2))
+                else
+                    0;
+                const rc = try finishLinuxSyscall(
+                    vm,
+                    std.os.linux.ioctl(fd, @truncate(req_code), arg_val),
+                    span,
+                );
                 return try retSigned(vm, ret_ty, rc);
             }
             return null;

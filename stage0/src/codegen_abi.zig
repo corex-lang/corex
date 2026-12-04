@@ -975,6 +975,14 @@ pub const CodegenBackend = union(enum) {
         };
     }
 
+    /// Returns `true` if `self` has `--fuzz` `SanitizerCoverage` instrumentation enabled.
+    pub inline fn isFuzzInstrumented(self: CodegenBackend) bool {
+        return switch (self) {
+            .tier_a_c99 => |cfg| cfg.is_fuzz_instrumented,
+            .tier_b_llvm => |cfg| cfg.is_fuzz_instrumented,
+        };
+    }
+
     /// Dispatches `input` to Tier A (`codegen_c`) or Tier B (`codegen_llvm`) without dynamic vtables.
     pub fn emitModule(
         self: CodegenBackend,

@@ -17,7 +17,7 @@ It serves two roles:
 
 ## 2. Cross-Language Capability Matrix
 
-Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `stage0/` + `core/` + `stdlib/cx/` + `vscode-ext-corex` (`Phases 0–11.2b`); **`[v0.0.1]`** = scheduled in `Phases 11.3–12` prior to initial release; **`[0.x]`** = scheduled in `Phase 13.0–13.4` prior to `v1.0.0`.
+Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `stage0/` + `core/` + `stdlib/cx/` + `vscode-ext-corex` (`Phases 0–11.3`); **`[v0.0.1]`** = scheduled in `Phase 12` prior to initial release; **`[0.x]`** = scheduled in `Phase 13.0–13.4` prior to `v1.0.0`.
 
 | Dimension | CoreX | Rust | Zig | C23 / C++23 | Go | Python |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -33,7 +33,7 @@ Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `st
 | **Zero-SDK Cross-Compilation & Wasm** | **11 targets + embedded `lld` + `.def`→`.lib` + `< 10 KB` `.wasm`** `[Live]` | Needs target linkers / MSVC SDK / `wasm-bindgen` | Built-in (`~45–50 MB` compiler archive) | Per-target cross-SDKs & sysroots | Built-in (`2–10 MB+` `.wasm` / binaries) | Interpreter / heavy bundlers |
 | **Structured Concurrency & Frame Caps** | **`<= 16 KiB` stackless `async`/`await` + `@linear` `TaskGroup` (`E0309`, `E0317`)** `[Live]` | Unstructured `tokio::spawn` + `Pin<&mut Self>` + `'static` | Rebuilding `Io` interface (no `async`/`await`) | `std::coroutine` (heap HALO lottery, no race proofs) | Unstructured goroutines (GC + data races) | `asyncio` (slow, unverified cancellation) |
 | **Compile-Time Execution (`comptime`)** | **Hermetic `MirVm` with spatial/temporal provenance & step caps** `[Live]` | Restricted `const fn` + slow proc-macros | Unrestricted `comptime` (no fuel/sandbox cap by default) | `constexpr` / template metaprogramming | None (`go generate`) | Import-time execution |
-| **Built-In Deterministic `--sim` & `--fuzz`** | **First-class `test` / `bench` + `--sim --seed` + `--fuzz`** `[Live]`/`[v0.0.1]` | External crates (`cargo-fuzz`, `loom`, `turmoil`) | `std.testing.fuzz` (no virtual-time sim) | External (`libFuzzer`, custom harnesses) | `go test -fuzz` (no deterministic sim) | `hypothesis` / `atheris` |
+| **Built-In Deterministic `--sim` & `--fuzz`** | **First-class `test` / `bench` + `--sim --seed` + `--fuzz` + internal shrinker** `[Live]` | External crates (`cargo-fuzz`, `loom`, `turmoil`) | `std.testing.fuzz` (no virtual-time sim) | External (`libFuzzer`, custom harnesses) | `go test -fuzz` (no deterministic sim) | `hypothesis` / `atheris` |
 | **Installed Toolchain Footprint** | **`< 1 MB` self-hosted binary + tree-shaken `cx.*` stdlib** `[v0.0.1]` | `~800 MB–1.5 GB` (`rustup` + `rustc` + `cargo` + std rlibs) | `~45–50 MB` compressed (`libclang`/C++ headers) | `~500 MB–2 GB` (Clang/GCC/MSVC SDKs) | `~70–150 MB` | `~50–120 MB` |
 | **Dev Rebuild & Stateful Hot-Reload** | **Incremental `CompilerDb` + `< 10 ms` `corex lsp` `[Live]` + `< 5 ms` `--watch` `[0.x]`** | Slow (`cargo check` / `rust-analyzer` RAM bloat) | Fast incremental builds under active work | Slow header reparsing / `clangd` index lag | Fast (`go build` / `gopls`) | Instant startup, slow runtime |
 | **Compiler-Integrated Linter & Hygiene** | **44 warning-only `W0xxx` rules (`26` `Auto` + `7` `Unsafe` fixes + self-cleaning `@expect`)** `[Live]` | Separate `clippy` pass (`#[allow]` rots unless `#[expect]`) | Minimal compiler warnings (no built-in linter) | External `clang-tidy` (slow AST reparse, noisy `#pragma`s) | `go vet` + external `golangci-lint` | External `ruff` / `pylint` (`# noqa` drift) |
@@ -105,7 +105,13 @@ CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swi
 -   **Sub-Millisecond `corex lsp` Over `CompilerDb` (`DR-12`, `DR-17`):** Built directly into the single `corex` binary with zero external daemons, delivering `< 10 ms` P99 keystroke-to-diagnostic, completion, semantic-token delta, hygienic cross-file rename, and `DR-17` hover cards showing inferred capabilities (`[fs, net, unsafe_op]` or `none (pure)`), `@no_alloc`/`@no_panic` verification status, and exact `@max_stack(N)` frame byte budgets on 100,000-LOC workspaces.
 -   **Compiler-Integrated Linter & Supply-Chain Capability Auditor (`corex check`, `DR-25`):** Evaluates 44 zero-false-positive warning-only rules (`W00xx`–`W05xx`, bijectively mapped to `kebab-case` names) in the single shared `CompilerDb` pass with `26` `Auto` (`--fix`) and `7` `Unsafe` (`--fix-unsafe`) transactional multi-pass rewrites, self-cleaning 4-scope `@expect(rule, reason: "…")` (`W0002` when stale; `W0004` preferring `@expect` over unconditional `@allow`), `[lint]` `disable = […]` package opt-out, `--deny-warnings`, `corex check --caps` package capability matrices, and `corex check --explain-caps` shortest BFS call-chain witnesses (`[Live]`).
 -   **3-Tier Zero-Legacy `corex upgrade` Engine (`DR-14`, `UR-21-00`–`UR-24-06`):** Automatically rewrites legacy syntax, `TypeId`-resolved idioms, `@deprecated` / `@fix_inline` library calls, and `corex.toml` / `corex.lock` manifests (`--accept-caps` without ever overriding `deny_caps`) while preserving 100% of comments and rolling back atomically if syntax errors increase.
--   **Zero-Dependency `< 25 KB` Official VS Code & OpenVSX Extension (`vscode-ext-corex` `v1.0.0`):** Ships a non-backtracking CoreX v1.0 TextMate grammar (highlighting `/#` & `/|` docstrings, bright-red `{placeholder}` spans in plain `"…"`, and nested `{expr}` scopes in `f"…"` / `f#"…"#`) paired with a zero-runtime-dependency `corex lsp` and `corex fmt` client featuring full `f"…"` hole IntelliSense, `1px` multiline strip-margin guides, `0.58` opacity dimming on `_ = ident;` discards and `_unused` bindings, custom MVS/SAST semantic token modifiers, and Workspace Trust gating (`[Live]` locally; Marketplace release in Stage `L1`).
+-   **Zero-Dependency `< 25 KB` Official VS Code & OpenVSX Extension (`vscode-ext-corex` `v1.0.0`):** Ships a non-backtracking CoreX v1.0 TextMate grammar (highlighting `/#` & `/|` docstrings, bright-red `{placeholder}` spans in plain `"…"`, and nested `{expr}` scopes in `f"…"` / `f#"…"#`) paired with a zero-runtime-dependency `corex lsp` and `corex fmt` client featuring full `f"…"` hole IntelliSense, `▸ Run test` / `▸ Run bench` CodeLens, `1px` multiline strip-margin guides, `0.58` opacity dimming on `_ = ident;` discards and `_unused` bindings, custom MVS/SAST semantic token modifiers, and Workspace Trust gating (`[Live]` locally; Marketplace release in Stage `L1`).
+
+### 3.10 Zero-Allocation CLI, SIMD/Lossless Codecs, Deterministic `--sim` / `--fuzz` & MAD Benchmarking (`[Live]`)
+
+-   **Zero-Heap `@cli_command` DFA & Monochrome Unicode Renderer (`cx.cli`):** Compiles `@cli_command`, `@cli_subcommand`, `@arg`, and `@flag` schemas into `.rodata` help menus and `bash`/`zsh`/`fish`/`pwsh` completions at `comptime` (`E0510` on duplicate/unsorted flags), parses `argv` with `0` heap allocations (`195 B` stack OSA `<= 2` typo suggestions), and renders 8-lane multiline diagnostics, box tables, and `@no_alloc` Myers unified diffs (`< 4 KB` freestanding `.wasm`, `~71 KiB` native CLI).
+-   **`simdjson`-Class 64-Byte Tape JSON, Lossless `#soa` TOML v1.1 & `@secret`-Safe `@derive` (`cx.serde`):** Unifies zero-copy `8 B` `TapeWord` JSON (`4 x Simd[u8, 16]` + borrow-free SWAR, `Schubfach` / `Eisel–Lemire` floats, bounded LSP `Content-Length` framing), lossless `#soa` `8 B` `TomlToken` + `16 B` `TomlCstNode` TOML v1.1 (`TomlEditor` surgical edits preserving every `#` comment), and OOM-DoS-capped LEB128/ZigZag binary wire encoding – while rejecting `@secret` serialization at compile time (`E0402`).
+-   **FoundationDB-Style `--sim`, `SanCov` + `TORC8` `--fuzz` & `1.4826 * MAD` `corex bench` (`cx.test`, `cx.bench`):** Executes multi-seed deterministic virtual-clock, `SimVfs` crash-rollback, and `0..N_alloc` `System`+`Arena` OOM countdown simulations (`W0332` under `--sim-strict`), greybox `SanCov` + `TORC8` I2S fuzzing with `@derive(Arbitrary)` `ChoiceSpan` 5-pass internal shortlex shrinking, and `@no_alloc` MAD-trimmed microbenchmarks reporting `allocs/op`, `Peak Mem`, and untrimmed `P95`/`P99` tail latencies.
 
 ---
 
@@ -542,5 +548,58 @@ pub fn run_sandboxed_tool(sandbox_root: Path, rel_cfg: str, tool_exe: Path) -> O
         .arg(flag_line)
         .stdout(Stdio.piped())
         .output()
+}
+```
+
+### Showcase 14: Zero-Alloc `@cli_command`, Lossless `TomlEditor` & Built-In `--sim` / `--fuzz` / `bench` (`[Live]`)
+
+```cx
+/# Zero-Alloc CLI Schema, `@secret`-Guarded `@derive(Serialize, Deserialize)`, and Built-In Verification (`STD-04`)
+
+use cx.cli;
+use cx.mem.Arena;
+use cx.serde.{self, json};
+use cx.str.String;
+use cx.test.assert_eq;
+
+@derive(Copy, Equatable)
+@cli_command(name: "cx-serve", version: "0.1.0", about: "Zero-alloc CLI demo")
+pub struct ServeOpts {
+    @arg(short: .Some('j'), long: "jobs", value_name: "N", help: "Worker threads")
+    pub jobs: u16 = 4,
+    @flag(short: .Some('q'), long: "quiet", help: "Suppress banner", negatable: true)
+    pub quiet: bool = false,
+}
+
+@derive(Equatable, Debug, Serialize, Deserialize, Arbitrary) @serde(deny_unknown_fields: true)
+pub struct ServiceConfig {
+    @serde(rename: .Some("service-name"))
+    pub name: String,
+    pub port: u16 = 8080,
+}
+
+test "zero-alloc CLI and zero-copy SIMD JSON round-trip" {
+    let argv: [str; 3] = ["cx-serve", "-j", "8"];
+    let opts = cli.parse_from_slice[ServeOpts](&argv) catch unreachable;
+    assert_eq(opts.jobs, 8_u16);
+
+    var arena = Arena.new();
+    defer own arena.release();
+    let cfg = json.from_str[ServiceConfig](
+        &mut arena,
+        "{\"service-name\":\"edge\",\"port\":9000}",
+    ) catch unreachable;
+    assert_eq(cfg.port, 9000_u16);
+}
+
+bench "SIMD JSON tape parse (zero heap allocs)" (bencher: &mut Bencher) {
+    var arena = Arena.new();
+    defer own arena.release();
+    bencher.iter(|| -> usize {
+        let cp = arena.checkpoint();
+        defer arena.restore(cp);
+        let tape = json.parse_tape(&mut arena, b"{\"ok\":true,\"n\":42}") catch unreachable;
+        tape.words.len()
+    });
 }
 ```

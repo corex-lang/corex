@@ -257,7 +257,7 @@ const CModuleEmitter = struct {
     is_in_c_abi_body: bool = false,
     /// `true` when `@tls_scratch_ptr()` is referenced (`64 B` zero-initialized TLS).
     has_tls_scratch: bool = false,
-    /// `true` when `@tls_alloc_state()` is referenced (`256 B` zero-initialized TLS).
+    /// `true` when `@tls_alloc_state()` is referenced (`384 B` zero-initialized TLS).
     has_tls_alloc: bool = false,
     /// `true` when `@sys_mmap` / `@sys_munmap` virtual memory helpers are referenced.
     has_sys_mmap: bool = false,
@@ -587,18 +587,39 @@ const C99_RUNTIME_PREAMBLE: []const u8 =
     \\
 ;
 
-/// Standalone C99 `SanitizerCoverage` runtime shim (`RDG-18`, Windows COFF `.SCOV$*` anchors + edge stats).
-pub const SANCOV_SHIM_C_SOURCE: []const u8 =
+/// Windows PE/COFF `.SCOV$*` / `.SCOVP$*` section boundary anchors linked when user `cx.fuzz` owns SanCov hooks.
+pub const SANCOV_WIN32_ANCHORS_C_SOURCE: []const u8 =
+    \\#include <stdint.h>
+    \\
+    \\#if defined(_WIN32)
+    \\extern __attribute__((section(".SCOV$CA"), aligned(8))) uint64_t __start___sancov_cntrs;
+    \\extern __attribute__((section(".SCOV$CZ"), aligned(1))) uint8_t __stop___sancov_cntrs;
+    \\extern __attribute__((section(".SCOVP$A"), aligned(8))) const uint64_t __start___sancov_pcs;
+    \\extern __attribute__((section(".SCOVP$Z"), aligned(1))) const uint8_t __stop___sancov_pcs;
+    \\__attribute__((section(".SCOV$CA"), aligned(8))) uint64_t __start___sancov_cntrs = 0u;
+    \\__attribute__((section(".SCOV$CZ"), aligned(1))) uint8_t __stop___sancov_cntrs = 0u;
+    \\__attribute__((section(".SCOVP$A"), aligned(8))) const uint64_t __start___sancov_pcs = 0u;
+    \\__attribute__((section(".SCOVP$Z"), aligned(1))) const uint8_t __stop___sancov_pcs = 0u;
+    \\#endif
+    \\
+;
+
+/// Standalone C99 `SanitizerCoverage` fallback runtime shim (`RDG-18`, linked when `cx.fuzz` is absent).
+pub const SANCOV_STANDALONE_FALLBACK_C_SOURCE: []const u8 =
     \\#include <stdint.h>
     \\#include <stddef.h>
     \\#include <stdlib.h>
     \\#include <stdio.h>
     \\
     \\#if defined(_WIN32)
+    \\extern __attribute__((section(".SCOV$CA"), aligned(8))) uint64_t __start___sancov_cntrs;
+    \\extern __attribute__((section(".SCOV$CZ"), aligned(1))) uint8_t __stop___sancov_cntrs;
+    \\extern __attribute__((section(".SCOVP$A"), aligned(8))) const uint64_t __start___sancov_pcs;
+    \\extern __attribute__((section(".SCOVP$Z"), aligned(1))) const uint8_t __stop___sancov_pcs;
     \\__attribute__((section(".SCOV$CA"), aligned(8))) uint64_t __start___sancov_cntrs = 0u;
     \\__attribute__((section(".SCOV$CZ"), aligned(1))) uint8_t __stop___sancov_cntrs = 0u;
-    \\__attribute__((section(".SCOVP$A"), aligned(8))) uint64_t __start___sancov_pcs = 0u;
-    \\__attribute__((section(".SCOVP$Z"), aligned(1))) uint8_t __stop___sancov_pcs = 0u;
+    \\__attribute__((section(".SCOVP$A"), aligned(8))) const uint64_t __start___sancov_pcs = 0u;
+    \\__attribute__((section(".SCOVP$Z"), aligned(1))) const uint8_t __stop___sancov_pcs = 0u;
     \\#endif
     \\
     \\static uint8_t *_cx_sancov_start = NULL;
@@ -656,6 +677,9 @@ pub const SANCOV_SHIM_C_SOURCE: []const u8 =
     \\}
     \\
 ;
+
+/// Canonical alias for the standalone `SanitizerCoverage` fallback shim.
+pub const SANCOV_SHIM_C_SOURCE: []const u8 = SANCOV_STANDALONE_FALLBACK_C_SOURCE;
 
 /// Static 128-bit integer and UB-free scalar arithmetic helpers for Tier A C99.
 const C99_ARITH_HELPERS: []const u8 =
@@ -3572,7 +3596,7 @@ fn emitRodataAndDevSeam(emitter: *CModuleEmitter, dev_seam_out: *?[]u8) !void {
     }
     if (emitter.has_tls_alloc) {
         try emitter.writeAll(
-            "static CX_THREAD_LOCAL uint64_t __attribute__((aligned(16))) _cx_tls_alloc_buf[32] = {0};\n",
+            "static CX_THREAD_LOCAL uint64_t __attribute__((aligned(16))) _cx_tls_alloc_buf[48] = {0};\n",
         );
     }
     if (emitter.has_sys_mmap) {
@@ -5349,10 +5373,20 @@ fn isBodyExternallyVisible(emitter: *const CModuleEmitter, body: *const MirBody)
     return ffi_meta.wasm_export_name.len > 0;
 }
 
+/// Returns `true` when `body` carries `@no_fuzz_instrument` (`disable_sanitizer_instrumentation`).
+fn isBodyNoFuzzInstrumentC(emitter: *const CModuleEmitter, body: *const MirBody) bool {
+    return body.is_no_fuzz_instrument or
+        (!body.symbol_index.isNone() and
+            body.symbol_index.asInt() < emitter.input.sym_table.symbols.items.len and
+            emitter.input.sym_table.getSymbol(body.symbol_index).sym_extra_flags.is_no_fuzz_instrument);
+}
+
 /// Resolves the C99 storage and inline specifier prefix (`static `, `__attribute__((always_inline)) inline `, etc.).
 fn resolveBodyStoragePrefixC(emitter: *const CModuleEmitter, body: *const MirBody) []const u8 {
     const is_ext_vis = isBodyExternallyVisible(emitter, body);
-    if (!body.symbol_index.isNone() and
+    const force_fuzz_noinline = emitter.cfg.is_fuzz_instrumented and isBodyNoFuzzInstrumentC(emitter, body);
+    if (!force_fuzz_noinline and
+        !body.symbol_index.isNone() and
         body.symbol_index.asInt() < emitter.input.sym_table.symbols.items.len)
     {
         const sym_rec = emitter.input.sym_table.getSymbol(body.symbol_index).*;
@@ -5379,8 +5413,26 @@ fn emitBodyFunctionAttributesC(
     body: *const MirBody,
     is_definition: bool,
 ) !void {
+    const is_no_fuzz = isBodyNoFuzzInstrumentC(emitter, body);
+    const force_fuzz_noinline = emitter.cfg.is_fuzz_instrumented and is_no_fuzz;
+    if (is_no_fuzz) {
+        try emitter.writeAll(
+            "#if defined(__has_attribute)\n" ++
+                "#if __has_attribute(disable_sanitizer_instrumentation)\n" ++
+                "__attribute__((disable_sanitizer_instrumentation))\n" ++
+                "#endif\n" ++
+                "#endif\n",
+        );
+    }
+
     if (body.symbol_index.isNone() or
-        body.symbol_index.asInt() >= emitter.input.sym_table.symbols.items.len) return;
+        body.symbol_index.asInt() >= emitter.input.sym_table.symbols.items.len)
+    {
+        if (force_fuzz_noinline) {
+            try emitter.writeAll("__attribute__((noinline)) ");
+        }
+        return;
+    }
     const sym_rec = emitter.input.sym_table.getSymbol(body.symbol_index).*;
     const ffi_meta = extractSymFfiMeta(emitter, body.symbol_index);
 
@@ -5408,7 +5460,7 @@ fn emitBodyFunctionAttributesC(
         try emitter.writeAll("__attribute__((cold)) ");
     }
 
-    if (sym_rec.extra_flags.is_noinline or sym_rec.inlineMode() == .never) {
+    if (force_fuzz_noinline or sym_rec.extra_flags.is_noinline or sym_rec.inlineMode() == .never) {
         try emitter.writeAll("__attribute__((noinline)) ");
     }
 
@@ -6539,6 +6591,12 @@ fn emitFmtHelperDefinition(emitter: *CModuleEmitter, fmt_ty: TypeId) !void {
         );
         return;
     }
+    if (fmt_ty == .bencher_ty) {
+        try emitter.writeAll(
+            "    _cx_rt_buf_pad_str(_out_b, (const uint8_t *)\"Bencher\", 7u, _spec_lo, _spec_hi, 0u);\n}\n",
+        );
+        return;
+    }
     if (fmt_ty == .task_group_base_ty or
         fmt_ty == .task_handle_base_ty or
         emitter.input.pool.isTaskGroupType(fmt_ty) or
@@ -6965,6 +7023,16 @@ fn resolvePlaceResultType(emitter: *CModuleEmitter, body: *const MirBody, place_
                     };
                 } else if (cur_ty == .fmt_spec_ty) {
                     cur_ty = if (proj.payload == 0) .u32_ty else .u16_ty;
+                } else if (cur_ty == .bencher_ty) {
+                    cur_ty = if (proj.payload == 0)
+                        (emitter.input.pool.lookupSimpleExisting(
+                            .raw_ptr_ty,
+                            .{ .is_copy = true, .is_sized = true },
+                            TypeId.opaque_ty.toU32(),
+                            1,
+                        ) orelse .usize_ty)
+                    else
+                        .usize_ty;
                 } else if (node.tag == .union_ty) {
                     cur_ty = resolveUnionFieldType(emitter, cur_ty, proj.payload);
                 } else if (emitter.resolver.getFieldByDeclOrdinal(cur_ty, proj.payload) catch null) |fld| {
@@ -7213,6 +7281,25 @@ fn lowerPlaceC(emitter: *CModuleEmitter, body: *const MirBody, place_id: PlaceId
                         else => "precision_or_none",
                     };
                     const fld_ty: TypeId = if (proj.payload == 0) .u32_ty else .u16_ty;
+                    const next_expr = try std.fmt.allocPrint(
+                        emitter.allocator,
+                        "(({s}).{s})",
+                        .{ cur_expr, fld_name },
+                    );
+                    emitter.allocator.free(cur_expr);
+                    cur_expr = next_expr;
+                    cur_ty = fld_ty;
+                } else if (cur_ty == .bencher_ty) {
+                    const fld_name = if (proj.payload == 0) "state_ptr" else "iters";
+                    const fld_ty: TypeId = if (proj.payload == 0)
+                        (emitter.input.pool.lookupSimpleExisting(
+                            .raw_ptr_ty,
+                            .{ .is_copy = true, .is_sized = true },
+                            TypeId.opaque_ty.toU32(),
+                            1,
+                        ) orelse .usize_ty)
+                    else
+                        .usize_ty;
                     const next_expr = try std.fmt.allocPrint(
                         emitter.allocator,
                         "(({s}).{s})",
@@ -8447,10 +8534,11 @@ fn emitMirInstC(
                         defer emitter.allocator.free(dst_c);
                         const tmp_id = emitter.nextTempId();
                         if (bytes.len == 0) {
+                            const empty_cast = if (sl_ty == .str_ty) "(uint8_t *)" else "(void *)";
                             try emitter.print(
-                                "    {{ static const {s} _sref_{d} = {{ (uint8_t *)_cx_empty_rodata, 0u }}; " ++
+                                "    {{ static const {s} _sref_{d} = {{ {s}_cx_empty_rodata, 0u }}; " ++
                                     "_v_{d} = ({s})&_sref_{d}; }}\n",
-                                .{ sl_c, tmp_id, dst_raw, dst_c, tmp_id },
+                                .{ sl_c, tmp_id, empty_cast, dst_raw, dst_c, tmp_id },
                             );
                         } else {
                             try emitter.print(
@@ -8487,9 +8575,16 @@ fn emitMirInstC(
                         }
                     } else {
                         if (bytes.len == 0) {
+                            const is_non_u8_slice = unwrapped != .str_ty and blk_sl: {
+                                const sl_inner = emitter.input.pool.getSliceRefInner(unwrapped) orelse unwrapped;
+                                const sl_node = emitter.input.pool.getNode(sl_inner);
+                                break :blk_sl (sl_node.tag == .slice_ty and
+                                    emitter.input.pool.unwrapUnderlyingType(TypeId.fromInt(sl_node.lhs)) != .u8_ty);
+                            };
+                            const ptr_cast = if (is_non_u8_slice) "(void *)" else "(uint8_t *)";
                             try emitter.print(
-                                "    _v_{d}.ptr = (uint8_t *)_cx_empty_rodata; _v_{d}.len = 0u;\n",
-                                .{ dst_raw, dst_raw },
+                                "    _v_{d}.ptr = {s}_cx_empty_rodata; _v_{d}.len = 0u;\n",
+                                .{ dst_raw, ptr_cast, dst_raw },
                             );
                         } else {
                             try emitter.print(
@@ -8618,6 +8713,14 @@ fn emitMirInstC(
                     else => "precision_or_none",
                 };
                 try emitter.print("    _v_{d} = _v_{d}.{s};\n", .{ dst_raw, inst.operands.lhs, fld_name });
+            } else if (agg_ty == .bencher_ty) {
+                const dst_c = try formatCType(emitter, inst.type_id);
+                defer emitter.allocator.free(dst_c);
+                const fld_name = if (inst.operands.rhs == 0) "state_ptr" else "iters";
+                try emitter.print(
+                    "    _v_{d} = ({s})(_v_{d}.{s});\n",
+                    .{ dst_raw, dst_c, inst.operands.lhs, fld_name },
+                );
             } else if (agg_ty == .str_ty or agg_tag == .slice_ty or agg_tag == .soa_slice_ty or
                 emitter.input.pool.isSliceRefType(agg_ty))
             {
@@ -10069,6 +10172,16 @@ fn emitAggregateMakeC(
                         else => "precision_or_none",
                     };
                     try emitter.print("    _v_{d}.{s} = _v_{d};\n", .{ dst_raw, fld_name, elem_raw });
+                }
+                return;
+            }
+            if (agg_ty == .bencher_ty) {
+                for (elems, 0..) |elem_raw, fld_i| {
+                    if (fld_i == 0) {
+                        try emitter.print("    _v_{d}.state_ptr = (void *)_v_{d};\n", .{ dst_raw, elem_raw });
+                    } else {
+                        try emitter.print("    _v_{d}.iters = (uintptr_t)_v_{d};\n", .{ dst_raw, elem_raw });
+                    }
                 }
                 return;
             }
@@ -11677,6 +11790,14 @@ fn emitIntrinsicOpC(
         .simd_shr_u8,
         .simd_shuffle,
         .simd_bitmask,
+        .black_box,
+        .refl_type_info,
+        .refl_type_info_id,
+        .refl_get_attr,
+        .refl_as_struct,
+        .refl_as_enum,
+        .refl_field_info,
+        .refl_variant_info,
         => try emitStd01IntrinsicOpC(emitter, body, dst_raw, ikind, inst, args),
     }
 }
@@ -13040,6 +13161,70 @@ fn emitStd01IntrinsicOpC(
                 },
             );
         },
+        .black_box => {
+            if (args.len < 1 or (try isZeroSizedType(emitter, inst.type_id))) return;
+            const unwrapped = emitter.input.pool.unwrapUnderlyingType(inst.type_id);
+            const dst_c = try formatCType(emitter, inst.type_id);
+            defer emitter.allocator.free(dst_c);
+            const src_ty = body.getInst(MirValueId.fromInt(args[0])).type_id;
+            const lhs_str = try std.fmt.allocPrint(emitter.allocator, "_v_{d}", .{dst_raw});
+            defer emitter.allocator.free(lhs_str);
+            const rhs_str = try std.fmt.allocPrint(emitter.allocator, "_v_{d}", .{args[0]});
+            defer emitter.allocator.free(rhs_str);
+            const lay = try emitter.resolver.resolveType(unwrapped);
+            const tmp_id = emitter.nextTempId();
+            if (emitter.cfg.target.isWasm()) {
+                try emitter.print("    {{ {s} _bb_in_{d};\n", .{ dst_c, tmp_id });
+                const bb_in_s = try std.fmt.allocPrint(emitter.allocator, "_bb_in_{d}", .{tmp_id});
+                defer emitter.allocator.free(bb_in_s);
+                try emitTypedValueAssignC(emitter, "      ", bb_in_s, inst.type_id, rhs_str, src_ty);
+                try emitter.print(
+                    "      volatile {s} _bb_v_{d} = _bb_in_{d};\n" ++
+                        "#if defined(__clang__) || defined(__GNUC__)\n" ++
+                        "      __asm__ volatile(\"\" : : : \"memory\");\n" ++
+                        "#endif\n" ++
+                        "      _v_{d} = _bb_v_{d}; }}\n",
+                    .{ dst_c, tmp_id, tmp_id, dst_raw, tmp_id },
+                );
+            } else {
+                const is_reg_scalar = lay.size_bytes <= emitter.cfg.target.ptrBytes() and
+                    !(try needsCompositeTypedef(emitter, unwrapped)) and
+                    unwrapped != .fmt_spec_ty and
+                    unwrapped != .fmt_args_ty and
+                    unwrapped != .bencher_ty;
+                if (is_reg_scalar) {
+                    try emitTypedValueAssignC(emitter, "    ", lhs_str, inst.type_id, rhs_str, src_ty);
+                    try emitter.print(
+                        "#if defined(__clang__) || defined(__GNUC__)\n" ++
+                            "    __asm__ volatile(\"\" : \"+r\"(_v_{d}));\n" ++
+                            "#else\n" ++
+                            "    {{ volatile {s} _bb_v_{d} = _v_{d}; _v_{d} = _bb_v_{d}; }}\n" ++
+                            "#endif\n",
+                        .{ dst_raw, dst_c, tmp_id, dst_raw, dst_raw, tmp_id },
+                    );
+                } else {
+                    try emitter.print("    {{ {s} _bb_s_{d};\n", .{ dst_c, tmp_id });
+                    const bb_s_name = try std.fmt.allocPrint(emitter.allocator, "_bb_s_{d}", .{tmp_id});
+                    defer emitter.allocator.free(bb_s_name);
+                    try emitTypedValueAssignC(emitter, "      ", bb_s_name, inst.type_id, rhs_str, src_ty);
+                    try emitter.print(
+                        "#if defined(__clang__) || defined(__GNUC__)\n" ++
+                            "      void *_bb_p_{d} = (void *)&_bb_s_{d};\n" ++
+                            "      __asm__ volatile(\"\" : \"+r\"(_bb_p_{d}) : : \"memory\");\n" ++
+                            "      memcpy(&_v_{d}, _bb_p_{d}, sizeof(_v_{d}));\n" ++
+                            "#else\n" ++
+                            "      volatile {s} _bb_v_{d} = _bb_s_{d}; _v_{d} = _bb_v_{d};\n" ++
+                            "#endif\n" ++
+                            "    }}\n",
+                        .{
+                            tmp_id, tmp_id,  tmp_id, dst_raw,
+                            tmp_id, dst_raw, dst_c,  tmp_id,
+                            tmp_id, dst_raw, tmp_id,
+                        },
+                    );
+                }
+            }
+        },
         else => {},
     }
 }
@@ -13764,7 +13949,7 @@ fn emitMirTerminatorC(
                 if (abi_cal_ret_ty != cal_ret_unwrapped) {
                     const abi_ret_c = try formatCType(emitter, abi_cal_ret_ty);
                     defer emitter.allocator.free(abi_ret_c);
-                    try emitter.print("{s} _tr_rv = ", .{abi_ret_c});
+                    try emitter.print("{s} _tr_rv_b{d} = ", .{ abi_ret_c, bb_id.asInt() });
                     ret_transparent_wrap = .{
                         .dst_id = dst_id,
                         .dst_ty = dst_ty,
@@ -13781,7 +13966,7 @@ fn emitMirTerminatorC(
                         {
                             try emitter.print("_v_{d} = ({s})", .{ dst_id, dst_c });
                         } else {
-                            try emitter.print("{s} _icf_rv = ", .{cal_c});
+                            try emitter.print("{s} _icf_rv_b{d} = ", .{ cal_c, bb_id.asInt() });
                             ret_icf_memcpy_dst = dst_id;
                         }
                     } else {
@@ -13835,7 +14020,9 @@ fn emitMirTerminatorC(
                 }
             }
             if (ret_transparent_wrap) |tr_wrap| {
-                const wrapped_rv = try formatWrapTransparentExprC(emitter, tr_wrap.cal_ty, "_tr_rv", 0);
+                var tr_rv_buf: [32]u8 = undefined;
+                const tr_rv_name = std.fmt.bufPrint(&tr_rv_buf, "_tr_rv_b{d}", .{bb_id.asInt()}) catch "_tr_rv";
+                const wrapped_rv = try formatWrapTransparentExprC(emitter, tr_wrap.cal_ty, tr_rv_name, 0);
                 defer emitter.allocator.free(wrapped_rv);
                 if (tr_wrap.dst_ty == tr_wrap.cal_ty) {
                     try emitter.print("    _v_{d} = {s};\n", .{ tr_wrap.dst_id, wrapped_rv });
@@ -13843,13 +14030,13 @@ fn emitMirTerminatorC(
                     const cal_wrap_c = try formatCType(emitter, tr_wrap.cal_ty);
                     defer emitter.allocator.free(cal_wrap_c);
                     try emitter.print(
-                        "    {s} _icf_tr = {s}; memcpy(&_v_{d}, &_icf_tr, sizeof(_v_{d}));\n",
-                        .{ cal_wrap_c, wrapped_rv, tr_wrap.dst_id, tr_wrap.dst_id },
+                        "    {s} _icf_tr_b{d} = {s}; memcpy(&_v_{d}, &_icf_tr_b{d}, sizeof(_v_{d}));\n",
+                        .{ cal_wrap_c, bb_id.asInt(), wrapped_rv, tr_wrap.dst_id, bb_id.asInt(), tr_wrap.dst_id },
                     );
                 }
             }
             if (ret_icf_memcpy_dst) |dst_id| {
-                try emitter.print("    memcpy(&_v_{d}, &_icf_rv, sizeof(_v_{d}));\n", .{ dst_id, dst_id });
+                try emitter.print("    memcpy(&_v_{d}, &_icf_rv_b{d}, sizeof(_v_{d}));\n", .{ dst_id, bb_id.asInt(), dst_id });
             }
             if (has_icf_preamble) {
                 try emitter.writeAll("    }\n");
@@ -14042,8 +14229,11 @@ fn compileCSourceWithZigDriver(
         const ir_path = std.fmt.allocPrint(allocator, "{s}/module.ll", .{scratch_dir}) catch
             return error.OutOfMemory;
         defer allocator.free(ir_path);
-        const mod_obj_path = std.fmt.allocPrint(allocator, "{s}/module.o", .{scratch_dir}) catch
-            return error.OutOfMemory;
+        const mod_obj_path = std.fmt.allocPrint(
+            allocator,
+            "{s}/module{s}",
+            .{ scratch_dir, cfg.target.objectExtension() },
+        ) catch return error.OutOfMemory;
         defer allocator.free(mod_obj_path);
 
         try runZigCcCommand(allocator, io, input.environ_map, input.diagnostic_sink, &.{
@@ -14084,12 +14274,6 @@ fn compileCSourceWithZigDriver(
             return allocator.dupe(u8, out_path) catch return error.OutOfMemory;
         }
 
-        const shim_c_path = std.fmt.allocPrint(allocator, "{s}/sancov_shim.c", .{scratch_dir}) catch
-            return error.OutOfMemory;
-        defer allocator.free(shim_c_path);
-        const shim_obj_path = std.fmt.allocPrint(allocator, "{s}/sancov_shim.o", .{scratch_dir}) catch
-            return error.OutOfMemory;
-        defer allocator.free(shim_obj_path);
         const tmp_exe_path = std.fmt.allocPrint(
             allocator,
             "{s}/out{s}",
@@ -14097,30 +14281,71 @@ fn compileCSourceWithZigDriver(
         ) catch return error.OutOfMemory;
         defer allocator.free(tmp_exe_path);
 
-        codegen_abi.atomicWriteOutputFile(io, allocator, shim_c_path, SANCOV_SHIM_C_SOURCE) catch
-            return error.BackendFailure;
-        try runZigCcCommand(allocator, io, input.environ_map, input.diagnostic_sink, &.{
-            zig_exe,
-            "cc",
-            "-c",
-            "-target",
-            zig_triple,
-            "-std=c99",
-            "-O2",
-            shim_c_path,
-            "-o",
-            shim_obj_path,
-        });
-        try runZigCcCommand(allocator, io, input.environ_map, input.diagnostic_sink, &.{
-            zig_exe,
-            "cc",
-            "-target",
-            zig_triple,
-            mod_obj_path,
-            shim_obj_path,
-            "-o",
-            tmp_exe_path,
-        });
+        const has_user_sancov = hasUserDefinedSanCovRuntime(input);
+        const need_shim = !has_user_sancov or cfg.target.isWindows();
+        var shim_obj_owned: ?[]u8 = null;
+        defer if (shim_obj_owned) |so_p| allocator.free(so_p);
+
+        if (need_shim) {
+            const shim_c_path = std.fmt.allocPrint(allocator, "{s}/sancov_shim.c", .{scratch_dir}) catch
+                return error.OutOfMemory;
+            defer allocator.free(shim_c_path);
+            const shim_obj_path = std.fmt.allocPrint(
+                allocator,
+                "{s}/sancov_shim{s}",
+                .{ scratch_dir, cfg.target.objectExtension() },
+            ) catch return error.OutOfMemory;
+            shim_obj_owned = shim_obj_path;
+
+            const shim_src = if (has_user_sancov)
+                SANCOV_WIN32_ANCHORS_C_SOURCE
+            else
+                SANCOV_STANDALONE_FALLBACK_C_SOURCE;
+            codegen_abi.atomicWriteOutputFile(io, allocator, shim_c_path, shim_src) catch
+                return error.BackendFailure;
+            try runZigCcCommand(allocator, io, input.environ_map, input.diagnostic_sink, &.{
+                zig_exe,
+                "cc",
+                "-c",
+                "-target",
+                zig_triple,
+                "-std=c99",
+                "-O2",
+                shim_c_path,
+                "-o",
+                shim_obj_path,
+            });
+        }
+
+        var fuzz_link_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer fuzz_link_argv.deinit(allocator);
+        var fuzz_owned_args: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (fuzz_owned_args.items) |owned_s| allocator.free(owned_s);
+            fuzz_owned_args.deinit(allocator);
+        }
+        fuzz_link_argv.appendSlice(allocator, &.{ zig_exe, "cc", "-target", zig_triple }) catch
+            return error.OutOfMemory;
+        if (fuzzDisableIcfFlagForDriver(cfg.target, true)) |no_icf_flag| {
+            fuzz_link_argv.append(allocator, no_icf_flag) catch return error.OutOfMemory;
+        }
+        fuzz_link_argv.append(allocator, mod_obj_path) catch return error.OutOfMemory;
+        if (shim_obj_owned) |so_p| {
+            fuzz_link_argv.append(allocator, so_p) catch return error.OutOfMemory;
+        }
+        try appendFuzzLinkLibsAndDirs(
+            io,
+            allocator,
+            cfg.target,
+            scratch_dir,
+            input.lib_dirs,
+            input.extra_libs,
+            collected_link_libs,
+            &fuzz_link_argv,
+            &fuzz_owned_args,
+        );
+        fuzz_link_argv.appendSlice(allocator, &.{ "-o", tmp_exe_path }) catch return error.OutOfMemory;
+        try runZigCcCommand(allocator, io, input.environ_map, input.diagnostic_sink, fuzz_link_argv.items);
         codegen_abi.publishStagedFileAtomic(io, allocator, tmp_exe_path, out_path) catch
             return error.BackendFailure;
         return allocator.dupe(u8, out_path) catch return error.OutOfMemory;
@@ -14239,6 +14464,140 @@ pub fn runZigCcCommand(
 
 // ------------------------------------- PUBLIC API --------------------------------------
 
+/// Returns the target-native ICF-disabling flag for `--fuzz` links (`null` on `zig cc` 0.17+, which leaves ICF off).
+pub fn fuzzDisableIcfFlagForDriver(
+    target: codegen_abi.TargetSpec,
+    is_zig_cc_driver: bool,
+) ?[]const u8 {
+    // Note: `zig cc` 0.17+ rejects `--icf`, `/OPT:NOICF`, and `-no_deduplicate` with `unsupported linker arg`
+    // while already invoking `ld.lld`, `lld-link -DEBUG`, and `zig ld` with ICF disabled by default:
+    if (is_zig_cc_driver) return null;
+    return switch (target.os) {
+        .linux => "-Wl,--icf=none",
+        .macos => "-Wl,-no_deduplicate",
+        .windows => if (target.abi == .msvc) "-Wl,/OPT:NOICF" else "-Wl,--icf=none",
+        else => null,
+    };
+}
+
+/// Returns `true` when `input.bodies` defines an exported `__sanitizer_cov_8bit_counters_init` runtime hook (`cx.fuzz`).
+pub fn hasUserDefinedSanCovRuntime(input: CodegenModuleInput) bool {
+    const hook_name = "__sanitizer_cov_8bit_counters_init";
+    for (input.bodies) |*body_ptr| {
+        if (!body_ptr.symbol_index.isNone() and
+            body_ptr.symbol_index.asInt() < input.sym_table.symbols.items.len)
+        {
+            const sym_rec = input.sym_table.getSymbol(body_ptr.symbol_index).*;
+            if (sym_rec.contract_flags.has_link_name and
+                std.mem.eql(u8, sym_rec.link_name_text, hook_name))
+            {
+                return true;
+            }
+            if (sym_rec.contract_flags.is_export and
+                (std.mem.eql(u8, sym_rec.name_text, hook_name) or
+                    std.mem.eql(u8, input.interner.get(body_ptr.name), hook_name)))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Appends `-L<dir>`, `-l<lib>`, and SDK-less Win32 futex `.lib` imports into `link_argv` for `--fuzz` executables.
+pub fn appendFuzzLinkLibsAndDirs(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    target: codegen_abi.TargetSpec,
+    scratch_dir: []const u8,
+    lib_dirs: []const []const u8,
+    extra_libs: []const []const u8,
+    collected_link_libs: []const []const u8,
+    link_argv: *std.ArrayListUnmanaged([]const u8),
+    owned_args: *std.ArrayListUnmanaged([]u8),
+) CCodegenError!void {
+    for (lib_dirs) |dir_p| {
+        if (dir_p.len == 0) continue;
+        const flag_s = std.fmt.allocPrint(allocator, "-L{s}", .{dir_p}) catch return error.OutOfMemory;
+        owned_args.append(allocator, flag_s) catch {
+            allocator.free(flag_s);
+            return error.OutOfMemory;
+        };
+        link_argv.append(allocator, flag_s) catch return error.OutOfMemory;
+    }
+
+    var merged_libs: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer merged_libs.deinit(allocator);
+    for (extra_libs) |ext_l| {
+        if (ext_l.len > 0) merged_libs.append(allocator, ext_l) catch return error.OutOfMemory;
+    }
+    for (collected_link_libs) |col_l| {
+        if (col_l.len == 0) continue;
+        var is_dup = false;
+        for (merged_libs.items) |existing_l| {
+            if (std.mem.eql(u8, existing_l, col_l)) {
+                is_dup = true;
+                break;
+            }
+        }
+        if (!is_dup) merged_libs.append(allocator, col_l) catch return error.OutOfMemory;
+    }
+
+    var has_synch_apiset = false;
+    for (merged_libs.items) |lib_item| {
+        if (std.ascii.eqlIgnoreCase(lib_item, "api-ms-win-core-synch-l1-2-0")) {
+            if (!has_synch_apiset) {
+                if (codegen_link.CoffMachine.forTarget(target)) |coff_mach| {
+                    has_synch_apiset = true;
+                    const synch_def =
+                        "LIBRARY \"API-MS-Win-Core-Synch-l1-2-0.dll\"\n" ++
+                        "EXPORTS\n" ++
+                        "    WaitOnAddress\n" ++
+                        "    WakeByAddressSingle\n" ++
+                        "    WakeByAddressAll\n";
+                    const synch_lib_path = std.fmt.allocPrint(
+                        allocator,
+                        "{s}/cx_fuzz_synch.lib",
+                        .{scratch_dir},
+                    ) catch return error.OutOfMemory;
+                    owned_args.append(allocator, synch_lib_path) catch {
+                        allocator.free(synch_lib_path);
+                        return error.OutOfMemory;
+                    };
+                    codegen_link.writeCoffShortImportLibrary(
+                        io,
+                        allocator,
+                        synch_def,
+                        synch_lib_path,
+                        coff_mach,
+                    ) catch return error.BackendFailure;
+                    link_argv.append(allocator, synch_lib_path) catch return error.OutOfMemory;
+                }
+            }
+            continue;
+        }
+        const ext = std.fs.path.extension(lib_item);
+        const is_direct = std.mem.eql(u8, ext, ".a") or
+            std.mem.eql(u8, ext, ".lib") or
+            std.mem.eql(u8, ext, ".o") or
+            std.mem.eql(u8, ext, ".obj") or
+            std.mem.eql(u8, ext, ".so") or
+            std.mem.eql(u8, ext, ".dylib") or
+            std.mem.eql(u8, ext, ".dll");
+        if (is_direct) {
+            link_argv.append(allocator, lib_item) catch return error.OutOfMemory;
+        } else {
+            const flag_s = std.fmt.allocPrint(allocator, "-l{s}", .{lib_item}) catch
+                return error.OutOfMemory;
+            owned_args.append(allocator, flag_s) catch {
+                allocator.free(flag_s);
+                return error.OutOfMemory;
+            };
+            link_argv.append(allocator, flag_s) catch return error.OutOfMemory;
+        }
+    }
+}
+
 /// Returns `true` iff `body_ptr` is the top-level binary entrypoint `fn main` in `PackageId.root`.
 pub fn isRootEntryMainCandidate(
     body_ptr: *const MirBody,
@@ -14283,9 +14642,13 @@ pub fn isRootEntryMainCandidateWithEntry(
         }
     }
     var resolved_sym_idx: SymbolIndex = body_ptr.symbol_index;
-    if (resolved_sym_idx.isNone() and !body_ptr.def_id.isNone()) {
+    if (!body_ptr.def_id.isNone()) {
         if (sym_table.def_to_symbol.get(body_ptr.def_id.asInt())) |mapped_sym| {
-            resolved_sym_idx = mapped_sym;
+            if (!mapped_sym.isNone() and mapped_sym.asInt() < sym_table.symbols.items.len and
+                sym_table.getSymbol(mapped_sym).kind == .fn_sym)
+            {
+                resolved_sym_idx = mapped_sym;
+            }
         }
     }
     if (!resolved_sym_idx.isNone() and resolved_sym_idx.asInt() < sym_table.symbols.items.len) {

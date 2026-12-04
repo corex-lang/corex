@@ -37,6 +37,19 @@ pub struct PosixPollFd {
     pub revents: i16,
 }
 
+/| Darwin terminal window dimensions record (`struct winsize`, `8` bytes).
+@repr(C) @derive(Copy, Equatable, Clone, Debug, Default)
+pub struct PosixWinsize {
+    /| Terminal height in character rows.
+    pub ws_row: u16 = 0,
+    /| Terminal width in character columns.
+    pub ws_col: u16 = 0,
+    /| Horizontal terminal viewport width in pixels (`0` when unsupported).
+    pub ws_xpixel: u16 = 0,
+    /| Vertical terminal viewport height in pixels (`0` when unsupported).
+    pub ws_ypixel: u16 = 0,
+}
+
 /| Darwin 64-bit inode metadata record (`struct stat` / `struct stat64`, exact `144` bytes).
 @repr(C, align: 8)
 pub struct DarwinStat64 {
@@ -502,6 +515,9 @@ pub const SIGKILL: i32 = 9;
 /| Graceful termination signal (`15`).
 pub const SIGTERM: i32 = 15;
 
+/| Darwin `TIOCGWINSZ` `ioctl` request code querying `PosixWinsize` terminal dimensions (`0x4008_7468`).
+pub const TIOCGWINSZ: u64 = 0x4008_7468_u64;
+
 /| Darwin `EPERM` operation not permitted (`1`).
 pub const EPERM: i32 = 1;
 
@@ -809,6 +825,16 @@ pub unsafe fn darwin_fcntl_int(file_desc: i32, cmd_code: i32, arg_int: i32) -> i
 @inline @no_alloc @no_panic
 pub unsafe fn darwin_fcntl_ptr(file_desc: i32, cmd_code: i32, arg_ptr: *mut u8) -> i32 {
     darwin_fcntl(file_desc, cmd_code, arg_ptr)
+}
+
+/| Variadic Darwin `ioctl(file_desc, request_code, ...)` C-ABI prototype (`stack` varargs on ARM64!).
+@link(name: "ioctl") @no_alloc @no_panic
+pub extern "C" fn darwin_ioctl(file_desc: i32, request_code: u64, ...) -> i32;
+
+/| Typed wrapper invoking variadic Darwin `ioctl` with a mutable data pointer argument (`TIOCGWINSZ`).
+@inline @no_alloc @no_panic
+pub unsafe fn darwin_ioctl_ptr(file_desc: i32, request_code: u64, arg_ptr: *mut opaque, /) -> i32 {
+    darwin_ioctl(file_desc, request_code, arg_ptr)
 }
 
 /| Darwin `fsync(file_desc)` page-cache flush prototype.

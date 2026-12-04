@@ -343,6 +343,7 @@ const COL_STATIC_RODATA: AllocatorHandle = AllocatorHandle { raw_tagged_ptr: 2_u
 // -------------------------------------- INTERNALS --------------------------------------
 // -------------- Pointer, Alignment & Growth Math --------------
 /| Returns a well-aligned non-null sentinel pointer `@align_of[T]()` for empty or ZST containers.
+@inline(always)
 fn dangling_ptr[T]() -> *mut T {
     @align_of[T]() as *mut T
 }

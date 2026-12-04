@@ -657,6 +657,8 @@ pub const QueryError = error{
     MissingSourceInput,
     /// Queried `DefId` is `.NONE` or out of bounds for its file's `ItemTree`.
     InvalidDefId,
+    /// Polymorphic `comptime` generic specialization exceeded `MAX_MONOMORPH_DEPTH` (`E0508`).
+    MonomorphDepthExceeded,
     /// Backing arena or table allocation failed.
     OutOfMemory,
 };
@@ -1380,6 +1382,175 @@ pub const SiblingUsageCache = struct {
     }
 };
 
+/// File-level signature fingerprint dependency recorded on a `SpecializedMirCacheEntry` (`STD-04`).
+pub const SpecMirFileDep = struct {
+    /// Nominal declaration `FileId` whose signature/attributes were inspected during specialization.
+    file_id: FileId,
+    /// `ResolvedSignaturesArtifact.signatures_fingerprint` at specialization time.
+    sig_fp: Fingerprint128,
+    /// Optional `SourceInput.content_fingerprint` when `comptime` bodies in `file_id` were evaluated.
+    source_fp: ?Fingerprint128 = null,
+};
+
+/// Heap-stable cached entry inside `SpecializedMirCache` (`STD-04`).
+pub const SpecializedMirCacheEntry = struct {
+    /// Top-level template `DefId` (`fn_decl` or enclosing `impl_decl`).
+    def_id: DefId,
+    /// Target function/method `SymbolIndex`.
+    sym_idx: SymbolIndex,
+    /// 64-bit `Wyhash(0)` digest of `TargetLayout`.
+    target_layout_hash: u64,
+    /// 64-bit `Wyhash(0)` digest of effective `CfgEnv` for the specialized template file.
+    cfg_hash: u64 = 0,
+    /// Owned concrete `TypeId` tuple used to specialize `def_id` / `sym_idx`.
+    type_args: []TypeId = &.{},
+    /// `DefMirArtifact.mir_fingerprint` of the unspecialized generic template.
+    template_mir_fp: Fingerprint128 = .ZERO,
+    /// Owned cross-file `resolveSignatures` fingerprints invalidating on field/attribute edits.
+    dep_file_sigs: []SpecMirFileDep = &.{},
+    /// Heap-allocated specialized `MirModuleBundle` (pointer-stable across map rehashes).
+    bundle_ptr: *mir.MirModuleBundle,
+    /// Index of the primary specialized `MirBody` inside `bundle_ptr.bodies.items`.
+    primary_body_idx: usize = 0,
+    /// Accounted heap byte footprint of `self`.
+    cached_bytes: usize = 0,
+    /// Monotonic LRU access tick.
+    access_tick: u64 = 0,
+
+    /// Releases all memory owned by `self`.
+    pub fn deinit(self: *SpecializedMirCacheEntry, allocator: std.mem.Allocator) void {
+        if (self.type_args.len > 0) allocator.free(self.type_args);
+        if (self.dep_file_sigs.len > 0) allocator.free(self.dep_file_sigs);
+        self.bundle_ptr.deinit();
+        allocator.destroy(self.bundle_ptr);
+        self.* = undefined;
+    }
+};
+
+/// Bounded LRU cache of HIR-specialized reflective `MirModuleBundle`s (`<= 4,096` entries, `<= 32 MiB`).
+pub const SpecializedMirCache = struct {
+    /// Cached entries keyed by 64-bit `computeKeyHash(…)`.
+    entries: std.AutoHashMapUnmanaged(u64, SpecializedMirCacheEntry) = .empty,
+    /// Total accounted heap bytes across all entries in `self.entries`.
+    total_bytes: usize = 0,
+    /// Monotonic LRU tick incremented on every lookup hit or insertion.
+    next_tick: u64 = 1,
+    /// Bounded list (`<= 64`) of unmemoized fallback bundles retained when specialization emits errors.
+    unmemoized_fallbacks: std.ArrayListUnmanaged(*mir.MirModuleBundle) = .empty,
+
+    /// Computes a deterministic 64-bit `Wyhash(0)` key for `(def_id, sym_idx, concrete_type_args, layout_hash, cfg_hash)`.
+    pub fn computeKeyHash(
+        def_id: DefId,
+        sym_idx: SymbolIndex,
+        concrete_type_args: []const TypeId,
+        target_layout_hash: u64,
+        effective_cfg_hash: u64,
+    ) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        const def_raw = def_id.asInt();
+        const sym_raw = sym_idx.asInt();
+        const len_raw: u32 = @intCast(concrete_type_args.len);
+        hasher.update(std.mem.asBytes(&def_raw));
+        hasher.update(std.mem.asBytes(&sym_raw));
+        hasher.update(std.mem.asBytes(&target_layout_hash));
+        hasher.update(std.mem.asBytes(&effective_cfg_hash));
+        hasher.update(std.mem.asBytes(&len_raw));
+        for (concrete_type_args) |ta| {
+            const ta_raw = ta.toU32();
+            hasher.update(std.mem.asBytes(&ta_raw));
+        }
+        return hasher.final();
+    }
+
+    /// Computes a deterministic 64-bit `Wyhash(0)` digest of `cfg`.
+    pub fn hashEffectiveCfg(cfg: type_system.CfgEnv) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        const pkg_raw: u32 = @backingInt(cfg.owner_pkg_id);
+        hasher.update(&[_]u8{
+            @backingInt(cfg.os),
+            @backingInt(cfg.arch),
+            @backingInt(cfg.abi),
+            @backingInt(cfg.endian),
+            @intFromBool(cfg.is_debug),
+            @intFromBool(cfg.is_test_mode),
+            @intFromBool(cfg.is_sim_mode),
+            @intFromBool(cfg.is_fuzz_mode),
+        });
+        hasher.update(std.mem.asBytes(&cfg.ptr_width));
+        hasher.update(std.mem.asBytes(&pkg_raw));
+        const feat_count: u32 = @intCast(cfg.enabled_features.len);
+        hasher.update(std.mem.asBytes(&feat_count));
+        for (cfg.enabled_features) |feat_str| {
+            const feat_len: u32 = @intCast(feat_str.len);
+            hasher.update(std.mem.asBytes(&feat_len));
+            hasher.update(feat_str);
+        }
+        const cpu_feat_count: u32 = @intCast(cfg.enabled_cpu_features.len);
+        hasher.update(std.mem.asBytes(&cpu_feat_count));
+        for (cfg.enabled_cpu_features) |cpu_feat| {
+            const cpu_len: u32 = @intCast(cpu_feat.len);
+            hasher.update(std.mem.asBytes(&cpu_len));
+            hasher.update(cpu_feat);
+        }
+        return hasher.final();
+    }
+
+    /// Computes a deterministic 64-bit `Wyhash(0)` digest of `layout`.
+    pub fn hashTargetLayout(layout: TargetLayout) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(&[_]u8{
+            layout.ptr_byte_size,
+            layout.ptr_align_log2,
+            layout.cache_line_align_log2,
+            layout.simd_align_log2,
+        });
+        return hasher.final();
+    }
+
+    /// Estimates the heap byte footprint of `bundle` for `32 MiB` LRU budget enforcement.
+    pub fn estimateBundleBytes(bundle: *const mir.MirModuleBundle) usize {
+        var total: usize = @sizeOf(mir.MirModuleBundle) + bundle.bodies.capacity * @sizeOf(mir.MirBody);
+        for (bundle.bodies.items) |*body| {
+            total += body.locals.capacity * @sizeOf(mir.LocalDecl);
+            total += body.local_scope_depths.capacity * @sizeOf(u16);
+            total += body.places.capacity * @sizeOf(mir.MirPlace);
+            total += body.projections.capacity * @sizeOf(mir.MirProjection);
+            total += body.insts.capacity * @sizeOf(mir.MirInst);
+            total += body.origin_tokens.capacity * @sizeOf(TokenIndex);
+            total += body.blocks.capacity * @sizeOf(mir.MirBasicBlock);
+            total += body.block_params.capacity * @sizeOf(mir.MirValueId);
+            total += body.block_insts.capacity * @sizeOf(mir.MirValueId);
+            total += body.extra_edges.capacity * @sizeOf(mir.MirOutgoingEdge);
+            total += body.pred_edges.capacity * @sizeOf(mir.EdgeId);
+            total += body.extra_args.capacity * @sizeOf(u32);
+            total += body.switch_values.capacity * @sizeOf(i128);
+            total += body.calls.capacity * @sizeOf(mir.MirCallSite);
+            total += body.call_arg_modes.capacity * @sizeOf(type_system.ParamMode);
+            total += body.consts.capacity * @sizeOf(mir.MirConst);
+            total += body.vacated_windows.capacity * @sizeOf(mir.VacatedProjectionWindow);
+            total += body.loop_contracts.capacity * @sizeOf(mir.MirLoopContractEntry);
+            total += body.parallel_assign_groups.capacity * @sizeOf(mir.ParallelAssignGroup);
+            total += body.parallel_assign_places.capacity * @sizeOf(mir.PlaceId);
+        }
+        return total;
+    }
+
+    /// Releases all cached specialized `MirModuleBundle`s and hash map storage.
+    pub fn deinit(self: *SpecializedMirCache, allocator: std.mem.Allocator) void {
+        var val_it = self.entries.valueIterator();
+        while (val_it.next()) |entry_ptr| {
+            entry_ptr.deinit(allocator);
+        }
+        self.entries.deinit(allocator);
+        for (self.unmemoized_fallbacks.items) |fb_ptr| {
+            fb_ptr.deinit();
+            allocator.destroy(fb_ptr);
+        }
+        self.unmemoized_fallbacks.deinit(allocator);
+        self.total_bytes = 0;
+    }
+};
+
 /// Directed intra-package `mod <name>;` parent-to-child file edge maintained for $O(V + E)$ subtree traversal.
 pub const ModLink = struct {
     /// Parent module `FileId` containing `mod <name>;`.
@@ -1931,6 +2102,10 @@ pub const MAX_C_IMPORT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SIBLING_USAGE_CACHE_ENTRIES: usize = 256;
 /// Maximum aggregate heap byte footprint retained in `SiblingUsageCache` (`4 MiB`, `AGENTS.md` §2).
 pub const MAX_SIBLING_USAGE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of reflective specialized `MIR` entries retained in `SpecializedMirCache` (`STD-04`).
+pub const MAX_SPECIALIZED_MIR_CACHE: usize = 4_096;
+/// Maximum aggregate heap byte footprint retained in `SpecializedMirCache` (`32 MiB`, `STD-04`).
+pub const MAX_SPECIALIZED_MIR_BYTES: usize = 32 * 1024 * 1024;
 /// Starting 20-bit virtual `FileId` reserved for cached `@c_import` modules (`983,040`).
 pub const VIRTUAL_C_IMPORT_FILE_ID_BASE: u32 = 0x000F_0000;
 /// Sentinel LRU node index indicating the end of an intrusive `CImportCache` list (`0xFFFF_FFFF`).
@@ -5001,6 +5176,16 @@ pub const CompilerDb = struct {
     projected_file_diagnostics: std.AutoHashMapUnmanaged(u32, DiagnosticSink) = .empty,
     /// Bounded LRU cache memoizing cross-file sibling symbol usage for single-file keystroke diagnostics.
     sibling_usage_cache: SiblingUsageCache = .{},
+    /// Bounded LRU cache memoizing HIR-specialized reflective `MirModuleBundle`s (`<= 4,096` / `<= 32 MiB`).
+    specialized_mir_cache: SpecializedMirCache = .{},
+    /// Active recursive nesting depth inside `buildSpecializedDefMirBundle` (`E0508` above `MAX_MONOMORPH_DEPTH`).
+    active_spec_depth: u32 = 0,
+    /// `true` while building `--fuzz` artifacts so `.std_core` `__sanitizer_cov_*` hooks co-root during tree-shaking.
+    active_fuzz_instrumented: bool = false,
+    /// `true` when deterministic simulation mode (`--sim` / `--sim-strict`) is active (`W0332` & `@cfg(sim)`).
+    is_sim_mode: bool = false,
+    /// Optional active set recording `FileId`s whose `comptime` bodies execute during `lowerDefToHirSpecialized`.
+    spec_observed_files: ?*std.AutoHashMapUnmanaged(u32, void) = null,
 
     /// Initializes a new `CompilerDb` instance bound to `allocator`.
     pub fn init(allocator: std.mem.Allocator) !CompilerDb {
@@ -5150,6 +5335,7 @@ pub const CompilerDb = struct {
         }
         self.projected_file_diagnostics.deinit(self.allocator);
         self.sibling_usage_cache.deinit(self.allocator);
+        self.specialized_mir_cache.deinit(self.allocator);
 
         var lint_sem_iter = self.package_lint_semantics.valueIterator();
         while (lint_sem_iter.next()) |sem_ptr| {
@@ -5295,6 +5481,7 @@ pub const CompilerDb = struct {
             },
             CONFIG_KEY_SAST_STRICT => {
                 hasher.updateU8(@intFromBool(self.is_sast_strict));
+                hasher.updateU8(@intFromBool(self.is_sim_mode));
             },
             CONFIG_KEY_INTERNAL_CORE => {
                 hasher.updateU8(@intFromBool(self.is_internal_core));
@@ -5665,6 +5852,8 @@ pub const CompilerDb = struct {
             self.target_layout.cache_line_align_log2 != new_layout.cache_line_align_log2 or
             self.target_layout.simd_align_log2 != new_layout.simd_align_log2;
         self.symbol_table.cfg_env = type_system.CfgEnv.fromTargetSpec(new_spec, self.is_including_tests);
+        self.symbol_table.cfg_env.is_sim_mode = self.is_sim_mode;
+        self.symbol_table.cfg_env.is_fuzz_mode = self.active_fuzz_instrumented;
         self.symbol_table.refreshCxFfiTargetAliases(&self.interner);
         if (!has_spec_changed and !has_layout_changed) return;
         self.target_spec = new_spec;
@@ -6550,9 +6739,9 @@ pub const CompilerDb = struct {
         if (pkg_id == .root) return true;
         if (pkg_id == .std_core) {
             if (self.is_lsp_session) return true;
+            if (self.explicit_lint_target_files.contains(file_id.asInt())) return true;
             if (self.is_package_graph_mounted) return false;
-            return self.explicit_lint_target_files.count() == 0 or
-                self.explicit_lint_target_files.contains(file_id.asInt());
+            return self.explicit_lint_target_files.count() == 0;
         }
         return false;
     }
@@ -6573,11 +6762,14 @@ pub const CompilerDb = struct {
     ) type_system.CfgEnv {
         const pkg_id = self.symbol_table.getFilePackageId(file_id);
         const is_tests_allowed = (pkg_id == .root) or
-            (pkg_id == .std_core and (!self.is_package_graph_mounted or self.is_lsp_session));
+            (pkg_id == .std_core and (!self.is_package_graph_mounted or self.is_lsp_session or
+                self.explicit_lint_target_files.contains(file_id.asInt())));
         var cfg_env = type_system.CfgEnv.fromTargetSpec(
             self.target_spec,
             is_tests_allowed and is_file_including_tests,
         );
+        cfg_env.is_sim_mode = self.is_sim_mode;
+        cfg_env.is_fuzz_mode = self.active_fuzz_instrumented;
         cfg_env.owner_pkg_id = pkg_id;
         cfg_env.sym_table_features = &self.symbol_table;
         if (self.package_cfg_configs.getPtr(pkg_id)) |cfg_rec| {
@@ -6602,6 +6794,7 @@ pub const CompilerDb = struct {
     pub fn setInternalCore(self: *CompilerDb, is_enabled: bool) !void {
         if (self.is_internal_core == is_enabled) return;
         self.is_internal_core = is_enabled;
+        self.symbol_table.is_internal_core = is_enabled;
         self.bumpConfigInput(CONFIG_KEY_INTERNAL_CORE);
     }
 
@@ -6611,6 +6804,53 @@ pub const CompilerDb = struct {
         self.is_including_tests = is_enabled;
         self.symbol_table.is_including_tests = is_enabled;
         self.bumpConfigInput(CONFIG_KEY_INCLUDE_TESTS);
+    }
+
+    /// Updates `active_fuzz_instrumented` governing `.std_core` `__sanitizer_cov_*` tree-shaking roots.
+    pub fn setFuzzInstrumented(self: *CompilerDb, is_enabled: bool) void {
+        self.active_fuzz_instrumented = is_enabled;
+        self.symbol_table.cfg_env.is_fuzz_mode = is_enabled;
+    }
+
+    /// Updates `is_sim_mode` (`--sim` / `--sim-strict` SAST `W0332` & `@cfg(sim)`) and invalidates affected queries.
+    pub fn setSimMode(self: *CompilerDb, is_enabled: bool) void {
+        if (self.is_sim_mode == is_enabled) return;
+        self.is_sim_mode = is_enabled;
+        self.symbol_table.cfg_env.is_sim_mode = is_enabled;
+        self.bumpConfigInput(CONFIG_KEY_SAST_STRICT);
+        self.bumpConfigInput(CONFIG_KEY_TARGET_LAYOUT);
+    }
+
+    /// Records the `FileId` of `key` into `spec_observed_files` when evaluating `comptime` calls during specialization.
+    pub fn recordSpecObservedQueryKey(self: *CompilerDb, key: QueryKey) std.mem.Allocator.Error!void {
+        const obs_map = self.spec_observed_files orelse return;
+        const obs_fid: FileId = switch (key.stage) {
+            .source_text => if ((key.flags & EMBED_FILE_KEY_FLAG) == 0 and key.entity_index < CONFIG_KEY_TARGET_LAYOUT)
+                FileId.fromInt(key.entity_index)
+            else
+                .none,
+            .parse_cst,
+            .lower_ast,
+            .item_tree,
+            .resolve_signatures,
+            .optimize_mir_module,
+            .suppression_table,
+            .project_file_diagnostics,
+            => FileId.fromInt(key.entity_index),
+            .item_tree_sig_proj,
+            .body_ast_proj,
+            .def_signature,
+            .typecheck_body,
+            .verify_sast_mir,
+            .lower_def_hir,
+            .build_def_mir,
+            .eval_comptime_def,
+            => DefId.fromInt(key.entity_index).fileId(),
+            else => .none,
+        };
+        if (!obs_fid.isNone()) {
+            try obs_map.put(self.allocator, obs_fid.asInt(), {});
+        }
     }
 
     /// Resolves `target_file`'s signatures (recording query dependency) and returns its syntax + side-table view.
@@ -7741,6 +7981,23 @@ pub const CompilerDb = struct {
         return self.file_side_tables.getPtr(file_id.asInt());
     }
 
+    /// Ensures `file_id`'s module signatures are resolved and returns its `@attribute_schema` instances (`STD-04`).
+    pub fn getFileAttrInstances(
+        self: *CompilerDb,
+        file_id: FileId,
+    ) QueryError![]const type_system.AttrInstance {
+        try self.unwindIfCanceled();
+        if (file_id.isNone() or !self.source_inputs.contains(file_id.asInt())) return &.{};
+        const sig_key = QueryKey.forFile(.resolve_signatures, file_id).asU64();
+        if (!self.in_flight_keys.contains(sig_key)) {
+            _ = try self.resolveSignatures(file_id);
+        }
+        if (self.file_side_tables.getPtr(file_id.asInt())) |st_ptr| {
+            return st_ptr.attr_instances;
+        }
+        return &.{};
+    }
+
     /// Returns the `[sym_start .. sym_end)` `SymbolIndex` bounds of `file_id`'s live Pass-1 and Pass-2 symbols.
     pub inline fn getFileLiveSymbolBounds(self: *const CompilerDb, file_id: FileId) ?SymbolIndexBounds {
         if (self.file_sig_sync_states.get(file_id.asInt())) |sync_st| {
@@ -8124,9 +8381,10 @@ pub const CompilerDb = struct {
     ) QueryError![]const mir.MirBody {
         const mir_art = try self.buildDefMirArtifact(def_id);
         if (mir_art.bundle.bodies.items.len == 0) return &.{};
+        const src_mir_fp = mir_art.mir_fingerprint;
 
         if (self.comptime_elab_mirs.getPtr(def_id.asInt())) |cached_ptr| {
-            if (Fingerprint128.eql(cached_ptr.source_mir_fp, mir_art.mir_fingerprint)) {
+            if (Fingerprint128.eql(cached_ptr.source_mir_fp, src_mir_fp)) {
                 return cached_ptr.bundle.bodies.items;
             }
         }
@@ -8141,7 +8399,7 @@ pub const CompilerDb = struct {
 
         const file_id = def_id.fileId();
         const src_opt = if (self.source_inputs.getPtr(file_id.asInt())) |in_ptr| in_ptr.owned_text else null;
-        const parsed_opt = self.parsed_artifacts.getPtr(file_id.asInt());
+        const parsed_snap_opt = self.parsed_artifacts.get(file_id.asInt());
         var scratch_sink = DiagnosticSink.init(self.allocator);
         defer scratch_sink.deinit();
 
@@ -8155,8 +8413,8 @@ pub const CompilerDb = struct {
                 .diagnostic_sink = &scratch_sink,
                 .is_comptime_context = false,
                 .source_text = src_opt,
-                .token_buffer = if (parsed_opt) |pp| &pp.token_buffer else null,
-                .cst_arena = if (parsed_opt) |pp| &pp.cst_arena else null,
+                .token_buffer = if (parsed_snap_opt) |*pp| &pp.token_buffer else null,
+                .cst_arena = if (parsed_snap_opt) |*pp| &pp.cst_arena else null,
                 .external_resolver = .{
                     .compiler_db = self,
                     .resolve_fn = resolveDbCalleeSummary,
@@ -8174,11 +8432,11 @@ pub const CompilerDb = struct {
 
         if (!elab_ok) {
             elab_bundle.deinit();
-            return mir_art.bundle.bodies.items;
+            return (self.built_def_mirs.getPtr(def_id.asInt()) orelse return error.InvalidDefId).bundle.bodies.items;
         }
 
         const entry = ComptimeElabMirEntry{
-            .source_mir_fp = mir_art.mir_fingerprint,
+            .source_mir_fp = src_mir_fp,
             .bundle = elab_bundle,
         };
         if (try self.comptime_elab_mirs.fetchPut(self.allocator, def_id.asInt(), entry)) |prev_kv| {
@@ -8186,6 +8444,598 @@ pub const CompilerDb = struct {
             old_entry.deinit();
         }
         return self.comptime_elab_mirs.getPtr(def_id.asInt()).?.bundle.bodies.items;
+    }
+
+    /// Collects declaration `FileId`s of nominal types transitively reachable from `ty` for specialization invalidation.
+    fn collectNominalFileIdsForSpec(
+        self: *const CompilerDb,
+        ty: TypeId,
+        depth: u8,
+        seen_types: *std.AutoHashMapUnmanaged(u32, void),
+        seen_fids: *std.AutoHashMapUnmanaged(u32, void),
+    ) std.mem.Allocator.Error!void {
+        if (depth > 16 or ty.isError() or ty.isPrimitiveOrSentinel()) return;
+        const seen_gop = try seen_types.getOrPut(self.allocator, ty.toU32());
+        if (seen_gop.found_existing) return;
+        const node = self.type_pool.getNode(ty);
+        switch (node.tag) {
+            .ref_ty,
+            .mut_ref_ty,
+            .raw_ptr_ty,
+            .slice_ty,
+            .soa_slice_ty,
+            .array_ty,
+            .soa_array_ty,
+            .soa_vec_ty,
+            .optional_ty,
+            .future_ty,
+            => try self.collectNominalFileIdsForSpec(TypeId.fromInt(node.lhs), depth + 1, seen_types, seen_fids),
+            .distinct_ty => {
+                const d_sym = SymbolIndex.fromInt(node.rhs);
+                if (!d_sym.isNone() and d_sym.asInt() < self.symbol_table.countSymbols()) {
+                    const fid = self.symbol_table.getSymbol(d_sym).decl_span.file_id;
+                    if (!fid.isNone()) try seen_fids.put(self.allocator, fid.asInt(), {});
+                }
+                try self.collectNominalFileIdsForSpec(TypeId.fromInt(node.lhs), depth + 1, seen_types, seen_fids);
+            },
+            .refined_ty => try self.collectNominalFileIdsForSpec(TypeId.fromInt(node.rhs), depth + 1, seen_types, seen_fids),
+            .result_ty => {
+                try self.collectNominalFileIdsForSpec(TypeId.fromInt(node.lhs), depth + 1, seen_types, seen_fids);
+                try self.collectNominalFileIdsForSpec(TypeId.fromInt(node.rhs), depth + 1, seen_types, seen_fids);
+            },
+            .tuple_ty => {
+                for (self.type_pool.getTupleElements(ty)) |raw_el| {
+                    try self.collectNominalFileIdsForSpec(TypeId.fromInt(raw_el), depth + 1, seen_types, seen_fids);
+                }
+            },
+            .dyn_trait_ty => {
+                try self.collectNominalFileIdsForSpec(TypeId.fromInt(node.lhs), depth + 1, seen_types, seen_fids);
+            },
+            .struct_ty, .enum_ty, .union_ty, .bit_field_ty, .trait_ty => {
+                const nom_sym_idx = SymbolIndex.fromInt(node.rhs);
+                if (!nom_sym_idx.isNone() and nom_sym_idx.asInt() < self.symbol_table.countSymbols()) {
+                    const nom_sym = self.symbol_table.getSymbol(nom_sym_idx).*;
+                    if (!nom_sym.decl_span.file_id.isNone()) {
+                        try seen_fids.put(self.allocator, nom_sym.decl_span.file_id.asInt(), {});
+                    }
+                    if (depth < 8 and !nom_sym.target_scope.isNone()) {
+                        for (self.symbol_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
+                            const mem_sym = self.symbol_table.getSymbol(mem_idx).*;
+                            if (mem_sym.kind == .field_sym or mem_sym.kind == .enum_variant_sym) {
+                                try self.collectNominalFileIdsForSpec(mem_sym.type_id, depth + 1, seen_types, seen_fids);
+                            }
+                        }
+                    }
+                }
+                for (self.type_pool.getGenericTypeArgs(ty)) |raw_ga| {
+                    try self.collectNominalFileIdsForSpec(TypeId.fromInt(raw_ga), depth + 1, seen_types, seen_fids);
+                }
+            },
+            else => {},
+        }
+    }
+
+    /// Lowers, SAST-elaborates, and memoizes a concrete reflective specialization of `(def_id, sym_idx)` (`STD-04`).
+    pub fn buildSpecializedDefMirBundle(
+        self: *CompilerDb,
+        def_id: DefId,
+        sym_idx: SymbolIndex,
+        concrete_type_args: []const TypeId,
+        target_layout: TargetLayout,
+        diagnostic_sink: ?*DiagnosticSink,
+    ) QueryError!*const mir.MirModuleBundle {
+        try self.unwindIfCanceled();
+        const target_sym_idx: SymbolIndex = if (!sym_idx.isNone())
+            sym_idx
+        else if (!def_id.isNone())
+            (self.symbol_table.def_to_symbol.get(def_id.asInt()) orelse .none)
+        else
+            .none;
+        const top_def_id: DefId = if (!target_sym_idx.isNone() and
+            target_sym_idx.asInt() < self.symbol_table.countSymbols())
+        blk_top: {
+            const sym = self.symbol_table.getSymbol(target_sym_idx).*;
+            if (!sym.owner_def_id.isNone()) break :blk_top sym.owner_def_id;
+            if (!def_id.isNone()) break :blk_top def_id;
+            break :blk_top sym.def_id;
+        } else def_id;
+        if (top_def_id.isNone()) return error.InvalidDefId;
+
+        self.active_spec_depth += 1;
+        defer self.active_spec_depth -= 1;
+        if (self.active_spec_depth > mir_opt.MAX_MONOMORPH_DEPTH) {
+            if (diagnostic_sink) |ext_sink| {
+                const err_span = if (!target_sym_idx.isNone() and target_sym_idx.asInt() < self.symbol_table.countSymbols())
+                    self.symbol_table.getSymbol(target_sym_idx).decl_span
+                else
+                    Span.init(top_def_id.fileId(), 0, 0);
+                ext_sink.emit(.{
+                    .code = .e0508_comptime_resource_limit_exceeded,
+                    .severity = .err,
+                    .primary_span = err_span,
+                    .message = "`comptime` generic specialization depth exceeded maximum recursion limit (`64`)",
+                }) catch return error.OutOfMemory;
+            }
+            return error.MonomorphDepthExceeded;
+        }
+
+        const file_id = top_def_id.fileId();
+        const is_hir_inc_tests = try self.isIncludingTestsForFile(file_id);
+        const hir_eff_cfg = self.resolveCfgEnvForFile(file_id, is_hir_inc_tests);
+        const eff_cfg_hash = SpecializedMirCache.hashEffectiveCfg(hir_eff_cfg);
+        const layout_hash = SpecializedMirCache.hashTargetLayout(target_layout);
+        const tmpl_mir_fp = (try self.buildDefMirArtifact(top_def_id)).mir_fingerprint;
+        const key_hash = SpecializedMirCache.computeKeyHash(
+            top_def_id,
+            target_sym_idx,
+            concrete_type_args,
+            layout_hash,
+            eff_cfg_hash,
+        );
+
+        if (self.specialized_mir_cache.entries.getPtr(key_hash)) |cached| {
+            if (cached.def_id == top_def_id and
+                cached.sym_idx == target_sym_idx and
+                cached.target_layout_hash == layout_hash and
+                cached.cfg_hash == eff_cfg_hash and
+                std.mem.eql(TypeId, cached.type_args, concrete_type_args) and
+                cached.template_mir_fp.eql(tmpl_mir_fp))
+            {
+                const dep_sigs_snap = try self.allocator.dupe(SpecMirFileDep, cached.dep_file_sigs);
+                defer self.allocator.free(dep_sigs_snap);
+                var is_deps_valid = true;
+                for (dep_sigs_snap) |dep| {
+                    const dep_in_ptr = self.source_inputs.getPtr(dep.file_id.asInt()) orelse {
+                        is_deps_valid = false;
+                        break;
+                    };
+                    if (dep.source_fp) |exp_src_fp| {
+                        if (!dep_in_ptr.content_fingerprint.eql(exp_src_fp)) {
+                            is_deps_valid = false;
+                            break;
+                        }
+                    }
+                    const cur_sig = try self.resolveSignatures(dep.file_id);
+                    if (!cur_sig.signatures_fingerprint.eql(dep.sig_fp)) {
+                        is_deps_valid = false;
+                        break;
+                    }
+                }
+                if (is_deps_valid) {
+                    if (self.specialized_mir_cache.entries.getPtr(key_hash)) |hit_entry| {
+                        if (hit_entry.def_id == top_def_id and
+                            hit_entry.sym_idx == target_sym_idx and
+                            hit_entry.target_layout_hash == layout_hash and
+                            hit_entry.cfg_hash == eff_cfg_hash and
+                            std.mem.eql(TypeId, hit_entry.type_args, concrete_type_args) and
+                            hit_entry.template_mir_fp.eql(tmpl_mir_fp))
+                        {
+                            hit_entry.access_tick = self.specialized_mir_cache.next_tick;
+                            self.specialized_mir_cache.next_tick +%= 1;
+                            return hit_entry.bundle_ptr;
+                        }
+                    }
+                }
+            }
+        }
+
+        _ = try self.typecheckBody(top_def_id);
+        const body_window = try self.getBodyAstProj(top_def_id);
+        {
+            const sync_parsed_ptr = self.parsed_artifacts.getPtr(file_id.asInt()) orelse return error.MissingSourceInput;
+            try self.syncDefWindowAndSideTables(top_def_id, sync_parsed_ptr, body_window.item_ast_node);
+        }
+        const owned_text = (self.source_inputs.getPtr(file_id.asInt()) orelse return error.MissingSourceInput).owned_text;
+        const parsed_snap = (self.parsed_artifacts.getPtr(file_id.asInt()) orelse return error.MissingSourceInput).*;
+
+        const populateSymSubst = struct {
+            fn run(
+                db: *CompilerDb,
+                cand_sym_idx: SymbolIndex,
+                targs: []const TypeId,
+                out_subst: *type_system.SubstitutionMap,
+            ) !void {
+                if (cand_sym_idx.isNone() or cand_sym_idx.asInt() >= db.symbol_table.countSymbols()) return;
+                const tmpl_sym = db.symbol_table.getSymbol(cand_sym_idx).*;
+                var owner_param_count: usize = 0;
+                var fn_param_count: usize = 0;
+                if (!tmpl_sym.scope_id.isNone()) {
+                    const enc_kind = db.symbol_table.scope_arena.getScope(tmpl_sym.scope_id).kind;
+                    if (enc_kind == .nominal_type_scope or enc_kind == .trait_scope or enc_kind == .impl_scope) {
+                        for (db.symbol_table.getScopeMembers(tmpl_sym.scope_id)) |mem_idx| {
+                            const mem_sym = db.symbol_table.getSymbol(mem_idx).*;
+                            if ((mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) or
+                                (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()))
+                            {
+                                owner_param_count += 1;
+                            }
+                        }
+                    }
+                }
+                if (!tmpl_sym.target_scope.isNone()) {
+                    for (db.symbol_table.getScopeMembers(tmpl_sym.target_scope)) |mem_idx| {
+                        const mem_sym = db.symbol_table.getSymbol(mem_idx).*;
+                        if ((mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) or
+                            (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()))
+                        {
+                            fn_param_count += 1;
+                        }
+                    }
+                }
+                var tp_ord: usize = 0;
+                const include_owner = owner_param_count > 0 and
+                    (targs.len == owner_param_count + fn_param_count or
+                        (fn_param_count == 0 and targs.len >= owner_param_count));
+                if (include_owner and !tmpl_sym.scope_id.isNone()) {
+                    for (db.symbol_table.getScopeMembers(tmpl_sym.scope_id)) |mem_idx| {
+                        if (tp_ord >= targs.len) break;
+                        const mem_sym = db.symbol_table.getSymbol(mem_idx).*;
+                        if (mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) {
+                            try out_subst.put(db.allocator, mem_sym.type_id, targs[tp_ord], Span.ZERO);
+                            tp_ord += 1;
+                        } else if (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()) {
+                            const len_key = db.type_pool.internSymbolicArray(.unit_ty, mem_sym.name, false) catch
+                                return error.OutOfMemory;
+                            try out_subst.put(db.allocator, len_key, targs[tp_ord], Span.ZERO);
+                            tp_ord += 1;
+                        }
+                    }
+                }
+                if (!tmpl_sym.target_scope.isNone()) {
+                    for (db.symbol_table.getScopeMembers(tmpl_sym.target_scope)) |mem_idx| {
+                        if (tp_ord >= targs.len) break;
+                        const mem_sym = db.symbol_table.getSymbol(mem_idx).*;
+                        if (mem_sym.kind == .type_param_sym and !mem_sym.type_id.isError()) {
+                            try out_subst.put(db.allocator, mem_sym.type_id, targs[tp_ord], Span.ZERO);
+                            tp_ord += 1;
+                        } else if (mem_sym.kind == .const_param_sym and !mem_sym.name.isNone()) {
+                            const len_key = db.type_pool.internSymbolicArray(.unit_ty, mem_sym.name, false) catch
+                                return error.OutOfMemory;
+                            try out_subst.put(db.allocator, len_key, targs[tp_ord], Span.ZERO);
+                            tp_ord += 1;
+                        }
+                    }
+                }
+            }
+        }.run;
+
+        var live_sym_idx = target_sym_idx;
+        if (!target_sym_idx.isNone() and target_sym_idx.asInt() < self.symbol_table.countSymbols()) {
+            const orig_sym = self.symbol_table.getSymbol(target_sym_idx).*;
+            if (orig_sym.owner_def_id.isNone() and orig_sym.def_id == top_def_id) {
+                if (self.symbol_table.def_to_symbol.get(top_def_id.asInt())) |mapped_sym| {
+                    if (!mapped_sym.isNone() and !self.symbol_table.getSymbol(mapped_sym).type_id.isError()) {
+                        live_sym_idx = mapped_sym;
+                    }
+                }
+            } else if (!orig_sym.owner_def_id.isNone()) {
+                if (self.symbol_table.owner_def_members.getPtr(orig_sym.owner_def_id.asInt())) |mem_list| {
+                    for (mem_list.items) |cand_idx| {
+                        if (cand_idx.isNone() or cand_idx.asInt() >= self.symbol_table.countSymbols()) continue;
+                        const cand_sym = self.symbol_table.getSymbol(cand_idx).*;
+                        if (cand_sym.kind == orig_sym.kind and cand_sym.name == orig_sym.name and
+                            !cand_sym.type_id.isError())
+                        {
+                            live_sym_idx = cand_idx;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        var generic_subst: type_system.SubstitutionMap = .{};
+        defer generic_subst.deinit(self.allocator);
+        try populateSymSubst(self, target_sym_idx, concrete_type_args, &generic_subst);
+        if (live_sym_idx != target_sym_idx) {
+            try populateSymSubst(self, live_sym_idx, concrete_type_args, &generic_subst);
+        }
+
+        const is_spec_core = self.isCoreAllowedForFile(file_id);
+        const prev_cfg = self.symbol_table.cfg_env;
+        const prev_inc = self.symbol_table.is_including_tests;
+        const prev_core = self.symbol_table.is_internal_core;
+        self.symbol_table.cfg_env = hir_eff_cfg;
+        self.symbol_table.is_including_tests = is_hir_inc_tests;
+        self.symbol_table.is_internal_core = is_spec_core;
+        defer {
+            self.symbol_table.cfg_env = prev_cfg;
+            self.symbol_table.is_including_tests = prev_inc;
+            self.symbol_table.is_internal_core = prev_core;
+        }
+
+        var eval_body_fids: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer eval_body_fids.deinit(self.allocator);
+        const prev_obs_files = self.spec_observed_files;
+        self.spec_observed_files = &eval_body_fids;
+        defer {
+            if (prev_obs_files) |parent_obs| {
+                var obs_it = eval_body_fids.keyIterator();
+                while (obs_it.next()) |obs_fid_ptr| {
+                    parent_obs.put(self.allocator, obs_fid_ptr.*, {}) catch {};
+                }
+            }
+            self.spec_observed_files = prev_obs_files;
+        }
+
+        var local_diag = DiagnosticSink.init(self.allocator);
+        defer local_diag.deinit();
+        const eval_hook = mir_vm.makeComptimeEvalHook(self, top_def_id.asInt());
+        const side_snap_opt = self.def_side_tables.get(top_def_id.asInt());
+        var spec_store = hir.lowerDefToHirSpecialized(
+            self.allocator,
+            top_def_id,
+            live_sym_idx,
+            &generic_subst,
+            owned_text,
+            &parsed_snap.token_buffer,
+            &parsed_snap.cst_arena,
+            &parsed_snap.ast_arena,
+            &self.interner,
+            &self.type_pool,
+            &self.symbol_table,
+            if (side_snap_opt) |*side_snap| side_snap else null,
+            &local_diag,
+            target_layout,
+            eval_hook,
+            parsed_snap.node_extra_end,
+            parsed_snap.cst_to_ast,
+        ) catch |err| switch (err) {
+            error.MonomorphDepthExceeded => {
+                if (diagnostic_sink) |ext_sink| {
+                    for (local_diag.asSlice()) |diag_item| {
+                        ext_sink.emit(diag_item) catch return error.OutOfMemory;
+                    }
+                }
+                return error.MonomorphDepthExceeded;
+            },
+            error.Canceled => return error.Canceled,
+            error.DependencyCycle => return error.DependencyCycle,
+            error.MissingSourceInput => return error.MissingSourceInput,
+            error.InvalidDefId => return error.InvalidDefId,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.OutOfMemory,
+        };
+        defer spec_store.deinit();
+
+        var ext_sub_stores: std.ArrayListUnmanaged(*const hir.HirStore) = .empty;
+        defer ext_sub_stores.deinit(self.allocator);
+        try self.collectCrossFileSubscriptHirStores(&spec_store, &ext_sub_stores);
+
+        const bundle_ptr = try self.allocator.create(mir.MirModuleBundle);
+        errdefer self.allocator.destroy(bundle_ptr);
+        bundle_ptr.* = mir.lowerHirToMirWithSubscripts(
+            self.allocator,
+            &spec_store,
+            ext_sub_stores.items,
+            &self.type_pool,
+            &self.symbol_table,
+            &self.interner,
+            &local_diag,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => mir.lowerHirToMirForSastWithSubscripts(
+                self.allocator,
+                &spec_store,
+                ext_sub_stores.items,
+                &self.type_pool,
+                &self.symbol_table,
+                &self.interner,
+                &local_diag,
+            ) catch return error.OutOfMemory,
+        };
+        errdefer bundle_ptr.deinit();
+
+        if (bundle_ptr.bodies.items.len > 0) {
+            const is_strict = try self.readSastStrict();
+            const is_spec_comptime = (!live_sym_idx.isNone() and
+                live_sym_idx.asInt() < self.symbol_table.countSymbols() and
+                self.symbol_table.getSymbol(live_sym_idx).flags.is_comptime);
+            const was_sast_core = self.symbol_table.is_internal_core;
+            self.symbol_table.is_internal_core = self.isCoreAllowedForFile(file_id);
+            defer self.symbol_table.is_internal_core = was_sast_core;
+
+            var sast_scratch_sink = DiagnosticSink.init(self.allocator);
+            defer sast_scratch_sink.deinit();
+            if (mir_sast.analyzeAndElaborateMirModule(
+                self.allocator,
+                bundle_ptr.bodies.items,
+                &self.type_pool,
+                &self.symbol_table,
+                &self.interner,
+                .{
+                    .diagnostic_sink = &sast_scratch_sink,
+                    .is_sast_strict = is_strict,
+                    .is_comptime_context = is_spec_comptime,
+                    .has_comptime_io_cap = self.hasComptimeIoCapForFile(file_id),
+                    .source_text = owned_text,
+                    .token_buffer = &parsed_snap.token_buffer,
+                    .cst_arena = &parsed_snap.cst_arena,
+                    .ast_arena = &parsed_snap.ast_arena,
+                    .interner_mut = &self.interner,
+                    .external_resolver = .{
+                        .compiler_db = self,
+                        .resolve_fn = resolveDbCalleeSummary,
+                    },
+                },
+            )) |elab_val| {
+                var elab = elab_val;
+                elab.deinit();
+            } else |sast_err| switch (sast_err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+                else => {},
+            }
+            for (sast_scratch_sink.asSlice()) |sast_diag| {
+                if (sast_diag.severity == .err or self.isLintTargetFile(file_id)) {
+                    local_diag.emit(sast_diag) catch return error.OutOfMemory;
+                }
+            }
+        }
+
+        var primary_idx: usize = if (bundle_ptr.bodies.items.len > 0) bundle_ptr.bodies.items.len - 1 else 0;
+        for (bundle_ptr.bodies.items, 0..) |*b_ptr, bi| {
+            b_ptr.has_reflective_comptime = false;
+            if (!target_sym_idx.isNone() and
+                (b_ptr.symbol_index == target_sym_idx or b_ptr.symbol_index == live_sym_idx))
+            {
+                b_ptr.symbol_index = target_sym_idx;
+                primary_idx = bi;
+            }
+        }
+        for (bundle_ptr.bodies.items, 0..) |*b_ptr, bi| {
+            var name_buf: [192]u8 = undefined;
+            const base_name = if (b_ptr.name != .empty) self.interner.get(b_ptr.name) else "spec_fn";
+            const mangled = if (bi == primary_idx)
+                std.fmt.bufPrint(&name_buf, "{s}$spec_{x:0>16}", .{ base_name, key_hash }) catch base_name
+            else
+                std.fmt.bufPrint(&name_buf, "{s}$spec_{x:0>16}_c{d}", .{ base_name, key_hash, bi }) catch base_name;
+            b_ptr.name = try self.interner.intern(mangled);
+        }
+
+        if (diagnostic_sink) |ext_sink| {
+            for (local_diag.asSlice()) |diag_item| {
+                ext_sink.emit(diag_item) catch return error.OutOfMemory;
+            }
+        }
+        if (local_diag.hasErrors()) {
+            if (self.specialized_mir_cache.unmemoized_fallbacks.items.len >= 64) {
+                const evicted_fb = self.specialized_mir_cache.unmemoized_fallbacks.orderedRemove(0);
+                evicted_fb.deinit();
+                self.allocator.destroy(evicted_fb);
+            }
+            try self.specialized_mir_cache.unmemoized_fallbacks.append(self.allocator, bundle_ptr);
+            return bundle_ptr;
+        }
+
+        var seen_types: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer seen_types.deinit(self.allocator);
+        var seen_fids: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer seen_fids.deinit(self.allocator);
+        if (!file_id.isNone()) try seen_fids.put(self.allocator, file_id.asInt(), {});
+        var eval_fid_it = eval_body_fids.keyIterator();
+        while (eval_fid_it.next()) |raw_efid| {
+            try seen_fids.put(self.allocator, raw_efid.*, {});
+        }
+        for (concrete_type_args) |ta| {
+            try self.collectNominalFileIdsForSpec(ta, 0, &seen_types, &seen_fids);
+        }
+        for (0..spec_store.nodes.len) |ni| {
+            try self.collectNominalFileIdsForSpec(spec_store.nodes.get(ni).type_id, 0, &seen_types, &seen_fids);
+        }
+        for (spec_store.locals.items) |hloc| {
+            try self.collectNominalFileIdsForSpec(hloc.type_id, 0, &seen_types, &seen_fids);
+        }
+
+        var deps_list: std.ArrayListUnmanaged(SpecMirFileDep) = .empty;
+        errdefer deps_list.deinit(self.allocator);
+        var fid_it = seen_fids.keyIterator();
+        while (fid_it.next()) |raw_fid_ptr| {
+            const dep_fid = FileId.fromInt(raw_fid_ptr.*);
+            const dep_src_ptr = self.source_inputs.getPtr(dep_fid.asInt()) orelse continue;
+            const maybe_src_fp: ?Fingerprint128 = if (eval_body_fids.contains(dep_fid.asInt()))
+                dep_src_ptr.content_fingerprint
+            else
+                null;
+            const sig_key = QueryKey.forFile(.resolve_signatures, dep_fid).asU64();
+            if (!self.in_flight_keys.contains(sig_key)) {
+                const dep_sig = try self.resolveSignatures(dep_fid);
+                try deps_list.append(self.allocator, .{
+                    .file_id = dep_fid,
+                    .sig_fp = dep_sig.signatures_fingerprint,
+                    .source_fp = maybe_src_fp,
+                });
+            } else if (self.resolved_signatures.get(dep_fid.asInt())) |existing_sig| {
+                try deps_list.append(self.allocator, .{
+                    .file_id = dep_fid,
+                    .sig_fp = existing_sig.signatures_fingerprint,
+                    .source_fp = maybe_src_fp,
+                });
+            }
+        }
+
+        const owned_targs: []TypeId = if (concrete_type_args.len > 0)
+            try self.allocator.dupe(TypeId, concrete_type_args)
+        else
+            &.{};
+        errdefer if (owned_targs.len > 0) self.allocator.free(owned_targs);
+        const owned_deps = try deps_list.toOwnedSlice(self.allocator);
+        errdefer if (owned_deps.len > 0) self.allocator.free(owned_deps);
+
+        const entry_bytes = @sizeOf(SpecializedMirCacheEntry) +
+            owned_targs.len * @sizeOf(TypeId) +
+            owned_deps.len * @sizeOf(SpecMirFileDep) +
+            SpecializedMirCache.estimateBundleBytes(bundle_ptr);
+
+        if (self.specialized_mir_cache.entries.fetchRemove(key_hash)) |old_kv| {
+            self.specialized_mir_cache.total_bytes -|= old_kv.value.cached_bytes;
+            var old_val = old_kv.value;
+            old_val.deinit(self.allocator);
+        }
+
+        while (self.specialized_mir_cache.entries.count() >= MAX_SPECIALIZED_MIR_CACHE or
+            (self.specialized_mir_cache.entries.count() > 0 and
+                self.specialized_mir_cache.total_bytes + entry_bytes > MAX_SPECIALIZED_MIR_BYTES))
+        {
+            var victim_key: ?u64 = null;
+            var min_tick: u64 = std.math.maxInt(u64);
+            var it = self.specialized_mir_cache.entries.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.access_tick <= min_tick) {
+                    min_tick = kv.value_ptr.access_tick;
+                    victim_key = kv.key_ptr.*;
+                }
+            }
+            const evict_k = victim_key orelse break;
+            if (self.specialized_mir_cache.entries.fetchRemove(evict_k)) |ev_kv| {
+                self.specialized_mir_cache.total_bytes -|= ev_kv.value.cached_bytes;
+                var ev_val = ev_kv.value;
+                ev_val.deinit(self.allocator);
+            } else {
+                break;
+            }
+        }
+
+        const tick = self.specialized_mir_cache.next_tick;
+        self.specialized_mir_cache.next_tick +%= 1;
+        try self.specialized_mir_cache.entries.put(self.allocator, key_hash, .{
+            .def_id = top_def_id,
+            .sym_idx = target_sym_idx,
+            .target_layout_hash = layout_hash,
+            .cfg_hash = eff_cfg_hash,
+            .type_args = owned_targs,
+            .template_mir_fp = tmpl_mir_fp,
+            .dep_file_sigs = owned_deps,
+            .bundle_ptr = bundle_ptr,
+            .primary_body_idx = primary_idx,
+            .cached_bytes = entry_bytes,
+            .access_tick = tick,
+        });
+        self.specialized_mir_cache.total_bytes += entry_bytes;
+        return bundle_ptr;
+    }
+
+    /// Convenience wrapper returning the primary specialized `MirBody` from `buildSpecializedDefMirBundle` (`STD-04`).
+    pub fn buildSpecializedDefMir(
+        self: *CompilerDb,
+        def_id: DefId,
+        sym_idx: SymbolIndex,
+        concrete_type_args: []const TypeId,
+        target_layout: TargetLayout,
+        diagnostic_sink: ?*DiagnosticSink,
+    ) QueryError!*const mir.MirBody {
+        const bundle_ptr = try self.buildSpecializedDefMirBundle(
+            def_id,
+            sym_idx,
+            concrete_type_args,
+            target_layout,
+            diagnostic_sink,
+        );
+        if (bundle_ptr.bodies.items.len == 0) return error.InvalidDefId;
+        for (bundle_ptr.bodies.items) |*b_ptr| {
+            if (!sym_idx.isNone() and b_ptr.symbol_index == sym_idx) return b_ptr;
+        }
+        return &bundle_ptr.bodies.items[bundle_ptr.bodies.items.len - 1];
     }
 
     /// Stage 12: Evaluates `def_id` in `MirVm`, promotes to `.rodata`, and emits `E0509` on evaluation cycles.
@@ -8677,12 +9527,14 @@ pub const CompilerDb = struct {
                 try ctx.enqueueDef(sym.owner_def_id);
 
                 if (sym.kind == .struct_sym or sym.kind == .enum_sym or sym.kind == .union_sym) {
-                    try ctx.enqueueNominalTraitImpls(cur_idx);
+                    try ctx.enqueueNominalTraitImpls(cur_idx, 0);
                 } else if (sym.kind == .fn_sym and !sym.scope_id.isNone()) {
                     const scope_kind = ctx.db.symbol_table.scope_arena.getScope(sym.scope_id).kind;
                     if (scope_kind == .trait_scope) {
-                        for (ctx.db.symbol_table.symbols.items) |cand_t| {
+                        var owner_trait_idx: SymbolIndex = .none;
+                        for (ctx.db.symbol_table.symbols.items, 0..) |cand_t, raw_ti| {
                             if (cand_t.kind == .trait_sym and cand_t.target_scope == sym.scope_id) {
+                                owner_trait_idx = SymbolIndex.fromInt(@intCast(raw_ti));
                                 try ctx.enqueueDef(cand_t.def_id);
                                 break;
                             }
@@ -8700,14 +9552,31 @@ pub const CompilerDb = struct {
                                         }
                                     }
                                 }
+                                var impl_it = ctx.db.symbol_table.impl_method_trait.iterator();
+                                while (impl_it.next()) |impl_kv| {
+                                    if (!owner_trait_idx.isNone() and impl_kv.value_ptr.* != owner_trait_idx) continue;
+                                    if (impl_kv.key_ptr.* >= ctx.db.symbol_table.countSymbols()) continue;
+                                    const cm_sym = ctx.db.symbol_table.getSymbol(SymbolIndex.fromInt(impl_kv.key_ptr.*)).*;
+                                    if (cm_sym.kind == .fn_sym and cm_sym.name == sym.name and
+                                        !cm_sym.scope_id.isNone() and
+                                        ctx.db.symbol_table.scope_arena.getScope(cm_sym.scope_id).kind == .impl_scope)
+                                    {
+                                        try ctx.enqueueDef(cm_sym.def_id);
+                                        try ctx.enqueueDef(cm_sym.owner_def_id);
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            /// Enqueues `.std_core` trait/drop `impl` `owner_def_id`s attached to `nom_sym_idx`.
-            fn enqueueNominalTraitImpls(ctx: @This(), nom_sym_idx: SymbolIndex) std.mem.Allocator.Error!void {
+            /// Enqueues `.std_core` trait/drop `impl` `owner_def_id`s and field types attached to `nom_sym_idx`.
+            fn enqueueNominalTraitImpls(
+                ctx: @This(),
+                nom_sym_idx: SymbolIndex,
+                depth: u8,
+            ) std.mem.Allocator.Error!void {
                 if (nom_sym_idx.isNone() or nom_sym_idx.asInt() >= ctx.db.symbol_table.countSymbols()) return;
                 const nom_gop = try ctx.seen_noms.getOrPut(ctx.alloc, nom_sym_idx.asInt());
                 if (nom_gop.found_existing) return;
@@ -8724,6 +9593,15 @@ pub const CompilerDb = struct {
                     {
                         try ctx.enqueueDef(mem_sym.def_id);
                         try ctx.enqueueDef(mem_sym.owner_def_id);
+                    } else if (depth < 8 and (mem_sym.kind == .field_sym or mem_sym.kind == .enum_variant_sym)) {
+                        const is_non_std_or_derived = nom_sym.decl_span.file_id.isNone() or
+                            ctx.db.symbol_table.getFilePackageId(nom_sym.decl_span.file_id) != .std_core or
+                            nom_sym.derive_mask.has_serialize or
+                            nom_sym.derive_mask.has_deserialize or
+                            nom_sym.derive_mask.has_arbitrary;
+                        if (is_non_std_or_derived) {
+                            try ctx.enqueueTypeNominals(mem_sym.type_id, depth + 1);
+                        }
                     }
                 }
             }
@@ -8781,7 +9659,7 @@ pub const CompilerDb = struct {
                         }
                     },
                     .struct_ty, .enum_ty, .union_ty => {
-                        try ctx.enqueueNominalTraitImpls(SymbolIndex.fromInt(node.rhs));
+                        try ctx.enqueueNominalTraitImpls(SymbolIndex.fromInt(node.rhs), depth);
                         for (ctx.db.type_pool.getGenericTypeArgs(ty)) |raw_ga| {
                             try ctx.enqueueTypeNominals(TypeId.fromInt(raw_ga), depth + 1);
                         }
@@ -8842,9 +9720,48 @@ pub const CompilerDb = struct {
             }
         }
 
+        const seedSanCovExports = struct {
+            fn run(db_ref: *const CompilerDb, ctx_ref: *const EnqueueCtx) !void {
+                for (db_ref.symbol_table.symbols.items, 0..) |sym_rec, raw_sym_i| {
+                    if (sym_rec.kind != .fn_sym or sym_rec.flags.is_cfg_disabled) continue;
+                    const ext_name: []const u8 = if (sym_rec.contract_flags.has_link_name)
+                        sym_rec.link_name_text
+                    else if (sym_rec.contract_flags.is_export)
+                        sym_rec.name_text
+                    else
+                        "";
+                    if (std.mem.startsWith(u8, ext_name, "__sanitizer_cov_")) {
+                        try ctx_ref.enqueueSymbol(SymbolIndex.fromInt(@intCast(raw_sym_i)));
+                    }
+                }
+            }
+        }.run;
+
+        var has_seeded_sancov = self.active_fuzz_instrumented;
+        if (has_seeded_sancov) {
+            try seedSanCovExports(self, &eq_ctx);
+        }
+
         var cursor: usize = 0;
         while (cursor < worklist.items.len) : (cursor += 1) {
             const cur_def = worklist.items[cursor];
+            if (!has_seeded_sancov) {
+                if (self.symbol_table.def_to_symbol.get(cur_def.asInt())) |def_sym_i| {
+                    if (!def_sym_i.isNone() and def_sym_i.asInt() < self.symbol_table.countSymbols()) {
+                        const dsym = self.symbol_table.getSymbol(def_sym_i).*;
+                        const ext_n: []const u8 = if (dsym.contract_flags.has_link_name)
+                            dsym.link_name_text
+                        else if (dsym.contract_flags.is_export)
+                            dsym.name_text
+                        else
+                            "";
+                        if (std.mem.eql(u8, ext_n, "__sanitizer_cov_8bit_counters_init")) {
+                            has_seeded_sancov = true;
+                            try seedSanCovExports(self, &eq_ctx);
+                        }
+                    }
+                }
+            }
             const cur_fid = cur_def.fileId();
             const item_tree = try self.extractItemTree(cur_fid);
             const entry = item_tree.getEntry(cur_def) orelse continue;
@@ -8955,6 +9872,11 @@ pub const CompilerDb = struct {
         if (reachable_files.len == 1 and reachable_files[0] == root_file_id) {
             const opt_res = try self.optimizeMirModule(root_file_id, is_release_mode);
             if (self.getOptimizedMirDiagnostics(root_file_id, is_release_mode)) |opt_sink| {
+                if (diagnostic_sink) |ext_sink| {
+                    for (opt_sink.asSlice()) |diag_item| {
+                        ext_sink.emit(diag_item) catch return error.OutOfMemory;
+                    }
+                }
                 if (opt_sink.hasErrors()) return error.FrontendErrors;
             }
             try out_bodies.ensureTotalCapacity(out_allocator, opt_res.bodies.items.len);
@@ -9039,6 +9961,7 @@ pub const CompilerDb = struct {
                 .target_layout = active_layout,
                 .syntax_view = root_syntax_view,
                 .comptime_fn_defs = &comptime_fn_defs,
+                .compiler_db = self,
                 .is_sast_enabled = true,
                 .is_sast_strict = is_strict,
                 .sast_config = .{
@@ -9073,6 +9996,9 @@ pub const CompilerDb = struct {
         options: ModuleCompileOptions,
     ) ModuleCompileError!codegen_abi.CodegenArtifact {
         self.setTargetSpec(backend.targetSpec());
+        const prev_fuzz_inst = self.active_fuzz_instrumented;
+        self.active_fuzz_instrumented = backend.isFuzzInstrumented();
+        defer self.active_fuzz_instrumented = prev_fuzz_inst;
 
         var reachable_files: std.ArrayListUnmanaged(FileId) = .empty;
         defer reachable_files.deinit(self.allocator);
@@ -9260,9 +10186,13 @@ pub const CompilerDb = struct {
         def_id: DefId,
         sink: ?*DiagnosticSink,
     ) QueryError!?hir.ComptimeValue {
+        if (!def_id.isNone()) {
+            try self.recordSpecObservedQueryKey(QueryKey.forDef(.eval_comptime_def, def_id));
+        }
         const artifact = self.evalComptimeDef(def_id) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
+            error.MonomorphDepthExceeded => return error.MonomorphDepthExceeded,
             error.DependencyCycle => {
                 if (sink) |out_sink| {
                     try self.emitComptimeCycleIntoSink(out_sink, def_id);
@@ -9305,6 +10235,7 @@ pub const CompilerDb = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
             error.EvaluationCycle => return error.DependencyCycle,
+            error.ResourceLimitExceeded => return error.MonomorphDepthExceeded,
         };
     }
 
@@ -9318,6 +10249,7 @@ pub const CompilerDb = struct {
         const artifact = self.evalComptimeDef(target_def) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
+            error.MonomorphDepthExceeded => return error.ResourceLimitExceeded,
             error.DependencyCycle => {
                 return vm.failWithTrap(
                     error.EvaluationCycle,
@@ -13015,6 +13947,11 @@ pub const CompilerDb = struct {
         if (db.in_flight_keys.contains(QueryKey.forDef(.verify_sast_mir, target_def).asU64()) or
             db.in_flight_keys.contains(QueryKey.forSastSummaryProj(target_def).asU64()))
         {
+            if (!callee_sym.isNone()) {
+                if (db.lookupMethodSastSummary(callee_sym)) |ready_sum| {
+                    return ready_sum;
+                }
+            }
             recordSastCycleOnActiveStack(db, target_def) catch return error.OutOfMemory;
             return makeConservativeCycleSummary(db, target_def, callee_sym);
         }
@@ -13026,7 +13963,7 @@ pub const CompilerDb = struct {
                 recordSastCycleOnActiveStack(db, target_def) catch return error.OutOfMemory;
                 return makeConservativeCycleSummary(db, target_def, callee_sym);
             },
-            error.MissingSourceInput, error.InvalidDefId => return null,
+            error.MissingSourceInput, error.InvalidDefId, error.MonomorphDepthExceeded => return null,
         };
         if (!callee_sym.isNone() and callee_sym.asInt() < db.symbol_table.symbols.items.len) {
             const sym_rec = db.symbol_table.getSymbol(callee_sym).*;
@@ -13081,6 +14018,29 @@ pub const CompilerDb = struct {
         var hir_scratch_sink = DiagnosticSink.init(self.allocator);
         defer hir_scratch_sink.deinit();
 
+        const forwardHirComptimeErrors = struct {
+            fn run(src_sink: *const DiagnosticSink, dst_opt: ?*DiagnosticSink) !void {
+                const dst = dst_opt orelse return;
+                for (src_sink.diagnostics.items) |diag_item| {
+                    if (diag_item.severity != .err) continue;
+                    switch (diag_item.code) {
+                        .e0325_comptime_sandbox_violation,
+                        .e0508_comptime_resource_limit_exceeded,
+                        .e0509_comptime_evaluation_cycle,
+                        .e0510_compile_assertion_failed,
+                        .e0302_use_after_move,
+                        .e0304_resource_or_memory_leak,
+                        .e0305_exclusivity_violation,
+                        .e0306_region_escape_violation,
+                        .e0320_no_alloc_contract_violation,
+                        .e0321_no_panic_contract_violation,
+                        => dst.emit(diag_item) catch return error.OutOfMemory,
+                        else => {},
+                    }
+                }
+            }
+        }.run;
+
         const hir_key = QueryKey.forDef(.lower_def_hir, target_def).asU64();
         const has_fresh_cached_hir = !self.in_flight_keys.contains(hir_key) and
             self.lowered_def_hirs.contains(target_def.asInt()) and
@@ -13088,13 +14048,7 @@ pub const CompilerDb = struct {
         const initial_store_ptr: *const hir.HirStore = if (has_fresh_cached_hir) blk_cached: {
             if (self.hir_diagnostics.getPtr(target_def.asInt())) |hir_sink| {
                 if (hir_sink.error_count != 0) {
-                    if (sast_sink) |dst_sink| {
-                        for (hir_sink.diagnostics.items) |diag_item| {
-                            if (diag_item.code == .e0325_comptime_sandbox_violation) {
-                                dst_sink.emit(diag_item) catch return error.OutOfMemory;
-                            }
-                        }
-                    }
+                    try forwardHirComptimeErrors(hir_sink, sast_sink);
                     return;
                 }
             }
@@ -13109,32 +14063,43 @@ pub const CompilerDb = struct {
             }
             const eval_hook = mir_vm.makeComptimeEvalHook(self, target_def.asInt());
             const is_target_including_tests = try self.isIncludingTestsForFile(target_file);
+            const is_target_core = self.isCoreAllowedForFile(target_file);
             const target_eff_cfg = self.resolveCfgEnvForFile(target_file, is_target_including_tests);
             const prev_sast_cfg = self.symbol_table.cfg_env;
             const prev_sast_inc = self.symbol_table.is_including_tests;
+            const prev_sast_core = self.symbol_table.is_internal_core;
             self.symbol_table.cfg_env = target_eff_cfg;
             self.symbol_table.is_including_tests = is_target_including_tests;
+            self.symbol_table.is_internal_core = is_target_core;
             defer {
                 self.symbol_table.cfg_env = prev_sast_cfg;
                 self.symbol_table.is_including_tests = prev_sast_inc;
+                self.symbol_table.is_internal_core = prev_sast_core;
             }
+            const fb_owned_text = input_ptr.owned_text;
+            const fb_parsed_snap = parsed_ptr.*;
+            const fb_side_snap_opt = self.def_side_tables.get(target_def.asInt());
             fallback_store = hir.lowerDefToHirWithCachedMaps(
                 self.allocator,
                 target_def,
-                input_ptr.owned_text,
-                &parsed_ptr.token_buffer,
-                &parsed_ptr.cst_arena,
-                &parsed_ptr.ast_arena,
+                fb_owned_text,
+                &fb_parsed_snap.token_buffer,
+                &fb_parsed_snap.cst_arena,
+                &fb_parsed_snap.ast_arena,
                 &self.interner,
                 &self.type_pool,
                 &self.symbol_table,
-                self.def_side_tables.getPtr(target_def.asInt()),
+                if (fb_side_snap_opt) |*fb_side_snap| fb_side_snap else null,
                 &hir_scratch_sink,
                 active_layout,
                 eval_hook,
-                parsed_ptr.node_extra_end,
-                parsed_ptr.cst_to_ast,
+                fb_parsed_snap.node_extra_end,
+                fb_parsed_snap.cst_to_ast,
             ) catch |err| switch (err) {
+                error.MonomorphDepthExceeded => {
+                    try forwardHirComptimeErrors(&hir_scratch_sink, sast_sink);
+                    return;
+                },
                 error.Canceled => return error.Canceled,
                 error.DependencyCycle => return error.DependencyCycle,
                 error.MissingSourceInput => return error.MissingSourceInput,
@@ -13143,13 +14108,7 @@ pub const CompilerDb = struct {
                 else => return error.OutOfMemory,
             };
             if (hir_scratch_sink.error_count != 0) {
-                if (sast_sink) |dst_sink| {
-                    for (hir_scratch_sink.diagnostics.items) |diag_item| {
-                        if (diag_item.code == .e0325_comptime_sandbox_violation) {
-                            dst_sink.emit(diag_item) catch return error.OutOfMemory;
-                        }
-                    }
-                }
+                try forwardHirComptimeErrors(&hir_scratch_sink, sast_sink);
                 return;
             }
             break :blk_fallback &fallback_store.?;
@@ -13308,6 +14267,239 @@ pub const CompilerDb = struct {
         return self.computeVerifySastMir(def_id);
     }
 
+    /// Verifies concrete reflective generic specializations reachable from `primary_bodies` during `verifySastMir` (`STD-04` `[C-01]`).
+    fn verifyReflectiveSpecializationsForDefBodies(
+        self: *CompilerDb,
+        caller_file_id: FileId,
+        primary_bodies: []const mir.MirBody,
+        active_layout: TargetLayout,
+        caller_tokens: *const TokenBuffer,
+        out_sink: *DiagnosticSink,
+    ) QueryError!void {
+        const QueuedSpecBody = struct {
+            body: mir.MirBody,
+            root_span: Span,
+            depth: u32,
+        };
+        var queue: std.ArrayListUnmanaged(QueuedSpecBody) = .empty;
+        defer {
+            for (queue.items) |*q_item| q_item.body.deinit();
+            queue.deinit(self.allocator);
+        }
+        var seen_keys: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer seen_keys.deinit(self.allocator);
+
+        const layout_hash = SpecializedMirCache.hashTargetLayout(active_layout);
+
+        const processBodyCalls = struct {
+            fn run(
+                db: *CompilerDb,
+                root_fid: FileId,
+                caller_body: *const mir.MirBody,
+                inherited_span: Span,
+                is_root_body: bool,
+                cur_depth: u32,
+                lay: TargetLayout,
+                lay_hash: u64,
+                tok_buf: *const TokenBuffer,
+                seen: *std.AutoHashMapUnmanaged(u64, void),
+                work_q: *std.ArrayListUnmanaged(QueuedSpecBody),
+                dst_sink: *DiagnosticSink,
+            ) QueryError!void {
+                if (mir_opt.bodyIsGenericTemplate(caller_body, &db.type_pool, &db.symbol_table)) return;
+                for (caller_body.calls.items, 0..) |cs, call_i| {
+                    var callee_sym = cs.direct_symbol;
+                    var callee_def = cs.direct_def_id;
+                    if (!callee_sym.isNone() and callee_sym.asInt() < db.symbol_table.countSymbols()) {
+                        const c_sym = db.symbol_table.getSymbol(callee_sym).*;
+                        if (c_sym.flags.is_extern or c_sym.flags.is_prototype_only) continue;
+                        if (callee_def.isNone()) {
+                            callee_def = if (!c_sym.owner_def_id.isNone()) c_sym.owner_def_id else c_sym.def_id;
+                        }
+                    }
+                    if (callee_def.isNone()) continue;
+                    if (callee_sym.isNone()) {
+                        callee_sym = db.symbol_table.def_to_symbol.get(callee_def.asInt()) orelse .none;
+                    }
+                    if (cs.type_args_len == 0 and !callee_sym.isNone() and
+                        callee_sym.asInt() < db.symbol_table.countSymbols())
+                    {
+                        const chk_sym = db.symbol_table.getSymbol(callee_sym).*;
+                        var is_poly = (!chk_sym.type_id.isError() and
+                            db.type_pool.getFlags(chk_sym.type_id).has_type_vars) or
+                            db.symbol_table.getGenericParamSpecs(callee_sym).len > 0;
+                        if (!is_poly and !chk_sym.target_scope.isNone()) {
+                            for (db.symbol_table.getScopeMembers(chk_sym.target_scope)) |m_idx| {
+                                const m_kind = db.symbol_table.getSymbol(m_idx).kind;
+                                if (m_kind == .type_param_sym or m_kind == .const_param_sym) {
+                                    is_poly = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!is_poly and !chk_sym.scope_id.isNone()) {
+                            const s_kind = db.symbol_table.scope_arena.getScope(chk_sym.scope_id).kind;
+                            if (s_kind == .nominal_type_scope or s_kind == .trait_scope or s_kind == .impl_scope) {
+                                for (db.symbol_table.getScopeMembers(chk_sym.scope_id)) |m_idx| {
+                                    const m_kind = db.symbol_table.getSymbol(m_idx).kind;
+                                    if (m_kind == .type_param_sym or m_kind == .const_param_sym) {
+                                        is_poly = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (!is_poly) continue;
+                    }
+                    const tmpl_art = db.buildDefMirArtifact(callee_def) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.Canceled => return error.Canceled,
+                        else => continue,
+                    };
+                    var matched_tmpl: ?*const mir.MirBody = null;
+                    for (tmpl_art.bundle.bodies.items) |*cand_b| {
+                        if (!callee_sym.isNone() and cand_b.symbol_index == callee_sym) {
+                            matched_tmpl = cand_b;
+                            break;
+                        }
+                    }
+                    if (matched_tmpl == null) matched_tmpl = tmpl_art.primaryBody();
+                    const tmpl_body = matched_tmpl orelse continue;
+                    if (!tmpl_body.has_reflective_comptime) continue;
+
+                    var concrete_targs: std.ArrayListUnmanaged(TypeId) = .empty;
+                    defer concrete_targs.deinit(db.allocator);
+                    const is_concrete = mir_opt.inferDirectCallConcreteTypeArgs(
+                        db.allocator,
+                        caller_body,
+                        call_i,
+                        tmpl_body,
+                        &db.type_pool,
+                        &db.symbol_table,
+                        &concrete_targs,
+                    ) catch return error.OutOfMemory;
+                    if (!is_concrete) continue;
+
+                    const visit_key = SpecializedMirCache.computeKeyHash(
+                        callee_def,
+                        callee_sym,
+                        concrete_targs.items,
+                        lay_hash,
+                        0,
+                    );
+                    const gop = seen.getOrPut(db.allocator, visit_key) catch return error.OutOfMemory;
+                    if (gop.found_existing) continue;
+
+                    const site_span: Span = if (is_root_body and !cs.origin_token.isNone() and
+                        cs.origin_token.asInt() < tok_buf.countTokens())
+                        tok_buf.getTokenSpan(root_fid, cs.origin_token)
+                    else
+                        inherited_span;
+
+                    if (cur_depth > mir_opt.MAX_MONOMORPH_DEPTH) {
+                        dst_sink.emit(.{
+                            .code = .e0508_comptime_resource_limit_exceeded,
+                            .severity = .err,
+                            .primary_span = site_span,
+                            .message = "generic monomorphization depth exceeded `MAX_MONOMORPH_DEPTH` (64)",
+                        }) catch return error.OutOfMemory;
+                        return;
+                    }
+
+                    var spec_sink = DiagnosticSink.init(db.allocator);
+                    defer spec_sink.deinit();
+                    const maybe_bundle: ?*const mir.MirModuleBundle = db.buildSpecializedDefMirBundle(
+                        callee_def,
+                        callee_sym,
+                        concrete_targs.items,
+                        lay,
+                        &spec_sink,
+                    ) catch |spec_err| switch (spec_err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.Canceled => return error.Canceled,
+                        else => null,
+                    };
+
+                    for (spec_sink.asSlice()) |spec_diag| {
+                        if (spec_diag.primary_span.file_id == root_fid or site_span.file_id.isNone()) {
+                            dst_sink.emit(spec_diag) catch return error.OutOfMemory;
+                        } else {
+                            const arena_alloc = dst_sink.arena.asAllocator();
+                            const extra_lbl = if (!spec_diag.primary_span.file_id.isNone()) blk_lbls: {
+                                const merged = arena_alloc.alloc(LabeledSpan, spec_diag.labels.len + 1) catch
+                                    return error.OutOfMemory;
+                                merged[0] = .{
+                                    .span = spec_diag.primary_span,
+                                    .label = "inside reflective specialization instantiated from here",
+                                    .style = .secondary,
+                                };
+                                @memcpy(merged[1..], spec_diag.labels);
+                                break :blk_lbls merged;
+                            } else spec_diag.labels;
+                            var reanchored = spec_diag;
+                            reanchored.primary_span = site_span;
+                            reanchored.labels = extra_lbl;
+                            dst_sink.emit(reanchored) catch return error.OutOfMemory;
+                        }
+                    }
+
+                    if (spec_sink.error_count == 0) {
+                        if (maybe_bundle) |bundle_p| {
+                            for (bundle_p.bodies.items) |*sb_ptr| {
+                                var cloned_sb = sb_ptr.clone(db.allocator) catch return error.OutOfMemory;
+                                errdefer cloned_sb.deinit();
+                                work_q.append(db.allocator, .{
+                                    .body = cloned_sb,
+                                    .root_span = site_span,
+                                    .depth = cur_depth + 1,
+                                }) catch return error.OutOfMemory;
+                            }
+                        }
+                    }
+                }
+            }
+        }.run;
+
+        for (primary_bodies) |*prim_b| {
+            try processBodyCalls(
+                self,
+                caller_file_id,
+                prim_b,
+                Span.init(caller_file_id, 0, 0),
+                true,
+                1,
+                active_layout,
+                layout_hash,
+                caller_tokens,
+                &seen_keys,
+                &queue,
+                out_sink,
+            );
+        }
+
+        var q_idx: usize = 0;
+        while (q_idx < queue.items.len) : (q_idx += 1) {
+            const q_span = queue.items[q_idx].root_span;
+            const q_depth = queue.items[q_idx].depth;
+            var cur_clone = queue.items[q_idx].body.clone(self.allocator) catch return error.OutOfMemory;
+            defer cur_clone.deinit();
+            try processBodyCalls(
+                self,
+                caller_file_id,
+                &cur_clone,
+                q_span,
+                false,
+                q_depth,
+                active_layout,
+                layout_hash,
+                caller_tokens,
+                &seen_keys,
+                &queue,
+                out_sink,
+            );
+        }
+    }
+
     /// Stage 9 implementation: runs Phase 6 MIR SAST & elaboration on `def_id`'s typed body.
     fn computeVerifySastMir(self: *CompilerDb, def_id: DefId) QueryError!Fingerprint128 {
         if (def_id.isNone()) return error.InvalidDefId;
@@ -13381,6 +14573,7 @@ pub const CompilerDb = struct {
                     .{
                         .diagnostic_sink = &local_sast_sink,
                         .is_sast_strict = is_strict,
+                        .is_sim_mode = self.is_sim_mode,
                         .is_comptime_context = is_comptime_item,
                         .has_comptime_io_cap = has_ct_io,
                         .primary_body_count = primary_len,
@@ -13474,6 +14667,7 @@ pub const CompilerDb = struct {
                         .{
                             .diagnostic_sink = &local_sast_sink,
                             .is_sast_strict = is_strict,
+                            .is_sim_mode = self.is_sim_mode,
                             .is_comptime_context = is_comptime_item,
                             .has_comptime_io_cap = has_ct_io,
                             .primary_body_count = rerun_primary_len,
@@ -13587,6 +14781,17 @@ pub const CompilerDb = struct {
                     } else {
                         final_summary = unionFnRegionSummaries(final_summary, slot_sum, is_single_fn_def);
                     }
+                }
+
+                // Verify reachable reflective generic specializations AFTER sibling `sast_sym_summaries` are installed:
+                if (local_sast_sink.error_count == 0 and active_primary_len > 0) {
+                    try self.verifyReflectiveSpecializationsForDefBodies(
+                        file_id,
+                        active_bodies.items[0..active_primary_len],
+                        active_layout,
+                        &local_tok_buf,
+                        &local_sast_sink,
+                    );
                 }
             }
         }
@@ -15923,6 +17128,41 @@ pub const CompilerDb = struct {
     }
 
     /// Recursively marks nominal/alias symbols referenced inside `ty_id` as used from `caller_scope`.
+    /// Marks lexical `cli` / `serde` module imports used when `schema_ty` resolves via `@cli_*` / `@serde` fallback.
+    fn replayAttrSchemaModuleUsage(self: *CompilerDb, caller_scope: ScopeId, schema_ty: TypeId) void {
+        if (schema_ty.isError() or schema_ty.toU32() < TypeId.first_dynamic.toU32()) return;
+        const tnode = self.type_pool.getNode(schema_ty);
+        if (tnode.tag != .struct_ty) return;
+        const sym_idx = SymbolIndex.fromInt(tnode.rhs);
+        if (sym_idx.isNone() or sym_idx.asInt() >= self.symbol_table.countSymbols()) return;
+        const schema_sym = self.symbol_table.getSymbol(sym_idx).*;
+        if (schema_sym.scope_id.isNone() or
+            self.symbol_table.scope_arena.getScope(schema_sym.scope_id).pkg_id != .std_core)
+        {
+            return;
+        }
+        const fallback_mod_name: ?[]const u8 = if (std.mem.eql(u8, schema_sym.name_text, "CliCommandAttr") or
+            std.mem.eql(u8, schema_sym.name_text, "CliSubcommandAttr") or
+            std.mem.eql(u8, schema_sym.name_text, "ArgAttr") or
+            std.mem.eql(u8, schema_sym.name_text, "FlagAttr"))
+            "cli"
+        else if (std.mem.eql(u8, schema_sym.name_text, "SerdeAttr") or
+            std.mem.eql(u8, schema_sym.name_text, "SerdeContainerAttr"))
+            "serde"
+        else
+            null;
+        if (fallback_mod_name) |mod_name| {
+            if (self.interner.lookup(mod_name)) |mod_sym_id| {
+                switch (self.symbol_table.lookupLexical(caller_scope, mod_sym_id, symbol_resolver.NamespaceMask.ALL)) {
+                    .found => |raw_mod_idx| {
+                        self.symbol_table.markLexicalSymbolUsed(caller_scope, mod_sym_id, raw_mod_idx);
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+
     fn replayTypeNominalUsage(
         self: *CompilerDb,
         caller_scope: ScopeId,
@@ -16262,6 +17502,7 @@ pub const CompilerDb = struct {
                 for (file_st.attr_instances) |attr_inst| {
                     if (!attr_inst.schema_type_id.isError()) {
                         self.replayTypeNominalUsage(file_mod_sc, attr_inst.schema_type_id, 0);
+                        self.replayAttrSchemaModuleUsage(file_mod_sc, attr_inst.schema_type_id);
                     }
                 }
             }
@@ -16396,6 +17637,7 @@ pub const CompilerDb = struct {
                 for (st_ptr.attr_instances) |attr_inst| {
                     if (!attr_inst.schema_type_id.isError()) {
                         self.replayTypeNominalUsage(caller_scope, attr_inst.schema_type_id, 0);
+                        self.replayAttrSchemaModuleUsage(caller_scope, attr_inst.schema_type_id);
                     }
                 }
                 var interp_it = st_ptr.string_interps.iterator();
@@ -17072,11 +18314,11 @@ pub const CompilerDb = struct {
         const file_id = def_id.fileId();
         const input_ptr = self.source_inputs.getPtr(file_id.asInt()) orelse return error.MissingSourceInput;
         const parsed_ptr = self.parsed_artifacts.getPtr(file_id.asInt()) orelse return error.MissingSourceInput;
-        const hir_sink = try resetOrCreateDefDiagSink(&self.hir_diagnostics, self.allocator, def_id.asInt());
 
         if (self.item_trees.getPtr(file_id.asInt())) |tree_ptr| {
             if (tree_ptr.getEntry(def_id)) |entry| {
                 if (entry.kind == .extern_static or entry.kind == .ffi_extern_block) {
+                    _ = try resetOrCreateDefDiagSink(&self.hir_diagnostics, self.allocator, def_id.asInt());
                     var empty_store = hir.HirStore.init(self.allocator, file_id);
                     empty_store.target_layout = active_layout;
                     const empty_fp = computeHirStoreFingerprint(
@@ -17095,37 +18337,51 @@ pub const CompilerDb = struct {
         }
 
         try self.syncDefWindowAndSideTables(def_id, parsed_ptr, body_window.item_ast_node);
+        const owned_text = input_ptr.owned_text;
+        const parsed_snap = parsed_ptr.*;
+        const side_snap_opt = self.def_side_tables.get(def_id.asInt());
+        var local_hir_sink = if (self.hir_diagnostics.fetchRemove(def_id.asInt())) |removed_kv| blk_reuse: {
+            var reused_sink = removed_kv.value;
+            reused_sink.resetRetainingCapacity();
+            break :blk_reuse reused_sink;
+        } else DiagnosticSink.init(self.allocator);
+        errdefer local_hir_sink.deinit();
 
         const is_hir_including_tests = try self.isIncludingTestsForFile(file_id);
+        const is_hir_core = self.isCoreAllowedForFile(file_id);
         const hir_eff_cfg = self.resolveCfgEnvForFile(file_id, is_hir_including_tests);
         const hir_pkg_cfg_fp = self.getPackageCfgFingerprint(file_id);
         const prev_hir_cfg = self.symbol_table.cfg_env;
         const prev_hir_inc = self.symbol_table.is_including_tests;
+        const prev_hir_core = self.symbol_table.is_internal_core;
         self.symbol_table.cfg_env = hir_eff_cfg;
         self.symbol_table.is_including_tests = is_hir_including_tests;
+        self.symbol_table.is_internal_core = is_hir_core;
         defer {
             self.symbol_table.cfg_env = prev_hir_cfg;
             self.symbol_table.is_including_tests = prev_hir_inc;
+            self.symbol_table.is_internal_core = prev_hir_core;
         }
 
         const eval_hook = mir_vm.makeComptimeEvalHook(self, def_id.asInt());
         var store = hir.lowerDefToHirWithCachedMaps(
             self.allocator,
             def_id,
-            input_ptr.owned_text,
-            &parsed_ptr.token_buffer,
-            &parsed_ptr.cst_arena,
-            &parsed_ptr.ast_arena,
+            owned_text,
+            &parsed_snap.token_buffer,
+            &parsed_snap.cst_arena,
+            &parsed_snap.ast_arena,
             &self.interner,
             &self.type_pool,
             &self.symbol_table,
-            self.def_side_tables.getPtr(def_id.asInt()),
-            hir_sink,
+            if (side_snap_opt) |*side_snap| side_snap else null,
+            &local_hir_sink,
             active_layout,
             eval_hook,
-            parsed_ptr.node_extra_end,
-            parsed_ptr.cst_to_ast,
+            parsed_snap.node_extra_end,
+            parsed_snap.cst_to_ast,
         ) catch |err| switch (err) {
+            error.MonomorphDepthExceeded => hir.HirStore.init(self.allocator, file_id),
             error.Canceled => return error.Canceled,
             error.DependencyCycle => return error.DependencyCycle,
             error.MissingSourceInput => return error.MissingSourceInput,
@@ -17134,6 +18390,11 @@ pub const CompilerDb = struct {
             else => return error.OutOfMemory,
         };
         errdefer store.deinit();
+
+        if (try self.hir_diagnostics.fetchPut(self.allocator, def_id.asInt(), local_hir_sink)) |prev_sink_kv| {
+            var old_sink = prev_sink_kv.value;
+            old_sink.deinit();
+        }
 
         var hir_fp = computeHirStoreFingerprintCached(
             &store,
@@ -17306,13 +18567,23 @@ pub const CompilerDb = struct {
         const mir_art = try self.buildDefMirArtifact(def_id);
         try self.unwindIfCanceled();
 
-        const ct_sink = try resetOrCreateDefDiagSink(
-            &self.comptime_diagnostics,
-            self.allocator,
-            def_id.asInt(),
-        );
+        var local_ct_sink = DiagnosticSink.init(self.allocator);
+        var is_ct_sink_installed = false;
+        defer if (!is_ct_sink_installed) local_ct_sink.deinit();
+        const ct_sink: *DiagnosticSink = &local_ct_sink;
+        const installCtSink = struct {
+            fn put(db: *CompilerDb, d_id: DefId, src_sink: *DiagnosticSink, installed_flag: *bool) !void {
+                const sink_gop = try db.comptime_diagnostics.getOrPut(db.allocator, d_id.asInt());
+                if (sink_gop.found_existing) {
+                    sink_gop.value_ptr.deinit();
+                }
+                sink_gop.value_ptr.* = src_sink.*;
+                installed_flag.* = true;
+            }
+        }.put;
 
         const target_body = mir_art.primaryBody() orelse {
+            try installCtSink(self, def_id, ct_sink, &is_ct_sink_installed);
             var empty_hasher = StructuralHasher.init();
             empty_hasher.updateU32(def_id.asInt());
             empty_hasher.updateU8(0);
@@ -17358,7 +18629,7 @@ pub const CompilerDb = struct {
         {
             const file_id = def_id.fileId();
             const src_opt = if (self.source_inputs.getPtr(file_id.asInt())) |in_ptr| in_ptr.owned_text else null;
-            const parsed_opt = self.parsed_artifacts.getPtr(file_id.asInt());
+            const parsed_snap_opt = self.parsed_artifacts.get(file_id.asInt());
 
             for (unelaborated_clones.items) |*src_body| {
                 var dup_body = src_body.clone(self.allocator) catch return error.OutOfMemory;
@@ -17380,8 +18651,8 @@ pub const CompilerDb = struct {
                     .is_comptime_context = true,
                     .has_comptime_io_cap = self.hasComptimeIoCapForFile(file_id),
                     .source_text = src_opt,
-                    .token_buffer = if (parsed_opt) |pp| &pp.token_buffer else null,
-                    .cst_arena = if (parsed_opt) |pp| &pp.cst_arena else null,
+                    .token_buffer = if (parsed_snap_opt) |*pp| &pp.token_buffer else null,
+                    .cst_arena = if (parsed_snap_opt) |*pp| &pp.cst_arena else null,
                     .external_resolver = .{
                         .compiler_db = self,
                         .resolve_fn = resolveDbCalleeSummary,
@@ -17426,6 +18697,7 @@ pub const CompilerDb = struct {
                     sandbox_hasher.updateU8(0xFD);
                     sandbox_hasher.updateU32(ct_sink.error_count);
                     const sandbox_fp = sandbox_hasher.final();
+                    try installCtSink(self, def_id, ct_sink, &is_ct_sink_installed);
                     try self.evaluated_comptime_defs.put(self.allocator, def_id.asInt(), .{
                         .def_id = def_id,
                         .type_id = target_ret_ty,
@@ -17484,6 +18756,7 @@ pub const CompilerDb = struct {
                 err_hasher.updateU8(0xFF);
                 err_hasher.updateU32(ct_sink.error_count);
                 const err_fp = err_hasher.final();
+                try installCtSink(self, def_id, ct_sink, &is_ct_sink_installed);
                 try self.evaluated_comptime_defs.put(self.allocator, def_id.asInt(), .{
                     .def_id = def_id,
                     .type_id = target_ret_ty,
@@ -17505,6 +18778,7 @@ pub const CompilerDb = struct {
                 err_hasher.updateU8(0xFE);
                 err_hasher.updateU32(ct_sink.error_count);
                 const err_fp = err_hasher.final();
+                try installCtSink(self, def_id, ct_sink, &is_ct_sink_installed);
                 try self.evaluated_comptime_defs.put(self.allocator, def_id.asInt(), .{
                     .def_id = def_id,
                     .type_id = eval_res.type_id,
@@ -17544,6 +18818,7 @@ pub const CompilerDb = struct {
         }
         const value_fp = val_hasher.final();
 
+        try installCtSink(self, def_id, ct_sink, &is_ct_sink_installed);
         try self.evaluated_comptime_defs.put(self.allocator, def_id.asInt(), .{
             .def_id = def_id,
             .type_id = eval_res.type_id,
@@ -17631,6 +18906,7 @@ pub const CompilerDb = struct {
                 .target_layout = active_layout,
                 .syntax_view = maybe_syntax_view,
                 .comptime_fn_defs = &comptime_fn_defs,
+                .compiler_db = self,
                 .is_sast_enabled = true,
                 .is_sast_strict = is_strict,
                 .sast_config = .{

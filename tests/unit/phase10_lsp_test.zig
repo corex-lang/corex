@@ -4136,7 +4136,7 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
         try std.testing.expect(std.mem.indexOf(u8, frame, "-32603") == null);
     }
 
-    // Confirm `core/root.cx` and all 16 `stdlib/cx/*.cx` modules are mounted inside `session`:
+    // Confirm `core/root.cx` and all 20 `stdlib/cx/*.cx` modules are mounted inside `session`:
     const expected_mounted_std = [_][]const u8{
         "core/root.cx",
         "stdlib/cx/mod.cx",
@@ -4155,6 +4155,10 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
         "stdlib/cx/http.cx",
         "stdlib/cx/net.cx",
         "stdlib/cx/sync.cx",
+        "stdlib/cx/bench.cx",
+        "stdlib/cx/cli.cx",
+        "stdlib/cx/serde.cx",
+        "stdlib/cx/test.cx",
     };
     for (expected_mounted_std) |std_rel_path| {
         const std_fid = try session.vfs.resolveOrCreatePath(io, std_rel_path, .std_core);

@@ -636,7 +636,32 @@ test "test_drift_guard_phase5_hir_mir_vm_opt_layouts_cli_flags_and_diagnostics" 
         }
     }
 
-    const compile_subcommands = [_]router.SubcommandId{ .build, .run, .check, .test_cmd };
+    const expected_test_flags = [_][]const u8{
+        "--check-determinism",
+        "--filter",
+        "--fuzz-max-len",
+        "--fuzz-runs",
+        "--fuzz-shrink-time",
+        "--fuzz-time",
+        "--fuzz-timeout",
+        "--jobs",
+        "--seed",
+        "--sim",
+        "--sim-seeds",
+        "--sim-strict",
+        "--update-snapshots",
+    };
+    const expected_bench_flags = [_][]const u8{
+        "--baseline",
+        "--filter",
+        "--format",
+        "--measurement-ms",
+        "--min-iters",
+        "--sample-count",
+        "--save-baseline",
+        "--warmup-ms",
+    };
+    const compile_subcommands = [_]router.SubcommandId{ .bench, .build, .run, .check, .test_cmd };
     for (compile_subcommands) |sub_id| {
         var sub_help_buf: [16384]u8 = undefined;
         var sub_help_writer = std.Io.Writer.fixed(&sub_help_buf);
@@ -651,12 +676,38 @@ test "test_drift_guard_phase5_hir_mir_vm_opt_layouts_cli_flags_and_diagnostics" 
         }
 
         if (sub_id == .@"test") {
-            try std.testing.expectEqual(@as(usize, 2), router.TEST_FLAGS.len);
-            try std.testing.expectEqualStrings("--seed", router.TEST_FLAGS[0].long_flag);
-            try std.testing.expectEqualStrings("--sim", router.TEST_FLAGS[1].long_flag);
-            for (router.TEST_FLAGS) |tst_flag| {
+            try std.testing.expectEqual(expected_test_flags.len, router.TEST_FLAGS.len);
+            for (router.TEST_FLAGS, 0..) |tst_flag, i| {
+                try std.testing.expectEqual(i, @as(usize, @backingInt(tst_flag.id)));
+                try std.testing.expectEqualStrings(expected_test_flags[i], tst_flag.long_flag);
                 try std.testing.expect(std.mem.indexOf(u8, sub_help_out, tst_flag.long_flag) != null);
+                if (tst_flag.short_flag) |short_s| {
+                    try std.testing.expect(std.mem.indexOf(u8, sub_help_out, short_s) != null);
+                }
                 try std.testing.expect(std.mem.indexOf(u8, sub_help_out, tst_flag.summary) != null);
+                if (i > 0) {
+                    try std.testing.expectEqual(
+                        std.math.Order.lt,
+                        std.mem.order(u8, router.TEST_FLAGS[i - 1].long_flag, tst_flag.long_flag),
+                    );
+                }
+            }
+            // Guard against duplicate `--fuzz` between `TEST_FLAGS` and `COMPILE_FLAGS`:
+            const first_fuzz_idx = std.mem.indexOf(u8, sub_help_out, "--fuzz ").?;
+            try std.testing.expect(std.mem.indexOfPos(u8, sub_help_out, first_fuzz_idx + 7, "--fuzz ") == null);
+        } else if (sub_id == .bench) {
+            try std.testing.expectEqual(expected_bench_flags.len, router.BENCH_FLAGS.len);
+            for (router.BENCH_FLAGS, 0..) |bench_flag, i| {
+                try std.testing.expectEqual(i, @as(usize, @backingInt(bench_flag.id)));
+                try std.testing.expectEqualStrings(expected_bench_flags[i], bench_flag.long_flag);
+                try std.testing.expect(std.mem.indexOf(u8, sub_help_out, bench_flag.long_flag) != null);
+                try std.testing.expect(std.mem.indexOf(u8, sub_help_out, bench_flag.summary) != null);
+                if (i > 0) {
+                    try std.testing.expectEqual(
+                        std.math.Order.lt,
+                        std.mem.order(u8, router.BENCH_FLAGS[i - 1].long_flag, bench_flag.long_flag),
+                    );
+                }
             }
         }
 
@@ -2198,6 +2249,10 @@ test "test_drift_guard_phase111c_core_stdlib_and_comparisons_zero_warnings" {
         "stdlib/cx/str.cx",
         "stdlib/cx/sync.cx",
         "stdlib/cx/time.cx",
+        "stdlib/cx/bench.cx",
+        "stdlib/cx/cli.cx",
+        "stdlib/cx/serde.cx",
+        "stdlib/cx/test.cx",
     };
 
     // [1] Verify `core/**/*.cx` and `stdlib/cx/*.cx` emit 0 errors and 0 warnings under `--sast-strict`:
@@ -2266,6 +2321,10 @@ test "test_drift_guard_phase111c_core_stdlib_and_comparisons_zero_warnings" {
         try db.bindExternalModule(cx_mod_fid, "str", all_fids[core_paths.len + 13]);
         try db.bindExternalModule(cx_mod_fid, "sync", all_fids[core_paths.len + 14]);
         try db.bindExternalModule(cx_mod_fid, "time", all_fids[core_paths.len + 15]);
+        try db.bindExternalModule(cx_mod_fid, "bench", all_fids[core_paths.len + 16]);
+        try db.bindExternalModule(cx_mod_fid, "cli", all_fids[core_paths.len + 17]);
+        try db.bindExternalModule(cx_mod_fid, "serde", all_fids[core_paths.len + 18]);
+        try db.bindExternalModule(cx_mod_fid, "test", all_fids[core_paths.len + 19]);
 
         try db.setExplicitLintTargetFiles(&all_fids);
 

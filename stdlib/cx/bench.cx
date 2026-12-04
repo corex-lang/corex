@@ -1,0 +1,2341 @@
+/# Adaptive Monotonic Benchmarking, MAD Outlier Filtering, and Baseline Gates (`cx.bench`)
+/#
+/# Implements zero-spill `black_box` compiler barriers, adaptive monotonic batch calibration,
+/# `1.4826 * MAD` 50%-breakdown outlier filtering, `AllocTelemetryTls` peak memory metering,
+/# monochrome Unicode sparklines and box tables, and atomic JSON baseline regression checks (`STD-04` §3.4).
+/#
+/# Statistical evaluation (`compute_mad_stats`), sparkline rendering (`format_sparkline`), and
+/# steady-state batch loops execute with zero heap allocations (`@no_alloc @no_panic`).
+
+use cx.cli.{ColumnSpec, TermCaps, glyphs, render_box_table};
+use cx.col.{Vec, sort_unstable_by};
+use cx.env.get_var_buf;
+use cx.fs.{FsError, create_dir_all, exists, read_to_string, write_atomic};
+use cx.io.{IoError, StdoutLock, Writer, eprintln, stdout_locked};
+use cx.math.{abs, ceil, floor, is_finite, is_nan, max, min, sqrt, total_cmp};
+use cx.mem.{
+    ALLOC_MODE_SIM_FAULT,
+    AllocStats,
+    Arena,
+    System,
+    disable_alloc_telemetry,
+    enable_alloc_telemetry,
+    enter_alloc_exempt,
+    exit_alloc_exempt,
+    reset_alloc_telemetry,
+    snapshot_alloc_telemetry,
+};
+use cx.serde.{SerdeError, json};
+use cx.str.{String, format_into, from_utf8, parse_int};
+use cx.time.{Instant, NANOS_PER_MILLI};
+
+// ---------------------------------------- TYPES ----------------------------------------
+// --------------- Public Schemas & Summary Types ---------------
+/| Compile-time configuration schema for `@bench(…)` item attributes (`STD-04` §3.5).
+@attribute_schema(targets: .Function) @derive(Copy, Equatable, Clone, Debug)
+pub struct BenchAttr {
+    /| Untimed warmup duration before batch calibration and sampling (ms).
+    pub warmup_ms: u64 = DEFAULT_WARMUP_MS,
+    /| Target total measurement budget per benchmark item (ms).
+    pub measurement_ms: u64 = DEFAULT_MEASUREMENT_MS,
+    /| Number of monotonic batch timing samples collected (`10..=10_000`).
+    pub sample_count: u32 is 10..=10_000 = DEFAULT_SAMPLE_COUNT,
+    /| Minimum iterations executed inside a single batch sample.
+    pub min_iters: u64 = 1,
+    /| Scaled-MAD outlier fence multiplier (`3.0` by default).
+    pub outlier_z_threshold: f64 = DEFAULT_OUTLIER_Z_THRESHOLD,
+}
+
+/| Summary latency quantiles, MAD dispersion, throughput, and memory high-water marks (`STD-04` §3.5).
+@derive(Copy, Equatable, Clone, Debug, Default, Serialize, Deserialize)
+pub struct BenchStats {
+    /| Calibrated iterations executed per single batch sample.
+    pub batch_iters: u64 = 1,
+    /| Total number of collected batch timing samples.
+    pub sample_count: u32 = 0,
+    /| Number of samples trimmed by the `1.4826 * MAD` outlier fence.
+    pub outlier_count: u32 = 0,
+    /| Minimum per-iteration latency across raw untrimmed samples (ns).
+    pub min_ns: f64 = 0.0,
+    /| Fast-path median per-iteration latency across MAD-filtered inliers (ns).
+    pub median_ns: f64 = 0.0,
+    /| Fast-path arithmetic mean per-iteration latency across MAD-filtered inliers (ns).
+    pub mean_ns: f64 = 0.0,
+    /| Bessel-corrected standard deviation across MAD-filtered inliers (ns).
+    pub stddev_ns: f64 = 0.0,
+    /| Raw median absolute deviation `median_i(|x_i - raw_median|)` (ns).
+    pub mad_ns: f64 = 0.0,
+    /| Normal-consistent scaled MAD `1.4826 * mad_ns` (ns).
+    pub scaled_mad_ns: f64 = 0.0,
+    /| 95th-percentile per-iteration latency across raw untrimmed samples (ns).
+    pub p95_ns: f64 = 0.0,
+    /| 99th-percentile per-iteration latency across raw untrimmed samples (ns).
+    pub p99_ns: f64 = 0.0,
+    /| Sustained payload throughput in bytes/sec (`0` when `set_bytes` was not called).
+    pub throughput_bytes_sec: u64 = 0,
+    /| Mean metered `System` + `Arena` allocations per iteration.
+    pub allocs_per_iter: f64 = 0.0,
+    /| Mean metered bytes allocated per iteration.
+    pub bytes_per_iter: u64 = 0,
+    /| Peak live `System` + `Arena` memory high-water mark observed during sampling (bytes).
+    pub peak_live_bytes: usize = 0,
+}
+
+/| Single named benchmark baseline entry persisted inside `BenchBaseline` (`STD-04` §3.4).
+@derive(Equatable, Clone, Debug, Default, Serialize, Deserialize)
+pub struct BenchBaselineEntry {
+    /| Canonical benchmark item name.
+    pub name: String = String.new(),
+    /| Recorded summary statistics for `name`.
+    pub stats: BenchStats = BenchStats { .. },
+}
+
+/| Persisted JSON benchmark baseline artifact (`target/bench-baselines/<name>.json`).
+@derive(Equatable, Clone, Debug, Default, Serialize, Deserialize)
+pub struct BenchBaseline {
+    /| Schema format version (`1`).
+    pub version: u32 = 1,
+    /| Logical baseline identifier (`"main"`, `"v1"`, etc.).
+    pub name: String = String.new(),
+    /| Recorded benchmark items in suite execution order.
+    pub entries: Vec[BenchBaselineEntry] = Vec[BenchBaselineEntry].new(),
+}
+
+/| Relative latency delta and noise-gated regression verdict against a saved baseline (`STD-04` §3.4).
+@derive(Copy, Equatable, Clone, Debug, Default)
+pub struct BenchComparison {
+    /| Baseline median per-iteration latency (ns).
+    pub baseline_median_ns: f64 = 0.0,
+    /| Current median per-iteration latency (ns).
+    pub current_median_ns: f64 = 0.0,
+    /| Relative latency delta fraction `(current - baseline) / baseline`.
+    pub rel_delta: f64 = 0.0,
+    /| Percentage latency delta `rel_delta * 100.0` (`> 0` slower, `< 0` faster).
+    pub pct_delta: f64 = 0.0,
+    /| Combined relative scaled-MAD dispersion `sqrt(rel_mad_base^2 + rel_mad_curr^2)`.
+    pub combined_rel_mad: f64 = 0.0,
+    /| Effective regression threshold fraction `max(0.02, 2.0 * combined_rel_mad)`.
+    pub gate_threshold_rel: f64 = DEFAULT_REGRESSION_GATE,
+    /| `true` when `rel_delta > gate_threshold_rel` (statistically significant slowdown `> 2%`).
+    pub is_regressed: bool = false,
+    /| `true` when `rel_delta < -gate_threshold_rel` (statistically significant speedup `> 2%`).
+    pub is_improved: bool = false,
+}
+
+/| Failure reason returned by benchmark baseline persistence and codec operations.
+@derive(Equatable, Clone, Debug, From)
+pub enum BenchError {
+    /| Baseline name is empty, exceeds `128` bytes, or contains path-traversal characters.
+    InvalidBaselineName,
+    /| Requested baseline JSON file does not exist in primary or fallback baseline directories.
+    BaselineNotFound,
+    /| Filesystem directory creation, read, or atomic publish failed.
+    Io(FsError),
+    /| JSON serialization or deserialization failed.
+    Serde(SerdeError),
+}
+
+// --------------- Internal Harness & Slab Types ----------------
+/| Internal mutable timing and allocation-metering state pointed to by `Bencher.state_ptr`.
+@repr(C)
+struct BencherState {
+    /| Logical payload bytes processed per single iteration (`0` when unset).
+    bytes_processed_per_iter: u64 = 0,
+    /| Logical element count processed per single iteration (`0` when unset).
+    elems_processed_per_iter: u64 = 0,
+    /| Monotonic nanoseconds accumulated inside `iter` / `iter_batched` during the active batch.
+    batch_elapsed_ns: u64 = 0,
+    /| Metered allocations accumulated inside `iter` / `iter_batched` during the active batch.
+    batch_allocs: u64 = 0,
+    /| Metered bytes allocated inside `iter` / `iter_batched` during the active batch.
+    batch_bytes: u64 = 0,
+    /| High-water `peak_live_bytes` observed across `AllocTelemetryTls` snapshots in the active batch.
+    batch_peak_live_bytes: u64 = 0,
+    /| Total iterations executed inside `iter` / `iter_batched` during the active batch.
+    batch_recorded_iters: u64 = 0,
+    /| `true` when `bench_fn` invoked `bencher.iter(…)` or `bencher.iter_batched(…)`.
+    did_call_iter: bool = false,
+}
+
+/| Resolved runtime configuration combining `@bench(…)` arguments with `COREX_BENCH_*` overrides.
+@derive(Copy)
+struct ResolvedBenchConfig {
+    /| Effective warmup duration in milliseconds.
+    warmup_ms: u64 = DEFAULT_WARMUP_MS,
+    /| Effective target measurement duration in milliseconds.
+    measurement_ms: u64 = DEFAULT_MEASUREMENT_MS,
+    /| Effective number of collected batch samples (`1..=10_000`).
+    sample_count: u32 = DEFAULT_SAMPLE_COUNT,
+    /| Effective minimum batch iteration count (`1..=MAX_BATCH_ITERS`).
+    min_iters: u64 = 1,
+    /| Effective scaled-MAD outlier z-score threshold.
+    z_thresh: f64 = DEFAULT_OUTLIER_Z_THRESHOLD,
+    /| `true` when running inside deterministic `--diff-backends` verification mode.
+    is_quiet_oracle: bool = false,
+}
+
+/| Compact metadata record stored inside `BenchSuiteSlab` for each executed benchmark item.
+@repr(C) @derive(Copy)
+struct SuiteRecord {
+    /| Byte offset of the benchmark name in `BenchSuiteSlab.text_pool`.
+    name_off: u32 = 0,
+    /| Byte length of the benchmark name in `BenchSuiteSlab.text_pool`.
+    name_len: u16 = 0,
+    /| Byte length of the pre-rendered sparkline in `spark_bytes`.
+    spark_len: u16 = 0,
+    /| Pre-rendered UTF-8 chronological sparkline (`<= 16` bars, `48 B`).
+    spark_bytes: [u8; 48] = [0_u8; 48],
+    /| Summary statistics recorded for this benchmark item.
+    stats: BenchStats = BenchStats { .. },
+}
+
+/| Lazily mapped `64 KiB` suite accumulator page pointed to by `@tls_alloc_state()` word `47`.
+@repr(C, align: 16)
+struct BenchSuiteSlab {
+    /| Canary magic tag `BENCH_SLAB_MAGIC` validating active suite state.
+    magic: u64,
+    /| Number of populated `records` entries (`0..=MAX_SUITE_RECORDS`).
+    record_count: u32,
+    /| Current bump offset within `text_pool` (`0..=SUITE_TEXT_POOL_CAP`).
+    text_used: u32,
+    /| Next linked `64 KiB` overflow page when a suite exceeds `MAX_SUITE_RECORDS` (`null` normally).
+    next_slab: *mut BenchSuiteSlab,
+    /| Contiguous array of recorded benchmark items.
+    records: [SuiteRecord; MAX_SUITE_RECORDS],
+    /| UTF-8 string pool storing benchmark display names without heap fragmentation.
+    text_pool: [u8; SUITE_TEXT_POOL_CAP],
+}
+
+/| Fixed-size stack cell buffer formatting one row in `render_bench_summary` (`0` heap allocations).
+@derive(Copy)
+struct RowCellBuffers {
+    /| Formatted `Median` cell bytes.
+    median_buf: [u8; 32] = [0_u8; 32],
+    /| Formatted `± MAD` cell bytes.
+    mad_buf: [u8; 32] = [0_u8; 32],
+    /| Formatted `P99` cell bytes.
+    p99_buf: [u8; 32] = [0_u8; 32],
+    /| Formatted `Throughput` cell bytes.
+    tput_buf: [u8; 32] = [0_u8; 32],
+    /| Formatted `Peak Mem` cell bytes.
+    mem_buf: [u8; 32] = [0_u8; 32],
+    /| Fallback synthesized `Sparkline` cell bytes.
+    spark_buf: [u8; 96] = [0_u8; 96],
+    /| Formatted `Δ Baseline` cell bytes.
+    delta_buf: [u8; 32] = [0_u8; 32],
+}
+
+/| JSON report envelope serialized by `--format=json` (`"benchmarks"` count + `"results"` array).
+@derive(Serialize, Deserialize)
+struct BenchJsonReport {
+    /| Total number of benchmark results in `results` (matches `router.zig` `"benchmarks":<N>`).
+    pub benchmarks: usize = 0,
+    /| Ordered array of benchmark entries and `BenchStats` payloads.
+    pub results: Vec[BenchBaselineEntry] = Vec[BenchBaselineEntry].new(),
+}
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| Default untimed warmup window per benchmark item (`150 ms`).
+pub const DEFAULT_WARMUP_MS: u64 = 150;
+
+/| Default target total measurement window per benchmark item (`500 ms`).
+pub const DEFAULT_MEASUREMENT_MS: u64 = 500;
+
+/| Default number of collected monotonic batch samples (`100`).
+pub const DEFAULT_SAMPLE_COUNT: u32 = 100;
+
+/| Minimum single-batch duration target (`2.0 ms = 2_000_000 ns`) defeating timer quantization.
+pub const MIN_BATCH_NS: u64 = 2_000_000;
+
+/| Hard upper bound on geometrically calibrated iterations per batch (`100_000_000`).
+pub const MAX_BATCH_ITERS: u64 = 100_000_000;
+
+/| Normal-consistent scale factor `1 / Phi^-1(0.75)` converting raw MAD to sigma (`1.4826`).
+pub const MAD_SIGMA_SCALE: f64 = 1.4826;
+
+/| Default scaled-MAD z-score fence (`3.0`) for 50%-breakdown OS outlier trimming.
+pub const DEFAULT_OUTLIER_Z_THRESHOLD: f64 = 3.0;
+
+/| Minimum relative slowdown (`2.0%`) required before flagging a baseline regression (`bench` skill §3).
+pub const DEFAULT_REGRESSION_GATE: f64 = 0.02;
+
+/| Canonical primary directory storing named JSON benchmark baselines.
+pub const DEFAULT_BASELINE_DIR: str = "target/bench-baselines";
+
+/| Secondary workspace directory checked by `load_baseline` when primary baseline is absent.
+pub const FALLBACK_BASELINE_DIR: str = ".corex/bench";
+
+/| Maximum sample count supported per benchmark item (`10_000`).
+const MAX_SAMPLE_COUNT: usize = 10_000;
+
+/| Stack fast-path sample buffer capacity (`1_024` `f64` samples = `8 KiB`).
+const STACK_SAMPLE_CAP: usize = 1_024;
+
+/| Maximum number of vertical bars rendered by `format_sparkline` (`32 * 3 B = 96 B`).
+const MAX_SPARKLINE_BARS: usize = 32;
+
+/| Compact sparkline bar count stored for summary table rows (`16 * 3 B = 48 B`).
+const SUMMARY_SPARKLINE_BARS: usize = 16;
+
+/| Stack row fast-path capacity for `@no_alloc` `render_bench_summary` (`32` rows).
+const STACK_SUMMARY_ROWS: usize = 32;
+
+/| Hard untrusted-input byte cap when reading baseline JSON files (`16 MiB`, `AGENTS.md` §2).
+const MAX_BASELINE_FILE_BYTES: usize = 16_777_216;
+
+/| Maximum baseline identifier byte length (`128`).
+const MAX_BASELINE_NAME_LEN: usize = 128;
+
+/| Byte offset (`376`, word `47`) at the tail of `384 B` `@tls_alloc_state()` holding `*mut BenchSuiteSlab`.
+const BENCH_TLS_SLAB_PTR_OFFSET: usize = 376;
+
+/| `64 KiB` virtual page allocation size for `BenchSuiteSlab`.
+const BENCH_SUITE_PAGE_BYTES: usize = 65_536;
+
+/| Canary magic constant `"CXBENCH1"` (`0x4358_4245_4E43_4831`) stored in `BenchSuiteSlab.magic`.
+const BENCH_SLAB_MAGIC: u64 = 0x4358_4245_4E43_4831_u64;
+
+/| Number of `SuiteRecord` slots per `64 KiB` `BenchSuiteSlab` (`192`).
+const MAX_SUITE_RECORDS: usize = 192;
+
+/| UTF-8 name pool capacity inside each `64 KiB` `BenchSuiteSlab` (`24_576` bytes).
+const SUITE_TEXT_POOL_CAP: usize = 24_576;
+
+/| Canonical empty borrowed `str` slice default for `render_bench_summary`.
+const EMPTY_SPARKLINES: &[str] = &[];
+
+/| Stack chunk size for `Copy` inputs inside `Bencher.iter_batched` (`32`).
+const BATCHED_COPY_CHUNK: usize = 32;
+
+// -------------------------------------- INTERNALS --------------------------------------
+// ---------------- Bencher & TLS State Helpers -----------------
+/| Projects `raw_ptr` onto `*mut BencherState` (`null` when `raw_ptr` is null).
+@std_cap_boundary(clears: [unsafe_op])
+fn as_bencher_state_ptr(raw_ptr: *mut opaque, /) -> *mut BencherState {
+    if raw_ptr.is_null() {
+        return @default_init[*mut BencherState]();
+    }
+    raw_ptr as *mut BencherState
+}
+
+/| Accumulates one timed batch window `(iters, elapsed_ns, pre_alloc, post_alloc)` into `state_ptr`.
+@std_cap_boundary(clears: [unsafe_op])
+fn record_bencher_batch(
+    state_ptr: *mut opaque,
+    executed_iters: u64,
+    elapsed_ns: u64,
+    pre_alloc: &AllocStats,
+    post_alloc: &AllocStats,
+    /,
+) {
+    let typed_ptr: *mut BencherState = as_bencher_state_ptr(state_ptr);
+    if typed_ptr.is_null() {
+        return;
+    }
+    let state: &mut BencherState = unsafe {
+        &mut typed_ptr.*
+    };
+    state.did_call_iter = true;
+    state.batch_recorded_iters = state.batch_recorded_iters +| executed_iters;
+    state.batch_elapsed_ns = state.batch_elapsed_ns +| elapsed_ns;
+    state.batch_allocs = state.batch_allocs
+        +| (post_alloc.cumulative_allocs -| pre_alloc.cumulative_allocs);
+    state.batch_bytes = state.batch_bytes
+        +| (post_alloc.cumulative_bytes -| pre_alloc.cumulative_bytes);
+    if post_alloc.peak_live_bytes > state.batch_peak_live_bytes {
+        state.batch_peak_live_bytes = post_alloc.peak_live_bytes;
+    }
+}
+
+/| Resets per-invocation batch accumulators on `state` while preserving `bytes` and `elems` rates.
+fn reset_batch_window(state: &mut BencherState, /) {
+    state.batch_elapsed_ns = 0_u64;
+    state.batch_allocs = 0_u64;
+    state.batch_bytes = 0_u64;
+    state.batch_peak_live_bytes = 0_u64;
+    state.batch_recorded_iters = 0_u64;
+    state.did_call_iter = false;
+}
+
+/| Returns the `*mut *mut BenchSuiteSlab` slot at `@tls_alloc_state() + 376` (`null` if unavailable).
+@std_cap_boundary(clears: [unsafe_op])
+fn tls_suite_slab_slot() -> *mut *mut BenchSuiteSlab {
+    let raw_tls = @tls_alloc_state() as *mut u8;
+    if raw_tls.is_null() {
+        return @default_init[*mut *mut BenchSuiteSlab]();
+    }
+    unsafe {
+        raw_tls.add(BENCH_TLS_SLAB_PTR_OFFSET) as *mut *mut BenchSuiteSlab
+    }
+}
+
+/| Allocates and initializes a zeroed `64 KiB` `BenchSuiteSlab` outside telemetry accounting.
+@std_cap_boundary(clears: [unsafe_op, alloc, may_panic])
+fn alloc_suite_slab() -> *mut BenchSuiteSlab {
+    enter_alloc_exempt();
+    let page_res = System.alloc_pages(BENCH_SUITE_PAGE_BYTES);
+    exit_alloc_exempt();
+    match page_res {
+        .Ok(raw_page) => {
+            let slab_ptr = raw_page as *mut BenchSuiteSlab;
+            if not slab_ptr.is_null() {
+                unsafe {
+                    slab_ptr.*.magic = BENCH_SLAB_MAGIC;
+                    slab_ptr.*.record_count = 0_u32;
+                    slab_ptr.*.text_used = 0_u32;
+                    slab_ptr.*.next_slab = @default_init[*mut BenchSuiteSlab]();
+                }
+            }
+            slab_ptr
+        },
+        .Err(_) => @default_init[*mut BenchSuiteSlab](),
+    }
+}
+
+/| Appends `(name, sparkline, stats)` to the thread-local `BenchSuiteSlab` chain.
+@std_cap_boundary(clears: [unsafe_op, alloc, may_panic])
+fn push_suite_result(name: str, sparkline: str, stats: &BenchStats, /) {
+    let slot_ptr: *mut *mut BenchSuiteSlab = tls_suite_slab_slot();
+    if slot_ptr.is_null() {
+        return;
+    }
+    var head_ptr: *mut BenchSuiteSlab = unsafe {
+        slot_ptr.*
+    };
+    if head_ptr.is_null()
+        or unsafe {
+            head_ptr.*.magic
+        }
+            != BENCH_SLAB_MAGIC {
+        head_ptr = alloc_suite_slab();
+        if head_ptr.is_null() {
+            return;
+        }
+        unsafe {
+            slot_ptr.* = head_ptr;
+        }
+    }
+
+    var target_ptr: *mut BenchSuiteSlab = head_ptr;
+    let name_bytes: &[u8] = name.as_bytes();
+    var clamped_name_len: usize = if name_bytes.len() <= 1_024_usize => name_bytes.len()
+        else 1_024_usize;
+    if clamped_name_len < name_bytes.len() {
+        while clamped_name_len > 0_usize
+            and clamped_name_len < name_bytes.len()
+            and (name_bytes[clamped_name_len] & 0xC0_u8) == 0x80_u8 {
+            clamped_name_len -= 1_usize;
+        }
+    }
+    var slab_depth = 1_usize;
+    while not target_ptr.is_null() {
+        let rec_used: usize = unsafe {
+            target_ptr.*.record_count as usize
+        };
+        let txt_used: usize = unsafe {
+            target_ptr.*.text_used as usize
+        };
+        if rec_used < MAX_SUITE_RECORDS and txt_used + clamped_name_len <= SUITE_TEXT_POOL_CAP {
+            let cur_slab: &mut BenchSuiteSlab = unsafe {
+                &mut target_ptr.*
+            };
+            if clamped_name_len > 0_usize and txt_used < cur_slab.text_pool.len() {
+                unsafe {
+                    @memcpy(
+                        cur_slab.text_pool.as_mut_ptr().add(txt_used) as *mut opaque,
+                        name_bytes.as_ptr() as *opaque,
+                        clamped_name_len,
+                    );
+                }
+            }
+            var rec = SuiteRecord {
+                name_off: txt_used as u32,
+                name_len: clamped_name_len as u16,
+                spark_len: 0_u16,
+                spark_bytes: [0_u8; 48],
+                stats: stats.*,
+            };
+            let spark_raw: &[u8] = sparkline.as_bytes();
+            let copy_spark_len: usize = if spark_raw.len() <= 48_usize => spark_raw.len()
+                else 48_usize;
+            if copy_spark_len > 0_usize {
+                unsafe {
+                    @memcpy(
+                        rec.spark_bytes.as_mut_ptr() as *mut opaque,
+                        spark_raw.as_ptr() as *opaque,
+                        copy_spark_len,
+                    );
+                }
+                rec.spark_len = copy_spark_len as u16;
+            }
+            if rec_used < cur_slab.records.len() {
+                cur_slab.records[rec_used] = rec;
+            }
+            cur_slab.text_used = (txt_used + clamped_name_len) as u32;
+            cur_slab.record_count += 1_u32;
+            return;
+        }
+        if slab_depth >= 64_usize {
+            return;
+        }
+        var next_ptr: *mut BenchSuiteSlab = unsafe {
+            target_ptr.*.next_slab
+        };
+        if next_ptr.is_null() {
+            next_ptr = alloc_suite_slab();
+            unsafe {
+                target_ptr.*.next_slab = next_ptr;
+            }
+        }
+        slab_depth += 1_usize;
+        target_ptr = next_ptr;
+    }
+}
+
+/| Detaches and returns the active `BenchSuiteSlab` chain from TLS (`null` when empty).
+@std_cap_boundary(clears: [unsafe_op])
+fn take_tls_suite_slabs() -> *mut BenchSuiteSlab {
+    let slot_ptr: *mut *mut BenchSuiteSlab = tls_suite_slab_slot();
+    if slot_ptr.is_null() {
+        return @default_init[*mut BenchSuiteSlab]();
+    }
+    let head_ptr: *mut BenchSuiteSlab = unsafe {
+        slot_ptr.*
+    };
+    unsafe {
+        slot_ptr.* = @default_init[*mut BenchSuiteSlab]();
+    }
+    if not head_ptr.is_null()
+        and unsafe {
+            head_ptr.*.magic
+        }
+            == BENCH_SLAB_MAGIC {
+        return head_ptr;
+    }
+    @default_init[*mut BenchSuiteSlab]()
+}
+
+/| Unmaps all `64 KiB` pages in `head_ptr` outside telemetry accounting.
+@std_cap_boundary(clears: [unsafe_op])
+fn free_suite_slabs(var cur_ptr: *mut BenchSuiteSlab, /) {
+    enter_alloc_exempt();
+    while not cur_ptr.is_null() {
+        let next_ptr: *mut BenchSuiteSlab = unsafe {
+            cur_ptr.*.next_slab
+        };
+        unsafe {
+            cur_ptr.*.magic = 0_u64;
+        }
+        System.free_pages(cur_ptr as *mut u8, BENCH_SUITE_PAGE_BYTES);
+        cur_ptr = next_ptr;
+    }
+    exit_alloc_exempt();
+}
+
+// ----------------- Quantiles & Deviation Math -----------------
+/| Sanitizes `sample` so `NaN`/negatives clamp to `0.0` and extreme/`+inf` samples cap at `1.0e18` (`~31.7 yr`).
+fn sanitize_sample_ns(sample: f64, /) -> f64 {
+    if is_nan(sample) or sample <= 0.0 {
+        return 0.0;
+    }
+    if sample > 1.0e18 {
+        return 1.0e18;
+    }
+    sample
+}
+
+/| Reads `slice[idx]` safely with an explicit bounds check (`0.0` if out of range).
+fn read_f64_at(slice: &[f64], idx: usize, /) -> f64 {
+    if idx < slice.len() => slice[idx] else 0.0
+}
+
+/| Evaluates linear-interpolated quantile `quantile` (`0.0..=1.0`) over non-empty `sorted`.
+@std_cap_boundary(clears: [may_panic])
+fn sorted_quantile(sorted: &[f64], quantile: f64, /) -> f64 {
+    let n: usize = sorted.len();
+    if n == 0_usize {
+        return 0.0;
+    }
+    if n == 1_usize {
+        return read_f64_at(sorted, 0_usize);
+    }
+    let clamped_q: f64 = if quantile <= 0.0 => 0.0
+        else if quantile >= 1.0 => 1.0
+        else quantile;
+    let pos: f64 = clamped_q * ((n - 1_usize) as f64);
+    let raw_lo = floor(pos) as usize;
+    let raw_hi = ceil(pos) as usize;
+    let lo_idx: usize = if raw_lo < n => raw_lo else n - 1_usize;
+    let hi_idx: usize = if raw_hi < n => raw_hi else n - 1_usize;
+    let frac: f64 = pos - (lo_idx as f64);
+    read_f64_at(sorted, lo_idx) * (1.0 - frac) + read_f64_at(sorted, hi_idx) * frac
+}
+
+/| Computes exact `0.50` median of `|sorted[i] - pivot|` for `n > 1_024` via $O(N)$ two-pointer merge.
+@std_cap_boundary(clears: [may_panic])
+fn merged_abs_deviation_median(sorted: &[f64], pivot: f64, /) -> f64 {
+    let n: usize = sorted.len();
+    if n == 0_usize {
+        return 0.0;
+    }
+    // Partition `sorted` into left descending `pivot - sorted[i]` (`<= pivot`) and right ascending `sorted[j] - pivot`:
+    var split_idx = 0_usize;
+    while split_idx < n and sorted[split_idx] <= pivot {
+        split_idx += 1_usize;
+    }
+    var left_rem: usize = split_idx;
+    var right_idx: usize = split_idx;
+    let lo_rank: usize = (n - 1_usize) / 2_usize;
+    let hi_rank: usize = n / 2_usize;
+    var lo_val = 0.0;
+    var hi_val = 0.0;
+
+    var rank = 0_usize;
+    while rank <= hi_rank {
+        let has_left: bool = left_rem > 0_usize;
+        let has_right: bool = right_idx < n;
+        let next_dev: f64 = if has_left and has_right {
+            let left_dev: f64 = abs(pivot - read_f64_at(sorted, left_rem - 1_usize));
+            let right_dev: f64 = abs(read_f64_at(sorted, right_idx) - pivot);
+            if left_dev <= right_dev {
+                left_rem -= 1_usize;
+                left_dev
+            } else {
+                right_idx += 1_usize;
+                right_dev
+            }
+        } else if has_left {
+            left_rem -= 1_usize;
+            abs(pivot - read_f64_at(sorted, left_rem))
+        } else if has_right {
+            let chosen: f64 = abs(read_f64_at(sorted, right_idx) - pivot);
+            right_idx += 1_usize;
+            chosen
+        } else {
+            0.0
+        };
+        if rank == lo_rank {
+            lo_val = next_dev;
+        }
+        if rank == hi_rank {
+            hi_val = next_dev;
+        }
+        rank += 1_usize;
+    }
+    0.5 * (lo_val + hi_val)
+}
+
+/| Renders up to `max_bars` UTF-8 vertical sparkline bars from `samples` into `out_slice`.
+@std_cap_boundary(clears: [unsafe_op, may_panic])
+fn render_sparkline_bars(samples: &[f64], max_bars: usize, out_slice: &mut [u8], /) -> str {
+    let total: usize = samples.len();
+    if total == 0_usize or max_bars == 0_usize or out_slice.len() < 3_usize {
+        return "";
+    }
+    let cap_bars: usize = min(min(max_bars, MAX_SPARKLINE_BARS), out_slice.len() / 3_usize);
+    let bar_count: usize = min(total, cap_bars);
+    if bar_count == 0_usize {
+        return "";
+    }
+
+    var bucket_vals: [f64; MAX_SPARKLINE_BARS] = [0.0; MAX_SPARKLINE_BARS];
+    var min_v = 0.0;
+    var max_v = 0.0;
+
+    var bar_i = 0_usize;
+    while bar_i < bar_count {
+        let start_i: usize = (bar_i * total) / bar_count;
+        let raw_end: usize = ((bar_i + 1_usize) * total) / bar_count;
+        let end_i: usize = if raw_end > start_i => min(raw_end, total)
+            else min(start_i + 1_usize, total);
+        var bucket_max: f64 = sanitize_sample_ns(read_f64_at(samples, start_i));
+        var scan_i: usize = start_i + 1_usize;
+        while scan_i < end_i {
+            let cur_s: f64 = sanitize_sample_ns(read_f64_at(samples, scan_i));
+            if cur_s > bucket_max {
+                bucket_max = cur_s;
+            }
+            scan_i += 1_usize;
+        }
+        if bar_i < bucket_vals.len() {
+            bucket_vals[bar_i] = bucket_max;
+        }
+        if bar_i == 0_usize {
+            min_v = bucket_max;
+            max_v = bucket_max;
+        } else {
+            if bucket_max < min_v {
+                min_v = bucket_max;
+            }
+            if bucket_max > max_v {
+                max_v = bucket_max;
+            }
+        }
+        bar_i += 1_usize;
+    }
+
+    let span_v: f64 = max_v - min_v;
+    let spark_palette: [str; 8] = glyphs.SPARK_BARS;
+    var byte_cursor = 0_usize;
+    bar_i = 0_usize;
+    while bar_i < bar_count {
+        let cur_bucket: f64 = read_f64_at(&bucket_vals, bar_i);
+        let level_idx: usize = if span_v <= 1.0e-12 {
+            0_usize
+        } else {
+            let norm: f64 = ((cur_bucket - min_v) / span_v) * 7.0;
+            let rounded = floor(norm + 0.5) as usize;
+            if rounded <= 7_usize => rounded else 7_usize
+        };
+        let bar_glyph: str = if level_idx < spark_palette.len() => spark_palette[level_idx]
+            else "▁";
+        let glyph_bytes: &[u8] = bar_glyph.as_bytes();
+        if byte_cursor + glyph_bytes.len() <= out_slice.len() {
+            unsafe {
+                @memcpy(
+                    out_slice.as_mut_ptr().add(byte_cursor) as *mut opaque,
+                    glyph_bytes.as_ptr() as *opaque,
+                    glyph_bytes.len(),
+                );
+            }
+            byte_cursor += glyph_bytes.len();
+        }
+        bar_i += 1_usize;
+    }
+
+    let written_bytes: &[u8] = unsafe {
+        @slice_from_raw_parts(out_slice.as_ptr(), byte_cursor)
+    };
+    unsafe {
+        @str_from_utf8_unchecked(written_bytes)
+    }
+}
+
+// ------------- Zero-Alloc Cell & Unit Formatting --------------
+/| Formats `hundredths` (`value * 100`) as `<whole>.<2-digit-frac><suffix>` into `out_buf`.
+@std_cap_boundary(clears: [unsafe_op, may_panic])
+fn format_hundredths_unit(
+    hundredths: u64,
+    prefix: str,
+    unit_suffix: str,
+    out_buf: &mut [u8; 32],
+    /,
+) -> str {
+    let whole_part: u64 = hundredths / 100_u64;
+    let frac_part: u64 = hundredths % 100_u64;
+    let lead_zero: str = if frac_part < 10_u64 => "0" else "";
+    if format_into(out_buf, f"{prefix}{whole_part}.{lead_zero}{frac_part}{unit_suffix}") is .Ok(
+        rendered,
+    ) {
+        return rendered;
+    }
+    "-"
+}
+
+/| Formats nanosecond latency `nanos` into human-readable `ns` / `µs` / `ms` / `s` in `out_buf`.
+fn format_latency_cell(nanos: f64, out_buf: &mut [u8; 32], /) -> str {
+    let clean_ns: f64 = sanitize_sample_ns(nanos);
+    if clean_ns < 1_000.0 {
+        let scaled_ns = floor(clean_ns * 100.0 + 0.5) as u64;
+        return format_hundredths_unit(scaled_ns, "", " ns", out_buf);
+    } else if clean_ns < 1_000_000.0 {
+        let scaled_us = floor((clean_ns / 1_000.0) * 100.0 + 0.5) as u64;
+        return format_hundredths_unit(scaled_us, "", " µs", out_buf);
+    } else if clean_ns < 1_000_000_000.0 {
+        let scaled_ms = floor((clean_ns / 1_000_000.0) * 100.0 + 0.5) as u64;
+        return format_hundredths_unit(scaled_ms, "", " ms", out_buf);
+    }
+    let scaled_s = floor((clean_ns / 1_000_000_000.0) * 100.0 + 0.5) as u64;
+    format_hundredths_unit(scaled_s, "", " s", out_buf)
+}
+
+/| Formats scaled MAD dispersion `mad_ns` with leading `± ` in `out_buf`.
+fn format_mad_cell(mad_ns: f64, out_buf: &mut [u8; 32], /) -> str {
+    let clean_ns: f64 = sanitize_sample_ns(mad_ns);
+    if clean_ns < 1_000.0 {
+        let scaled_ns = floor(clean_ns * 100.0 + 0.5) as u64;
+        return format_hundredths_unit(scaled_ns, "± ", " ns", out_buf);
+    } else if clean_ns < 1_000_000.0 {
+        let scaled_us = floor((clean_ns / 1_000.0) * 100.0 + 0.5) as u64;
+        return format_hundredths_unit(scaled_us, "± ", " µs", out_buf);
+    } else if clean_ns < 1_000_000_000.0 {
+        let scaled_ms = floor((clean_ns / 1_000_000.0) * 100.0 + 0.5) as u64;
+        return format_hundredths_unit(scaled_ms, "± ", " ms", out_buf);
+    }
+    let scaled_s = floor((clean_ns / 1_000_000_000.0) * 100.0 + 0.5) as u64;
+    format_hundredths_unit(scaled_s, "± ", " s", out_buf)
+}
+
+/| Formats `bytes_per_sec` into SI throughput (`GB/s`, `MB/s`, `KB/s`, `B/s`, or `"-"`) in `out_buf`.
+fn format_throughput_cell(bytes_per_sec: u64, out_buf: &mut [u8; 32], /) -> str {
+    if bytes_per_sec == 0_u64 {
+        return "-";
+    }
+    let rate_f64 = bytes_per_sec as f64;
+    if bytes_per_sec >= 1_000_000_000_u64 {
+        let scaled_gb = floor((rate_f64 / 1.0e9) * 100.0 + 0.5) as u64;
+        return format_hundredths_unit(scaled_gb, "", " GB/s", out_buf);
+    } else if bytes_per_sec >= 1_000_000_u64 {
+        let scaled_mb = floor((rate_f64 / 1.0e6) * 100.0 + 0.5) as u64;
+        return format_hundredths_unit(scaled_mb, "", " MB/s", out_buf);
+    } else if bytes_per_sec >= 1_000_u64 {
+        let scaled_kb = floor((rate_f64 / 1.0e3) * 100.0 + 0.5) as u64;
+        return format_hundredths_unit(scaled_kb, "", " KB/s", out_buf);
+    }
+    if format_into(out_buf, f"{bytes_per_sec} B/s") is .Ok(rendered) => rendered else "-"
+}
+
+/| Formats `peak_bytes` into IEC binary memory units (`GiB`, `MiB`, `KiB`, `B`) in `out_buf`.
+fn format_memory_cell(peak_bytes: usize, out_buf: &mut [u8; 32], /) -> str {
+    let bytes_u64 = peak_bytes as u64;
+    if bytes_u64 < 1_024_u64 {
+        return if format_into(out_buf, f"{bytes_u64} B") is .Ok(rendered) => rendered else "0 B";
+    } else if bytes_u64 < 1_048_576_u64 {
+        let scaled_kib = floor(((bytes_u64 as f64) / 1_024.0) * 100.0 + 0.5) as u64;
+        return format_hundredths_unit(scaled_kib, "", " KiB", out_buf);
+    } else if bytes_u64 < 1_073_741_824_u64 {
+        let scaled_mib = floor(((bytes_u64 as f64) / 1_048_576.0) * 100.0 + 0.5) as u64;
+        return format_hundredths_unit(scaled_mib, "", " MiB", out_buf);
+    }
+    let scaled_gib = floor(((bytes_u64 as f64) / 1_073_741_824.0) * 100.0 + 0.5) as u64;
+    format_hundredths_unit(scaled_gib, "", " GiB", out_buf)
+}
+
+/| Formats a monochrome `BenchComparison` cell (`✓ -4.20%`, `✗ +6.50%`, `• +0.30%`) into `out_buf`.
+fn format_delta_cell(cmp_res: &BenchComparison, out_buf: &mut [u8; 32], /) -> str {
+    let abs_pct_hundredths = floor(abs(cmp_res.pct_delta) * 100.0 + 0.5) as u64;
+    if cmp_res.is_regressed {
+        let fail_pfx: str = if cmp_res.pct_delta >= 0.0 => "✗ +" else "✗ -";
+        return format_hundredths_unit(abs_pct_hundredths, fail_pfx, "%", out_buf);
+    }
+    if cmp_res.is_improved {
+        return format_hundredths_unit(abs_pct_hundredths, "✓ -", "%", out_buf);
+    }
+    let neutral_pfx: str = if cmp_res.pct_delta >= 0.0 => "• +" else "• -";
+    format_hundredths_unit(abs_pct_hundredths, neutral_pfx, "%", out_buf)
+}
+
+/| Looks up baseline `BenchStats` by `target_name` inside `baseline`.
+@std_cap_boundary(clears: [unsafe_op])
+fn find_baseline_entry(baseline: &BenchBaseline, target_name: str, /) -> BenchStats? {
+    let entry_count: usize = baseline.entries.len();
+    let base_ptr: *BenchBaselineEntry = baseline.entries.as_ptr();
+    if entry_count == 0_usize or base_ptr.is_null() {
+        return .None;
+    }
+    var idx = 0_usize;
+    while idx < entry_count {
+        let elem_ptr: *BenchBaselineEntry = unsafe {
+            base_ptr.add(idx)
+        };
+        if not elem_ptr.is_null() {
+            let entry_ref: &BenchBaselineEntry = unsafe {
+                &elem_ptr.*
+            };
+            if entry_ref.name.as_str() == target_name {
+                return .Some(entry_ref.stats);
+            }
+        }
+        idx += 1_usize;
+    }
+    .None
+}
+
+/| Populates all formatted column slices for a single benchmark row into `row_cells`.
+fn populate_summary_row_cells(
+    bench_name: str,
+    stats: &BenchStats,
+    explicit_spark: str,
+    has_explicit_spark: bool,
+    baseline_opt: (&BenchBaseline)?,
+    bufs: &mut RowCellBuffers,
+    row_cells: &mut [str; 8],
+    /,
+) -> usize {
+    row_cells[0] = bench_name;
+    row_cells[1] = format_latency_cell(stats.median_ns, &mut bufs.median_buf);
+    row_cells[2] = format_mad_cell(stats.scaled_mad_ns, &mut bufs.mad_buf);
+    row_cells[3] = format_latency_cell(stats.p99_ns, &mut bufs.p99_buf);
+    row_cells[4] = format_throughput_cell(stats.throughput_bytes_sec, &mut bufs.tput_buf);
+    row_cells[5] = format_memory_cell(stats.peak_live_bytes, &mut bufs.mem_buf);
+    let spark_cell: str = if has_explicit_spark {
+        explicit_spark
+    } else {
+        let quantile_ladder: [f64; 4] = [stats.min_ns, stats.median_ns, stats.p95_ns, stats.p99_ns];
+        render_sparkline_bars(&quantile_ladder, 4_usize, &mut bufs.spark_buf)
+    };
+    row_cells[6] = spark_cell;
+    if baseline_opt is .Some(base_ref) {
+        row_cells[7] = if find_baseline_entry(base_ref, bench_name) is .Some(prev_stats) {
+            let cmp_val: BenchComparison = compare_to_baseline(&prev_stats, stats);
+            format_delta_cell(&cmp_val, &mut bufs.delta_buf)
+        } else {
+            "new"
+        };
+        return 8_usize;
+    }
+    7_usize
+}
+
+// --------------- Baseline Path & Env Validation ---------------
+/| Returns `true` iff `name` is non-empty, `<= 128` bytes, and free of path separators or `'..'`.
+fn is_valid_baseline_name(name: str, /) -> bool {
+    let raw: &[u8] = name.as_bytes();
+    if raw.is_empty() or raw.len() > MAX_BASELINE_NAME_LEN {
+        return false;
+    }
+    if name == "." or name == ".." {
+        return false;
+    }
+    for byte_val in raw {
+        let is_alpha: bool = (byte_val >= b'a' and byte_val <= b'z')
+            or (byte_val >= b'A' and byte_val <= b'Z');
+        let is_digit: bool = byte_val >= b'0' and byte_val <= b'9';
+        let is_punct: bool = byte_val == b'-' or byte_val == b'_' or byte_val == b'.';
+        if not (is_alpha or is_digit or is_punct) {
+            return false;
+        }
+    }
+    true
+}
+
+/| Formats `<dir>/<name>.json` into `path_buf` after validating `name`.
+fn build_baseline_file_path(dir: str, name: str, path_buf: &mut [u8; 512], /) -> str!BenchError {
+    if not is_valid_baseline_name(name) or dir.is_empty() {
+        return .Err(.InvalidBaselineName);
+    }
+    let trimmed_dir: str = if dir.ends_with("/") or dir.ends_with("\\") {
+        dir[0..(dir.len() - 1_usize)]
+    } else {
+        dir
+    };
+    match format_into(path_buf, f"{trimmed_dir}/{name}.json") {
+        .Ok(path_str) => .Ok(path_str),
+        .Err(_) => .Err(.InvalidBaselineName),
+    }
+}
+
+/| Queries an optional `u64` override from environment variable `env_key` using stack `get_var_buf`.
+fn read_env_u64(env_key: str, /) -> u64? {
+    var env_buf: [u8; 64] = [0_u8; 64];
+    if get_var_buf(env_key, &mut env_buf) is .Ok(raw_text)
+        and parse_int[u64](raw_text) is .Ok(parsed_val) {
+        return .Some(parsed_val);
+    }
+    .None
+}
+
+/| Returns `true` when `COREX_BENCH_FILTER` is unset or `bench_name` matches the active substring filter.
+fn has_bench_filter_match(bench_name: str, /) -> bool {
+    var filter_buf: [u8; 256] = [0_u8; 256];
+    if get_var_buf("COREX_BENCH_FILTER", &mut filter_buf) is .Ok(pattern) and not pattern.is_empty() {
+        return bench_name.contains(pattern);
+    }
+    true
+}
+
+/| Resolves effective warmup, measurement, sample count, min-iters, and oracle mode for one benchmark item.
+fn resolve_bench_config(
+    warmup_ms: u64,
+    measurement_ms: u64,
+    sample_count: u32,
+    min_iters: u64,
+    outlier_z_threshold: f64,
+    /,
+) -> ResolvedBenchConfig {
+    var oracle_buf: [u8; 256] = [0_u8; 256];
+    let has_oracle_trace: bool = get_var_buf("COREX_ORACLE_TRACE_FILE", &mut oracle_buf) is .Ok(_);
+    let has_diff_flag: bool = if get_var_buf("COREX_DIFF_BACKENDS", &mut oracle_buf) is .Ok(val) {
+        val == "1"
+    } else {
+        false
+    };
+    let is_quiet_fmt: bool = if get_var_buf("COREX_BENCH_FORMAT", &mut oracle_buf) is .Ok(fmt_v) {
+        fmt_v == "quiet" or fmt_v == "none"
+    } else {
+        false
+    };
+    let is_oracle: bool = has_oracle_trace or has_diff_flag or is_quiet_fmt;
+
+    let fallback_warmup: u64 = if warmup_ms > 0_u64 => warmup_ms
+        else if is_oracle => 0_u64
+        else DEFAULT_WARMUP_MS;
+    let eff_warmup: u64 = if read_env_u64("COREX_BENCH_WARMUP_MS") is .Some(env_w) => env_w
+        else fallback_warmup;
+
+    let eff_meas: u64 = if read_env_u64("COREX_BENCH_MEASUREMENT_MS") is .Some(env_m)
+        and env_m > 0_u64 {
+        env_m
+    } else if measurement_ms > 0_u64 {
+        measurement_ms
+    } else {
+        DEFAULT_MEASUREMENT_MS
+    };
+
+    let raw_samples: u64 = if read_env_u64("COREX_BENCH_SAMPLE_COUNT") is .Some(env_s)
+        and env_s > 0_u64 {
+        env_s
+    } else if sample_count > 0_u32 {
+        sample_count as u64
+    } else if is_oracle {
+        2_u64
+    } else {
+        DEFAULT_SAMPLE_COUNT as u64
+    };
+    let max_samples_u64 = MAX_SAMPLE_COUNT as u64;
+    let clamped_samples: u32 = if raw_samples < 1_u64 => 1_u32
+        else if raw_samples > max_samples_u64 => MAX_SAMPLE_COUNT as u32
+        else raw_samples as u32;
+
+    let raw_min_iters: u64 = if read_env_u64("COREX_BENCH_MIN_ITERS") is .Some(env_it)
+        and env_it > 0_u64 {
+        max(env_it, min_iters)
+    } else if min_iters > 0_u64 {
+        min_iters
+    } else {
+        1_u64
+    };
+    let eff_min_iters: u64 = min(raw_min_iters, MAX_BATCH_ITERS);
+    let eff_z: f64 = if outlier_z_threshold > 0.0 => outlier_z_threshold
+        else DEFAULT_OUTLIER_Z_THRESHOLD;
+
+    ResolvedBenchConfig {
+        warmup_ms: eff_warmup,
+        measurement_ms: eff_meas,
+        sample_count: clamped_samples,
+        min_iters: eff_min_iters,
+        z_thresh: eff_z,
+        is_quiet_oracle: is_oracle,
+    }
+}
+
+/| Writes CSV-escaped `text` into `out` (quoting when `text` contains `,`, `"`, `\n`, or `\r`).
+fn write_csv_escaped_field(out: &mut Writer, text: str, /) -> unit!IoError {
+    var needs_quotes = false;
+    for byte_val in text.as_bytes() {
+        if byte_val == b',' or byte_val == b'"' or byte_val == b'\n' or byte_val == b'\r' {
+            needs_quotes = true;
+            break;
+        }
+    }
+    if not needs_quotes {
+        return out.write_all(text.as_bytes());
+    }
+    out.write_byte(b'"')?;
+    for byte_val in text.as_bytes() {
+        if byte_val == b'"' {
+            out.write_all(b"\"\"")?;
+        } else {
+            out.write_byte(byte_val)?;
+        }
+    }
+    out.write_byte(b'"')
+}
+
+/| Saves optional baseline and emits formatted suite output, returning exit status (`0` or `1`).
+fn emit_suite_reports_and_save(
+    results: &[(str, BenchStats)],
+    sparks: &[str],
+    baseline_opt: (&BenchBaseline)?,
+    has_regression: bool,
+    /,
+) -> i32 {
+    var save_name_buf: [u8; 128] = [0_u8; 128];
+    if get_var_buf("COREX_BENCH_SAVE_BASELINE", &mut save_name_buf) is .Ok(save_name)
+        and not save_name.is_empty() {
+        var save_entries = Vec[BenchBaselineEntry].with_capacity(results.len());
+        for pair_item in results {
+            let (item_name, item_stats) = pair_item;
+            save_entries.push(
+                BenchBaselineEntry {
+                    name: String.from_str(item_name),
+                    stats: item_stats,
+                },
+            );
+        }
+        let out_baseline = BenchBaseline {
+            version: 1,
+            name: String.from_str(save_name),
+            entries: own save_entries,
+        };
+        if save_baseline_atomic(&out_baseline) is .Err(_) {
+            let fail_glyph: str = glyphs.FAIL;
+            eprintln(f"{fail_glyph} bench: failed to save baseline `{save_name}`");
+            return 1;
+        }
+    }
+
+    var fmt_buf: [u8; 64] = [0_u8; 64];
+    let fmt_mode: str = if get_var_buf("COREX_BENCH_FORMAT", &mut fmt_buf) is .Ok(raw_fmt) => raw_fmt
+        else "table";
+    if fmt_mode != "quiet" and fmt_mode != "none" {
+        var out_guard: StdoutLock = stdout_locked();
+        var out_writer: Writer = out_guard.writer().as_writer();
+        let write_res: unit!IoError = if fmt_mode == "json" {
+            render_bench_json(&mut out_writer, results)
+        } else if fmt_mode == "csv" {
+            render_bench_csv(&mut out_writer, results)
+        } else {
+            let caps = TermCaps.detect(1);
+            render_bench_summary(
+                &mut out_writer,
+                results,
+                caps: caps,
+                sparklines: sparks,
+                baseline: baseline_opt,
+            )
+        };
+        let flush_res: unit!IoError = out_guard.flush_and_release();
+        if write_res is .Err(_) or flush_res is .Err(_) {
+            return 1;
+        }
+    }
+
+    if has_regression => 1 else 0
+}
+
+/| Loads `base_name` into `base_arena`, checks regression gates, and emits suite reports.
+fn finish_suite_with_baseline_arena(
+    base_arena: &mut Arena,
+    base_name: str,
+    results: &[(str, BenchStats)],
+    sparks: &[str],
+    /,
+) -> i32 {
+    match load_baseline(base_arena, base_name) {
+        .Ok(loaded_baseline) => {
+            var has_regression = false;
+            for pair_item in results {
+                let (item_name, item_stats) = pair_item;
+                if find_baseline_entry(&loaded_baseline, item_name) is .Some(prev_st)
+                    and compare_to_baseline(&prev_st, &item_stats).is_regressed {
+                    has_regression = true;
+                }
+            }
+            emit_suite_reports_and_save(
+                results,
+                sparks,
+                .Some(&loaded_baseline),
+                has_regression,
+            )
+        },
+        .Err(_) => {
+            let fail_glyph: str = glyphs.FAIL;
+            eprintln(f"{fail_glyph} bench: failed to load baseline `{base_name}`");
+            1
+        },
+    }
+}
+
+// --------------- Shared Calibration & Sampling ----------------
+/| Executes one calibrated/sampled batch via `invoke_fn` and records timing/memory metrics into `state`.
+@std_cap_boundary(clears: [unsafe_op])
+fn run_single_batch(
+    state: &mut BencherState,
+    batch_iters: u64,
+    invoke_fn: |&mut Bencher| -> bool,
+    /,
+) -> bool {
+    reset_batch_window(state);
+    let eff_iters: usize = if batch_iters > 0_u64 => batch_iters as usize else 1_usize;
+    var bencher = unsafe {
+        Bencher {
+            state_ptr: (&raw mut state.*) as *mut opaque,
+            batch_iters: eff_iters,
+        }
+    };
+    let pre_outer: AllocStats = snapshot_alloc_telemetry();
+    let start_outer = Instant.now();
+    let is_ok: bool = invoke_fn(&mut bencher);
+    let outer_ns: u64 = Instant.now().duration_since(start_outer).as_nanos();
+    let post_outer: AllocStats = snapshot_alloc_telemetry();
+    own bencher.finish();
+    if not is_ok {
+        return false;
+    }
+    if not state.did_call_iter {
+        state.batch_recorded_iters = eff_iters as u64;
+        state.batch_elapsed_ns = outer_ns;
+        state.batch_allocs = post_outer.cumulative_allocs -| pre_outer.cumulative_allocs;
+        state.batch_bytes = post_outer.cumulative_bytes -| pre_outer.cumulative_bytes;
+        state.batch_peak_live_bytes = post_outer.peak_live_bytes;
+    }
+    true
+}
+
+/| Runs warmup, adaptive batch calibration, MAD outlier analysis, and suite recording for `name`.
+fn is_bench_run_succeeded(
+    name: str,
+    cfg: ResolvedBenchConfig,
+    invoke_fn: |&mut Bencher| -> bool,
+    /,
+) -> bool {
+    let prior_telemetry: AllocStats = snapshot_alloc_telemetry();
+    let was_sim_fault: bool = prior_telemetry.mode == ALLOC_MODE_SIM_FAULT;
+    if not was_sim_fault {
+        enable_alloc_telemetry();
+    }
+    defer {
+        if not was_sim_fault {
+            disable_alloc_telemetry();
+        }
+    }
+
+    var state = BencherState { .. };
+    var batch_iters: u64 = cfg.min_iters;
+    let warmup_start = Instant.now();
+
+    // [1] Initial probe & geometric `2x` batch calibration up to `MIN_BATCH_NS` (`2.0 ms`):
+    if not run_single_batch(&mut state, batch_iters, invoke_fn) {
+        return false;
+    }
+    if state.did_call_iter and not cfg.is_quiet_oracle {
+        let meas_budget_ns: u64 = cfg.measurement_ms *| NANOS_PER_MILLI;
+        let per_sample_cap_ns: u64 = max(meas_budget_ns / (cfg.sample_count as u64), 100_000_u64);
+        let target_batch_ns: u64 = min(MIN_BATCH_NS, per_sample_cap_ns);
+        var zero_clock_strikes = 0_u32;
+        while state.batch_elapsed_ns < target_batch_ns and batch_iters < MAX_BATCH_ITERS {
+            if state.batch_elapsed_ns == 0_u64 {
+                zero_clock_strikes += 1_u32;
+                if zero_clock_strikes > 8_u32 {
+                    break;
+                }
+            }
+            let next_iters: u64 = min(batch_iters *| 2_u64, MAX_BATCH_ITERS);
+            if next_iters <= batch_iters {
+                break;
+            }
+            batch_iters = next_iters;
+            if not run_single_batch(&mut state, batch_iters, invoke_fn) {
+                return false;
+            }
+        }
+    }
+
+    // [2] Complete remaining warmup window at calibrated `batch_iters`:
+    if cfg.warmup_ms > 0_u64 {
+        let warmup_budget_ns: u64 = cfg.warmup_ms *| NANOS_PER_MILLI;
+        var warmup_guard = 0_u32;
+        while Instant.now().duration_since(warmup_start).as_nanos() < warmup_budget_ns
+            and warmup_guard < 100_000_u32 {
+            if not run_single_batch(&mut state, batch_iters, invoke_fn) {
+                return false;
+            }
+            warmup_guard += 1_u32;
+        }
+    }
+
+    // [3] Reset telemetry counters after warmup and collect `cfg.sample_count` monotonic batch samples:
+    if not was_sim_fault {
+        reset_alloc_telemetry();
+    }
+    let sample_len = cfg.sample_count as usize;
+    var stack_samples: [f64; STACK_SAMPLE_CAP] = [0.0; STACK_SAMPLE_CAP];
+    var heap_samples = Vec[f64].new();
+    if sample_len > STACK_SAMPLE_CAP {
+        enter_alloc_exempt();
+        heap_samples.reserve(sample_len);
+        var zero_i = 0_usize;
+        while zero_i < sample_len {
+            heap_samples.push(0.0);
+            zero_i += 1_usize;
+        }
+        exit_alloc_exempt();
+    }
+    defer {
+        if sample_len > STACK_SAMPLE_CAP {
+            enter_alloc_exempt();
+            heap_samples.clear();
+            exit_alloc_exempt();
+        }
+    }
+
+    var total_iters_measured = 0_u64;
+    var total_allocs_measured = 0_u64;
+    var total_bytes_measured = 0_u64;
+    var peak_live_measured = 0_u64;
+
+    var sample_idx = 0_usize;
+    while sample_idx < sample_len {
+        if not run_single_batch(&mut state, batch_iters, invoke_fn) {
+            return false;
+        }
+        let eff_rec_iters: u64 = max(state.batch_recorded_iters, 1_u64);
+        let per_iter_ns: f64 = (state.batch_elapsed_ns as f64) / (eff_rec_iters as f64);
+        if sample_len <= STACK_SAMPLE_CAP {
+            if sample_idx < stack_samples.len() {
+                stack_samples[sample_idx] = per_iter_ns;
+            }
+        } else {
+            let mut_slice: &mut [f64] = heap_samples.as_mut_slice();
+            if sample_idx < mut_slice.len() {
+                mut_slice[sample_idx] = per_iter_ns;
+            }
+        }
+        total_iters_measured = total_iters_measured +| eff_rec_iters;
+        total_allocs_measured = total_allocs_measured +| state.batch_allocs;
+        total_bytes_measured = total_bytes_measured +| state.batch_bytes;
+        if state.batch_peak_live_bytes > peak_live_measured {
+            peak_live_measured = state.batch_peak_live_bytes;
+        }
+        sample_idx += 1_usize;
+    }
+
+    let active_samples: &mut [f64] = if sample_len <= STACK_SAMPLE_CAP {
+        stack_samples[0..sample_len]
+    } else {
+        heap_samples.as_mut_slice()
+    };
+
+    // [4] Render chronological sparkline BEFORE `compute_mad_stats` sorts `active_samples` in place:
+    var spark_buf: [u8; 48] = [0_u8; 48];
+    let spark_str: str = render_sparkline_bars(
+        active_samples,
+        SUMMARY_SPARKLINE_BARS,
+        &mut spark_buf,
+    );
+
+    var stats: BenchStats = compute_mad_stats(active_samples, z_thresh: cfg.z_thresh);
+    stats.batch_iters = batch_iters;
+    let denom_iters: u64 = max(total_iters_measured, 1_u64);
+    stats.allocs_per_iter = (total_allocs_measured as f64) / (denom_iters as f64);
+    stats.bytes_per_iter = total_bytes_measured / denom_iters;
+    stats.peak_live_bytes = peak_live_measured as usize;
+    if state.bytes_processed_per_iter > 0_u64 and stats.median_ns > 0.0 {
+        let rate: f64 = ((state.bytes_processed_per_iter as f64) * 1.0e9) / stats.median_ns;
+        if is_finite(rate) and rate >= 0.0 {
+            stats.throughput_bytes_sec = if rate >= (u64.MAX as f64) => u64.MAX
+                else floor(rate + 0.5) as u64;
+        }
+    }
+
+    push_suite_result(name, spark_str, &stats);
+    true
+}
+
+// ------------------------------------- PUBLIC API --------------------------------------
+// ----------------- Built-In `Bencher` Methods -----------------
+impl Bencher {
+    /| Declares logical byte payload processed per iteration to report `GB/s` / `MB/s` throughput.
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    pub fn set_bytes(&mut self, bytes_per_iter: u64, /) {
+        let typed_ptr: *mut BencherState = as_bencher_state_ptr(self.state_ptr);
+        if not typed_ptr.is_null() {
+            unsafe {
+                typed_ptr.*.bytes_processed_per_iter = bytes_per_iter;
+            }
+        }
+    }
+
+    /| Declares logical element count processed per iteration.
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    pub fn set_elements(&mut self, elems_per_iter: u64, /) {
+        let typed_ptr: *mut BencherState = as_bencher_state_ptr(self.state_ptr);
+        if not typed_ptr.is_null() {
+            unsafe {
+                typed_ptr.*.elems_processed_per_iter = elems_per_iter;
+            }
+        }
+    }
+
+    /| Executes `body` across `self.batch_iters` inside a monotonic `Instant.now()` + `AllocStats` window.
+    pub fn iter[R](&mut self, body: || -> R, /) {
+        let count: usize = if self.batch_iters > 0_usize => self.batch_iters else 1_usize;
+        let pre_alloc: AllocStats = snapshot_alloc_telemetry();
+        let start_inst = Instant.now();
+        var iter_idx = 0_usize;
+        while iter_idx < count {
+            _ = black_box(body());
+            iter_idx += 1_usize;
+        }
+        let elapsed_ns: u64 = Instant.now().duration_since(start_inst).as_nanos();
+        let post_alloc: AllocStats = snapshot_alloc_telemetry();
+        record_bencher_batch(self.state_ptr, count as u64, elapsed_ns, &pre_alloc, &post_alloc);
+    }
+
+    /| Separates untimed `setup()` generation from timed `routine(own input)` execution across `self.batch_iters`.
+    pub fn iter_batched[S, R](&mut self, setup: || -> S, routine: |own S| -> R, /) {
+        let total_count: usize = if self.batch_iters > 0_usize => self.batch_iters else 1_usize;
+        comptime if @implements[S, Copy]() and @size_of[S]() <= 64_usize {
+            var done = 0_usize;
+            while done < total_count {
+                let rem: usize = total_count - done;
+                let chunk_len: usize = if rem <= BATCHED_COPY_CHUNK => rem else BATCHED_COPY_CHUNK;
+                let first_input: S = setup();
+                var inputs: [S; BATCHED_COPY_CHUNK] = [first_input; BATCHED_COPY_CHUNK];
+                var fill_i = 1_usize;
+                while fill_i < chunk_len {
+                    if fill_i < inputs.len() {
+                        inputs[fill_i] = setup();
+                    }
+                    fill_i += 1_usize;
+                }
+                let pre_alloc: AllocStats = snapshot_alloc_telemetry();
+                let start_inst = Instant.now();
+                var run_i = 0_usize;
+                while run_i < chunk_len {
+                    if run_i < inputs.len() {
+                        _ = black_box(routine(inputs[run_i]));
+                    }
+                    run_i += 1_usize;
+                }
+                let elapsed_ns: u64 = Instant.now().duration_since(start_inst).as_nanos();
+                let post_alloc: AllocStats = snapshot_alloc_telemetry();
+                record_bencher_batch(
+                    self.state_ptr,
+                    chunk_len as u64,
+                    elapsed_ns,
+                    &pre_alloc,
+                    &post_alloc,
+                );
+                done += chunk_len;
+            }
+        } else {
+            var iter_idx = 0_usize;
+            while iter_idx < total_count {
+                let input_val: S = setup();
+                let pre_alloc: AllocStats = snapshot_alloc_telemetry();
+                let start_inst = Instant.now();
+                _ = black_box(routine(own input_val));
+                let elapsed_ns: u64 = Instant.now().duration_since(start_inst).as_nanos();
+                let post_alloc: AllocStats = snapshot_alloc_telemetry();
+                record_bencher_batch(self.state_ptr, 1_u64, elapsed_ns, &pre_alloc, &post_alloc);
+                iter_idx += 1_usize;
+            }
+        }
+    }
+
+    /| Consumes the `@linear` `Bencher` token after a benchmark invocation completes.
+    @no_alloc @no_panic
+    pub fn finish(own self) {
+        @forget(own self);
+    }
+}
+
+// ----------- Barriers, MAD Statistics & Sparklines ------------
+/| Zero-spill compiler optimization barrier (`+r` on `<= 8 B` `Copy`, ptr + memory clobber on `> 8 B`).
+@no_alloc @no_panic
+pub fn black_box[T](val: own T, /) -> T {
+    @black_box(own val)
+}
+
+/| Sorts `raw_samples_ns` in place and computes `1.4826 * MAD` outlier-trimmed summary metrics (`0` heap allocs).
+@std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
+pub fn compute_mad_stats(
+    raw_samples_ns: &mut [f64],
+    /,
+    *,
+    z_thresh: f64 = DEFAULT_OUTLIER_Z_THRESHOLD,
+) -> BenchStats {
+    let n: usize = raw_samples_ns.len();
+    if n == 0_usize {
+        return BenchStats { .. };
+    }
+    var idx = 0_usize;
+    while idx < n {
+        raw_samples_ns[idx] = sanitize_sample_ns(raw_samples_ns[idx]);
+        idx += 1_usize;
+    }
+
+    sort_unstable_by(raw_samples_ns, |lhs: &f64, rhs: &f64| total_cmp(lhs.*, rhs.*).is_lt());
+
+    let raw_min: f64 = raw_samples_ns[0];
+    let raw_med: f64 = sorted_quantile(raw_samples_ns, 0.50);
+    let raw_p95: f64 = sorted_quantile(raw_samples_ns, 0.95);
+    let raw_p99: f64 = sorted_quantile(raw_samples_ns, 0.99);
+    let iqr_ns: f64 = sorted_quantile(raw_samples_ns, 0.75) - sorted_quantile(raw_samples_ns, 0.25);
+
+    let raw_mad: f64 = if n <= STACK_SAMPLE_CAP {
+        var devs: [f64; STACK_SAMPLE_CAP] = [0.0; STACK_SAMPLE_CAP];
+        var dev_i = 0_usize;
+        while dev_i < n {
+            devs[dev_i] = abs(raw_samples_ns[dev_i] - raw_med);
+            dev_i += 1_usize;
+        }
+        sort_unstable_by(devs[0..n], |lhs: &f64, rhs: &f64| total_cmp(lhs.*, rhs.*).is_lt());
+        sorted_quantile(devs[0..n], 0.50)
+    } else {
+        merged_abs_deviation_median(raw_samples_ns, raw_med)
+    };
+    let scaled_mad: f64 = MAD_SIGMA_SCALE * raw_mad;
+
+    // 50%-breakdown MAD fence with `1.5 * IQR` and `1.0 ns` minimum floor for quantized clocks:
+    let eff_z: f64 = if is_finite(z_thresh) and z_thresh > 0.0 => z_thresh
+        else DEFAULT_OUTLIER_Z_THRESHOLD;
+    var fence: f64 = eff_z * scaled_mad;
+    if 1.5 * iqr_ns > fence {
+        fence = 1.5 * iqr_ns;
+    }
+    if fence < 1.0 {
+        fence = 1.0;
+    }
+
+    var inlier_lo = 0_usize;
+    while inlier_lo < n and abs(raw_samples_ns[inlier_lo] - raw_med) > fence {
+        inlier_lo += 1_usize;
+    }
+    var inlier_hi: usize = n;
+    while inlier_hi > inlier_lo and abs(raw_samples_ns[inlier_hi - 1_usize] - raw_med) > fence {
+        inlier_hi -= 1_usize;
+    }
+    let inliers: &[f64] = if inlier_hi - inlier_lo >= 3_usize {
+        raw_samples_ns[inlier_lo..inlier_hi]
+    } else {
+        raw_samples_ns[0..n]
+    };
+
+    var sum_ns = 0.0;
+    for sample_val in inliers {
+        sum_ns += sample_val;
+    }
+    let inlier_len: usize = inliers.len();
+    let mean_ns: f64 = sum_ns / (inlier_len as f64);
+    var sq_sum = 0.0;
+    for sample_val in inliers {
+        let diff: f64 = sample_val - mean_ns;
+        sq_sum += diff * diff;
+    }
+    let stddev_ns: f64 = if inlier_len >= 2_usize {
+        sqrt(max(sq_sum / ((inlier_len - 1_usize) as f64), 0.0))
+    } else {
+        0.0
+    };
+
+    BenchStats {
+        batch_iters: 1,
+        sample_count: n as u32,
+        outlier_count: (n - inlier_len) as u32,
+        min_ns: raw_min,
+        median_ns: sorted_quantile(inliers, 0.50),
+        mean_ns,
+        stddev_ns,
+        mad_ns: raw_mad,
+        scaled_mad_ns: scaled_mad,
+        p95_ns: raw_p95,
+        p99_ns: raw_p99,
+        throughput_bytes_sec: 0,
+        allocs_per_iter: 0.0,
+        bytes_per_iter: 0,
+        peak_live_bytes: 0,
+    }
+}
+
+/| Formats up to `32` monochrome UTF-8 vertical sparkline bars (`▁`..`█`) into `out_buf`.
+@no_alloc @no_panic
+pub fn format_sparkline(samples: &[f64], out_buf: &mut [u8; 96], /) -> str {
+    render_sparkline_bars(samples, MAX_SPARKLINE_BARS, out_buf)
+}
+
+// ------------- JSON Baselines & Summary Rendering -------------
+/| Loads a named `BenchBaseline` from `<dir>/<name>.json` (falling back to `.corex/bench/<name>.json`).
+pub fn load_baseline(
+    arena: &mut Arena,
+    name: str,
+    /,
+    *,
+    dir: str = DEFAULT_BASELINE_DIR,
+) -> BenchBaseline!BenchError {
+    var primary_buf: [u8; 512] = [0_u8; 512];
+    let primary_path: str = build_baseline_file_path(dir, name, &mut primary_buf)?;
+    var fallback_buf: [u8; 512] = [0_u8; 512];
+    let chosen_path: str = if exists(primary_path) {
+        primary_path
+    } else if dir == DEFAULT_BASELINE_DIR {
+        let alt_path: str = build_baseline_file_path(FALLBACK_BASELINE_DIR, name, &mut fallback_buf)?;
+        if exists(alt_path) => alt_path else return .Err(.BaselineNotFound)
+    } else {
+        return .Err(.BaselineNotFound);
+    };
+
+    let raw_content: String = read_to_string(chosen_path, max_bytes: MAX_BASELINE_FILE_BYTES)?;
+    let decoded: BenchBaseline = json.from_str[BenchBaseline](arena, raw_content.as_str())?;
+    .Ok(own decoded)
+}
+
+/| Atomically serializes and publishes `baseline` to `<dir>/<baseline.name>.json`.
+pub fn save_baseline_atomic(
+    baseline: &BenchBaseline,
+    /,
+    *,
+    dir: str = DEFAULT_BASELINE_DIR,
+) -> unit!BenchError {
+    var dst_buf: [u8; 512] = [0_u8; 512];
+    let dst_path: str = build_baseline_file_path(dir, baseline.name.as_str(), &mut dst_buf)?;
+    create_dir_all(dir)?;
+    let pretty_json: String = json.to_string_pretty(baseline)?;
+    write_atomic(dst_path, pretty_json.as_str().as_bytes())?;
+    .Ok(())
+}
+
+/| Evaluates relative `%` change and `max(0.02, 2.0 * combined_rel_mad)` regression gate (`STD-04` §3.4).
+@no_alloc @no_panic
+pub fn compare_to_baseline(
+    baseline_stats: &BenchStats,
+    current_stats: &BenchStats,
+    /,
+    *,
+    min_rel_threshold: f64 = DEFAULT_REGRESSION_GATE,
+) -> BenchComparison {
+    let base_med: f64 = max(sanitize_sample_ns(baseline_stats.median_ns), 1.0e-9);
+    let curr_med: f64 = sanitize_sample_ns(current_stats.median_ns);
+    let rel_delta: f64 = (curr_med - base_med) / base_med;
+    let base_rel_mad: f64 = sanitize_sample_ns(baseline_stats.scaled_mad_ns) / base_med;
+    let curr_rel_mad: f64 = sanitize_sample_ns(current_stats.scaled_mad_ns) / max(curr_med, 1.0e-9);
+    let combined_rel_mad: f64 = sqrt(base_rel_mad * base_rel_mad + curr_rel_mad * curr_rel_mad);
+    let floor_gate: f64 = if is_finite(min_rel_threshold) and min_rel_threshold > 0.0 => min_rel_threshold
+        else DEFAULT_REGRESSION_GATE;
+    let gate_rel: f64 = max(floor_gate, 2.0 * combined_rel_mad);
+
+    BenchComparison {
+        baseline_median_ns: baseline_stats.median_ns,
+        current_median_ns: curr_med,
+        rel_delta,
+        pct_delta: rel_delta * 100.0,
+        combined_rel_mad,
+        gate_threshold_rel: gate_rel,
+        is_regressed: rel_delta > gate_rel,
+        is_improved: rel_delta < (0.0 - gate_rel),
+    }
+}
+
+/| Streams a monochrome Unicode box table summarizing `results` (`0` heap allocs up to `32` rows).
+pub fn render_bench_summary(
+    out: &mut Writer,
+    results: &[(str, BenchStats)],
+    /,
+    *,
+    caps: TermCaps = TermCaps.default(),
+    sparklines: &[str] = EMPTY_SPARKLINES,
+    baseline: (&BenchBaseline)? = .None,
+) -> unit!IoError {
+    let has_base: bool = baseline is .Some(_);
+    let columns_7: [ColumnSpec; 7] = [
+        ColumnSpec { header: "Benchmark", align: .Left, min_width: 12, max_width: 40 },
+        ColumnSpec { header: "Median", align: .Right, min_width: 9, max_width: 16 },
+        ColumnSpec { header: "± MAD", align: .Right, min_width: 9, max_width: 16 },
+        ColumnSpec { header: "P99", align: .Right, min_width: 9, max_width: 16 },
+        ColumnSpec { header: "Throughput", align: .Right, min_width: 10, max_width: 16 },
+        ColumnSpec { header: "Peak Mem", align: .Right, min_width: 8, max_width: 14 },
+        ColumnSpec { header: "Sparkline", align: .Left, min_width: 9, max_width: 32 },
+    ];
+    let columns_8: [ColumnSpec; 8] = [
+        ColumnSpec { header: "Benchmark", align: .Left, min_width: 12, max_width: 40 },
+        ColumnSpec { header: "Median", align: .Right, min_width: 9, max_width: 16 },
+        ColumnSpec { header: "± MAD", align: .Right, min_width: 9, max_width: 16 },
+        ColumnSpec { header: "P99", align: .Right, min_width: 9, max_width: 16 },
+        ColumnSpec { header: "Throughput", align: .Right, min_width: 10, max_width: 16 },
+        ColumnSpec { header: "Peak Mem", align: .Right, min_width: 8, max_width: 14 },
+        ColumnSpec { header: "Sparkline", align: .Left, min_width: 9, max_width: 32 },
+        ColumnSpec { header: "Δ Baseline", align: .Right, min_width: 10, max_width: 16 },
+    ];
+    let active_cols: &[ColumnSpec] = if has_base => &columns_8 else &columns_7;
+    let col_arity: usize = if has_base => 8_usize else 7_usize;
+
+    let total_rows: usize = results.len();
+    if total_rows <= STACK_SUMMARY_ROWS {
+        var cell_bufs: [RowCellBuffers; STACK_SUMMARY_ROWS] = [RowCellBuffers { .. }; STACK_SUMMARY_ROWS];
+        var cell_arrays: [[str; 8]; STACK_SUMMARY_ROWS] = [[""; 8]; STACK_SUMMARY_ROWS];
+        var row_views: [&[str]; STACK_SUMMARY_ROWS] = [&[]; STACK_SUMMARY_ROWS];
+        var row_i = 0_usize;
+        while row_i < total_rows {
+            if row_i < results.len()
+                and row_i < cell_bufs.len()
+                and row_i < cell_arrays.len()
+                and row_i < row_views.len() {
+                let (item_name, item_stats) = results[row_i];
+                let sp_txt: str = if row_i < sparklines.len() => sparklines[row_i] else "";
+                let has_sp: bool = not sp_txt.is_empty();
+                _ = populate_summary_row_cells(
+                    item_name,
+                    &item_stats,
+                    sp_txt,
+                    has_sp,
+                    baseline,
+                    &mut cell_bufs[row_i],
+                    &mut cell_arrays[row_i],
+                );
+                row_views[row_i] = unsafe {
+                    @slice_from_raw_parts(&raw cell_arrays[row_i][0], col_arity)
+                };
+            }
+            row_i += 1_usize;
+        }
+        return render_box_table(out, active_cols, row_views[0..total_rows], caps: caps);
+    }
+
+    var heap_bufs = Vec[RowCellBuffers].with_capacity(total_rows);
+    var heap_arrays = Vec[[str; 8]].with_capacity(total_rows);
+    var heap_views = Vec[&[str]].with_capacity(total_rows);
+    var init_i = 0_usize;
+    while init_i < total_rows {
+        heap_bufs.push(RowCellBuffers { .. });
+        heap_arrays.push([""; 8]);
+        init_i += 1_usize;
+    }
+    var row_i = 0_usize;
+    while row_i < total_rows {
+        let bufs_slice: &mut [RowCellBuffers] = heap_bufs.as_mut_slice();
+        let arrays_slice: &mut [[str; 8]] = heap_arrays.as_mut_slice();
+        if row_i < results.len() and row_i < bufs_slice.len() and row_i < arrays_slice.len() {
+            let (item_name, item_stats) = results[row_i];
+            let sp_txt: str = if row_i < sparklines.len() => sparklines[row_i] else "";
+            let has_sp: bool = not sp_txt.is_empty();
+            _ = populate_summary_row_cells(
+                item_name,
+                &item_stats,
+                sp_txt,
+                has_sp,
+                baseline,
+                &mut bufs_slice[row_i],
+                &mut arrays_slice[row_i],
+            );
+            let row_slice: &[str] = unsafe {
+                @slice_from_raw_parts(&raw arrays_slice[row_i][0], col_arity)
+            };
+            heap_views.push(row_slice);
+        }
+        row_i += 1_usize;
+    }
+    render_box_table(out, active_cols, heap_views.as_slice(), caps: caps)
+}
+
+/| Streams `results` as machine-readable JSON (`{"benchmarks":<N>,"results":[…]}`) into `out`.
+pub fn render_bench_json(
+    out: &mut Writer,
+    results: &[(str, BenchStats)],
+    /,
+    *,
+    pretty: bool = false,
+) -> unit!IoError {
+    var entries = Vec[BenchBaselineEntry].with_capacity(results.len());
+    for pair_item in results {
+        let (bench_name, bench_stats) = pair_item;
+        entries.push(
+            BenchBaselineEntry {
+                name: String.from_str(bench_name),
+                stats: bench_stats,
+            },
+        );
+    }
+    let report = BenchJsonReport {
+        benchmarks: results.len(),
+        results: own entries,
+    };
+    json.to_writer(out, &report, pretty: pretty)?;
+    if not pretty {
+        out.write_byte(b'\n')?;
+    }
+    .Ok(())
+}
+
+/| Streams `results` as RFC 4180 CSV rows into `out` (`--format=csv`).
+pub fn render_bench_csv(out: &mut Writer, results: &[(str, BenchStats)], /) -> unit!IoError {
+    out.write_all(b"name,batch_iters,sample_count,outlier_count,min_ns,median_ns,mean_ns,stddev_ns,")?;
+    out.write_all(
+        b"mad_ns,scaled_mad_ns,p95_ns,p99_ns,throughput_bytes_sec,allocs_per_iter,bytes_per_iter,peak_live_bytes\n",
+    )?;
+    for pair_item in results {
+        let (bench_name, stats) = pair_item;
+        write_csv_escaped_field(out, bench_name)?;
+        out.print(
+            f",{stats.batch_iters},{stats.sample_count},{stats.outlier_count},{stats.min_ns},{stats.median_ns}",
+        )?;
+        out.print(
+            f",{stats.mean_ns},{stats.stddev_ns},{stats.mad_ns},{stats.scaled_mad_ns},{stats.p95_ns}",
+        )?;
+        out.print(
+            f",{stats.p99_ns},{stats.throughput_bytes_sec},{stats.allocs_per_iter},{stats.bytes_per_iter},{stats.peak_live_bytes}\n",
+        )?;
+    }
+    .Ok(())
+}
+
+// --------- Synthesized `cli/router.zig` Runner Hooks ----------
+/| Executes an infallible `bench` item synthesized by `corex bench` (`stage0/src/cli/router.zig`).
+@expect(W0205, reason: "locked cli/router.zig bench runner hook")
+pub fn run_bench_item(
+    name: str,
+    bench_fn: fn(&mut Bencher),
+    /,
+    *,
+    warmup_ms: u64 = 0,
+    measurement_ms: u64 = 0,
+    sample_count: u32 = 0,
+    min_iters: u64 = 0,
+    outlier_z_threshold: f64 = 0.0,
+) -> bool {
+    if not has_bench_filter_match(name) {
+        return true;
+    }
+    let cfg: ResolvedBenchConfig = resolve_bench_config(
+        warmup_ms,
+        measurement_ms,
+        sample_count,
+        min_iters,
+        outlier_z_threshold,
+    );
+    is_bench_run_succeeded(
+        name,
+        cfg,
+        |bencher: &mut Bencher| -> bool {
+            bench_fn(bencher);
+            true
+        },
+    )
+}
+
+/| Executes a fallible `bench "…" -> unit!E` item synthesized by `corex bench` (`stage0/src/cli/router.zig`).
+@expect(W0205, reason: "locked cli/router.zig bench runner hook")
+pub fn run_bench_item_fallible[E](
+    name: str,
+    bench_fn: fn(&mut Bencher) -> unit!E,
+    /,
+    *,
+    warmup_ms: u64 = 0,
+    measurement_ms: u64 = 0,
+    sample_count: u32 = 0,
+    min_iters: u64 = 0,
+    outlier_z_threshold: f64 = 0.0,
+) -> bool {
+    if not has_bench_filter_match(name) {
+        return true;
+    }
+    let cfg: ResolvedBenchConfig = resolve_bench_config(
+        warmup_ms,
+        measurement_ms,
+        sample_count,
+        min_iters,
+        outlier_z_threshold,
+    );
+    is_bench_run_succeeded(
+        name,
+        cfg,
+        |bencher: &mut Bencher| -> bool {
+            bench_fn(bencher) is .Ok(_)
+        },
+    )
+}
+
+/| Finalizes the active `corex bench` suite, rendering reports, saving baselines, and enforcing regression gates.
+pub fn finish_bench_suite() -> i32 {
+    let head_slab: *mut BenchSuiteSlab = take_tls_suite_slabs();
+    if head_slab.is_null() {
+        return 0;
+    }
+    defer free_suite_slabs(head_slab);
+
+    var env_buf: [u8; 256] = [0_u8; 256];
+    let is_oracle: bool = (get_var_buf("COREX_ORACLE_TRACE_FILE", &mut env_buf) is .Ok(_))
+        or (if get_var_buf("COREX_DIFF_BACKENDS", &mut env_buf) is .Ok(dv) => dv == "1" else false);
+    if is_oracle {
+        return 0;
+    }
+
+    // Materialize `(str, BenchStats)` and sparkline slices across all recorded suite slabs:
+    var results = Vec[(str, BenchStats)].new();
+    var sparks = Vec[str].new();
+    var cur_ptr: *mut BenchSuiteSlab = head_slab;
+    while not cur_ptr.is_null() {
+        let count: usize = unsafe {
+            cur_ptr.*.record_count as usize
+        };
+        let next_ptr: *mut BenchSuiteSlab = unsafe {
+            cur_ptr.*.next_slab
+        };
+        var idx = 0_usize;
+        while idx < count and idx < MAX_SUITE_RECORDS {
+            let rec_val: SuiteRecord = unsafe {
+                cur_ptr.*.records[idx]
+            };
+            let pool_base: *u8 = unsafe {
+                cur_ptr.*.text_pool.as_ptr()
+            };
+            let name_off_u = rec_val.name_off as usize;
+            let name_len_u = rec_val.name_len as usize;
+            let name_bytes: &[u8] = if name_off_u + name_len_u <= SUITE_TEXT_POOL_CAP {
+                unsafe {
+                    @slice_from_raw_parts(pool_base.add(name_off_u), name_len_u)
+                }
+            } else {
+                b""
+            };
+            let sp_len_u: usize = min(rec_val.spark_len as usize, 48_usize);
+            var sp_str = "";
+            if sp_len_u > 0_usize {
+                // Read directly from the slab's persistent `records[idx].spark_bytes`:
+                let sp_ptr: *u8 = unsafe {
+                    cur_ptr.*.records[idx].spark_bytes.as_ptr()
+                };
+                let sp_bytes: &[u8] = unsafe {
+                    @slice_from_raw_parts(sp_ptr, sp_len_u)
+                };
+                sp_str = from_utf8(sp_bytes) catch "";
+            }
+            let name_str: str = from_utf8(name_bytes) catch "";
+            results.push((name_str, rec_val.stats));
+            sparks.push(sp_str);
+            idx += 1_usize;
+        }
+        cur_ptr = next_ptr;
+    }
+
+    var base_name_buf: [u8; 128] = [0_u8; 128];
+    if get_var_buf("COREX_BENCH_BASELINE", &mut base_name_buf) is .Ok(base_name)
+        and not base_name.is_empty() {
+        match Arena.with_capacity(65_536_usize) {
+            .Ok(var base_arena) => {
+                let exit_code: i32 = finish_suite_with_baseline_arena(
+                    &mut base_arena,
+                    base_name,
+                    results.as_slice(),
+                    sparks.as_slice(),
+                );
+                own base_arena.release();
+                return exit_code;
+            },
+            .Err(_) => return 1,
+        }
+    }
+
+    emit_suite_reports_and_save(results.as_slice(), sparks.as_slice(), .None, false)
+}
+
+// ---------------------------------------- MAIN -----------------------------------------
+comptime {
+    @compile_assert(
+        256_usize + @size_of[cx.mem.AllocTelemetryTls]() <= 344_usize,
+        "AllocTelemetryTls must fit within 256..344 ahead of cx.test TLS slot (344..352)",
+    );
+    @compile_assert(
+        352_usize <= BENCH_TLS_SLAB_PTR_OFFSET,
+        "cx.test TLS slot (344..352) must not overlap cx.bench TLS word 47 (offset 376..384)",
+    );
+    @compile_assert(
+        BENCH_TLS_SLAB_PTR_OFFSET + @size_of[*mut BenchSuiteSlab]() <= 384_usize,
+        "cx.bench TLS pointer slot must fit within 384-byte @tls_alloc_state()",
+    );
+    @compile_assert(
+        @size_of[BenchSuiteSlab]() <= BENCH_SUITE_PAGE_BYTES,
+        "BenchSuiteSlab must fit inside a single 64 KiB OS virtual page",
+    );
+}
+
+// ---------------------------------------- TESTS ----------------------------------------
+/| Non-Copy `AutoDrop` payload used to verify move-safe `black_box` and `iter_batched` semantics.
+struct OwnedBufCheck {
+    /| Owned byte buffer dropped automatically at scope exit.
+    data: Vec[u8],
+}
+
+/| Multi-word `> 8 B` `Copy` struct verifying zero-copy pointer+memory barrier path in `black_box`.
+@derive(Copy, Equatable)
+struct WideFrame24 {
+    /| First 64-bit lane.
+    lo: u64,
+    /| Middle 64-bit lane.
+    mid: u64,
+    /| High 64-bit lane.
+    hi: u64,
+}
+
+/| Infallible benchmark callback exercising `set_bytes`, `Bencher.iter`, and `Arena` peak memory metering.
+fn _sample_arena_bench_cb(bencher: &mut Bencher) {
+    bencher.set_bytes(2_048_u64);
+    bencher.set_elements(32_u64);
+    bencher.iter(|| -> usize {
+        var arena = Arena.with_capacity(4_096_usize) catch unreachable;
+        let buf: &mut [u8] = arena.alloc_slice[u8](2_048_usize);
+        let first_byte: usize = if not buf.is_empty() {
+            buf[0] = 0x5A_u8;
+            buf[0] as usize
+        } else {
+            0_usize
+        };
+        own arena.release();
+        first_byte
+    });
+}
+
+/| Fallible benchmark callback returning `.Ok(())` after batched execution.
+fn _sample_ok_fallible_bench_cb(bencher: &mut Bencher) -> unit!i32 {
+    bencher.iter_batched(
+        || -> WideFrame24 {
+            WideFrame24 { lo: 3_u64, mid: 4_u64, hi: 5_u64 }
+        },
+        |frame: own WideFrame24| -> u64 {
+            frame.lo + frame.mid + frame.hi
+        },
+    );
+    .Ok(())
+}
+
+/| Fallible benchmark callback returning `.Err(7)` to verify failure propagation.
+fn _sample_failing_bench_cb(bencher: &mut Bencher) -> unit!i32 {
+    bencher.iter(|| -> u64 {
+        1_u64
+    });
+    .Err(7)
+}
+
+test "compute_mad_stats trims 3 injected 20us OS spikes while preserving raw P99 tail" {
+    var samples: [f64; 100] = [0.0; 100];
+    var idx = 0_usize;
+    while idx < 97_usize {
+        // Symmetric deterministic fast-path distribution around `150.0 ns` (`148.0 .. 152.0 ns`):
+        let wave = ((idx % 5_usize) as f64) - 2.0;
+        samples[idx] = 150.0 + wave;
+        idx += 1_usize;
+    }
+    // Inject 3 severe `20_000 ns` (`20 µs`) OS preemption outliers:
+    samples[97] = 20_000.0;
+    samples[98] = 21_500.0;
+    samples[99] = 22_000.0;
+
+    reset_alloc_telemetry();
+    enable_alloc_telemetry();
+    let stats: BenchStats = compute_mad_stats(&mut samples);
+    let post_alloc: AllocStats = snapshot_alloc_telemetry();
+    disable_alloc_telemetry();
+
+    // Verify `@no_alloc` (`0` heap/slab allocations) and outlier resilience:
+    assert(post_alloc.alloc_seq == 0_u64, "compute_mad_stats must execute with 0 heap allocations");
+    assert(stats.sample_count == 100_u32, "expected 100 total samples");
+    assert(stats.outlier_count == 3_u32, "expected exact 3 OS preemption spikes trimmed");
+    assert(stats.min_ns == 148.0, "expected exact raw min_ns == 148.0");
+    assert(abs(stats.median_ns - 150.0) <= 1.0, "injected spikes must not shift inlier median_ns");
+    assert(stats.stddev_ns < 2.0, "injected 20us spikes must not inflate inlier Bessel stddev_ns");
+    assert(
+        abs(stats.scaled_mad_ns - (MAD_SIGMA_SCALE * stats.mad_ns)) < 1.0e-9,
+        "scaled MAD mismatch",
+    );
+    assert(stats.p99_ns >= 20_000.0, "raw p99_ns must preserve untrimmed tail spike visibility");
+
+    // Verify edge cases; empty slice, single sample, quantized zero-MAD clock, and `> 1_024` merged median:
+    var empty_samples: [f64; 0] = [];
+    let empty_stats: BenchStats = compute_mad_stats(&mut empty_samples);
+    assert(empty_stats.sample_count == 0_u32 and empty_stats.median_ns == 0.0);
+
+    var single_sample: [f64; 1] = [42.5];
+    let single_stats: BenchStats = compute_mad_stats(&mut single_sample);
+    assert(
+        single_stats.sample_count == 1_u32
+            and single_stats.median_ns == 42.5
+            and single_stats.stddev_ns == 0.0,
+    );
+
+    var large_samples = Vec[f64].with_capacity(1_200_usize);
+    var li = 0_usize;
+    while li < 1_197_usize {
+        large_samples.push(200.0 + ((li % 3_usize) as f64));
+        li += 1_usize;
+    }
+    large_samples.push(50_000.0);
+    large_samples.push(55_000.0);
+    large_samples.push(60_000.0);
+    let large_stats: BenchStats = compute_mad_stats(large_samples.as_mut_slice());
+    assert(large_stats.sample_count == 1_200_u32 and large_stats.outlier_count == 3_u32);
+    assert(abs(large_stats.median_ns - 201.0) <= 1.0 and large_stats.p99_ns >= 200.0);
+}
+
+test "black_box preserves scalar <= 8B, aggregate > 8B Copy, and AutoDrop ownership" {
+    let scalar_u64: u64 = black_box(0xDEAD_BEEF_CAFE_BABE_u64);
+    assert(scalar_u64 == 0xDEAD_BEEF_CAFE_BABE_u64);
+
+    let frame = WideFrame24 { lo: 10_u64, mid: 20_u64, hi: 30_u64 };
+    let out_frame: WideFrame24 = black_box(frame);
+    assert(out_frame == frame);
+
+    var raw_vec = Vec[u8].with_capacity(8_usize);
+    raw_vec.extend_from_slice(b"corex");
+    let moved_check: OwnedBufCheck = black_box(OwnedBufCheck { data: own raw_vec });
+    let moved_slice: &[u8] = moved_check.data.as_slice();
+    assert(moved_slice.len() == 5_usize and moved_slice[0] == b'c');
+}
+
+test "Bencher null-safe standalone methods, iter_batched setup isolation, and peak memory metering" {
+    // [1] Null `state_ptr` standalone `Bencher` safety (`0` null dereferences):
+    var standalone = unsafe {
+        Bencher {
+            state_ptr: @default_init[*mut opaque](),
+            batch_iters: 4_usize,
+        }
+    };
+    standalone.set_bytes(128_u64);
+    standalone.set_elements(4_u64);
+    assert(standalone.batch_iters == 4_usize);
+    var counter = 0_u32;
+    let counter_ptr: *mut u32 = &raw mut counter;
+    standalone.iter(|| -> u32 {
+        if not counter_ptr.is_null() {
+            unsafe {
+                counter_ptr.* += 1_u32;
+                return counter_ptr.*;
+            }
+        }
+        0_u32
+    });
+    assert(counter == 4_u32);
+    standalone.iter_batched(
+        || -> OwnedBufCheck {
+            var buf_vec = Vec[u8].with_capacity(16_usize);
+            buf_vec.push(7_u8);
+            OwnedBufCheck { data: own buf_vec }
+        },
+        |holder: own OwnedBufCheck| -> usize {
+            holder.data.len()
+        },
+    );
+    own standalone.finish();
+
+    // [2] Untimed `setup()` allocation is excluded from `routine` allocation count in `iter_batched`:
+    enable_alloc_telemetry();
+    var batched_state = BencherState { .. };
+    var metered_bencher = unsafe {
+        Bencher {
+            state_ptr: (&raw mut batched_state) as *mut opaque,
+            batch_iters: 3_usize,
+        }
+    };
+    metered_bencher.iter_batched(
+        || -> Vec[u64] {
+            var setup_vec = Vec[u64].with_capacity(32_usize);
+            setup_vec.push(99_u64);
+            own setup_vec
+        },
+        |ready_vec: own Vec[u64]| -> u64 {
+            let ready_slice: &[u64] = ready_vec.as_slice();
+            if not ready_slice.is_empty() => ready_slice[0] else 0_u64
+        },
+    );
+    own metered_bencher.finish();
+    disable_alloc_telemetry();
+    assert(batched_state.did_call_iter and batched_state.batch_recorded_iters == 3_u64);
+    assert(
+        batched_state.batch_allocs == 0_u64,
+        "setup() allocations must not pollute timed routine alloc count",
+    );
+    assert(
+        batched_state.batch_peak_live_bytes >= 256_u64,
+        "peak_live_bytes must capture live buffer high-water mark",
+    );
+
+    // [3] End-to-end `run_bench_item` & `run_bench_item_fallible` recording + `Arena` `64 KiB` slab peak metering:
+    let clean_prior = take_tls_suite_slabs();
+    free_suite_slabs(clean_prior);
+
+    let ok_arena: bool = run_bench_item(
+        "arena slab bench",
+        _sample_arena_bench_cb,
+        warmup_ms: 1,
+        measurement_ms: 4,
+        sample_count: 10,
+        min_iters: 2,
+    );
+    assert(ok_arena);
+
+    let ok_fallible: bool = run_bench_item_fallible[i32](
+        "fallible wide frame",
+        _sample_ok_fallible_bench_cb,
+        warmup_ms: 1,
+        measurement_ms: 4,
+        sample_count: 10,
+        min_iters: 2,
+    );
+    assert(ok_fallible);
+
+    let err_fallible: bool = run_bench_item_fallible[i32](
+        "must fail bench",
+        _sample_failing_bench_cb,
+        warmup_ms: 1,
+        measurement_ms: 2,
+        sample_count: 10,
+        min_iters: 1,
+    );
+    assert(not err_fallible);
+
+    let recorded_head: *mut BenchSuiteSlab = take_tls_suite_slabs();
+    if not recorded_head.is_null() {
+        let slab_ref: &BenchSuiteSlab = unsafe {
+            &recorded_head.*
+        };
+        assert(slab_ref.record_count == 2_u32);
+        assert(
+            slab_ref.records[0].stats.peak_live_bytes >= 65_536_usize,
+            "Arena 64 KiB slab high-water mark missing",
+        );
+        assert(slab_ref.records[0].stats.allocs_per_iter >= 0.99);
+        free_suite_slabs(recorded_head);
+    } else {
+        assert(false, "expected non-null recorded suite slab");
+    }
+}
+
+test "format_sparkline renders monochrome UTF-8 bars in 96-byte stack buffer with 0 allocations" {
+    reset_alloc_telemetry();
+    enable_alloc_telemetry();
+
+    var spark_out: [u8; 96] = [0_u8; 96];
+    let empty_in: [f64; 0] = [];
+    assert(format_sparkline(&empty_in, &mut spark_out) == "");
+
+    let ramp: [f64; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+    let ramp_str: str = format_sparkline(&ramp, &mut spark_out);
+    assert(ramp_str == "▁▂▃▄▅▆▇█");
+
+    let flat: [f64; 4] = [10.0, 10.0, 10.0, 10.0];
+    assert(format_sparkline(&flat, &mut spark_out) == "▁▁▁▁");
+
+    var hundred: [f64; 100] = [1.0; 100];
+    hundred[50] = 100.0;
+    let downsampled: str = format_sparkline(&hundred, &mut spark_out);
+    assert(downsampled.len() == 96_usize and downsampled.contains("█"));
+
+    let alloc_after: AllocStats = snapshot_alloc_telemetry();
+    disable_alloc_telemetry();
+    assert(alloc_after.alloc_seq == 0_u64);
+}
+
+test "baseline atomic JSON persistence, >2% noise gate, and summary/JSON/CSV rendering" {
+    let base_stats = BenchStats {
+        batch_iters: 64,
+        sample_count: 100,
+        outlier_count: 2,
+        min_ns: 98.0,
+        median_ns: 100.0,
+        mean_ns: 100.2,
+        stddev_ns: 0.8,
+        mad_ns: 0.3,
+        scaled_mad_ns: 0.44478,
+        p95_ns: 101.5,
+        p99_ns: 4_500.0,
+        throughput_bytes_sec: 1_500_000_000,
+        allocs_per_iter: 0.0,
+        bytes_per_iter: 0,
+        peak_live_bytes: 65_536,
+    };
+
+    // [1] Noise gate (`max(0.02, 2.0 * combined_rel_mad)`):
+    let within_noise = BenchStats { median_ns: 101.4, ..base_stats };
+    let cmp_noise: BenchComparison = compare_to_baseline(&base_stats, &within_noise);
+    assert(not cmp_noise.is_regressed and not cmp_noise.is_improved);
+
+    let regressed_stats = BenchStats { median_ns: 106.5, ..base_stats };
+    let cmp_reg: BenchComparison = compare_to_baseline(&base_stats, &regressed_stats);
+    assert(cmp_reg.is_regressed and not cmp_reg.is_improved);
+
+    let faster_stats = BenchStats { median_ns: 92.0, ..base_stats };
+    let cmp_fast: BenchComparison = compare_to_baseline(&base_stats, &faster_stats);
+    assert(cmp_fast.is_improved and not cmp_fast.is_regressed);
+
+    let noisy_base = BenchStats { median_ns: 100.0, scaled_mad_ns: 4.0, ..base_stats };
+    let noisy_curr = BenchStats { median_ns: 105.0, scaled_mad_ns: 4.0, ..base_stats };
+    assert(not compare_to_baseline(&noisy_base, &noisy_curr).is_regressed);
+
+    // [2] Untrusted baseline name rejection & atomic JSON save/load round-trip:
+    var arena = Arena.with_capacity(65_536_usize) catch unreachable;
+    defer {
+        own arena.release();
+    }
+    assert(load_baseline(&mut arena, "../escape") is .Err(.InvalidBaselineName));
+    assert(
+        load_baseline(&mut arena, "missing_v999", dir: ".zig-cache/cx_bench_missing") is .Err(
+            .BaselineNotFound,
+        ),
+    );
+
+    let test_dir = ".zig-cache/cx_bench_baseline_unit";
+    cx.fs.remove_dir_all(test_dir) catch {};
+    defer {
+        cx.fs.remove_dir_all(test_dir) catch {};
+    }
+
+    var entries = Vec[BenchBaselineEntry].new();
+    entries.push(
+        BenchBaselineEntry {
+            name: String.from_str("json_parse"),
+            stats: base_stats,
+        },
+    );
+    let saved = BenchBaseline {
+        version: 1,
+        name: String.from_str("ci_main"),
+        entries: own entries,
+    };
+    assert(save_baseline_atomic(&saved, dir: test_dir) is .Ok(_));
+
+    let loaded: BenchBaseline = load_baseline(&mut arena, "ci_main", dir: test_dir)
+        catch unreachable;
+    assert(loaded.version == 1_u32 and loaded.name.as_str() == "ci_main");
+    assert(loaded.entries.len() == 1_usize);
+    let found_saved: BenchStats = find_baseline_entry(&loaded, "json_parse") orelse unreachable;
+    assert(found_saved.batch_iters == 64_u64);
+    assert(found_saved.peak_live_bytes == 65_536_usize);
+
+    // [3] Monochrome table, JSON (`"benchmarks":1`), and CSV output modes:
+    let rows_in: [(str, BenchStats); 1] = [("json_parse", regressed_stats)];
+    let sparks_in: [str; 1] = ["▁▂▃▂▁▁█▁"];
+    var out_storage: [u8; 4_096] = [0_u8; 4_096];
+
+    var table_slice = cx.io.SliceWriter.new(&mut out_storage);
+    var table_writer: Writer = table_slice.as_writer();
+    assert(
+        render_bench_summary(
+            &mut table_writer,
+            &rows_in,
+            sparklines: &sparks_in,
+            baseline: .Some(&loaded),
+        ) is .Ok(_),
+    );
+    let table_txt: str = from_utf8(table_slice.written()) catch "";
+    assert(
+        table_txt.contains("╭") and table_txt.contains("╰") and table_txt.contains("json_parse"),
+    );
+    assert(
+        table_txt.contains("1.50 GB/s")
+            and table_txt.contains("64.00 KiB")
+            and table_txt.contains("✗ +6.50%"),
+    );
+
+    var json_slice = cx.io.SliceWriter.new(&mut out_storage);
+    var json_writer: Writer = json_slice.as_writer();
+    assert(render_bench_json(&mut json_writer, &rows_in) is .Ok(_));
+    let json_txt: str = from_utf8(json_slice.written()) catch "";
+    assert(json_txt.contains("\"benchmarks\":1") and json_txt.contains("\"json_parse\""));
+
+    var csv_slice = cx.io.SliceWriter.new(&mut out_storage);
+    var csv_writer: Writer = csv_slice.as_writer();
+    assert(render_bench_csv(&mut csv_writer, &rows_in) is .Ok(_));
+    let csv_txt: str = from_utf8(csv_slice.written()) catch "";
+    assert(csv_txt.starts_with("name,batch_iters,") and csv_txt.contains("json_parse,64,100,2,"));
+}
+
+test "BenchAttr schema defaults and finish_bench_suite TLS slab lifecycle" {
+    let default_attr = BenchAttr { .. };
+    assert(default_attr.warmup_ms == DEFAULT_WARMUP_MS);
+    assert(default_attr.measurement_ms == DEFAULT_MEASUREMENT_MS);
+    assert(default_attr.sample_count == DEFAULT_SAMPLE_COUNT);
+    assert(default_attr.min_iters == 1_u64);
+    assert(default_attr.outlier_z_threshold == 3.0);
+
+    let leftover: *mut BenchSuiteSlab = take_tls_suite_slabs();
+    free_suite_slabs(leftover);
+    assert(finish_bench_suite() == 0);
+
+    unsafe {
+        cx.env.set_var("COREX_BENCH_FORMAT", "quiet") catch {};
+    }
+    let ran_ok: bool = run_bench_item(
+        "suite_lifecycle_check",
+        _sample_arena_bench_cb,
+        warmup_ms: 1,
+        measurement_ms: 2,
+        sample_count: 10,
+        min_iters: 1,
+    );
+    assert(ran_ok);
+    assert(finish_bench_suite() == 0);
+    assert(take_tls_suite_slabs().is_null());
+    unsafe {
+        cx.env.remove_var("COREX_BENCH_FORMAT") catch {};
+    }
+}
