@@ -1,25 +1,26 @@
-# Standard Library `Deep Research` Prompts (`STD-01`–`STD-07`)
+# Standard Library `Deep Research` Prompts (`STD-01`–`STD-08`)
 
-This catalog contains the dedicated, module-grouped `Deep research` prompts governing the **CoreX Standard Library (`cx.*`)** across **Phase 11** (`STD-01`–`STD-04`, bootstrap `stdlib/cx/*.cx` required for self-hosting `compiler/*.cx`) and **Phase 13** (`STD-05`–`STD-07`, post-`v0.0.1` application-layer engines written once on the self-hosted compiler).
+This catalog contains the dedicated, module-grouped `Deep research` prompts governing the **CoreX Standard Library (`cx.*`)** across **Phase 11** (`STD-01`–`STD-04` + pre-self-hosting `STD-08` in `Phase 11.4`, completing `stdlib/cx/*.cx` before `compiler/*.cx`) and **Phase 13** (`STD-05`–`STD-07`, post-`v0.0.1` application-layer engines written once on the self-hosted compiler).
 
 While [`docs/research/DR-15.md`](../DR-15.md) established the top-level 5-Tier Acyclic Dependency DAG and `AllocatorHandle` contract, each `STD-XX` report specifies the **exact low-level algorithms, SIMD/SWAR kernels, cross-OS syscall edge cases, zero-dead-code data layouts, and complete ergonomic public APIs** so implementation agents never rely on guesswork.
 
 -   **Target Output Directory:** Save each completed report to `docs/research/stdlib/STD-XX.md`.
--   **Reference Code Policy:** Every `STD-XX` report **should include concrete reference code examples** (algorithms, SIMD/SWAR bit-twiddling kernels, state machines, and syscall wrappers) in **any clear systems language** (CoreX `.cx`, Zig, Rust, or C) alongside the canonical `.cx` public API signatures; implementation agents translate non-`.cx` algorithmic kernels into idiomatic CoreX v1.0 (`DR-21` / `DR-22`).
+-   **Reference Code Policy:** Every `STD-XX` report **should include concrete reference code examples** (algorithms, SIMD/SWAR bit-twiddling kernels, state machines, and syscall wrappers) in **any clear systems language** (CoreX `.cx`, Zig, Rust, or C) alongside the canonical `.cx` public API signatures; implementation agents translate non-`.cx` algorithmic kernels into idiomatic CoreX v1.0 (`DR-21`–`DR-27`).
 
 ---
 
 ## Standard Library Research Index
 
-| Report ID    | Target Report Path                | Wave        | MD Files to Attach in Chat (max 10)                                           | Blocking Phase | Standard Library Modules Covered                                                           |
-| ------------ | --------------------------------- | ----------- | ----------------------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------ |
-| **`STD-01`** | `docs/research/stdlib/STD-01.md`  | Bootstrap 1 | `PLAN`, `DR-04`, `DR-06`, `DR-15`, `DR-20`, `DR-21`, `DR-22`                  | Phase 11.1     | `cx` Prelude, `cx.mem`, `cx.col`, `cx.str`, & `cx.math` (Memory, Collections, UTF-8, Math) |
-| **`STD-02`** | `docs/research/stdlib/STD-02.md`  | Bootstrap 1 | `PLAN`, `DR-06`, `DR-07`, `DR-10`, `DR-15`, `DR-17`, `DR-21`, `DR-22`         | Phase 11.2a    | `cx.io`, `cx.path`, `cx.fs`, `cx.time`, `cx.env`, & `cx.process` (I/O, FS, Paths, OS)      |
-| **`STD-03`** | `docs/research/stdlib/STD-03.md`  | Bootstrap 2 | `PLAN`, `DR-06`, `DR-08`, `DR-11`, `DR-15`, `DR-17`, `DR-20`, `DR-21`, `DR-22` | Phase 11.2b    | `cx.crypto`, `cx.async`, `cx.sync`, & Bootstrap `cx.net` / `cx.http`                       |
-| **`STD-04`** | `docs/research/stdlib/STD-04.md`  | Bootstrap 2 | `PLAN`, `DR-05`, `DR-11`, `DR-12`, `DR-15`, `DR-18`, `DR-20`, `DR-21`, `DR-22` | Phase 11.3     | `cx.cli`, `cx.serde` (`JSON` & `TOML`), `cx.test` (`--sim` / `--fuzz`), & `cx.bench`       |
-| **`STD-05`** | `docs/research/stdlib/STD-05.md`  | Wave `0.x`  | `PLAN`, `DR-08`, `DR-15`, `DR-17`, `DR-20`, `DR-22`, `STD-02`, `STD-03`       | Phase 13.1     | Multi-Core `io_uring`/`IOCP`/`kqueue` Reactors, `HTTP/2` + `HPACK`, `WS`, & `@secret` `TLS 1.3` |
-| **`STD-06`** | `docs/research/stdlib/STD-06.md`  | Wave `0.x`  | `PLAN`, `DR-15`, `DR-19`, `DR-20`, `DR-22`, `STD-01`, `STD-04`                | Phase 13.3     | 120fps Tear-Free `cx.tui` Engine (`DECSET 2026`, Kitty Input, Cached Flexbox/Cassowary)    |
-| **`STD-07`** | `docs/research/stdlib/STD-07.md`  | Wave `0.x`  | `PLAN`, `DR-10`, `DR-15`, `DR-20`, `DR-22`, `STD-01`, `STD-03`                | Phase 13.4     | Direct `@gpu_kernel` (`MIR → SPIR-V/WGSL`) & Cross-OS GPUI-Style `cx.ui` (`< 3 KB` Wasm)   |
+| Report ID    | Target Report Path               | Wave        | Files to Attach in Chat (max 10)                                                                | Blocking Phase | Standard Library Modules Covered                                                                    |
+| ------------ | -------------------------------- | ----------- | ----------------------------------------------------------------------------------------------- | -------------- | --------------------------------------------------------------------------------------------------- |
+| **`STD-01`** | `docs/research/stdlib/STD-01.md` | Bootstrap 1 | `PLAN.md`, `DR-{04,06,15,20–22}.md`                                                             | Phase 11.1     | `cx` Prelude, `cx.mem`, `cx.col`, `cx.str`, & `cx.math` (Memory, Collections, UTF-8, Math)          |
+| **`STD-02`** | `docs/research/stdlib/STD-02.md` | Bootstrap 1 | `PLAN.md`, `DR-{06,07,10,15,17,21,22}.md`                                                       | Phase 11.2a    | `cx.io`, `cx.path`, `cx.fs`, `cx.time`, `cx.env`, & `cx.process` (I/O, FS, Paths, OS)               |
+| **`STD-03`** | `docs/research/stdlib/STD-03.md` | Bootstrap 2 | `PLAN.md`, `DR-{06,08,11,15,17,20–22}.md`                                                       | Phase 11.2b    | `cx.crypto`, `cx.async`, `cx.sync`, & Bootstrap `cx.net` / `cx.http`                                |
+| **`STD-04`** | `docs/research/stdlib/STD-04.md` | Bootstrap 2 | `PLAN.md`, `DR-{05,11,12,15,18,20–22}.md`                                                       | Phase 11.3     | `cx.cli`, `cx.serde` (`JSON` & `TOML`), `cx.test` (`--sim` / `--fuzz`), & `cx.bench`                |
+| **`STD-05`** | `docs/research/stdlib/STD-05.md` | Wave `0.x`  | `PLAN.md`, `DR-{08,15,17,20,22}.md`, `STD-{02,03}.md`                                           | Phase 13.1     | Multi-Core `io_uring`/`IOCP`/`kqueue` Reactors, `HTTP/2` + `HPACK`, `WS`, & `@secret` `TLS 1.3`     |
+| **`STD-06`** | `docs/research/stdlib/STD-06.md` | Wave `0.x`  | `PLAN.md`, `DR-{15,19,20,22}.md`, `STD-{01,04}.md`                                              | Phase 13.3     | 120fps Tear-Free `cx.tui` Engine (`DECSET 2026`, Kitty Input, Cached Flexbox/Cassowary)             |
+| **`STD-07`** | `docs/research/stdlib/STD-07.md` | Wave `0.x`  | `PLAN.md`, `DR-{10,15,20,22}.md`, `STD-{01,03}.md`                                              | Phase 13.4     | Direct `@gpu_kernel` (`MIR → SPIR-V/WGSL`) & Cross-OS GPUI-Style `cx.ui` (`< 3 KB` Wasm)            |
+| **`STD-08`** | `docs/research/stdlib/STD-08.md` | Wave 9C     | `PLAN.md`, `AGENTS.md`, `DR-{26,27}.md`, `STD-{01,04}.md`, `xulbux/{ansi,console,color}.py`     | Phase 11.4     | `XulbuX`-Grade `cx.color`, `cx.ansi`, `cx.cli` v2 (Widgets, Live Progress, Help) & Civil `cx.time`  |
 
 ---
 
@@ -31,7 +32,7 @@ While [`docs/research/DR-15.md`](../DR-15.md) established the top-level 5-Tier A
 ## Context & Language Invariants
 I am implementing **Phase 11.1** of **CoreX** (`.cx`), a zero-GC, statically verified systems and application language targeting C/Zig speed, `< 1 MB` self-hosted toolchain size, `< 10 KB` freestanding `wasm32` binaries, Rust-grade MVS + MIR SAST memory/bounds safety without `'a` lifetime annotations, and Python/Swift-grade ergonomics.
 
-Attach and respect the finalized CoreX v1.0 specification in `PLAN.md`, `DR-04`, `DR-06`, `DR-15`, `DR-20`, `DR-21`, and `DR-22`:
+Attach and respect the finalized CoreX v1.0 specification in `PLAN.md` and `DR-{04,06,15,20–22}.md`:
 - Namespace & syntax: `cx.*`, unified `.` paths, `[T]` generics, `[T: A | B]` inline union bounds, `[T = Default]` type/const defaults, `T!E` (`Result`) and `T?` (`Option`), `/` positional-only and `*` keyword-only parameter zones, `= default` parameters, `subscript(…) -> T { let { yield … } inout { yield &mut … } }`, and `{expr=:#06x}` zero-alloc stack `FmtArgs`.
 - Ownership & memory: `Copy`, `AutoDrop`, and `@linear`; parameter modes `[var] x: T`, `&T`, `&mut T`, `[var] x: own T`, and `&out T`; implicit `context.allocator` + `context.scratch[0..2]` ping-pong arenas (`E0328`) + 8-byte aligned `AllocatorHandle` stealing LSB bits (`0 = GeneralAllocator`, `1 = BumpArenaNoFree`, `2 = StaticRoData`) for static `TrivialDrop` destructor elision; zero runtime pre-`main` module initializers (`comptime`-frozen `.rodata` tables only).
 - Code examples: Include concrete, production-grade reference implementations for non-trivial algorithms and SIMD/SWAR kernels in **any clear language** (CoreX `.cx`, Zig, Rust, or C), paired with canonical `.cx` public type/function signatures.
@@ -66,7 +67,7 @@ Attach and respect the finalized CoreX v1.0 specification in `PLAN.md`, `DR-04`,
 ## Context & Language Invariants
 I am implementing **Phase 11.2a** of **CoreX** (`.cx`), building the foundational I/O, path, filesystem, clock, environment, and child-process modules required to self-host the CoreX compiler (`VfsSourceMap`, `pkg_cache`, linker driver, and build/test runners) across **Linux (`x86_64`/`aarch64` `gnu` & `musl`), macOS (`x86_64`/`aarch64`), Windows (`x86_64`/`aarch64`), and `wasm32-unknown-wasi`**.
 
-Attach and respect `PLAN.md`, `DR-06`, `DR-07`, `DR-10`, `DR-15`, `DR-17`, `DR-21`, and `DR-22`:
+Attach and respect `PLAN.md` and `DR-{06,07,10,15,17,21,22}.md`:
 - Ownership & safety: `@linear` handles (`File`, `Dir`, `Mmap`, `ChildProcess`) statically prevent descriptor leaks (`E0304`); `&out [u8]` / borrowed buffer slices avoid redundant zero-initialization (`E0422`); `DR-17` `@std_cap_boundary` attributes (`fs`, `env`, `process`, `clock`) feed compile-time supply-chain capability sandboxing; `Context.reactor` intercepts I/O and clocks transparently under `corex test --sim`.
 - Naming invariant (`AGENTS.md` §6): Canonical path resolution functions use `resolve_path` and `resolve_or_create_path`.
 - Code examples: Provide concrete reference implementations in **any clear language** (`.cx`, Zig, Rust, or C) for subtle OS syscall sequences alongside canonical `.cx` signatures.
@@ -102,7 +103,7 @@ Attach and respect `PLAN.md`, `DR-06`, `DR-07`, `DR-10`, `DR-15`, `DR-17`, `DR-2
 ## Context & Language Invariants
 I am implementing **Phase 11.2b** of **CoreX** (`.cx`), building the cryptographic primitives, structured concurrency runtime, synchronization primitives, and bootstrap TCP/TLS/HTTP-1.1 client required by the self-hosted CoreX package manager (`pkg_cache`, `pkg_resolver`), `MirVm`, and `CompilerDb` (`Prune-07`: full multi-core `io_uring`/HTTP-2/pure-`.cx` TLS 1.3 are deferred to `Phase 13.1`, so `Phase 11.2b` must stay razor-lean, fast, and 100% verifiable).
 
-Attach and respect `PLAN.md`, `DR-06`, `DR-08`, `DR-11`, `DR-15`, `DR-17`, `DR-20`, `DR-21`, and `DR-22`:
+Attach and respect `PLAN.md` and `DR-{06,08,11,15,17,20–22}.md`:
 - Concurrency invariants (`Phase 8` / `DR-08` / `DR-20` `Fix-08B`): stackless `async`/`await` (`<= 16 KiB` inline frame budget `E0317`), lexical `cx.async.task_group` (`@linear TaskHandle[T]`, LIFO `cancel_bb` `defer` cleanup `E0304`, compile-time `Send`/`Sync`/borrow exclusivity `E0309`), and `64B` `InFlightOpSlot` + `CompletionReaper` quarantine drain barrier (`sim_seam`).
 - Code examples: Include concrete algorithmic/protocol reference code in **any clear language** (`.cx`, Zig, Rust, or C) alongside canonical `.cx` signatures.
 
@@ -138,7 +139,7 @@ Attach and respect `PLAN.md`, `DR-06`, `DR-08`, `DR-11`, `DR-15`, `DR-17`, `DR-2
 ## Context & Language Invariants
 I am implementing **Phase 11.3** of **CoreX** (`.cx`), completing the bootstrap standard library modules that directly power the self-hosted `corex` CLI router, monochrome diagnostic/table/diff renderer, `corex lsp` JSON-RPC 2.0 codec, `corex.toml` / `corex.lock` surgical manifest patcher, `corex test` (`--sim --seed` & `--fuzz`), and `corex bench`.
 
-Attach and respect `PLAN.md`, `DR-05`, `DR-11`, `DR-12`, `DR-15`, `DR-18`, `DR-20`, `DR-21`, and `DR-22`:
+Attach and respect `PLAN.md` and `DR-{05,11,12,15,18,20–22}.md`:
 - CLI aesthetic law (`AGENTS.md` §5): Strictly monochrome Unicode glyphs (`╭`, `│`, `╰`, `├`, `─`, `▸`, `•`, `✓`, `✗`, `⚠`) + ANSI foreground/bold/dim styling (`NO_COLOR` & `--color=always|auto|never`); **zero colored emojis** anywhere.
 - Untrusted input law (`AGENTS.md` §2): Non-backtracking DFA/SIMD scanners and explicit hard bounds on JSON/TOML depth, payload bytes, and fuzz/sim budgets.
 - Code examples: Include concrete reference code in **any clear language** (`.cx`, Zig, Rust, or C) alongside canonical `.cx` signatures.
@@ -173,7 +174,7 @@ Run these three prompts after `CoreX v0.0.1` self-hosting (`Phase 12.8`) right b
 # Deep Research Request (STD-05): Thread-Per-Core `io_uring`/`IOCP`/`kqueue` Reactors, Zero-Alloc `HTTP/2` + `HPACK` + `WebSocket`, and `@secret`-Verified Pure-CoreX `TLS 1.3`
 
 ## Context & Objectives
-Specify the complete `Phase 13.1` production networking stack in self-hosted CoreX (`.cx`), attaching `PLAN.md`, `DR-08`, `DR-15`, `DR-17`, `DR-20` (`D-05`), `DR-22`, `STD-02`, and `STD-03`. Include concrete reference code (in `.cx`, Zig, Rust, or C) for:
+Specify the complete `Phase 13.1` production networking stack in self-hosted CoreX (`.cx`), attaching `PLAN.md`, `DR-{08,15,17,20,22}.md` (`D-05`), and `STD-{02,03}.md`. Include concrete reference code (in `.cx`, Zig, Rust, or C) for:
 1. Thread-per-core shared-nothing `io_uring` (registered buffers/files, multishot `accept`/`recv`), Windows `IOCP` (`AcceptEx`/`WSARecv`), and macOS/BSD `kqueue` reactors with `@linear ProvidedBuf` ownership.
 2. `@secret`-verified constant-time `X25519`, `ECDSA P-256`/`Ed25519`, `ChaCha20-Poly1305`, `AES-128/256-GCM` (AES-NI / ARMv8 Crypto + constant-time bit-sliced fallback), HKDF, X.509 chain validation, and full RFC 8446 `TLS 1.3` client & server state machines with volatile `AutoDrop` zeroization.
 3. High-throughput `HTTP/2` framing + bounded `HPACK` encoder/decoder, SIMD-masked RFC 6455 `WebSocket`, and `comptime` `@route` radix-trie server dispatch using per-request 64 KiB `Arena` slabs.
@@ -185,7 +186,7 @@ Specify the complete `Phase 13.1` production networking stack in self-hosted Cor
 # Deep Research Request (STD-06): 120fps Tear-Free Immediate/Retained Hybrid Terminal UI Engine (`cx.tui`)
 
 ## Context & Objectives
-Specify the complete `Phase 13.3` `cx.tui` terminal engine in self-hosted CoreX (`.cx`), attaching `PLAN.md`, `DR-15`, `DR-19`, `DR-20`, `DR-22` (`SE-22` `@constructor`/`@builder`), `STD-01`, and `STD-04`. Include concrete reference code (in `.cx`, Zig, Rust, or C) for:
+Specify the complete `Phase 13.3` `cx.tui` terminal engine in self-hosted CoreX (`.cx`), attaching `PLAN.md`, `DR-{15,19,20,22}.md` (`SE-22` `@constructor`/`@builder`), and `STD-{01,04}.md`. Include concrete reference code (in `.cx`, Zig, Rust, or C) for:
 1. Cache-aligned 16-byte `Cell` double-buffered `Grid` (4 cells per 64B cache line, inline grapheme pool overflow for multi-codepoint clusters), dirty-span diffing, minimum-byte ANSI SGR/cursor sequence emission, and `DECSET 2026` (`ESC[?2026h` / `ESC[?2026l`) synchronized output.
 2. Progressive-enhancement Kitty keyboard protocol (`CSI > u`), SGR 1006 mouse, bracketed paste, focus, and resize (`SIGWINCH` / Windows Console VT `ENABLE_VIRTUAL_TERMINAL_PROCESSING`) non-backtracking parser.
 3. LRU-cached Flexbox/grid layout solver (`>= 300 FPS`), `@constructor`/`@builder` declarative monochrome Unicode widget library (`Table`, `Tree`, `Tabs`, `SplitPane`, `VirtualList`, `TextInput`, `Sparkline`/`BrailleCanvas`), and headless `--sim` frame snapshot testing.
@@ -197,8 +198,54 @@ Specify the complete `Phase 13.3` `cx.tui` terminal engine in self-hosted CoreX 
 # Deep Research Request (STD-07): Direct `.cx` `@gpu_kernel` Shaders & Cross-Platform Hardware-Accelerated `cx.ui` Framework (Native Metal/D3D12/Vulkan + `< 3 KB` `wasm32`)
 
 ## Context & Objectives
-Specify the complete `Phase 13.4` `cx.ui` graphical application engine in self-hosted CoreX (`.cx`), attaching `PLAN.md`, `DR-10`, `DR-15`, `DR-20` (`D-10B`), `DR-22` (`SE-22`), `STD-01`, and `STD-03`. Include concrete reference code (in `.cx`, Zig, Rust, or C) for:
+Specify the complete `Phase 13.4` `cx.ui` graphical application engine in self-hosted CoreX (`.cx`), attaching `PLAN.md`, `DR-{10,15,20,22}.md` (`D-10B`, `SE-22`), and `STD-{01,03}.md`. Include concrete reference code (in `.cx`, Zig, Rust, or C) for:
 1. Reactive fine-grained `Signal[T]` / `Computed[T]`, `SlotMap[WidgetId, WidgetNode]`, `IdPath` + `&mut State` lens routing, and `@constructor` / `@builder` zero-VDOM view construction.
 2. GPU-driven 2D scene batching (SDF rounded-rect/border/shadow primitives, subpixel glyph atlas + HarfBuzz-free/compact shaping or OS font rasterization, `taffy`-grade cached layout) powered by CoreX `@gpu_kernel` `MIR → SPIR-V / WGSL` shaders.
 3. Thin cross-OS windowing, input, clipboard, and `AccessKit`-compatible accessibility backends across Windows (`Win32` + `Direct3D 12`), macOS (`Cocoa` + `Metal`), Linux (`Wayland`/`X11` + `Vulkan`), and browser `< 3 KB` `wasm32` binary-command-buffer Canvas2D/WebGPU bridge.
+```
+
+---
+
+## `STD-08` (Blocks `Phase 11.4` / Pre-`Phase 12` → `docs/research/stdlib/STD-08.md`): `XulbuX`-Grade `cx.color`, `cx.ansi`, `cx.cli` v2 & Zero-Alloc Civil `cx.time`
+
+```markdown
+# Deep Research Investigation (STD-08): Perceptual Terminal Color Science, Scoped ANSI SGR Engines, Tear-Free Console UI & Declarative CLI Ergonomics (`cx.color`, `cx.ansi`, `cx.cli` v2), and Euclidean-Affine Civil Calendars (`cx.time`) for CoreX (.cx)
+
+## Research Mandate & Language Invariants
+Conduct an exhaustive, multi-source web and technical literature research investigation surveying **(1)** modern terminal emulator escape-sequence support and cross-OS console quirks across Windows Terminal / ConPTY, Kitty, Ghostty, WezTerm, Alacritty, iTerm2, and `tmux` (`SGR 38/48/58/59`, `4:x` styled underlines, `OSC 2/7/8/52`, and `DECSET 2026` synchronized output), **(2)** Björn Ottosson's **Oklab / Oklch** perceptual color space, **WCAG 2.1 vs. APCA (WCAG 3 draft)** perceptual text-contrast algorithms, and fast perceptual TrueColor → xterm-256 / ANSI-16 quantization, **(3)** state-of-the-art terminal/CLI libraries across systems and scripting languages (Rust `clap` v4, `anstyle`, `owo-colors`, `indicatif`, `dialoguer`/`inquire`, `ratatui`; Go `charmbracelet/lipgloss`, `huh`; Zig `yazap`/`clap`; Python `rich`), and **(4)** **Cassio Neri & Lorenz Schneider's Euclidean Affine Functions (EAF, 2023)** vs. Howard Hinnant's civil-calendar algorithms, RFC 3339 / RFC 9557 (`IXDTF`), and TZif v2/v3 / Win32 local-offset resolution.
+
+Synthesize your external research directly with the attached **CoreX** (`.cx`) baseline specifications (`PLAN.md`, `AGENTS.md`, `DR-{26,27}.md`, `STD-{01,04}.md`) and the attached **`XulbuX`** Python reference implementations (`ansi.py`, `console.py`, `color.py`) to elevate `XulbuX`'s full expressive power and battle-tested CLI ergonomics into CoreX's zero-GC, `comptime`-verified standard library (`Phase 11.4`). Include concrete reference code (in `.cx`, Zig, Rust, or C) alongside canonical `.cx` signatures (using `DR-26` syntax and `DR-27` structured `/|` docstrings), American English, Unicode ellipsis (`…`), en dashes (` – `), and monochrome Unicode glyphs (`╭`, `│`, `╰`, `├`, `─`, `▸`, `•`, `✓`, `✗`, `⚠`, `▄`, `▀`) with zero colored emojis.
+
+## External Web Research & First-Principles Synthesis Objectives
+
+### 1. Styled-String Surface Syntax vs. `f"…"` `FmtSpec` vs. `comptime`-Folded Typed `S` API
+Benchmark three candidate CoreX architectures head-to-head against Rust (`owo-colors`, `color-print` proc macros), Python (`rich` markup vs. `XulbuX` `S`), Swift (`LocalizedStringResource` / custom `StringInterpolationProtocol`), and novel CoreX designs:
+1. **Contender A – Terse Typed `S` Value/Operator/Fluent API (`0` `TokenKind` Delta):** Adapting `XulbuX`'s `(S.BOLD | S.BR.BLUE)("…")` / `(S.hex("#000") | S.BG.hex("#67F"))("…")` model into CoreX's static type system + zero-alloc `FmtArgs` (`f"Done: {S.GREEN.bold(count)}"`), analyzing `MirVm` `comptime` `.rodata` folding alongside zero-heap runtime `TermCaps` (`NO_COLOR`, `TrueColor → 256 → 16 → None`) downgrade.
+2. **Contender B – Extended `f"…"` Inline Style `FmtSpec` (`0` `TokenKind` Delta):** Extending `f"{expr:spec}"` format specifiers with compile-time-checked style/color tokens.
+3. **Contender C – Dedicated Compile-Time-Checked Styled String Prefix (e.g., `s"…"` / `a"…"`):** Evaluating whether any novel tagless or interpolated string syntax beats Contenders A/B on horizontal character count without markup-delimiter escaping hazards (`[ERROR]`), broken dynamic theme constants, `NO_COLOR` rigidity, or violating **One Canonical Way** (`AGENTS.md` §4).
+- Benchmark all three contenders across 6 real-world CLI snippets (character count, compile-time safety, `NO_COLOR` handling, allocation profile, and `corex lsp` `textDocument/documentColor` color swatches) and lock **one canonical winner**.
+
+### 2. `cx.color` & `cx.ansi` (`S` & `Term`): Perceptual Color Science, Scoped Nested SGR & ANSI-Aware Text Layout
+1. **DAG Layering & `Phase 13.3` (`STD-06` `cx.tui`) Cell Compatibility:**
+   - Partition `cx.color` (`@no_alloc @no_panic` pure math), `cx.ansi` (`Style` `<= 16 B` `Copy`, `S`, `Term`), and `cx.cli` so `cx.tui`'s 16-byte `Cell` grid reuses `cx.color` and `cx.ansi.Style` directly and an `argv`-only `cx.cli` binary stays `< 10 KB` on freestanding `wasm32`.
+2. **`cx.color` (`Rgba`, `Hsla`, `Oklab`/`Oklch`, `comptime` Hex & WCAG/APCA Auto-Contrast):**
+   - Synthesize `color.py` with Oklab/Oklch perceptual interpolation (comparing sRGB vs. Oklab multi-stop gradients), WCAG 2.1 vs. APCA contrast math powering `XulbuX`'s auto-readable badge foreground/background selection (`with_auto_fg` / `with_auto_bg`), adjustments (`lighten`, `darken`, `saturate`, `desaturate`, `rotate_hue`, `blend`, `invert`), `comptime`-verified hex literals, and fast LUT/integer TrueColor → xterm-256 → ANSI-16 quantization.
+3. **`cx.ansi` (Zero-Heap Scoped Nested SGR Reset/Restore Engine, Gradients, Text Layout & `@linear` `Term` Guards):**
+   - Translate `ansi.py`'s scoped nested SGR state machine into zero-allocation streaming over `&mut cx.io.Writer`: targeted SGR group resets (`22`, `23`, `24`, `25`, `27`, `28`, `29`, `39`, `49`, `55`, `59`) + OSC 8 links instead of blind `\x1b[0m`, **automatically restoring active outer SGR attributes** when an inner span closes a shared group (`22` bold/dim, nested `fg`/`bg`/underline-color) via a fixed inline style stack.
+   - Specify `Char`/`Word`/`Line` multi-stop gradients, ANSI-preserving `UAX #29`/`wcwidth` text operations (`visible_width`, `strip_ansi`, balanced-SGR visible slicing & `…` truncation, `wrap`, `pad_left`/`right`/`center`), and `Term` cursor/screen/DECSCUSR/OSC-2/7/52 primitives with **`@linear` RAII restoration guards** (`HiddenCursorGuard`, `AltScreenGuard`, `SyncUpdateGuard`, `RawModeGuard`).
+
+### 3. `cx.cli` v2: `XulbuX` Console Widgets, Stdout-Intercepting Live Progress, Raw Keys & `@cli_command` v2
+1. **Console Widgets & Aesthetic Boundary:** Translate `console.py`'s `banner` & `box` (rounded/sharp/heavy/double borders + **half-block `▄`/`▀` filled banners** with auto-contrast badges), `{hr}` rules, and badge/compact `info`/`success`/`warn`/`error` loggers into zero-heap streaming renderers (preserving strict monochrome Unicode + semantic ANSI for `corex`'s own compiler output per `AGENTS.md` §5).
+2. **Tear-Free Stdout-Intercepting `ProgressBar` & `Throbber`:** Research how Rust `indicatif` (`MultiProgress` suspend) and `console.py` prevent concurrent stdout/stderr writes from corrupting live bars; architect a zero-GC `Context` / locked `cx.io` interception hook using `DECSET 2026`, atomic `~30–60 Hz` frame throttling, EWMA ETA, narrow-terminal fallback, `@linear` cleanup, and `--sim` determinism.
+3. **Cross-OS Raw-Key Reader & Validated Prompts:** Survey POSIX `termios` (`ESC`-timeout disambiguation) and Win32 Console VT / `ReadConsoleInputW` quirks to specify zero-`ncurses`/`libc` `read_key() -> KeyEvent!IoError`, `confirm`, `select`, validated `input`, and masked `password`.
+4. **`@cli_command` v2 (`console.py` `ArgumentParser` UX + Static Reflection):** Merge `XulbuX`'s rich `--help` (`banner` title/subtitle, `notice`, dimmed-chord `controls`, and **`comptime`-tokenized auto-syntax-highlighted `{cmd}` `examples`**) and expressive flag shapes (counted `-vvv` → `u8`, **optional-value flags** `--context` vs. `--context=5` `NUM?`, and **multi-char short flags** `-ng` with `comptime` cluster-collision verification against `-n -g`) onto CoreX's statically typed `@cli_command` / `@flag` structs.
+
+### 4. `SW-005`: Euclidean-Affine Zero-Allocation Civil Calendar, `UtcOffset` & `FmtSpec` in `cx.time`
+- Compare Neri–Schneider (2023) EAF vs. Hinnant rata-die math and specify `Copy`, `@no_alloc` `Date`, `Time`, `DateTime`, `UtcOffset`, `Weekday`, cross-OS local UTC offset lookup (deterministic UTC+0 under `corex test --sim`), and RFC 3339 / ISO-8601 / `f"{dt:…}"` `FmtSpec` formatting & parsing (unifying `cx.serde.toml` date-time validation).
+
+## Required Deliverables
+1. **Architectural Decision Records (`ADR-STD08-A`–`ADR-STD08-E`)** with external terminal/color/calendar benchmark citations and the styled-string vs. `FmtSpec` vs. typed `S` winner.
+2. **Complete Canonical `.cx` Public API Catalog** (`cx.color`, `cx.ansi`, `cx.cli` v2, and `cx.time` civil calendar, using `DR-26` syntax and `DR-27` `/|` docstrings).
+3. **Concrete Reference Implementations** (in `.cx`, Zig, Rust, or C) for Oklab + WCAG/APCA auto-contrast + xterm-256 quantization, scoped nested SGR restoration + ANSI-preserving `wrap`/truncate, stdout-intercepting `DECSET 2026` `ProgressBar`/`Throbber`, POSIX/Win32 `read_key`, `comptime` `{cmd}` example highlighter + multi-char/optional-value `argv` DFA, and Neri–Schneider civil calendar + RFC 3339 codec.
+4. **LSP `documentColor` Integration Note & `< 10 KB` `wasm32` Tree-Shaking Verification Checklist.**
 ```

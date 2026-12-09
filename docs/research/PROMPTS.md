@@ -1,38 +1,42 @@
-# Upfront `Deep Research` Prompts (`DR-01`–`DR-25`)
+# Upfront `Deep Research` Prompts (`DR-01`–`DR-29`)
 
-This catalog contains the 25 self-contained, copy-pasteable compiler `Deep research` prompts and specifications that resolve `RDG-01`–`RDG-25` in [PLAN.md](../../PLAN.md) (`docs/research/DR-XX.md`). For the companion module-level **Standard Library (`cx.*`)** `Deep research` prompts (`STD-01`–`STD-07` → `docs/research/stdlib/STD-XX.md`), see [docs/research/stdlib/PROMPTS.md](stdlib/PROMPTS.md).
+This catalog contains the 29 self-contained, copy-pasteable compiler `Deep research` prompts and specifications that resolve `RDG-01`–`RDG-29` in [PLAN.md](../../PLAN.md) (`docs/research/DR-XX.md`). For the companion module-level **Standard Library (`cx.*`)** `Deep research` prompts (`STD-01`–`STD-08` → `docs/research/stdlib/STD-XX.md`), see [docs/research/stdlib/PROMPTS.md](stdlib/PROMPTS.md).
 
 ---
 
 ## Research Report Index & Execution Waves
 
-| Report ID   | Gate ID      | Target Report Path       | Wave   | MD Files to Attach in Chat (max 10)                                       | Blocking Phase          | Subsystem / Architectural Scope                                                         |
-| ----------- | ------------ | ------------------------ | ------ | ------------------------------------------------------------------------- | ----------------------- | --------------------------------------------------------------------------------------- |
-| **`DR-01`** | **`RDG-01`** | `docs/research/DR-01.md` | Wave 1 | *None*                                                                    | Phase 0                 | Bootstrap Implementation Language & Self-Hosting Strategy                               |
-| **`DR-02`** | **`RDG-02`** | `docs/research/DR-02.md` | Wave 1 | *None*                                                                    | Phase 2                 | Programming Paradigm & Execution Semantics                                              |
-| **`DR-03`** | **`RDG-03`** | `docs/research/DR-03.md` | Wave 1 | *None*                                                                    | Phase 1 / 2             | Ergonomic Syntax, Delimiter Design & Naming Conventions                                 |
-| **`DR-04`** | **`RDG-04`** | `docs/research/DR-04.md` | Wave 2 | `DR-01`–`DR-03`                                                           | Phase 4                 | Static Type System, Constrained Type Groups & Zero-Overhead Inference                   |
-| **`DR-05`** | **`RDG-05`** | `docs/research/DR-05.md` | Wave 2 | `DR-01`–`DR-03`                                                           | Phase 5                 | Compile-Time Execution (`comptime`) & Metaprogramming Architecture                      |
-| **`DR-06`** | **`RDG-06`** | `docs/research/DR-06.md` | Wave 2 | `DR-01`–`DR-03`                                                           | Phase 6                 | Zero-GC Automatic Memory Management, Manual Control & SAST Verifier                     |
-| **`DR-07`** | **`RDG-07`** | `docs/research/DR-07.md` | Wave 2 | `DR-01`–`DR-03`                                                           | Phase 4 / 6             | Error Handling Model & Zero-Cost Propagation Semantics                                  |
-| **`DR-12`** | **`RDG-12`** | `docs/research/DR-12.md` | Wave 2 | `DR-01`–`DR-03`                                                           | Phase 2 / 3 / 10        | Incremental Query Engine, Fault-Tolerant Lossless CST & Built-in LSP                    |
-| **`DR-13`** | **`RDG-13`** | `docs/research/DR-13.md` | Wave 2 | `DR-01`–`DR-03`                                                           | Phase 5                 | Intermediate Representations (`HIR` & SSA `MIR`) & Optimization Pipeline                |
-| **`DR-08`** | **`RDG-08`** | `docs/research/DR-08.md` | Wave 3 | `DR-01`–`DR-03`, `DR-06`, `DR-07`                                         | Phase 8 / 11            | Concurrency, Async/Structured Execution & High-Throughput I/O Model                     |
-| **`DR-09`** | **`RDG-09`** | `docs/research/DR-09.md` | Wave 3 | `DR-01`–`DR-03`, `DR-06`, `DR-13`                                         | Phase 7                 | Dual-Mode Compiler Backend Architecture (Instant Dev vs. Production AOT)                |
-| **`DR-10`** | **`RDG-10`** | `docs/research/DR-10.md` | Wave 3 | `DR-01`–`DR-03`, `DR-06`, `DR-07`, `DR-13`                                | Phase 8                 | Cross-Compilation, Zero-Dependency Linking, C FFI & WebAssembly (`wasm32`)              |
-| **`DR-11`** | **`RDG-11`** | `docs/research/DR-11.md` | Wave 3 | `DR-01`–`DR-03`                                                           | Phase 9                 | Package Manager, URL/Registry Resolution, Global Cache & Lockfiles                      |
-| **`DR-14`** | **`RDG-14`** | `docs/research/DR-14.md` | Wave 3 | `DR-01`–`DR-03`, `DR-12`                                                  | Phase 3 / 10            | Zero-Legacy AST Migration Engine (`corex upgrade`) & Canonical Formatter (`corex fmt`)  |
-| **`DR-15`** | **`RDG-15`** | `docs/research/DR-15.md` | Wave 3 | `DR-02`–`DR-08`                                                           | Phase 11                | Stage-2 `.cx` Standard Library, TUI/CLI & Unified WebAssembly/Native UI Architecture    |
-| **`DR-16`** | **`RDG-16`** | `docs/research/DR-16.md` | Wave 4 | `PLAN`, `DR-01`, `DR-11`, `DR-12`, `DR-14`, `DR-20`                       | Phase 9 (Seam) / 13.2   | Dependency-Conflict Solution Synthesis, Ranking & Lossless `corex.toml` Quick-Apply     |
-| **`DR-17`** | **`RDG-17`** | `docs/research/DR-17.md` | Wave 4 | `PLAN`, `DR-01`, `DR-06`, `DR-11`, `DR-12`, `DR-20`                       | Phase 6 / 9 / 10        | Zero-Annotation Call-Graph Capability Sandboxing & `@no_alloc` / `@no_panic` Contracts  |
-| **`DR-18`** | **`RDG-18`** | `docs/research/DR-18.md` | Wave 4 | `PLAN`, `DR-01`, `DR-08`, `DR-09`, `DR-15`, `DR-20`                       | Phase 7 / 8 / 11        | Deterministic `Context` Simulation (`corex test --sim`) & Native Coverage Fuzzing       |
-| **`DR-19`** | **`RDG-19`** | `docs/research/DR-19.md` | Wave 4 | `PLAN`, `DR-01`, `DR-06`, `DR-08`, `DR-09`, `DR-20`                       | Phase 7 (Seam) / 13     | Self-Hosted Tier C, Live Hot-Reloading (`run --watch`), `@must_vectorize` & VOPR Sim    |
-| **`DR-20`** | **`RDG-20`** | `docs/research/DR-20.md` | Wave 4 | *None*                                                                    | Phases 6–13             | Holistic Superpower Catalog (`D-01`–`D-11`), Soundness Fixes & `195-LOC` Seam Audit     |
-| **`DR-21`** | **`RDG-21`** | `docs/research/DR-21.md` | Wave 5 | `PLAN`, `DR-02`–`DR-08`, `DR-12`–`DR-15`, `DR-20`                         | Phase 7.5 (Pre-Ph. 8)   | Surface Syntax, `cx.*` Namespace, Unified `.` Paths & `SE-01`–`SE-08` Ergonomics        |
-| **`DR-22`** | **`RDG-22`** | `docs/research/DR-22.md` | Wave 6 | `PLAN`, `DR-21`, `DR-02`–`04`, `DR-06`–`08`, `10`, `15`                   | Phase 7.6 (Pre-Ph. 8)   | Canonical CoreX v1.0 Surface Lock (`ADR-22A`–`22F`) & `SE-09`–`SE-23` Advantages        |
-| **`DR-23`** | **`RDG-23`** | `docs/research/DR-23.md` | Wave 7 | `PLAN`, `AGENTS`, `DR-03`, `DR-21`, `DR-22`                               | Phase 10.6 (Pre-Ph. 11) | Final Pre-Stdlib Docstrings, `impl`, `else if`, Scalar Casing, `_ =` & `:` Audit        |
-| **`DR-24`** | **`RDG-24`** | `docs/research/DR-24.md` | Wave 8 | `PLAN`, `AGENTS`, `DR-03`, `DR-14`, `DR-21`–`DR-23`                       | Phase 11.1b (Pre-11.2a) | `<= 2`-Char Comments/Docs, Quote & Interpolation Roles, Compact `@attr` & Inline `if`   |
-| **`DR-25`** | **`RDG-25`** | `docs/research/DR-25.md` | Wave 8 | `PLAN`, `AGENTS`, `docs/SKILL`, `DR-03`, `11`, `12`, `14`, `17`, `24`     | Phase 11.1c (Pre-11.2a) | Ruff/Oxlint-Grade Style Linter, Auto-Fixes, `corex.toml` Config & 4-Scope Suppression   |
+| Report ID   | Gate ID      | Target Report Path       | Wave    | Files to Attach in Chat (max 10)                                                     | Blocking Phase          | Subsystem / Architectural Scope                                                          |
+| ----------- | ------------ | ------------------------ | ------- | ------------------------------------------------------------------------------------ | ----------------------- | ---------------------------------------------------------------------------------------- |
+| **`DR-01`** | **`RDG-01`** | `docs/research/DR-01.md` | Wave 1  | *None*                                                                               | Phase 0                 | Bootstrap Implementation Language & Self-Hosting Strategy                                |
+| **`DR-02`** | **`RDG-02`** | `docs/research/DR-02.md` | Wave 1  | *None*                                                                               | Phase 2                 | Programming Paradigm & Execution Semantics                                               |
+| **`DR-03`** | **`RDG-03`** | `docs/research/DR-03.md` | Wave 1  | *None*                                                                               | Phase 1 / 2             | Ergonomic Syntax, Delimiter Design & Naming Conventions                                  |
+| **`DR-04`** | **`RDG-04`** | `docs/research/DR-04.md` | Wave 2  | `DR-{01–03}.md`                                                                      | Phase 4                 | Static Type System, Constrained Type Groups & Zero-Overhead Inference                    |
+| **`DR-05`** | **`RDG-05`** | `docs/research/DR-05.md` | Wave 2  | `DR-{01–03}.md`                                                                      | Phase 5                 | Compile-Time Execution (`comptime`) & Metaprogramming Architecture                       |
+| **`DR-06`** | **`RDG-06`** | `docs/research/DR-06.md` | Wave 2  | `DR-{01–03}.md`                                                                      | Phase 6                 | Zero-GC Automatic Memory Management, Manual Control & SAST Verifier                      |
+| **`DR-07`** | **`RDG-07`** | `docs/research/DR-07.md` | Wave 2  | `DR-{01–03}.md`                                                                      | Phase 4 / 6             | Error Handling Model & Zero-Cost Propagation Semantics                                   |
+| **`DR-12`** | **`RDG-12`** | `docs/research/DR-12.md` | Wave 2  | `DR-{01–03}.md`                                                                      | Phase 2 / 3 / 10        | Incremental Query Engine, Fault-Tolerant Lossless CST & Built-in LSP                     |
+| **`DR-13`** | **`RDG-13`** | `docs/research/DR-13.md` | Wave 2  | `DR-{01–03}.md`                                                                      | Phase 5                 | Intermediate Representations (`HIR` & SSA `MIR`) & Optimization Pipeline                 |
+| **`DR-08`** | **`RDG-08`** | `docs/research/DR-08.md` | Wave 3  | `DR-{01–03,06,07}.md`                                                                | Phase 8 / 11            | Concurrency, Async/Structured Execution & High-Throughput I/O Model                      |
+| **`DR-09`** | **`RDG-09`** | `docs/research/DR-09.md` | Wave 3  | `DR-{01–03,06,13}.md`                                                                | Phase 7                 | Dual-Mode Compiler Backend Architecture (Instant Dev vs. Production AOT)                 |
+| **`DR-10`** | **`RDG-10`** | `docs/research/DR-10.md` | Wave 3  | `DR-{01–03,06,07,13}.md`                                                             | Phase 8                 | Cross-Compilation, Zero-Dependency Linking, C FFI & WebAssembly (`wasm32`)               |
+| **`DR-11`** | **`RDG-11`** | `docs/research/DR-11.md` | Wave 3  | `DR-{01–03}.md`                                                                      | Phase 9                 | Package Manager, URL/Registry Resolution, Global Cache & Lockfiles                       |
+| **`DR-14`** | **`RDG-14`** | `docs/research/DR-14.md` | Wave 3  | `DR-{01–03,12}.md`                                                                   | Phase 3 / 10            | Zero-Legacy AST Migration Engine (`corex upgrade`) & Canonical Formatter (`corex fmt`)   |
+| **`DR-15`** | **`RDG-15`** | `docs/research/DR-15.md` | Wave 3  | `DR-{02–08}.md`                                                                      | Phase 11                | Stage-2 `.cx` Standard Library, TUI/CLI & Unified WebAssembly/Native UI Architecture     |
+| **`DR-16`** | **`RDG-16`** | `docs/research/DR-16.md` | Wave 4  | `PLAN.md`, `DR-{01,11,12,14,20}.md`                                                  | Phase 9 (Seam) / 13.2   | Dependency-Conflict Solution Synthesis, Ranking & Lossless `corex.toml` Quick-Apply      |
+| **`DR-17`** | **`RDG-17`** | `docs/research/DR-17.md` | Wave 4  | `PLAN.md`, `DR-{01,06,11,12,20}.md`                                                  | Phase 6 / 9 / 10        | Zero-Annotation Call-Graph Capability Sandboxing & `@no_alloc` / `@no_panic` Contracts   |
+| **`DR-18`** | **`RDG-18`** | `docs/research/DR-18.md` | Wave 4  | `PLAN.md`, `DR-{01,08,09,15,20}.md`                                                  | Phase 7 / 8 / 11        | Deterministic `Context` Simulation (`corex test --sim`) & Native Coverage Fuzzing        |
+| **`DR-19`** | **`RDG-19`** | `docs/research/DR-19.md` | Wave 4  | `PLAN.md`, `DR-{01,06,08,09,15,20}.md`                                               | Phase 7 (Seam) / 13     | Self-Hosted Tier C, Live Hot-Reloading (`run --watch`), `@must_vectorize` & VOPR Sim     |
+| **`DR-20`** | **`RDG-20`** | `docs/research/DR-20.md` | Wave 4  | *None*                                                                               | Phases 6–13             | Holistic Superpower Catalog (`D-01`–`D-11`), Soundness Fixes & `195-LOC` Seam Audit      |
+| **`DR-21`** | **`RDG-21`** | `docs/research/DR-21.md` | Wave 5  | `PLAN.md`, `DR-{02–08,12–15,20}.md`                                                  | Phase 7.5 (Pre-Ph. 8)   | Surface Syntax, `cx.*` Namespace, Unified `.` Paths & `SE-01`–`SE-08` Ergonomics         |
+| **`DR-22`** | **`RDG-22`** | `docs/research/DR-22.md` | Wave 6  | `PLAN.md`, `DR-{02–04,06–08,10,15,21}.md`                                            | Phase 7.6 (Pre-Ph. 8)   | Canonical CoreX v1.0 Surface Lock (`ADR-22A`–`22F`) & `SE-09`–`SE-23` Advantages         |
+| **`DR-23`** | **`RDG-23`** | `docs/research/DR-23.md` | Wave 7  | `PLAN.md`, `AGENTS.md`, `DR-{03,21,22}.md`                                           | Phase 10.6 (Pre-Ph. 11) | Final Pre-Stdlib Docstrings, `impl`, `else if`, Scalar Casing, `_ =` & `:` Audit         |
+| **`DR-24`** | **`RDG-24`** | `docs/research/DR-24.md` | Wave 8  | `PLAN.md`, `AGENTS.md`, `DR-{03,14,21–23}.md`                                        | Phase 11.1b (Pre-11.2a) | `<= 2`-Char Comments/Docs, Quote & Interpolation Roles, Compact `@attr` & Inline `if`    |
+| **`DR-25`** | **`RDG-25`** | `docs/research/DR-25.md` | Wave 8  | `PLAN.md`, `AGENTS.md`, `docs/SKILL.md`, `DR-{03,11,12,14,17,24}.md`                 | Phase 11.1c (Pre-11.2a) | Ruff/Oxlint-Grade Style Linter, Auto-Fixes, `corex.toml` Config & 4-Scope Suppression    |
+| **`DR-26`** | **`RDG-26`** | `docs/research/DR-26.md` | Wave 9A | `PLAN.md`, `AGENTS.md`, `SYNTAX_WISHLIST.md`, `DR-{04–06,22,24,25}.md`               | Phase 11.4a (Pre-Ph. 12) | Final Surface Grammar (`=>`, `impl A \| B`, `+%=`), `@Type` Reflection & SAST Polish     |
+| **`DR-27`** | **`RDG-27`** | `docs/research/DR-27.md` | Wave 9B | `PLAN.md`, `AGENTS.md`, `docs/SKILL.md`, `SYNTAX_WISHLIST.md`, `DR-{12,14,24–26}.md` | Phase 11.4b (Pre-Ph. 12) | Structured `/\|` Parameter, Return & `T!E` Docstrings, Hover UX, `fmt` & `W0xxx` Lints   |
+| **`DR-28`** | **`RDG-28`** | `docs/research/DR-28.md` | Wave 9C | `PLAN.md`, `AGENTS.md`, `SYNTAX_WISHLIST.md`, `LAUNCH.md`, `DR-{12,17,25–27}.md`     | Phase 11.4c (Pre-Ph. 12) | AI-Agent Toolchain, Token-Minimal JSON Diagnostics, `< 5 ms` `corex doc` & `--llm-guide` |
+| **`DR-29`** | **`RDG-29`** | `docs/research/DR-29.md` | Wave 9D | `PLAN.md`, `AGENTS.md`, `DR-{22–24,26–28}.md`                                        | Phase 11.4a (Pre-Ph. 12) | Universal `:` Return-Type Syntax (Retiring `->`) & Co-Designed Callable/Closure/`/\| =>` |
 
 ---
 
@@ -554,7 +558,7 @@ CoreX follows a **Two-Stage Standard Library** strategy:
 `````markdown
 # Deep Research Request (DR-16): Pre-Verified Dependency-Conflict Solution Synthesis, Multi-Criteria Ranking & Lossless Interactive/LSP Manifest Quick-Apply for CoreX (.cx)
 
-> **Live Repository & Attached Baseline Specifications (`DR-01`, `DR-11`, `DR-12`, `DR-14`, `DR-20`):**
+> **Live Repository & Attached Baseline Files (`PLAN.md`, `DR-{01,11,12,14,20}.md`):**
 > - **Repository:** [corex-lang/corex](https://github.com/corex-lang/corex) (`main` branch – inspect `PLAN.md`, `docs/research/DR-01.md`–`DR-20.md`, and `stage0/src/` directly if web/GitHub access is available).
 > - **`DR-01.md`:** Arena-allocated SoA data structures (`BumpArena`, `StringInterner`, `Span`, `FileId(u32)`), deterministic execution invariants, and monochrome Unicode + ANSI CLI diagnostics (`╭`, `│`, `╰`, `├`, `─`, `▸`, `•`, `✓`, `✗`, `⚠`; zero colored emojis).
 > - **`DR-11.md` & `DR-20.md`:** `corex.toml` manifest and single-file `---` script frontmatter schemas, `corex.lock` schema, two-phase **Bounded-MVS + PubGrub CDCL** resolver, `SeriesKey` major-version partitioning, `[resolution].exclude` security/regression bans, `links` native C symbol uniqueness, `--locked` / `--offline` / `--frozen` hermetic build modes, and `DR-20` Audit 3.5's split (`35-LOC` Phase 9 PubGrub DAG + lossless `corex.toml` CST seam, with full counterfactual MCS/MaxSAT synthesis implemented `1x` in `.cx` in `Phase 13.2`).
@@ -598,7 +602,7 @@ Output your entire completed specification report wrapped inside **one single ou
 `````markdown
 # Deep Research Request (DR-17): Zero-Annotation Interprocedural Call-Graph Effect/Capability Inference, Supply-Chain Lockfile Sandboxing & `@no_alloc` / `@no_panic` Verification for CoreX (.cx)
 
-> **Live Repository & Attached Baseline Specifications (`DR-01`, `DR-06`, `DR-11`, `DR-12`, `DR-20`):**
+> **Live Repository & Attached Baseline Files (`PLAN.md`, `DR-{01,06,11,12,20}.md`):**
 > - **Repository:** [corex-lang/corex](https://github.com/corex-lang/corex) (`main` branch – inspect `PLAN.md`, `docs/research/DR-01.md`–`DR-20.md`, and `stage0/src/` directly if web/GitHub access is available).
 > - **`DR-01.md` & `DR-12.md`:** Arena-allocated SoA compiler tables (`BumpArena`, `CompilerDb` Early Cutoff, `DiagnosticSink`), monochrome CLI diagnostics (`╭`, `│`, `╰`, `├`, `─`, `▸`, `•`, `✓`, `✗`, `⚠`; zero colored emojis), and `< 10 ms` `corex lsp` protocol.
 > - **`DR-06.md` & `DR-20.md`:** Phase 6 4-pass `MIR` SAST engine – specifically Pass 3 Tarjan Strongly Connected Component (SCC) bottom-up `FnRegionSummary` inference (extended by `DR-20` `D-02` with `own_frame_bytes` + `max_subtree_bytes` for `@max_stack(N)` and `D-04` 2-bit `ScratchEffect`), Pass 4 demand-sliced Pentagon (`MAX_SUB_VARS = 256` per `DR-20` `Fix-06A`), MVS `yield`-projection panic guards (`DR-20` `Fix-06B`), `DR-20` `Fix-17` sandbox hardening, and `DR-20` `D-08` `.cxi` public-interface digest export.
@@ -635,7 +639,7 @@ Output your entire completed specification report wrapped inside **one single ou
 `````markdown
 # Deep Research Request (DR-18): Deterministic Concurrency/Fault-Injection Simulation (`corex test --sim`) & Zero-Config Coverage-Guided Native Fuzzing (`corex test --fuzz`) for CoreX (.cx)
 
-> **Live Repository & Attached Baseline Specifications (`DR-01`, `DR-08`, `DR-09`, `DR-15`, `DR-20`):**
+> **Live Repository & Attached Baseline Files (`PLAN.md`, `DR-{01,08,09,15,20}.md`):**
 > - **Repository:** [corex-lang/corex](https://github.com/corex-lang/corex) (`main` branch – inspect `PLAN.md`, `docs/research/DR-01.md`–`DR-20.md`, and `stage0/src/` directly if web/GitHub access is available).
 > - **`DR-08.md` & `DR-20.md`:** Caller-inlined stackless coroutines (`<= 16 KiB` static frame cap), lexical `TaskGroup` nurseries, `@linear` `CompletionReaper` DMA-safe cancellation (`Fix-08B`), `Context.reactor: *const ReactorVTable` (`25-LOC` Phase 8 seam), and `Fix-18A` (`Context.rng`-seeded `Map`/`Set` + `--sim` warning on pointer-to-integer `&x as usize` casts).
 > - **`DR-09.md`:** Dual-mode codegen (`-ofmt=c` + LLVM 20–23 AOT via `corex_llvm.cpp` in `Pre-v0.0.1`, plus self-hosted Tier C `--dev` in `Phase 13.0`).
@@ -670,7 +674,7 @@ Output your entire completed specification report wrapped inside **one single ou
 `````markdown
 # Deep Research Request (DR-19): Forward-Compatible Phase-7 Hot-Reload Seam & Post-v0.0.1 (`0.x`) Stateful Live Hot-Code Patching (`corex run --watch`), `@must_vectorize` SIMD Contracts & Multi-Node Simulation for CoreX (.cx)
 
-> **Live Repository & Attached Baseline Specifications (`DR-01`, `DR-06`, `DR-08`, `DR-09`, `DR-15`, `DR-20`):**
+> **Live Repository & Attached Baseline Files (`PLAN.md`, `DR-{01,06,08,09,15,20}.md`):**
 > - **Repository:** [corex-lang/corex](https://github.com/corex-lang/corex) (`main` branch – inspect `PLAN.md`, `docs/research/DR-01.md`–`DR-20.md`, and `stage0/src/` directly if web/GitHub access is available).
 > - **`DR-09.md` & `DR-20.md`:** `50-LOC` Phase 7 `--dev` `GOT` indirection + `{TypeId, LayoutShapeKey, FieldHash64}` + `poll_reload()` + `LoopContractMask` seams (`DR-20` Seam Checklist #3–#4), `SIGKILL`-safe macOS `UnlinkAndReplace` (`Prune-02`), self-hosted `Phase 13.0` Tier C `--dev` native emitter (`Prune-01`), delayed-unroll `@must_vectorize` (`Audit 3.7`), and TigerBeetle VOPR-style two-phase (*Safety* → *Frozen-Liveness*) multi-node simulation (`Audit 3.7`).
 > - **`DR-06.md` & `DR-08.md`:** Strict MVS ownership (`Copy`, `AutoDrop`, `@linear`), `SlotMap` UI state arenas, and structured `TaskGroup` event loops.
@@ -736,3 +740,33 @@ Output your entire completed specification report wrapped inside **one single ou
 ## `DR-25` (Plugs into `RDG-25` → `docs/research/DR-25.md`): Built-In Style & Clarity Linter (`corex check`), Auto-Fix Catalog, `corex.toml` Config & 4-Scope Suppression
 
 > Resolved in [DR-25.md](DR-25.md) (`ADR-25A`–`25C` built-in linter and configuration lock – 47-rule v1.0 catalog [`RuleId 0..46` in `RuleMask64`, `4.48 KiB` `.rodata`, `0` `TokenKind` delta, `34/47` auto-fixable] with bijective `[W0xxx/kebab-case]` addressing across 6 categories fused into existing single-pass compiler hooks; zero-dotfile `[lint]`, `[fmt]`, and `[lsp]` inside `corex.toml` with implicit `[workspace.lint]` inheritance, `[[lint.overrides]]` globs, `E0017`–`E0020`/`W0005` guardrails, and `< 0.3 ms` `CompilerDb` `project_file_diagnostics` leaf re-projection; and orthogonal 4-scope suppressions pairing `corex.toml` globs, file-top `// corex check: file-expect(…) -- …` / `file-allow(…)`, laminar AST `@expect(…, reason: "…")` / `@allow(…)`, and trailing `// corex check: expect(…) -- …` / `allow(…)` with `E0240` blanket-ignore bans and `W0002` self-cleaning `--fix` pruning).
+
+---
+
+## `DR-26` (Plugs into `RDG-26` → `docs/research/DR-26.md`): Final Pre-Self-Hosting Surface Grammar, Compile-Time Type Reification & MVS/SAST Ergonomics Lock
+
+> Resolved in [DR-26.md](DR-26.md) (`ADR-26A`–`26F` final pre-self-hosting CoreX v1.0 lock – `fn sig -> T => expr;` on non-`unit` functions [`E0241`, `E0242`, `W0211`], statement-terminated braced control flow [`E0243`], `@cfg(k != v)`, `with` struct-lit lookahead, and `@linear` `..` rest patterns; closed multi-target `impl [Trait for] T1 | T2 | …` [`E0442`, `E0443`] + 6 atomic `+%=`, `-%=`, `*%=`, `+|=`, `-|=`, `*|=` tokens [`127 / 128` inside `16 B` `TokenSet128`, bit `127` spare]; body-scoped `@Type(const MetaTypeId)` [`E0444`] + `@variant_{tag,init,field,extract}` [`E0523`]; scoped `@attribute_schema` `T → .Some(val)` lifting [`W0212`], `comptime` `lhs = f"…"` `: str` propagation [`E0445`] + `ComptimeStrBuilder`, and `.data.rel.ro` vtable promotion + `(extern "C" fn(…))?` `ReactorVTable` slots; transparent `match &Enum` deref + explicit `&x`/`&mut x` borrows [`E0446`], split-edge `errdefer` `@linear` CFG discharge [`E0447`, `W0336` `unreachable-errdefer`], `T?.take`/`replace`, `[.None; N]` & `for x in own arr`, and pointer-free `E` provenance stripping; 5-variant `MemoryOrder` [`Consume` removed, `E0448`], `@no_panic` `[T].get*`/`chunk_at[N]` + `&[]`, `[u8].read_{le,be}_u*`/`write_*`, raw-pointer `.null` [`E0449`], `@simd_store_unaligned` [`E0450`], pointee `==` on `&T` + `@ptr_eq`, `arr[a..b]` + `b"…"` `==`, and `UR-26-00`–`UR-26-08` `corex upgrade` rules).
+
+---
+
+## `DR-27` (Plugs into `RDG-27` → `docs/research/DR-27.md`): Structured `/|` Docstring Micro-Grammar, IDE Hover/Rename UX, `corex fmt` Auto-Ordering & `W0xxx` Validation
+
+> Resolved in [DR-27.md](DR-27.md) (`ADR-27A`–`27D` structured zero-redundancy `/|` docstring lock – `0` `TokenKind` delta; CommonMark-disjoint operator-mirrored sigils `: name:`, `->`, `! Variant:` / `! Outer.Inner:`, `?`, and `unsafe:` plus casing-disambiguated `[SymbolPath]` intra-doc links; zero-copy `DocAst` SoA trivia sub-scanner with Barrier-1 Early Cutoff; CST-pure `corex fmt` section ordering, parameter auto-sorting, and `< 150`-col `+4`-space hanging indents paired with semantic `corex check --fix` cross-module `! Variant:` sorting; `10` zero-noise warning lints [`RuleId 47..56` → `57 / 64` in `RuleMask64`, `W0213`–`W0215`, `W0415`–`W0421`]; and tight bulleted `corex lsp` hover cards, bit-8 `documentation` semantic tokens, `: `/`! ` snippet completion, and atomic bidirectional `F2` rename).
+
+---
+
+## `DR-28` (Plugs into `RDG-28` → `docs/research/DR-28.md`): First-Class AI-Agent Toolchain, Token-Minimal Structured Diagnostics, Sub-5 ms `corex doc` & Embedded `--llm-guide`
+
+> Resolved in [DR-28.md](DR-28.md) (`ADR-28A`–`28D` AI-agent-native toolchain lock – `0` `TokenKind` delta; streaming `--format=ndjson` / `--format=json` v1 wire protocol [`195–296 B`, `64–107` BPE tokens/diag, 4-int `[start_b, end_b, line, col]` spans, `DR-17` `wit` hops, `"fixed": true` audit retention, `--sim`/`--fuzz` replay records, `--fix-code`, `--max-errors`, `--explain`, `E0022`]; zero-daemon `< 5 ms` `corex doc` CLI [`.cxi`+`.cxd` `mmap` & CST `subtree_size` body-skip, 1-turn inline `T!E` error-variant expansion, `FnRegionSummary` contract footer, `--signatures`, `--search`, `--format=md|json`, `E0021`]; `<= 4.00 KiB` raw-DEFLATE `.rodata` `corex doc --llm-guide` verified by `drift_guard_test`; and `Stage L0` 1-line `corex.toml` agent hint + `Stage L2` `llmstxt.org` v2 `/llms.txt` & `Accept: text/markdown` pipeline).
+
+---
+
+## Companion Pre-`Phase 12` Standard Library Specification: `STD-08` (`XulbuX`-Grade `cx.color`, `cx.ansi`, `cx.cli` v2 & Civil `cx.time`)
+
+> Resolved in [stdlib/STD-08.md](stdlib/STD-08.md) (`ADR-STD08-A`–`ADR-STD08-E`; prompt cataloged in [docs/research/stdlib/PROMPTS.md](stdlib/PROMPTS.md)).
+
+---
+
+## `DR-29` (Plugs into `RDG-29` → `docs/research/DR-29.md`): Holistic Return-Type Syntax (`:` vs. `->`) & Co-Designed Callable, Closure, and `/|` Docstring Grammar
+
+> Resolved in [DR-29.md](DR-29.md) (`ADR-29A`–`29C` universal `:` return-type & callable/closure/`/|` grammar lock – `-1` `TokenKind` retiring `TokenKind.arrow` `->` → **`126 / 128`** contiguous `enum(u8)` tokens [`0..125`, `2` spare bits `126..127` in `TokenSet128`]; universal postfix `: ReturnType` across `fn`, `trait`/`impl` methods, `subscript`, `test`, `bench`, `fn(A): B`, and `[own] |A|: B` [`: unit` omitted; adjacent `-` + `>` recovered in `O(1)` via `E0244`]; co-designed closures preserving terse untyped `|x| expr` while requiring `=> expr` or `{ … }` on return-typed `|x: A|: B => expr` [`E0245`], parenthesized outer `(CallableType)?` / `(CallableType)!E` postfix guard [`E0246`], and canonical `: (CallableType)` `corex fmt` return grouping; `/| =>` return docstring sigil harmonization [`0` `RuleMask64` delta, `W0215` auto-fixing legacy `/| ->`]; and `UR-29-00`–`UR-29-02` fused with `UR-26-00`–`UR-26-08` for single-pass `Phase 11.4a` migration).
