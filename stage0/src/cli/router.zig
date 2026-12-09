@@ -294,19 +294,23 @@ pub const BenchFlagDescriptor = struct {
     summary: []const u8,
 };
 
-/// Report output format selectable via `corex bench --format=<table|json>`.
+/// Report output format selectable via `corex bench --format=<table|json|csv>`.
 pub const BenchReportFormat = enum(u8) {
     /// Monochrome Unicode box-drawing summary table (`table`, default).
     table = 0,
     /// Machine-readable JSON report (`json`).
     json = 1,
+    /// Machine-readable RFC 4180 CSV report (`csv`).
+    csv = 2,
 
-    /// Parses `"table"` or `"json"` into a `BenchReportFormat`.
+    /// Parses `"table"`, `"json"`, or `"csv"` into a `BenchReportFormat`.
     pub fn parse(raw_format: []const u8) ?BenchReportFormat {
         if (std.mem.eql(u8, raw_format, "table")) {
             return .table;
         } else if (std.mem.eql(u8, raw_format, "json")) {
             return .json;
+        } else if (std.mem.eql(u8, raw_format, "csv")) {
+            return .csv;
         }
         return null;
     }
@@ -316,6 +320,7 @@ pub const BenchReportFormat = enum(u8) {
         return switch (self) {
             .table => "table",
             .json => "json",
+            .csv => "csv",
         };
     }
 };
@@ -1095,8 +1100,8 @@ pub const BENCH_FLAGS = [_]BenchFlagDescriptor{
     .{
         .id = .format,
         .long_flag = "--format",
-        .value_suffix = "=<table|json>",
-        .summary = "Select benchmark report output format (`table` or `json`)",
+        .value_suffix = "=<table|json|csv>",
+        .summary = "Select benchmark report output format (`table`, `json`, or `csv`)",
     },
     .{
         .id = .measurement_ms,
@@ -2882,19 +2887,23 @@ const RunnerItemAttrMeta = struct {
     is_ignored: bool = false,
     /// Normalized boolean literal (`"true"` or `"false"`) when `should_panic` is set on `@test`.
     should_panic_expr: ?[]const u8 = null,
-    /// Raw expression slice when `timeout_ms` is set on `@test`.
+    /// Expected panic substring literal when `@test(should_panic: "…")` specifies a message.
+    expected_panic_msg_expr: ?[]const u8 = null,
+    /// Raw or resolved expression slice when `timeout_ms` is set on `@test`.
     timeout_ms_expr: ?[]const u8 = null,
-    /// Raw expression slice when `sim_liveness` is set on `@test`.
+    /// Raw or resolved expression slice when `sim_liveness` is set on `@test`.
     sim_liveness_expr: ?[]const u8 = null,
-    /// Raw expression slice when `warmup_ms` is set on `@bench`.
+    /// Raw or resolved expression slice when `prop_runs` is set on `@test`.
+    prop_runs_expr: ?[]const u8 = null,
+    /// Raw or resolved expression slice when `warmup_ms` is set on `@bench`.
     warmup_ms_expr: ?[]const u8 = null,
-    /// Raw expression slice when `measurement_ms` is set on `@bench`.
+    /// Raw or resolved expression slice when `measurement_ms` is set on `@bench`.
     measurement_ms_expr: ?[]const u8 = null,
-    /// Raw expression slice when `sample_count` is set on `@bench`.
+    /// Raw or resolved expression slice when `sample_count` is set on `@bench`.
     sample_count_expr: ?[]const u8 = null,
-    /// Raw expression slice when `min_iters` is set on `@bench`.
+    /// Raw or resolved expression slice when `min_iters` is set on `@bench`.
     min_iters_expr: ?[]const u8 = null,
-    /// Raw expression slice when `outlier_z_threshold` is set on `@bench`.
+    /// Raw or resolved expression slice when `outlier_z_threshold` is set on `@bench`.
     outlier_z_threshold_expr: ?[]const u8 = null,
 };
 
@@ -2985,10 +2994,106 @@ fn isSharedByteSliceParamType(
     return false;
 }
 
+/// Resolved scalar literal kind extracted from an `@test` / `@bench` argument or module-scope `const`.
+const ResolvedAttrLiteralKind = enum(u8) {
+    /// Boolean literal (`true` or `false`).
+    bool_lit,
+    /// String or raw-string literal (`"…"` or `r#"…"#`).
+    str_lit,
+    /// Numeric or arbitrary scalar expression slice.
+    other_expr,
+};
+
+/// Resolved literal token slice and classification for `@test` / `@bench` option synthesis.
+const ResolvedAttrLiteral = struct {
+    /// Classification of `expr_text`.
+    kind: ResolvedAttrLiteralKind,
+    /// Interned or source-backed CoreX expression slice safe to splice into `__corex_test_runner.cx`.
+    expr_text: []const u8,
+};
+
+/// Resolves a module-scope `const` identifier in `enclosing_scope` to its underlying literal token slice.
+fn resolveRunnerAttrConstBinding(
+    db: *query_db.CompilerDb,
+    enclosing_scope: symbol_resolver.ScopeId,
+    raw_ident: []const u8,
+) !?ResolvedAttrLiteral {
+    if (enclosing_scope.isNone() or raw_ident.len == 0) return null;
+    var cur_scope = enclosing_scope;
+    var cur_name = raw_ident;
+    var hop: u8 = 0;
+    while (hop < 8) : (hop += 1) {
+        const name_id = db.interner.lookup(cur_name) orelse return null;
+        const found_idx = switch (db.symbol_table.lookupLexical(
+            cur_scope,
+            name_id,
+            symbol_resolver.NamespaceMask.VALUE_OR_CONST,
+        )) {
+            .found => |idx| db.symbol_table.unwrapAliasSymbolIdx(idx),
+            else => return null,
+        };
+        if (found_idx.isNone() or found_idx.asInt() >= db.symbol_table.symbols.items.len) return null;
+        const const_sym = db.symbol_table.getSymbol(found_idx).*;
+        if (const_sym.kind != .const_sym or const_sym.ast_node.isNone()) return null;
+        const const_fid = const_sym.decl_span.file_id;
+        if (const_fid.isNone()) return null;
+        const const_parsed = try db.parseCst(const_fid);
+        if (const_sym.ast_node.asInt() >= const_parsed.ast_arena.countNodes()) return null;
+        const decl_node = const_parsed.ast_arena.getNode(const_sym.ast_node);
+        if (decl_node.rhs.tag != .node) return null;
+        const init_idx = mem.NodeIndex.fromInt(decl_node.rhs.payload);
+        if (init_idx.isNone() or init_idx.asInt() >= const_parsed.ast_arena.countNodes()) return null;
+        const init_node = const_parsed.ast_arena.getNode(init_idx);
+        const const_src = try db.getSourceText(const_fid);
+        if (init_node.main_token.isNone() or init_node.main_token.asInt() >= const_parsed.token_buffer.countTokens()) {
+            return null;
+        }
+        const init_tok = init_node.main_token;
+        const init_kind = const_parsed.token_buffer.getToken(init_tok).kind;
+        const init_lex = symbol_resolver.extractTokenSlice(const_src, &const_parsed.token_buffer, init_tok);
+        if (init_kind == .kw_true) {
+            return .{ .kind = .bool_lit, .expr_text = "true" };
+        } else if (init_kind == .kw_false) {
+            return .{ .kind = .bool_lit, .expr_text = "false" };
+        } else if (init_node.tag == .string_lit or init_kind == .string_lit) {
+            const str_id = try db.interner.intern(init_lex);
+            return .{ .kind = .str_lit, .expr_text = db.interner.get(str_id) };
+        } else if (init_kind == .int_lit or init_kind == .float_lit) {
+            const num_id = try db.interner.intern(init_lex);
+            return .{ .kind = .other_expr, .expr_text = db.interner.get(num_id) };
+        } else if (init_node.tag == .ident_expr and symbol_resolver.isIdentifierToken(init_kind)) {
+            cur_scope = const_sym.scope_id;
+            cur_name = init_lex;
+            continue;
+        } else {
+            const init_cst = const_parsed.ast_arena.getCstOrigin(init_idx);
+            if (!init_cst.isNone() and init_cst.asInt() < const_parsed.cst_arena.countNodes()) {
+                if (symbol_resolver.computeCstSubtreeSpan(
+                    const_fid,
+                    &const_parsed.token_buffer,
+                    &const_parsed.cst_arena,
+                    init_cst,
+                )) |sp| {
+                    if (sp.start_byte <= sp.end_byte and sp.end_byte <= const_src.len) {
+                        const trimmed = std.mem.trim(u8, const_src[sp.start_byte..sp.end_byte], " \t\r\n");
+                        if (trimmed.len > 0) {
+                            const expr_id = try db.interner.intern(trimmed);
+                            return .{ .kind = .other_expr, .expr_text = db.interner.get(expr_id) };
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+    }
+    return null;
+}
+
 /// Scans an item's CST header tokens before top-level `test` / `bench` / `{` for `@test(…)` or `@bench(…)` options.
 fn extractRunnerItemAttrMeta(
     db: *query_db.CompilerDb,
     file_id: mem.FileId,
+    enclosing_scope: symbol_resolver.ScopeId,
     cst_node_idx: @TypeOf(@as(symbol_resolver.SymbolRecord, undefined).cst_node),
     is_bench_sub: bool,
 ) !RunnerItemAttrMeta {
@@ -3056,32 +3161,49 @@ fn extractRunnerItemAttrMeta(
                     const first_sp = parsed_art.token_buffer.getTokenSpan(file_id, val_first_tok);
                     const last_sp = parsed_art.token_buffer.getTokenSpan(file_id, val_last_tok);
                     const val_first_kind = parsed_art.token_buffer.getToken(val_first_tok).kind;
-                    const val_slice = if (first_sp.start_byte <= last_sp.end_byte and last_sp.end_byte <= source_text.len)
+                    const raw_val_slice = if (first_sp.start_byte <= last_sp.end_byte and last_sp.end_byte <= source_text.len)
                         std.mem.trim(u8, source_text[first_sp.start_byte..last_sp.end_byte], " \t\r\n")
                     else
                         "";
+                    var eff_kind: ResolvedAttrLiteralKind = if (val_first_kind == .kw_true or val_first_kind == .kw_false)
+                        .bool_lit
+                    else if (val_first_kind == .string_lit)
+                        .str_lit
+                    else
+                        .other_expr;
+                    var val_slice: []const u8 = raw_val_slice;
+                    if (val_first_tok == val_last_tok and symbol_resolver.isIdentifierToken(val_first_kind) and
+                        val_first_kind != .kw_true and val_first_kind != .kw_false)
+                    {
+                        if (try resolveRunnerAttrConstBinding(db, enclosing_scope, raw_val_slice)) |resolved_lit| {
+                            eff_kind = resolved_lit.kind;
+                            val_slice = resolved_lit.expr_text;
+                        }
+                    }
                     if (std.mem.eql(u8, key_lex, "ignore")) {
-                        if (val_first_kind == .kw_true) {
+                        if (eff_kind == .bool_lit and std.mem.eql(u8, val_slice, "true")) {
                             meta.is_ignored = true;
-                        } else if (val_first_kind == .string_lit and val_slice.len > 2 and
+                        } else if (eff_kind == .str_lit and val_slice.len > 2 and
                             !std.mem.eql(u8, val_slice, "\"\""))
                         {
                             meta.is_ignored = true;
                         }
                     } else if (!is_bench_sub) {
                         if (std.mem.eql(u8, key_lex, "should_panic")) {
-                            meta.should_panic_expr = if (val_first_kind == .kw_false)
-                                "false"
-                            else if (val_first_kind == .kw_true or val_first_kind == .string_lit)
-                                "true"
-                            else if (val_slice.len > 0)
-                                val_slice
-                            else
-                                null;
+                            if (eff_kind == .str_lit and val_slice.len >= 2) {
+                                meta.should_panic_expr = "true";
+                                meta.expected_panic_msg_expr = val_slice;
+                            } else if (eff_kind == .bool_lit) {
+                                meta.should_panic_expr = val_slice;
+                            } else if (val_slice.len > 0) {
+                                meta.should_panic_expr = val_slice;
+                            }
                         } else if (std.mem.eql(u8, key_lex, "timeout_ms") and val_slice.len > 0) {
                             meta.timeout_ms_expr = val_slice;
                         } else if (std.mem.eql(u8, key_lex, "sim_liveness") and val_slice.len > 0) {
                             meta.sim_liveness_expr = val_slice;
+                        } else if (std.mem.eql(u8, key_lex, "prop_runs") and val_slice.len > 0) {
+                            meta.prop_runs_expr = val_slice;
                         }
                     } else {
                         if (std.mem.eql(u8, key_lex, "warmup_ms") and val_slice.len > 0) {
@@ -3168,7 +3290,102 @@ fn appendEscapedCxStringBody(allocator: std.mem.Allocator, out: *std.ArrayListUn
     }
 }
 
-/// Discovers all active, non-ignored `test` or `bench` items in `target_fids` matching `filter_pattern`.
+/// Writes `raw_text` as a JSON-escaped UTF-8 string body (without surrounding quotes) to `writer`.
+fn writeJsonEscapedSlice(writer: *std.Io.Writer, raw_text: []const u8) !void {
+    for (raw_text) |byte_val| {
+        switch (byte_val) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            else => {
+                if (byte_val < 0x20) {
+                    try writer.print("\\u{X:0>4}", .{byte_val});
+                } else {
+                    try writer.writeByte(byte_val);
+                }
+            },
+        }
+    }
+}
+
+/// Synthesizes a minimal `--internal-core` fallback runner invoking `__cx_runner_item_<panic_idx>()` in isolation.
+fn buildFallbackPanicRunnerSrc(
+    allocator: std.mem.Allocator,
+    async_mod_prefix: []const u8,
+    is_async: bool,
+    panic_idx: usize,
+    out_src: *std.ArrayListUnmanaged(u8),
+) !void {
+    var call_buf: [256]u8 = undefined;
+    const call_stmt = if (is_async)
+        std.fmt.bufPrint(
+            &call_buf,
+            "    _ = {s}.block_on(__cx_runner_item_{d}());\n",
+            .{ async_mod_prefix, panic_idx },
+        ) catch unreachable
+    else
+        std.fmt.bufPrint(&call_buf, "    _ = __cx_runner_item_{d}();\n", .{panic_idx}) catch unreachable;
+    try out_src.appendSlice(
+        allocator,
+        "/# Fallback should_panic runner.\n\n/| Runs expected-panic test.\npub fn main() -> i32 {\n",
+    );
+    try out_src.appendSlice(allocator, call_stmt);
+    try out_src.appendSlice(allocator, "    0\n}\n");
+}
+
+/// Emits a CLI error and returns `true` when `--update-snapshots` (`-u`) conflicts with `--locked`/`--frozen`/CI/hermetic mode.
+fn rejectForbiddenUpdateSnapshots(
+    sink: *DiagnosticSink,
+    exec_info: ExecuteSubcommandAction,
+    environ_map: ?*const std.process.Environ.Map,
+    is_hermetic_cfg: bool,
+) !bool {
+    if (exec_info.subcommand != .@"test" or !exec_info.is_update_snapshots) return false;
+    var active_gate: ?[]const u8 = null;
+    if (exec_info.is_frozen) {
+        active_gate = "--frozen";
+    } else if (exec_info.is_locked) {
+        active_gate = "--locked";
+    } else if (is_hermetic_cfg) {
+        active_gate = "COREX_HERMETIC=1";
+    } else if (environ_map) |env_m| {
+        if (env_m.get("COREX_HERMETIC")) |raw_herm| {
+            const trimmed = std.mem.trim(u8, raw_herm, " \t\r\n");
+            if (std.mem.eql(u8, trimmed, "1") or std.ascii.eqlIgnoreCase(trimmed, "true")) {
+                active_gate = "COREX_HERMETIC=1";
+            }
+        }
+        if (active_gate == null) {
+            if (env_m.get("CI")) |raw_ci| {
+                const trimmed = std.mem.trim(u8, raw_ci, " \t\r\n");
+                if (trimmed.len > 0 and
+                    !std.mem.eql(u8, trimmed, "0") and
+                    !std.ascii.eqlIgnoreCase(trimmed, "false"))
+                {
+                    active_gate = "CI";
+                }
+            }
+        }
+    }
+    if (active_gate) |gate_label| {
+        try sink.emit(.{
+            .code = .e0001_unknown_cli_flag,
+            .severity = .err,
+            .message = try std.fmt.allocPrint(
+                sink.arena.asAllocator(),
+                "cannot use `--update-snapshots` (`-u`) when `{s}` is active",
+                .{gate_label},
+            ),
+            .notes = &.{"help: golden `.snap` files are read-only under `--locked`, `--frozen`, `COREX_HERMETIC=1`, and `CI`"},
+        });
+        return true;
+    }
+    return false;
+}
+
+/// Discovers all active, non-ignored `test` or `bench` items in `target_fids` (including inline `mod`s) matching `filter_pattern`.
 fn discoverTestOrBenchItems(
     allocator: std.mem.Allocator,
     source_map: *const vfs.VfsSourceMap,
@@ -3184,20 +3401,67 @@ fn discoverTestOrBenchItems(
         try target_set.put(allocator, fid.asInt(), {});
     }
 
+    var mod_segments: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer mod_segments.deinit(allocator);
+    var qualified_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer qualified_buf.deinit(allocator);
+
     var sym_i: usize = 0;
     while (sym_i < db.symbol_table.symbols.items.len) : (sym_i += 1) {
         const sym_idx = symbol_resolver.SymbolIndex.fromInt(@intCast(sym_i));
         const sym = db.symbol_table.symbols.items[sym_i];
-        if (sym.kind != .fn_sym or sym.flags.is_cfg_disabled or !sym.owner_def_id.isNone()) continue;
+        if (sym.kind != .fn_sym or sym.flags.is_cfg_disabled) continue;
         const is_matching_kind = if (is_bench_sub) sym.extra_flags.is_bench else sym.extra_flags.is_test;
         if (!is_matching_kind) continue;
 
         const fid = sym.decl_span.file_id;
         if (fid.isNone() or !target_set.contains(fid.asInt())) continue;
+        if (db.getFileLiveSymbolBounds(fid)) |live_bounds| {
+            if (sym_idx.asInt() < live_bounds.sym_start or sym_idx.asInt() >= live_bounds.sym_end) continue;
+        }
+        if (sym.scope_id.isNone()) continue;
+        const item_scope_rec = db.symbol_table.scope_arena.getScope(sym.scope_id);
+        if (item_scope_rec.kind != .module_scope) continue;
+        if (!sym.owner_def_id.isNone()) {
+            const file_mod_scope = db.symbol_table.file_module_scopes.get(fid.asInt()) orelse .none;
+            if (sym.scope_id == file_mod_scope) continue;
+        }
+
+        // Walk enclosing inline `mod` scopes to check `@cfg` gates and build qualified inline-module prefix:
+        mod_segments.clearRetainingCapacity();
+        const file_root_scope = db.symbol_table.file_module_scopes.get(fid.asInt()) orelse .none;
+        var cur_scope = sym.scope_id;
+        var is_ancestor_cfg_disabled = false;
+        var depth_guard: u8 = 0;
+        while (!cur_scope.isNone() and cur_scope != file_root_scope and depth_guard < 32) : (depth_guard += 1) {
+            const cur_rec = db.symbol_table.scope_arena.getScope(cur_scope);
+            if (cur_rec.kind != .module_scope or cur_rec.parent.isNone()) break;
+            var matched_mod_sym: ?symbol_resolver.SymbolRecord = null;
+            for (db.symbol_table.getScopeMembers(cur_rec.parent)) |parent_mem_idx| {
+                const parent_mem = db.symbol_table.getSymbol(parent_mem_idx).*;
+                if (parent_mem.kind == .module_sym and parent_mem.target_scope == cur_scope and
+                    parent_mem.decl_span.file_id == fid)
+                {
+                    matched_mod_sym = parent_mem;
+                    break;
+                }
+            }
+            if (matched_mod_sym) |mod_sym| {
+                if (mod_sym.flags.is_cfg_disabled) {
+                    is_ancestor_cfg_disabled = true;
+                    break;
+                }
+                if (mod_sym.name_text.len > 0) {
+                    try mod_segments.append(allocator, mod_sym.name_text);
+                }
+            }
+            cur_scope = cur_rec.parent;
+        }
+        if (is_ancestor_cfg_disabled) continue;
 
         const decoded_opt = symbol_resolver.decodeDr24PlainStringAlloc(allocator, sym.name_text) catch null;
-        defer if (decoded_opt) |buf| allocator.free(buf);
-        const display_name: []const u8 = if (decoded_opt) |unescaped| blk_disp: {
+        defer if (decoded_opt) |decoded_buf| allocator.free(decoded_buf);
+        const base_display_name: []const u8 = if (decoded_opt) |unescaped| blk_disp: {
             const disp_id = try db.interner.intern(unescaped);
             break :blk_disp db.interner.get(disp_id);
         } else if (sym.name_text.len >= 2 and
@@ -3207,13 +3471,27 @@ fn discoverTestOrBenchItems(
         else
             sym.name_text;
 
+        const display_name: []const u8 = if (mod_segments.items.len > 0) blk_qual: {
+            qualified_buf.clearRetainingCapacity();
+            var rev_idx: usize = mod_segments.items.len;
+            while (rev_idx > 0) {
+                rev_idx -= 1;
+                if (qualified_buf.items.len > 0) try qualified_buf.append(allocator, '.');
+                try qualified_buf.appendSlice(allocator, mod_segments.items[rev_idx]);
+            }
+            try qualified_buf.appendSlice(allocator, " :: ");
+            try qualified_buf.appendSlice(allocator, base_display_name);
+            const qual_id = try db.interner.intern(qualified_buf.items);
+            break :blk_qual db.interner.get(qual_id);
+        } else base_display_name;
+
         if (filter_pattern) |pat_str| {
             const matches_name = std.mem.indexOf(u8, display_name, pat_str) != null;
             const matches_path = std.mem.indexOf(u8, source_map.getFilePath(fid), pat_str) != null;
             if (!matches_name and !matches_path) continue;
         }
 
-        const attr_meta = try extractRunnerItemAttrMeta(db, fid, sym.cst_node, is_bench_sub);
+        const attr_meta = try extractRunnerItemAttrMeta(db, fid, sym.scope_id, sym.cst_node, is_bench_sub);
         if (attr_meta.is_ignored) continue;
 
         const sig = db.type_pool.getFnSignatureView(sym.type_id) orelse continue;
@@ -3359,11 +3637,33 @@ fn executeCxTestOrBenchSuite(
 ) !u8 {
     const is_bench_sub = exec_info.subcommand == .bench;
     const sub_label = if (is_bench_sub) "bench" else "test";
+    if (try rejectForbiddenUpdateSnapshots(sink, exec_info, environ_map, false)) {
+        try diag_renderer.renderAll(stderr_writer, sink);
+        return 1;
+    }
+    const prev_fuzz = db.active_fuzz_instrumented;
+    const prev_sim = db.is_sim_mode;
+    db.setFuzzInstrumented(exec_info.is_fuzz_enabled);
     const is_sim_requested = !is_bench_sub and
         (exec_info.is_sim_mode or exec_info.sim_seed != null or
             exec_info.sim_seeds != null or exec_info.is_sim_strict or exec_info.is_check_determinism);
-    if (is_sim_requested) {
-        db.setSimMode(true);
+    db.setSimMode(is_sim_requested);
+    if (db.active_fuzz_instrumented != prev_fuzz or db.is_sim_mode != prev_sim) {
+        var mounted_fids: std.ArrayListUnmanaged(mem.FileId) = .empty;
+        defer mounted_fids.deinit(allocator);
+        var src_it = db.source_inputs.keyIterator();
+        while (src_it.next()) |raw_fid_ptr| {
+            try mounted_fids.append(allocator, mem.FileId.fromInt(raw_fid_ptr.*));
+        }
+        std.mem.sort(mem.FileId, mounted_fids.items, {}, struct {
+            /// Orders mounted `FileId`s monotonically so `core` and `stdlib` resolve before user modules.
+            fn lessThan(_: void, lhs: mem.FileId, rhs: mem.FileId) bool {
+                return lhs.asInt() < rhs.asInt();
+            }
+        }.lessThan);
+        for (mounted_fids.items) |mfid| {
+            _ = try db.resolveSignatures(mfid);
+        }
     }
 
     // [1] Promote `W0332` nondeterministic `--sim` source warnings to fatal errors under `--sim-strict`:
@@ -3511,6 +3811,9 @@ fn executeCxTestOrBenchSuite(
                         if (sim_out.stderr_bytes.len > 0) try stderr_writer.writeAll(sim_out.stderr_bytes);
                     }
                     if (sim_out.has_trapped or sim_out.exit_code != 0) {
+                        if (sink.hasErrors()) {
+                            try diag_renderer.renderAll(stderr_writer, sink);
+                        }
                         return if (sim_out.exit_code > 0 and sim_out.exit_code <= 255)
                             @intCast(sim_out.exit_code)
                         else
@@ -3541,12 +3844,27 @@ fn executeCxTestOrBenchSuite(
                 }
             }
         }
-        try stdout_style.writeStatusHeader(stdout_writer, .success, Glyphs.SUCCESS, sub_label, primary_stem);
-        try stdout_writer.writeByte('\n');
+        if (!is_bench_sub or exec_info.bench_format == .table) {
+            try stdout_style.writeStatusHeader(stdout_writer, .success, Glyphs.SUCCESS, sub_label, primary_stem);
+            try stdout_writer.writeByte('\n');
+        }
         return 0;
     }
 
     if (discovered_items.items.len == 0) {
+        if (is_bench_sub and exec_info.bench_format != .table) {
+            if (exec_info.bench_format == .json) {
+                try stdout_writer.writeAll("{\"suite\":\"");
+                try writeJsonEscapedSlice(stdout_writer, primary_stem);
+                try stdout_writer.writeAll("\",\"benchmarks\":0}\n");
+            } else if (exec_info.bench_format == .csv) {
+                try stdout_writer.writeAll(
+                    "name,batch_iters,sample_count,outlier_count,min_ns,median_ns,mean_ns,stddev_ns," ++
+                        "mad_ns,scaled_mad_ns,p95_ns,p99_ns,throughput_bytes_sec,allocs_per_iter,bytes_per_iter,peak_live_bytes\n",
+                );
+            }
+            return 0;
+        }
         var zero_buf: [192]u8 = undefined;
         const zero_label = std.fmt.bufPrint(
             &zero_buf,
@@ -3580,6 +3898,8 @@ fn executeCxTestOrBenchSuite(
     defer async_shims_src.deinit(allocator);
     var runner_body_src: std.ArrayListUnmanaged(u8) = .empty;
     defer runner_body_src.deinit(allocator);
+    var fallback_panic_aliases: std.ArrayListUnmanaged(usize) = .empty;
+    defer fallback_panic_aliases.deinit(allocator);
     if (use_suite_finish) {
         try runner_body_src.appendSlice(allocator, "    var has_suite_failure: bool = false;\n");
     }
@@ -3755,6 +4075,7 @@ fn executeCxTestOrBenchSuite(
                 try runner_body_src.appendSlice(allocator, arg_sep);
                 const test_kvs = [_]struct { key: []const u8, val: ?[]const u8 }{
                     .{ .key = "should_panic", .val = item.attr_meta.should_panic_expr },
+                    .{ .key = "expected_panic_msg", .val = item.attr_meta.expected_panic_msg_expr },
                     .{ .key = "timeout_ms", .val = item.attr_meta.timeout_ms_expr },
                     .{ .key = "sim_liveness", .val = item.attr_meta.sim_liveness_expr },
                 };
@@ -3768,6 +4089,8 @@ fn executeCxTestOrBenchSuite(
                 }
                 try runner_body_src.appendSlice(allocator, ")");
                 try runner_body_src.appendSlice(allocator, fail_tail);
+            } else if (std.mem.eql(u8, item.attr_meta.should_panic_expr orelse "false", "true")) {
+                try fallback_panic_aliases.append(allocator, idx);
             } else if (item.is_async) {
                 if (item.is_fallible_result) {
                     const async_line = std.fmt.bufPrint(
@@ -3845,8 +4168,14 @@ fn executeCxTestOrBenchSuite(
                 ) catch unreachable;
                 try runner_body_src.appendSlice(allocator, pfx);
                 try appendEscapedCxStringBody(allocator, &runner_body_src, item.display_name);
-                const tail = std.fmt.bufPrint(&line_buf, "\", {s}){s}", .{ fn_alias_name, fail_tail }) catch unreachable;
-                try runner_body_src.appendSlice(allocator, tail);
+                const call_head = std.fmt.bufPrint(&line_buf, "\", {s}", .{fn_alias_name}) catch unreachable;
+                try runner_body_src.appendSlice(allocator, call_head);
+                if (item.attr_meta.prop_runs_expr) |runs_txt| {
+                    try runner_body_src.appendSlice(allocator, ", prop_runs: ");
+                    try runner_body_src.appendSlice(allocator, runs_txt);
+                }
+                try runner_body_src.appendSlice(allocator, ")");
+                try runner_body_src.appendSlice(allocator, fail_tail);
             } else if (item.is_fallible_result and has_cx_prop_res and !item.err_ty.isError()) {
                 const pfx = std.fmt.bufPrint(
                     &line_buf,
@@ -3855,8 +4184,14 @@ fn executeCxTestOrBenchSuite(
                 ) catch unreachable;
                 try runner_body_src.appendSlice(allocator, pfx);
                 try appendEscapedCxStringBody(allocator, &runner_body_src, item.display_name);
-                const tail = std.fmt.bufPrint(&line_buf, "\", {s}){s}", .{ fn_alias_name, fail_tail }) catch unreachable;
-                try runner_body_src.appendSlice(allocator, tail);
+                const call_head = std.fmt.bufPrint(&line_buf, "\", {s}", .{fn_alias_name}) catch unreachable;
+                try runner_body_src.appendSlice(allocator, call_head);
+                if (item.attr_meta.prop_runs_expr) |runs_txt| {
+                    try runner_body_src.appendSlice(allocator, ", prop_runs: ");
+                    try runner_body_src.appendSlice(allocator, runs_txt);
+                }
+                try runner_body_src.appendSlice(allocator, ")");
+                try runner_body_src.appendSlice(allocator, fail_tail);
             } else if (item.is_fallible_result) {
                 const prop_line = std.fmt.bufPrint(
                     &line_buf,
@@ -3992,10 +4327,68 @@ fn executeCxTestOrBenchSuite(
                 if (sim_out.stderr_bytes.len > 0) try stderr_writer.writeAll(sim_out.stderr_bytes);
             }
             if (sim_out.has_trapped or sim_out.exit_code != 0) {
+                if (sink.hasErrors()) {
+                    try diag_renderer.renderAll(stderr_writer, sink);
+                }
                 return if (sim_out.exit_code > 0 and sim_out.exit_code <= 255)
                     @intCast(sim_out.exit_code)
                 else
                     1;
+            }
+            for (fallback_panic_aliases.items) |panic_idx| {
+                const panic_item = discovered_items.items[panic_idx];
+                var panic_src: std.ArrayListUnmanaged(u8) = .empty;
+                defer panic_src.deinit(allocator);
+                try buildFallbackPanicRunnerSrc(
+                    allocator,
+                    async_mod_prefix,
+                    panic_item.is_async,
+                    panic_idx,
+                    &panic_src,
+                );
+                _ = try source_map.setOverlay(runner_path, panic_src.items, .root);
+                _ = try source_map.getLineIndex(runner_fid);
+                _ = try db.setInput(runner_fid, panic_src.items, .low);
+                var p_out = diff_oracle.runSimulatedVmOnDb(
+                    allocator,
+                    db,
+                    runner_fid,
+                    exec_info.is_release_mode,
+                    .{
+                        .io = io,
+                        .environ_map = &child_env,
+                        .vfs_source_map = source_map,
+                        .workspace_root = workspace_root,
+                        .extra_file_ids = target_fids,
+                        .comptime_step_limit = exec_info.comptime_step_limit,
+                        .sim_seed = iter_seed,
+                        .diagnostic_sink = sink,
+                    },
+                ) catch return 1;
+                defer p_out.deinit(allocator);
+                if (!p_out.has_trapped) {
+                    try stdout_style.writeStatusHeader(stderr_writer, .err, Glyphs.FAILURE, sub_label, panic_item.display_name);
+                    try stderr_writer.writeAll(" (expected panic did not occur)\n");
+                    return 1;
+                }
+                if (panic_item.attr_meta.expected_panic_msg_expr) |raw_exp_lit| {
+                    const dec_exp = symbol_resolver.decodeDr24PlainStringAlloc(allocator, raw_exp_lit) catch null;
+                    defer if (dec_exp) |dec_buf| allocator.free(dec_buf);
+                    const exp_sub: []const u8 = dec_exp orelse if (raw_exp_lit.len >= 2)
+                        raw_exp_lit[1 .. raw_exp_lit.len - 1]
+                    else
+                        raw_exp_lit;
+                    if (exp_sub.len > 0 and std.mem.indexOf(u8, p_out.stderr_bytes, exp_sub) == null) {
+                        try stdout_style.writeStatusHeader(stderr_writer, .err, Glyphs.FAILURE, sub_label, panic_item.display_name);
+                        try stderr_writer.print(" (panic message did not contain `{s}`)\n", .{exp_sub});
+                        return 1;
+                    }
+                }
+            }
+            if (fallback_panic_aliases.items.len > 0) {
+                _ = try source_map.setOverlay(runner_path, runner_src.items, .root);
+                _ = try source_map.getLineIndex(runner_fid);
+                _ = try db.setInput(runner_fid, runner_src.items, .low);
             }
             if (exec_info.is_check_determinism) {
                 var replay_out = diff_oracle.runSimulatedVmOnDb(
@@ -4137,12 +4530,97 @@ fn executeCxTestOrBenchSuite(
         return exit_status;
     }
 
-    if (is_bench_sub and exec_info.bench_format == .json) {
-        if (child_res.stdout.len == 0) {
-            try stdout_writer.print(
-                "{{\"suite\":\"{s}\",\"benchmarks\":{d}}}\n",
-                .{ primary_stem, discovered_items.items.len },
+    for (fallback_panic_aliases.items) |panic_idx| {
+        const panic_item = discovered_items.items[panic_idx];
+        var panic_src: std.ArrayListUnmanaged(u8) = .empty;
+        defer panic_src.deinit(allocator);
+        try buildFallbackPanicRunnerSrc(
+            allocator,
+            async_mod_prefix,
+            panic_item.is_async,
+            panic_idx,
+            &panic_src,
+        );
+        _ = try source_map.setOverlay(runner_path, panic_src.items, .root);
+        _ = try source_map.getLineIndex(runner_fid);
+        _ = try db.setInput(runner_fid, panic_src.items, .low);
+
+        const panic_exe_path = try std.fmt.allocPrint(
+            allocator,
+            "{s}/{s}_panic_{d}{s}",
+            .{ scratch_dir, primary_stem, panic_idx, active_target.executableExtension() },
+        );
+        defer allocator.free(panic_exe_path);
+        var panic_art = db.compileModuleArtifact(runner_fid, backend, .{
+            .module_name = primary_stem,
+            .extra_file_ids = target_fids,
+            .vfs_source_map = source_map,
+            .is_dev_got_enabled = false,
+            .artifact_kind = .executable,
+            .link_mode = exec_info.link_mode,
+            .extra_libs = extra_libs,
+            .lib_dirs = exec_info.lib_dirs,
+            .output_path = panic_exe_path,
+            .io = io,
+            .environ_map = environ_map,
+            .diagnostic_sink = sink,
+        }) catch {
+            try renderCompileFailureDiagnostics(
+                allocator,
+                db,
+                runner_fid,
+                target_fids,
+                exec_info.is_release_mode,
+                sink,
+                diag_renderer,
+                stderr_writer,
             );
+            return 1;
+        };
+        defer panic_art.deinit(allocator);
+
+        const panic_res = std.process.run(allocator, io, .{
+            .argv = &.{panic_exe_path},
+            .environ_map = &child_env,
+        }) catch return 1;
+        defer allocator.free(panic_res.stdout);
+        defer allocator.free(panic_res.stderr);
+        const did_panic = switch (panic_res.term) {
+            .exited => |status_code| status_code != 0,
+            else => true,
+        };
+        if (!did_panic) {
+            try stdout_style.writeStatusHeader(stderr_writer, .err, Glyphs.FAILURE, sub_label, panic_item.display_name);
+            try stderr_writer.writeAll(" (expected panic did not occur)\n");
+            return 1;
+        }
+        if (panic_item.attr_meta.expected_panic_msg_expr) |raw_exp_lit| {
+            const dec_exp = symbol_resolver.decodeDr24PlainStringAlloc(allocator, raw_exp_lit) catch null;
+            defer if (dec_exp) |dec_buf| allocator.free(dec_buf);
+            const exp_sub: []const u8 = dec_exp orelse if (raw_exp_lit.len >= 2)
+                raw_exp_lit[1 .. raw_exp_lit.len - 1]
+            else
+                raw_exp_lit;
+            if (exp_sub.len > 0 and std.mem.indexOf(u8, panic_res.stderr, exp_sub) == null) {
+                try stdout_style.writeStatusHeader(stderr_writer, .err, Glyphs.FAILURE, sub_label, panic_item.display_name);
+                try stderr_writer.print(" (panic message did not contain `{s}`)\n", .{exp_sub});
+                return 1;
+            }
+        }
+    }
+
+    if (is_bench_sub and exec_info.bench_format != .table) {
+        if (child_res.stdout.len == 0) {
+            if (exec_info.bench_format == .json) {
+                try stdout_writer.writeAll("{\"suite\":\"");
+                try writeJsonEscapedSlice(stdout_writer, primary_stem);
+                try stdout_writer.print("\",\"benchmarks\":{d}}}\n", .{discovered_items.items.len});
+            } else if (exec_info.bench_format == .csv) {
+                try stdout_writer.writeAll(
+                    "name,batch_iters,sample_count,outlier_count,min_ns,median_ns,mean_ns,stddev_ns," ++
+                        "mad_ns,scaled_mad_ns,p95_ns,p99_ns,throughput_bytes_sec,allocs_per_iter,bytes_per_iter,peak_live_bytes\n",
+                );
+            }
         }
         return 0;
     }
@@ -4188,6 +4666,10 @@ fn executePackageOrScriptWorkflow(
     const is_effective_frozen = exec_info.is_frozen or env_cfg.is_hermetic;
     const is_effective_locked = exec_info.is_locked or is_effective_frozen;
     const is_effective_offline = exec_info.is_offline or is_effective_frozen;
+    if (try rejectForbiddenUpdateSnapshots(sink, exec_info, environ_map, env_cfg.is_hermetic)) {
+        try diag_renderer.renderAll(stderr_writer, sink);
+        return 1;
+    }
 
     // [1] Parse existing `corex.lock` if present on disk:
     var lock_arena = mem.BumpArena.init(allocator);
@@ -4252,10 +4734,14 @@ fn executePackageOrScriptWorkflow(
     // Refresh `root_manifest_blake3` if unlocked auto-sync updated `corex.toml` on disk:
     var active_manifest_b3 = manifest_bundle.root_manifest_blake3;
     if (resolved.has_auto_synced_manifest and !manifest_bundle.is_script) {
-        const cfg_for_reload = symbol_resolver.CfgEnv.fromTargetSpec(
+        var cfg_for_reload = symbol_resolver.CfgEnv.fromTargetSpec(
             active_target,
             exec_info.subcommand == .@"test" or exec_info.subcommand == .bench,
         );
+        cfg_for_reload.is_fuzz_mode = exec_info.is_fuzz_enabled;
+        cfg_for_reload.is_sim_mode = exec_info.subcommand == .@"test" and
+            (exec_info.is_sim_mode or exec_info.sim_seed != null or
+                exec_info.sim_seeds != null or exec_info.is_sim_strict or exec_info.is_check_determinism);
         var reloaded = try pkg_manifest.loadWorkspaceManifestBundle(
             io,
             allocator,
@@ -4289,6 +4775,7 @@ fn executePackageOrScriptWorkflow(
         try db.setInternalCore(true);
     }
     db.setIncludeTests(exec_info.subcommand == .@"test" or exec_info.subcommand == .bench);
+    db.setFuzzInstrumented(exec_info.is_fuzz_enabled);
     db.setSimMode(
         exec_info.subcommand == .@"test" and
             (exec_info.is_sim_mode or exec_info.sim_seed != null or
@@ -5598,10 +6085,14 @@ fn tryExecutePackageOrScriptMode(
     if (!isCompileSubcommand(exec_info.subcommand)) return null;
     const diag_renderer = DiagnosticRenderer.init(source_map, interner, stderr_style);
     const active_target = exec_info.target_spec orelse codegen_abi.TargetSpec.host();
-    const cfg_env = symbol_resolver.CfgEnv.fromTargetSpec(
+    var cfg_env = symbol_resolver.CfgEnv.fromTargetSpec(
         active_target,
         exec_info.subcommand == .@"test" or exec_info.subcommand == .bench,
     );
+    cfg_env.is_fuzz_mode = exec_info.is_fuzz_enabled;
+    cfg_env.is_sim_mode = exec_info.subcommand == .@"test" and
+        (exec_info.is_sim_mode or exec_info.sim_seed != null or
+            exec_info.sim_seeds != null or exec_info.is_sim_strict or exec_info.is_check_determinism);
 
     var env_cfg = try resolveToolchainEnvConfig(allocator, environ_map);
     defer env_cfg.deinit(allocator);
@@ -7221,6 +7712,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                 if (extracted_str) |raw_max_len| {
                     if (parseBoundedU64Flag(raw_max_len, 1, 64 * 1024 * 1024)) |valid_len| {
                         fuzz_max_len = @intCast(valid_len);
+                        is_fuzz_enabled = true;
                     } else {
                         try sink.emit(.{
                             .code = .e0001_unknown_cli_flag,
@@ -7246,6 +7738,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                 if (extracted_str) |raw_runs| {
                     if (parseBoundedU64Flag(raw_runs, 1, std.math.maxInt(u64))) |valid_runs| {
                         fuzz_runs = valid_runs;
+                        is_fuzz_enabled = true;
                     } else {
                         try sink.emit(.{
                             .code = .e0001_unknown_cli_flag,
@@ -7271,6 +7764,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                 if (extracted_str) |raw_ftime| {
                     if (parseBoundedU64Flag(raw_ftime, 1, std.math.maxInt(u64))) |valid_ftime| {
                         fuzz_time_ms = valid_ftime;
+                        is_fuzz_enabled = true;
                     } else {
                         try sink.emit(.{
                             .code = .e0001_unknown_cli_flag,
@@ -7296,6 +7790,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                 if (extracted_str) |raw_fto| {
                     if (parseBoundedU64Flag(raw_fto, 1, std.math.maxInt(u64))) |valid_fto| {
                         fuzz_timeout_ms = valid_fto;
+                        is_fuzz_enabled = true;
                     } else {
                         try sink.emit(.{
                             .code = .e0001_unknown_cli_flag,
@@ -7321,6 +7816,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                 if (extracted_str) |raw_fshrink| {
                     if (parseBoundedU64Flag(raw_fshrink, 0, std.math.maxInt(u64))) |valid_fshrink| {
                         fuzz_shrink_time_ms = valid_fshrink;
+                        is_fuzz_enabled = true;
                     } else {
                         try sink.emit(.{
                             .code = .e0001_unknown_cli_flag,
@@ -7416,8 +7912,8 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                 &arg_idx,
                 "--format",
                 "",
-                "missing report format for `--format`; expected `table` or `json`",
-                "help: pass `--format=table` or `--format=json`",
+                "missing report format for `--format`; expected `table`, `json`, or `csv`",
+                "help: pass `--format=table`, `--format=json`, or `--format=csv`",
                 sink,
                 &extracted_str,
             )) {
@@ -7430,7 +7926,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                             .severity = .err,
                             .message = try std.fmt.allocPrint(
                                 arena_alloc,
-                                "invalid `--format` value `{s}`; expected `table` or `json`",
+                                "invalid `--format` value `{s}`; expected `table`, `json`, or `csv`",
                                 .{raw_bfmt},
                             ),
                         });
@@ -8649,6 +9145,11 @@ pub fn runCli(
                 }
             }
 
+            if (try rejectForbiddenUpdateSnapshots(&sink, effective_exec_info, environ_map, false)) {
+                try DiagnosticRenderer.init(&source_map, &interner, stderr_style).renderAll(stderr_writer, &sink);
+                return 1;
+            }
+
             if (try tryExecutePackageOrScriptMode(
                 allocator,
                 io,
@@ -8766,6 +9267,7 @@ pub fn runCli(
                 db.setIncludeTests(
                     effective_exec_info.subcommand == .@"test" or effective_exec_info.subcommand == .bench,
                 );
+                db.setFuzzInstrumented(effective_exec_info.is_fuzz_enabled);
                 db.setSimMode(
                     effective_exec_info.subcommand == .@"test" and
                         (effective_exec_info.is_sim_mode or effective_exec_info.sim_seed != null or

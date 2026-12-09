@@ -2206,6 +2206,7 @@ const RAW_HOST_NONDETERMINISTIC_FFI_SET = std.StaticStringMap(void).initComptime
     .{ "arc4random_buf", {} },
     .{ "arc4random_uniform", {} },
     .{ "clock_gettime", {} },
+    .{ "clock_gettime_nsec_np", {} },
     .{ "getentropy", {} },
     .{ "getrandom", {} },
     .{ "gettimeofday", {} },
@@ -4076,17 +4077,68 @@ fn findDirectRawSimBypassInBody(
 ) ?struct { site_tok: TokenIndex, callee_name: []const u8 } {
     for (body.blocks.items) |bb| {
         if (bb.terminator.kind == .call and bb.terminator.cond_or_val < body.calls.items.len) {
-            const cs = body.calls.items[bb.terminator.cond_or_val];
-            if (!cs.direct_symbol.isNone() and cs.direct_symbol.asInt() < sym_table.symbols.items.len) {
-                const csym = sym_table.getSymbol(cs.direct_symbol).*;
+            const call_site = body.calls.items[bb.terminator.cond_or_val];
+            const canon_sym = unwrapCanonicalSymbolIndex(sym_table, call_site.direct_symbol);
+            if (!canon_sym.isNone() and canon_sym.asInt() < sym_table.symbols.items.len) {
+                const csym = sym_table.getSymbol(canon_sym).*;
                 if ((csym.flags.is_extern or csym.decl_span.file_id.asInt() >= 0x7000_0000) and
-                    !csym.contract_flags.is_std_cap_boundary and
-                    RAW_HOST_NONDETERMINISTIC_FFI_SET.has(csym.name_text))
+                    !csym.contract_flags.is_std_cap_boundary)
                 {
-                    return .{ .site_tok = cs.origin_token, .callee_name = csym.name_text };
+                    if (RAW_HOST_NONDETERMINISTIC_FFI_SET.has(csym.name_text)) {
+                        return .{ .site_tok = call_site.origin_token, .callee_name = csym.name_text };
+                    }
+                    if (csym.contract_flags.has_link_name and csym.link_name_text.len > 0 and
+                        RAW_HOST_NONDETERMINISTIC_FFI_SET.has(csym.link_name_text))
+                    {
+                        return .{ .site_tok = call_site.origin_token, .callee_name = csym.link_name_text };
+                    }
                 }
             }
         }
+    }
+    return null;
+}
+
+/// Finds a non-`@std_cap_boundary` pointer/reference-to-integer cast in `body` leaking ASLR entropy (`W0332`).
+fn findDirectSimPtrToIntInBody(
+    body: *const MirBody,
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    is_root_test_body: bool,
+) ?TokenIndex {
+    const body_pkg = sym_table.getFilePackageId(body.file_id);
+    if (body_pkg == .std_core and !is_root_test_body) return null;
+    const inst_count = body.insts.len;
+    for (0..inst_count) |inst_i| {
+        const inst = body.getInst(MirValueId.fromInt(@intCast(inst_i)));
+        if (inst.op != .unary_op or inst.flags.is_synthetic) continue;
+        const uop: UnaryOpKind = @fromBackingInt(@intCast(inst.aux_u16));
+        if (uop != .ptr_cast) continue;
+        const dst_ty = pool.unwrapUnderlyingType(inst.type_id);
+        if (dst_ty.isError() or !dst_ty.isIntegerPrimitive()) continue;
+
+        const src_id = peelCopyValId(body, inst.operands.lhs);
+        if (src_id >= inst_count) continue;
+        const src_inst = body.getInst(MirValueId.fromInt(src_id));
+        if (src_inst.op == .const_scalar) continue;
+        if (src_inst.op == .unary_op and @as(UnaryOpKind, @fromBackingInt(@intCast(src_inst.aux_u16))) == .ptr_cast) {
+            const inner_id = peelCopyValId(body, src_inst.operands.lhs);
+            if (inner_id < inst_count) {
+                const inner_inst = body.getInst(MirValueId.fromInt(inner_id));
+                const inner_ty = pool.unwrapUnderlyingType(inner_inst.type_id);
+                if (inner_inst.op == .const_scalar or (!inner_ty.isError() and inner_ty.isIntegerPrimitive())) {
+                    continue;
+                }
+            }
+        }
+        const src_ty = pool.unwrapUnderlyingType(src_inst.type_id);
+        if (src_ty.isError() or src_ty.isPrimitiveOrSentinel()) continue;
+        const src_tag = pool.getTag(src_ty);
+        const is_addr_operand = src_tag == .ref_ty or src_tag == .mut_ref_ty or
+            src_tag == .raw_ptr_ty or src_tag == .fn_ty;
+        if (!is_addr_operand) continue;
+        if (body_pkg == .std_core and src_tag == .raw_ptr_ty) continue;
+        return if (inst_i < body.origin_tokens.items.len) body.origin_tokens.items[inst_i] else .none;
     }
     return null;
 }
@@ -4097,6 +4149,7 @@ fn emitNondeterministicSimSourceW0332(
     bodies: []const MirBody,
     slot_idx: u32,
     store: *const FnSummaryStore,
+    pool: *const InternPool,
     sym_table: *const SymbolTable,
     interner_opt: ?*const StringInterner,
     srec_opt: ?SymbolRecord,
@@ -4199,6 +4252,22 @@ fn emitNondeterministicSimSourceW0332(
                 if (cur_s != slot_idx) .{ .span = decl_span, .label = "simulation test declared here", .style = .secondary } else null,
                 null,
                 "route clock, PRNG, and concurrency operations through `context` (`sim_seam` `ReactorVTable`)",
+            );
+            return;
+        }
+        if (findDirectSimPtrToIntInBody(&bodies[cur_s], pool, sym_table, cur_s == slot_idx)) |cast_tok| {
+            const root_tok = if (cur_s == slot_idx) cast_tok else first_edge_tok[cur_s];
+            const prim_span = resolveTokenSpan(body.file_id, root_tok, config, decl_span);
+            try emitSastDiag(
+                sink,
+                .w0332_nondeterministic_sim_source,
+                .warning,
+                prim_span,
+                "deterministic simulation test casts pointer/reference to integer, leaking ASLR address entropy",
+                "pointer-to-integer cast leaks ASLR entropy in simulation test",
+                if (cur_s != slot_idx) .{ .span = decl_span, .label = "simulation test declared here", .style = .secondary } else null,
+                null,
+                "use index offsets or `context.rng()` rather than casting memory addresses to integers under `--sim`",
             );
             return;
         }
@@ -6725,6 +6794,9 @@ fn computeBodyProvenanceAndNllHorizonExt(
                 0xFFFF_FFFF_FFFF_FFFF
             else
                 0;
+            if (has_ret_prov) {
+                ret_mask |= computeGenericCarrierArgMask(body, pool, sym_table, call_site, inst_count);
+            }
             if (is_arg0_arena) ret_mask |= 1;
 
             if (ret_mask != 0 and call_site.call_borrows_len > 0) {
@@ -7304,12 +7376,15 @@ fn computeBodyProvenanceAndNllHorizonExt(
                         config,
                     );
                     const has_ret_prov = hasProvenanceCarrier(pool, sym_table, call_site.ret_ty);
-                    const ret_mask: u64 = if (callee_sum_opt) |csum|
+                    var ret_mask: u64 = if (callee_sum_opt) |csum|
                         csum.ret_provenance_mask
                     else if (has_ret_prov)
                         0xFFFF_FFFF_FFFF_FFFF
                     else
                         0;
+                    if (has_ret_prov) {
+                        ret_mask |= computeGenericCarrierArgMask(body, pool, sym_table, call_site, inst_count);
+                    }
 
                     for (0..call_site.args_len) |arg_i| {
                         const mode = body.call_arg_modes.items[call_site.modes_start + arg_i];
@@ -9643,6 +9718,49 @@ fn resolveCanonicalCallSymbol(sym_table: *const SymbolTable, call_site: mir.MirC
         }
     }
     return .none;
+}
+
+/// Computes a conservative argument bitmask for `.let_mode`/`.sink_mode` carrier args when a generic return `T` specializes to a carrier (`T2-01`).
+fn computeGenericCarrierArgMask(
+    body: *const MirBody,
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    call_site: mir.MirCallSite,
+    inst_count: usize,
+) u64 {
+    const canon_sym = resolveCanonicalCallSymbol(sym_table, call_site);
+    if (canon_sym.isNone() or canon_sym.asInt() >= sym_table.symbols.items.len) return 0;
+    const callee_fn_ty = pool.unwrapUnderlyingType(sym_table.getSymbol(canon_sym).type_id);
+    if (callee_fn_ty.isError()) return 0;
+    const fn_sig = pool.getFnSignatureView(callee_fn_ty) orelse return 0;
+    const raw_callee_ret_ty = fn_sig.ret_ty;
+    if (raw_callee_ret_ty.isError() or !pool.getFlags(raw_callee_ret_ty).has_type_vars) return 0;
+    if (hasProvenanceCarrier(pool, sym_table, raw_callee_ret_ty)) return 0;
+
+    var extra_mask: u64 = 0;
+    const arg_limit = @min(@as(usize, call_site.args_len), 64);
+    for (0..arg_limit) |arg_i| {
+        const mode = body.call_arg_modes.items[call_site.modes_start + arg_i];
+        if (mode != .let_mode and mode != .sink_mode) continue;
+        if (arg_i < fn_sig.param_types.len) {
+            const raw_param_ty = pool.unwrapUnderlyingType(TypeId.fromInt(fn_sig.param_types[arg_i]));
+            if (!raw_param_ty.isError() and pool.getTag(raw_param_ty) == .mut_ref_ty) {
+                const pointee_ty = pool.unwrapUnderlyingType(TypeId.fromInt(pool.getNode(raw_param_ty).lhs));
+                if (isArenaType(pool, sym_table, pointee_ty) or
+                    (pool.getTag(pointee_ty) != .slice_ty and !hasProvenanceCarrier(pool, sym_table, pointee_ty)))
+                {
+                    continue;
+                }
+            }
+        }
+        const word = body.extra_args.items[call_site.args_start + arg_i];
+        if (word >= inst_count) continue;
+        const arg_val_ty = body.getInst(MirValueId.fromInt(word)).type_id;
+        if (!arg_val_ty.isError() and hasProvenanceCarrier(pool, sym_table, arg_val_ty)) {
+            extra_mask |= (@as(u64, 1) << @intCast(arg_i));
+        }
+    }
+    return extra_mask;
 }
 
 /// Looks up the sparse `FfiFnContract` for `call_site` if it targets an annotated FFI/extern symbol.
@@ -23139,7 +23257,10 @@ fn runPass3SummaryContractsAndSandbox(
         if (has_non_send_async_state) {
             direct_concurrency_bits |= FnRegionSummary.INFERRED_ASYNC_NON_SEND_BIT;
         }
-        if (!contracts.is_std_cap_boundary and findDirectRawSimBypassInBody(body, sym_table) != null) {
+        if (!contracts.is_std_cap_boundary and
+            (findDirectRawSimBypassInBody(body, sym_table) != null or
+                findDirectSimPtrToIntInBody(body, pool, sym_table, false) != null))
+        {
             direct_concurrency_bits |= FnRegionSummary.INFERRED_RAW_SIM_BYPASS_BIT;
         }
         summaries[slot_usize].forwarded_cb_mask = cb_mask;
@@ -23338,7 +23459,7 @@ fn runPass3SummaryContractsAndSandbox(
                         const b_masks = extractBoundaryMasksForSymbol(srec, body.file_id, config);
                         const preserved_high = raw_bits &
                             (FnRegionSummary.INFERRED_THREAD_LOCAL_BIT | FnRegionSummary.INFERRED_ASYNC_NON_SEND_BIT);
-                        final_bits = ((raw_bits & ~b_masks.clears) | b_masks.emits) | preserved_high;
+                        final_bits = (((raw_bits & 0x0FFF) & ~b_masks.clears) | b_masks.emits) | preserved_high;
                     }
                 }
 
@@ -23996,6 +24117,7 @@ fn runPass3SummaryContractsAndSandbox(
                 bodies,
                 slot_idx,
                 &store,
+                pool,
                 sym_table,
                 interner_opt,
                 sym_opt,

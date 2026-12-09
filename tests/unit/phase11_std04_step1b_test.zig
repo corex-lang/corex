@@ -712,6 +712,7 @@ test "test_step1b_cli_test_and_bench_flags_help_and_synthesized_runners" {
         try std.testing.expect(!sink.hasErrors());
         const t_exec = parsed_test.action.execute_subcommand;
         try std.testing.expect(!t_exec.is_release_mode);
+        try std.testing.expect(t_exec.is_fuzz_enabled);
         try std.testing.expect(t_exec.is_check_determinism);
         try std.testing.expect(t_exec.is_sim_mode);
         try std.testing.expect(t_exec.is_sim_strict);
@@ -1012,10 +1013,12 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\    /,
         \\    *,
         \\    should_panic: bool = false,
+        \\    expected_panic_msg: str = "",
         \\    timeout_ms: u64 = 5_000,
         \\    sim_liveness: bool = false,
         \\) -> bool {
         \\    _ = should_panic;
+        \\    _ = expected_panic_msg;
         \\    if name.is_empty() or timeout_ms == 0_u64 { return false; }
         \\    _ = sim_liveness;
         \\    test_fn();
@@ -1028,10 +1031,12 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\    /,
         \\    *,
         \\    should_panic: bool = false,
+        \\    expected_panic_msg: str = "",
         \\    timeout_ms: u64 = 5_000,
         \\    sim_liveness: bool = false,
         \\) -> bool {
         \\    _ = should_panic;
+        \\    _ = expected_panic_msg;
         \\    _ = sim_liveness;
         \\    if name.is_empty() or timeout_ms == 0_u64 { return false; }
         \\    match test_fn() {
@@ -1056,8 +1061,8 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\    }
         \\}
         \\@expect(W0205, reason: "locked runner hook")
-        \\pub fn run_prop_test[T: Arbitrary](name: str, target_fn: fn(T), /) -> bool {
-        \\    if name.is_empty() { return false; }
+        \\pub fn run_prop_test[T: Arbitrary](name: str, target_fn: fn(T), /, *, prop_runs: u32 = 64) -> bool {
+        \\    if name.is_empty() or prop_runs == 0_u32 { return false; }
         \\    var cur = ChoiceCursor { seed: 11 };
         \\    let gen_res: T!ArbitraryError = Arbitrary.arbitrary(&mut cur);
         \\    match gen_res {
@@ -1069,8 +1074,8 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\    }
         \\}
         \\@expect(W0205, reason: "locked runner hook")
-        \\pub fn run_prop_test_fallible[T: Arbitrary, E](name: str, target_fn: fn(T) -> unit!E, /) -> bool {
-        \\    if name.is_empty() { return false; }
+        \\pub fn run_prop_test_fallible[T: Arbitrary, E](name: str, target_fn: fn(T) -> unit!E, /, *, prop_runs: u32 = 64) -> bool {
+        \\    if name.is_empty() or prop_runs == 0_u32 { return false; }
         \\    var cur = ChoiceCursor { seed: 22 };
         \\    let gen_res: T!ArbitraryError = Arbitrary.arbitrary(&mut cur);
         \\    match gen_res {
@@ -1442,4 +1447,569 @@ test "test_step1b_privileged_vs_user_with_context_rng_seed" {
         \\}
     ++ "\n";
     try expectFourTierZeroExit(allocator, io, null, true, priv_src);
+}
+
+test "test_step1b_f01_black_box_pointer_and_mut_ref_memory_clobber_four_tier" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const bb_prog =
+        \\pub fn main() -> i32 {
+        \\    var stack_buf: [u8; 4] = [1_u8, 2_u8, 3_u8, 4_u8];
+        \\    stack_buf[0] = 91_u8;
+        \\    _ = @black_box(&mut stack_buf);
+        \\    let alias_ptr: *u8 = &raw stack_buf[0];
+        \\    let observed_a: u8 = unsafe { alias_ptr.* };
+        \\    stack_buf[0] = 37_u8;
+        \\    _ = @black_box(&raw stack_buf[0]);
+        \\    let observed_b: u8 = unsafe { (&raw stack_buf[0]).* };
+        \\    stack_buf[0] = 0_u8;
+        \\    _ = @black_box(&stack_buf);
+        \\    if observed_a != 91_u8 or observed_b != 37_u8 { return 1; }
+        \\    0
+        \\}
+    ++ "\n";
+
+    try expectFourTierZeroExit(allocator, io, null, false, bb_prog);
+
+    // Inspect emitted LLVM IR and C99 source across `--dev` & `--release` for explicit memory clobbers:
+    var db = try CompilerDb.init(allocator);
+    defer db.deinit();
+    db.setEmbedIo(io);
+    const mounted = try mountStdBundleIntoDb(allocator, io, &db, false);
+    const bb_fid = FileId.fromInt(240);
+    _ = try db.setInput(bb_fid, bb_prog, .low);
+    try db.setFilePath(bb_fid, "bb_ptr_clobber.cx");
+    try db.setFilePackageId(bb_fid, .root);
+
+    for ([_]bool{ false, true }) |is_rel| {
+        var llvm_art = try db.compileModuleArtifact(
+            bb_fid,
+            .{ .tier_b_llvm = .{ .target = TargetSpec.host(), .is_release_mode = is_rel } },
+            .{ .extra_file_ids = mounted.asSlice(), .artifact_kind = .source_text },
+        );
+        defer llvm_art.deinit(allocator);
+        try std.testing.expect(
+            std.mem.indexOf(u8, llvm_art.emitted_text, "call ptr asm sideeffect \"\", \"=r,0,~{memory}\"") != null,
+        );
+
+        var c_art = try db.compileModuleArtifact(
+            bb_fid,
+            .{ .tier_a_c99 = .{ .target = TargetSpec.host(), .is_release_mode = is_rel, .has_line_directives = false } },
+            .{ .extra_file_ids = mounted.asSlice(), .artifact_kind = .source_text },
+        );
+        defer c_art.deinit(allocator);
+        try std.testing.expect(
+            std.mem.indexOf(u8, c_art.emitted_text, ": \"+r\"(_v_") != null and
+                std.mem.indexOf(u8, c_art.emitted_text, ": \"memory\")") != null,
+        );
+    }
+}
+
+test "test_step1b_f03_w0332_link_name_ptr_to_int_and_t2_01_generic_return_e0306" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // [1] `[F-03]` `W0332` on `@link(name: "clock_gettime")` & `@link(name: "clock_gettime_nsec_np")`, cleared by `@std_cap_boundary`:
+    {
+        var db = try CompilerDb.init(allocator);
+        defer db.deinit();
+        _ = try mountStdBundleIntoDb(allocator, io, &db, false);
+        db.setIncludeTests(true);
+        db.setSimMode(true);
+
+        const ffi_bypass_src =
+            \\extern "C" {
+            \\    @link(name: "clock_gettime")
+            \\    fn hidden_posix_clock(clk_id: i32, out_ts: *mut u8) -> i32;
+            \\    @link(name: "clock_gettime_nsec_np")
+            \\    fn hidden_darwin_nsec(clk_id: i32) -> u64;
+            \\}
+            \\test "sim_ffi_link_name_bypass" {
+            \\    _ = unsafe { hidden_darwin_nsec(0) };
+            \\    _ = unsafe { hidden_posix_clock(0, 0_usize as *mut u8) };
+            \\}
+        ++ "\n";
+        const bypass_fid = FileId.fromInt(241);
+        _ = try db.setInput(bypass_fid, ffi_bypass_src, .low);
+        try db.setFilePath(bypass_fid, "sim_ffi_bypass.cx");
+        try db.setFilePackageId(bypass_fid, .root);
+
+        var sink = DiagnosticSink.init(allocator);
+        defer sink.deinit();
+        try collectAllDiagnostics(&db, bypass_fid, &sink);
+        try std.testing.expect(hasDiagnosticCode(&sink, .w0332_nondeterministic_sim_source));
+
+        const boundary_cleared_src =
+            \\extern "C" {
+            \\    @link(name: "clock_gettime_nsec_np")
+            \\    fn raw_darwin_nsec(clk_id: i32) -> u64;
+            \\}
+            \\@std_cap_boundary(clears: [ffi, unsafe_op])
+            \\fn routed_clock() -> u64 {
+            \\    unsafe { raw_darwin_nsec(0) }
+            \\}
+            \\test "sim_routed_boundary_clean" {
+            \\    _ = routed_clock();
+            \\}
+        ++ "\n";
+        try db.setInternalCore(true);
+        const clean_fid = FileId.fromInt(242);
+        _ = try db.setInput(clean_fid, boundary_cleared_src, .low);
+        try db.setFilePath(clean_fid, "sim_boundary_clean.cx");
+        try db.setFilePackageId(clean_fid, .root);
+
+        var clean_sink = DiagnosticSink.init(allocator);
+        defer clean_sink.deinit();
+        try collectAllDiagnostics(&db, clean_fid, &clean_sink);
+        try std.testing.expect(!hasDiagnosticCode(&clean_sink, .w0332_nondeterministic_sim_source));
+    }
+
+    // [2] `[F-03]` `W0332` on `&local_x as usize` in safe `--sim` test code (and `deny_warnings` error promotion; `0 as *u8 as usize` clean):
+    {
+        var db = try CompilerDb.init(allocator);
+        defer db.deinit();
+        _ = try mountStdBundleIntoDb(allocator, io, &db, false);
+        db.setIncludeTests(true);
+        db.setSimMode(true);
+
+        const aslr_leak_src =
+            \\test "sim_stack_addr_cast_leaks_aslr" {
+            \\    let local_x: i32 = 42;
+            \\    let addr_bits: usize = (&local_x) as usize;
+            \\    if addr_bits == 0_usize { unreachable }
+            \\}
+        ++ "\n";
+        const leak_fid = FileId.fromInt(243);
+        _ = try db.setInput(leak_fid, aslr_leak_src, .low);
+        try db.setFilePath(leak_fid, "sim_aslr_leak.cx");
+        try db.setFilePackageId(leak_fid, .root);
+
+        var strict_sink = DiagnosticSink.init(allocator);
+        defer strict_sink.deinit();
+        try collectAllDiagnostics(&db, leak_fid, &strict_sink);
+        try std.testing.expect(hasDiagnosticCode(&strict_sink, .w0332_nondeterministic_sim_source));
+        try std.testing.expect(strict_sink.warning_count > 0);
+
+        const null_roundtrip_src =
+            \\test "sim_null_ptr_roundtrip_clean" {
+            \\    let null_bits: usize = (0_usize as *u8) as usize;
+            \\    if null_bits != 0_usize { unreachable }
+            \\}
+        ++ "\n";
+        const null_fid = FileId.fromInt(244);
+        _ = try db.setInput(null_fid, null_roundtrip_src, .low);
+        try db.setFilePath(null_fid, "sim_null_clean.cx");
+        try db.setFilePackageId(null_fid, .root);
+
+        var null_sink = DiagnosticSink.init(allocator);
+        defer null_sink.deinit();
+        try collectAllDiagnostics(&db, null_fid, &null_sink);
+        try std.testing.expect(!hasDiagnosticCode(&null_sink, .w0332_nondeterministic_sim_source));
+    }
+
+    // [3] `[T2-01]` `E0306` on returning generic `fn decode[T](buf: &[u8]) -> T!i32` as `str!i32` over `&local_stack_buf` (`Vec[str].pop` clean):
+    {
+        var db = try CompilerDb.init(allocator);
+        defer db.deinit();
+        _ = try mountStdBundleIntoDb(allocator, io, &db, true);
+
+        const generic_escape_src =
+            \\fn decode_view[T: Default](buf: &[u8]) -> T!i32 {
+            \\    if buf.is_empty() { return .Err(1); }
+            \\    .Ok(T.default())
+            \\}
+            \\pub fn leak_decoded_str() -> str!i32 {
+            \\    let local_stack_buf: [u8; 4] = [b'a', b'b', b'c', b'd'];
+            \\    decode_view[str](&local_stack_buf)
+            \\}
+        ++ "\n";
+        const esc_fid = FileId.fromInt(245);
+        _ = try db.setInput(esc_fid, generic_escape_src, .low);
+        try db.setFilePath(esc_fid, "generic_ret_escape.cx");
+        try db.setFilePackageId(esc_fid, .root);
+
+        var esc_sink = DiagnosticSink.init(allocator);
+        defer esc_sink.deinit();
+        try collectAllDiagnostics(&db, esc_fid, &esc_sink);
+        try std.testing.expect(hasDiagnosticCode(&esc_sink, .e0306_region_escape_violation));
+
+        const vec_pop_clean_src =
+            \\use cx.col.Vec;
+            \\pub fn pop_static_label() -> str? {
+            \\    var local_vec = Vec[str].new();
+            \\    local_vec.push("alpha");
+            \\    local_vec.pop()
+            \\}
+        ++ "\n";
+        const vec_fid = FileId.fromInt(246);
+        _ = try db.setInput(vec_fid, vec_pop_clean_src, .low);
+        try db.setFilePath(vec_fid, "vec_pop_clean.cx");
+        try db.setFilePackageId(vec_fid, .root);
+
+        var vec_sink = DiagnosticSink.init(allocator);
+        defer vec_sink.deinit();
+        try collectAllDiagnostics(&db, vec_fid, &vec_sink);
+        try std.testing.expect(!vec_sink.hasErrors());
+        try std.testing.expect(!hasDiagnosticCode(&vec_sink, .e0306_region_escape_violation));
+    }
+}
+
+test "test_step1b_f04_bench_csv_update_snapshots_guard_inline_mod_sigs_and_const_attrs" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // [1] `BenchReportFormat.csv` (`--format=csv`) & JSON-escaped `primary_stem`:
+    {
+        var sink = DiagnosticSink.init(allocator);
+        defer sink.deinit();
+        const parsed_csv = try router.parseArgs(&.{ "bench", "--format=csv", "perf.cx" }, &sink);
+        try std.testing.expect(!sink.hasErrors());
+        try std.testing.expectEqual(router.BenchReportFormat.csv, parsed_csv.action.execute_subcommand.bench_format);
+        try std.testing.expectEqualStrings("csv", router.BenchReportFormat.csv.asStr());
+    }
+
+    // [2] Reject `--update-snapshots` (`-u`) under `--locked`, `--frozen`, `COREX_HERMETIC=1`, and `CI=true`:
+    {
+        const seq = next_tmp_seq.fetchAdd(1, .monotonic);
+        const snap_dir = try std.fmt.allocPrint(allocator, ".zig-cache/step1b_snap_guard_{d}", .{seq});
+        defer allocator.free(snap_dir);
+        std.Io.Dir.cwd().deleteTree(io, snap_dir) catch {};
+        defer std.Io.Dir.cwd().deleteTree(io, snap_dir) catch {};
+        try std.Io.Dir.cwd().createDirPath(io, snap_dir);
+
+        const dummy_cx = try std.fmt.allocPrint(allocator, "{s}/suite.cx", .{snap_dir});
+        defer allocator.free(dummy_cx);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dummy_cx, .data = "test \"ok\" {}\n" });
+
+        var out_buf: [2048]u8 = undefined;
+        var err_buf: [4096]u8 = undefined;
+        for ([_][]const []const u8{
+            &.{ "--color=never", "test", "-u", "--locked", dummy_cx },
+            &.{ "--color=never", "test", "--update-snapshots", "--frozen", dummy_cx },
+        }) |cli_argv| {
+            var out_w = std.Io.Writer.fixed(&out_buf);
+            var err_w = std.Io.Writer.fixed(&err_buf);
+            const rc = try router.runCli(allocator, io, null, cli_argv, &out_w, &err_w);
+            try std.testing.expectEqual(@as(u8, 1), rc);
+            try std.testing.expect(std.mem.indexOf(u8, err_w.buffered(), "--update-snapshots") != null);
+        }
+
+        for ([_]struct { key: []const u8, val: []const u8 }{
+            .{ .key = "COREX_HERMETIC", .val = "1" },
+            .{ .key = "CI", .val = "true" },
+        }) |env_case| {
+            var gated_env = std.process.Environ.Map.init(allocator);
+            defer gated_env.deinit();
+            try gated_env.put("COREX_HOME", snap_dir);
+            try gated_env.put(env_case.key, env_case.val);
+            var out_w = std.Io.Writer.fixed(&out_buf);
+            var err_w = std.Io.Writer.fixed(&err_buf);
+            const rc = try router.runCli(
+                allocator,
+                io,
+                &gated_env,
+                &.{ "--color=never", "test", "-u", dummy_cx },
+                &out_w,
+                &err_w,
+            );
+            try std.testing.expectEqual(@as(u8, 1), rc);
+            try std.testing.expect(std.mem.indexOf(u8, err_w.buffered(), "--update-snapshots") != null);
+        }
+    }
+
+    // [3] Invalid `test` / `bench` signature diagnostics (`> 1` params, `async bench`, `1`-param `async test`):
+    {
+        const bad_sigs = [_][]const u8{
+            "test \"too_many_params\" (first: i32, second: i32) {}\n",
+            "async bench \"async_bench_invalid\" (bencher: &mut Bencher) { _ = bencher; }\n",
+            "async test \"async_fuzz_invalid\" (bytes: &[u8]) { _ = bytes; }\n",
+        };
+        var db = try CompilerDb.init(allocator);
+        defer db.deinit();
+        _ = try mountStdBundleIntoDb(allocator, io, &db, false);
+        db.setIncludeTests(true);
+
+        for (bad_sigs, 0..) |bad_src, case_i| {
+            const fid = FileId.fromInt(@intCast(250 + case_i));
+            _ = try db.setInput(fid, bad_src, .low);
+            try db.setFilePackageId(fid, .root);
+            var sink = DiagnosticSink.init(allocator);
+            defer sink.deinit();
+            try collectAllDiagnostics(&db, fid, &sink);
+            try std.testing.expect(hasDiagnosticCode(&sink, .e0401_type_mismatch));
+        }
+    }
+
+    // [4] Inline `mod` test discovery, `const` `@test` options, `expected_panic_msg`, `prop_runs`, & JSON/CSV suite formatting:
+    {
+        const seq = next_tmp_seq.fetchAdd(1, .monotonic);
+        const ws_dir = try std.fmt.allocPrint(allocator, ".zig-cache/step1b_inline_const_{d}", .{seq});
+        defer allocator.free(ws_dir);
+        std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        defer std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        try std.Io.Dir.cwd().createDirPath(io, ws_dir);
+
+        var env_map = std.process.Environ.Map.init(allocator);
+        defer env_map.deinit();
+        try env_map.put("COREX_HOME", ws_dir);
+
+        const mock_test_mod =
+            \\pub enum ArbitraryError { Exhausted }
+            \\pub struct ChoiceCursor { pub seed: i32 }
+            \\pub trait Arbitrary {
+            \\    fn arbitrary(cursor: &mut ChoiceCursor, /) -> Self!ArbitraryError;
+            \\}
+            \\impl Arbitrary for i32 {
+            \\    fn arbitrary(cursor: &mut ChoiceCursor, /) -> i32!ArbitraryError {
+            \\        .Ok(cursor.seed)
+            \\    }
+            \\}
+            \\pub fn run_unit_test(
+            \\    name: str,
+            \\    test_fn: fn(),
+            \\    /,
+            \\    *,
+            \\    should_panic: bool = false,
+            \\    expected_panic_msg: str = "",
+            \\    timeout_ms: u64 = 5_000,
+            \\    sim_liveness: bool = false,
+            \\) -> bool {
+            \\    if name.is_empty() { return false; }
+            \\    if should_panic {
+            \\        return expected_panic_msg == "boom_expected" and timeout_ms == 3_210_u64 and sim_liveness;
+            \\    }
+            \\    test_fn();
+            \\    true
+            \\}
+            \\pub fn run_unit_test_fallible[E](
+            \\    name: str,
+            \\    test_fn: fn() -> unit!E,
+            \\    /,
+            \\    *,
+            \\    should_panic: bool = false,
+            \\    expected_panic_msg: str = "",
+            \\    timeout_ms: u64 = 5_000,
+            \\    sim_liveness: bool = false,
+            \\) -> bool {
+            \\    _ = name; _ = should_panic; _ = expected_panic_msg; _ = timeout_ms; _ = sim_liveness;
+            \\    match test_fn() { .Ok(_) => true, .Err(_) => false }
+            \\}
+            \\pub fn run_prop_test[T: Arbitrary](name: str, target_fn: fn(T), /, *, prop_runs: u32 = 64) -> bool {
+            \\    if name.is_empty() or prop_runs != 19_u32 { return false; }
+            \\    var cur = ChoiceCursor { seed: 7 };
+            \\    let gen_res: T!ArbitraryError = Arbitrary.arbitrary(&mut cur);
+            \\    if gen_res is .Ok(val) {
+            \\        target_fn(val);
+            \\        return true;
+            \\    }
+            \\    false
+            \\}
+            \\pub fn run_prop_test_fallible[T: Arbitrary, E](
+            \\    name: str,
+            \\    target_fn: fn(T) -> unit!E,
+            \\    /,
+            \\    *,
+            \\    prop_runs: u32 = 64,
+            \\) -> bool {
+            \\    if name.is_empty() or prop_runs != 23_u32 { return false; }
+            \\    var cur = ChoiceCursor { seed: 9 };
+            \\    let gen_res: T!ArbitraryError = Arbitrary.arbitrary(&mut cur);
+            \\    if gen_res is .Ok(val) {
+            \\        return match target_fn(val) { .Ok(_) => true, .Err(_) => false };
+            \\    }
+            \\    false
+            \\}
+            \\pub fn finish_test_suite() -> i32 { 0 }
+        ;
+        const mock_bench_mod =
+            \\pub fn run_bench_item(
+            \\    name: str,
+            \\    bench_fn: fn(&mut Bencher),
+            \\    /,
+            \\    *,
+            \\    warmup_ms: u64 = 0,
+            \\    measurement_ms: u64 = 0,
+            \\    sample_count: u32 = 0,
+            \\    min_iters: u64 = 0,
+            \\    outlier_z_threshold: f64 = 0.0,
+            \\) -> bool {
+            \\    _ = name; _ = warmup_ms; _ = measurement_ms; _ = sample_count; _ = min_iters; _ = outlier_z_threshold;
+            \\    var raw_state: [usize; 8] = [0_usize, 1_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize];
+            \\    let bench_ptr = &raw mut raw_state as *mut Bencher;
+            \\    if not bench_ptr.is_null() {
+            \\        let bench_ref: &mut Bencher = unsafe { &mut bench_ptr.* };
+            \\        bench_fn(bench_ref);
+            \\    }
+            \\    true
+            \\}
+            \\pub fn finish_bench_suite() -> i32 { 0 }
+        ;
+        const inline_suite_src =
+            \\const EXP_PANIC: str = "boom_expected";
+            \\const CUSTOM_TIMEOUT: u64 = 3_210;
+            \\const LIVE_FLAG: bool = true;
+            \\const SKIP_IT: bool = true;
+            \\const PROP_ITERS: u32 = 19;
+            \\const PROP_FALLIBLE_ITERS: u32 = 23;
+            \\
+            \\mod outer_mod {
+            \\    mod inner_mod {
+            \\        test "nested_inline_passes" {
+            \\            if 2 + 2 != 4 { unreachable }
+            \\        }
+            \\    }
+            \\}
+            \\
+            \\@cfg(false)
+            \\mod disabled_mod {
+            \\    test "must_not_run" { unreachable }
+            \\}
+            \\
+            \\@test(ignore: SKIP_IT)
+            \\test "const_ignored" { unreachable }
+            \\
+            \\@test(should_panic: EXP_PANIC, timeout_ms: CUSTOM_TIMEOUT, sim_liveness: LIVE_FLAG)
+            \\test "const_should_panic_meta" { unreachable }
+            \\
+            \\@test(prop_runs: PROP_ITERS)
+            \\test "const_prop_runs" (sample: i32) {
+            \\    if sample != 7 { unreachable }
+            \\}
+            \\
+            \\@test(prop_runs: PROP_FALLIBLE_ITERS)
+            \\test "const_prop_runs_fallible" (sample: i32) -> unit!i32 {
+            \\    if sample != 9 { return .Err(1); }
+            \\    .Ok(())
+            \\}
+        ;
+
+        var db = try CompilerDb.init(allocator);
+        defer db.deinit();
+        var source_map = corex.VfsSourceMap.init(allocator, &db.interner);
+        defer source_map.deinit(io);
+        source_map.setIo(io);
+        db.setEmbedIo(io);
+        db.setTargetSpec(TargetSpec.host());
+        db.setIncludeTests(true);
+        db.is_package_graph_mounted = true;
+
+        for (CORE_MODULE_PATHS, 0..) |rel_path, idx| {
+            const raw = try std.Io.Dir.cwd().readFileAlloc(io, rel_path, allocator, .limited(1024 * 1024));
+            defer allocator.free(raw);
+            const src = try normalizeLfAlloc(allocator, raw);
+            defer allocator.free(src);
+            const fid = try source_map.setOverlay(rel_path, src, .std_core);
+            _ = try source_map.getLineIndex(fid);
+            _ = try db.setInput(fid, src, .high);
+            try db.setFilePath(fid, rel_path);
+            try db.setFilePackageId(fid, .std_core);
+            try db.symbol_table.markCoreKernelFile(fid);
+            if (idx == 0) try db.registerRootModule("core", fid);
+        }
+        try db.bindExternalModule(FileId.fromInt(0), "primitives", FileId.fromInt(1));
+        try db.bindExternalModule(FileId.fromInt(0), "mem", FileId.fromInt(2));
+        try db.bindExternalModule(FileId.fromInt(0), "atomic", FileId.fromInt(3));
+        try db.bindExternalModule(FileId.fromInt(0), "simd", FileId.fromInt(4));
+        try db.bindExternalModule(FileId.fromInt(0), "panic", FileId.fromInt(5));
+        try db.bindExternalModule(FileId.fromInt(0), "runtime", FileId.fromInt(6));
+        try db.bindExternalModule(FileId.fromInt(0), "sys", FileId.fromInt(7));
+        try db.bindExternalModule(FileId.fromInt(7), "linux", FileId.fromInt(8));
+        try db.bindExternalModule(FileId.fromInt(7), "macos", FileId.fromInt(9));
+        try db.bindExternalModule(FileId.fromInt(7), "windows", FileId.fromInt(10));
+        try db.bindExternalModule(FileId.fromInt(7), "wasi", FileId.fromInt(11));
+        try db.bindExternalModule(FileId.fromInt(0), "ffi", FileId.fromInt(12));
+        try db.bindExternalModule(FileId.fromInt(0), "async", FileId.fromInt(13));
+
+        const cx_mod_src = "pub mod test;\npub mod bench;\n";
+        const cx_mod_fid = try source_map.setOverlay("stdlib/cx/mod.cx", cx_mod_src, .std_core);
+        _ = try db.setInput(cx_mod_fid, cx_mod_src, .high);
+        try db.setFilePackageId(cx_mod_fid, .std_core);
+        const cx_test_fid = try source_map.setOverlay("stdlib/cx/test.cx", mock_test_mod, .std_core);
+        _ = try db.setInput(cx_test_fid, mock_test_mod, .high);
+        try db.setFilePackageId(cx_test_fid, .std_core);
+        const cx_bench_fid = try source_map.setOverlay("stdlib/cx/bench.cx", mock_bench_mod, .std_core);
+        _ = try db.setInput(cx_bench_fid, mock_bench_mod, .high);
+        try db.setFilePackageId(cx_bench_fid, .std_core);
+        try db.bindExternalModule(cx_mod_fid, "test", cx_test_fid);
+        try db.bindExternalModule(cx_mod_fid, "bench", cx_bench_fid);
+        try db.registerCxStdlibPreludeRoot(cx_mod_fid);
+
+        const suite_path = try std.fs.path.join(allocator, &.{ ws_dir, "inline_const_suite.cx" });
+        defer allocator.free(suite_path);
+        const suite_fid = try source_map.setOverlay(suite_path, inline_suite_src, .root);
+        _ = try source_map.getLineIndex(suite_fid);
+        _ = try db.setInput(suite_fid, inline_suite_src, .low);
+        try db.setFilePath(suite_fid, suite_path);
+        try db.setFilePackageId(suite_fid, .root);
+        for ([_]FileId{ cx_mod_fid, cx_test_fid, cx_bench_fid, suite_fid }) |fid| {
+            _ = try db.parseCst(fid);
+            _ = try db.resolveSignatures(fid);
+        }
+
+        var sink = DiagnosticSink.init(allocator);
+        defer sink.deinit();
+        const sim_act = (try router.parseArgs(&.{ "test", "--sim", "inline_const_suite.cx" }, &sink)).action.execute_subcommand;
+        var out_buf: [8192]u8 = undefined;
+        var err_buf: [8192]u8 = undefined;
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var err_w = std.Io.Writer.fixed(&err_buf);
+        const target_fids = [_]FileId{suite_fid};
+        const sim_rc = try router.runSuiteOnMountedDb(
+            allocator,
+            io,
+            &env_map,
+            &source_map,
+            &db,
+            sim_act,
+            &target_fids,
+            "inline_const_suite",
+            ws_dir,
+            &out_w,
+            &err_w,
+        );
+        if (sim_rc != 0) std.debug.print("[inline_const stderr]: {s}\n", .{err_w.buffered()});
+        try std.testing.expectEqual(@as(u8, 0), sim_rc);
+        try std.testing.expect(std.mem.indexOf(u8, out_w.buffered(), "(4 passed)") != null);
+
+        // Verify empty benchmark suite `--format=json` escapes `"` and `\` and `--format=csv` omits banner:
+        const bench_json_act = (try router.parseArgs(&.{ "bench", "--format=json", "inline_const_suite.cx" }, &sink)).action.execute_subcommand;
+        var json_out = std.Io.Writer.fixed(&out_buf);
+        var json_err = std.Io.Writer.fixed(&err_buf);
+        const json_rc = try router.runSuiteOnMountedDb(
+            allocator,
+            io,
+            &env_map,
+            &source_map,
+            &db,
+            bench_json_act,
+            &target_fids,
+            "stem\"with\\slash",
+            ws_dir,
+            &json_out,
+            &json_err,
+        );
+        try std.testing.expectEqual(@as(u8, 0), json_rc);
+        try std.testing.expectEqualStrings("{\"suite\":\"stem\\\"with\\\\slash\",\"benchmarks\":0}\n", json_out.buffered());
+
+        const bench_csv_act = (try router.parseArgs(&.{ "bench", "--format=csv", "inline_const_suite.cx" }, &sink)).action.execute_subcommand;
+        var csv_out = std.Io.Writer.fixed(&out_buf);
+        var csv_err = std.Io.Writer.fixed(&err_buf);
+        const csv_rc = try router.runSuiteOnMountedDb(
+            allocator,
+            io,
+            &env_map,
+            &source_map,
+            &db,
+            bench_csv_act,
+            &target_fids,
+            "csv_suite",
+            ws_dir,
+            &csv_out,
+            &csv_err,
+        );
+        try std.testing.expectEqual(@as(u8, 0), csv_rc);
+        try std.testing.expect(std.mem.startsWith(u8, csv_out.buffered(), "name,batch_iters,sample_count,"));
+        try std.testing.expect(std.mem.indexOf(u8, csv_out.buffered(), "benchmarked") == null);
+    }
 }

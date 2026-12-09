@@ -5427,7 +5427,7 @@ test "test_lsp_multiline_wide_hover_sig_disjoint_fmt_hunks_and_viewport_sem_rang
     try std.testing.expect(range_data.len >= 20);
 }
 
-test "phase10_lsp: post-impl test body hover/tokens, test keyword, and @cfg predicate hover/tokens" {
+test "test_lsp_post_impl_test_body_hover_tokens_test_keyword_and_cfg_predicate_hover" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -5636,7 +5636,7 @@ test "phase10_lsp: post-impl test body hover/tokens, test keyword, and @cfg pred
     try std.testing.expect(saw_ue_var_in_fstr);
 }
 
-test "LSP hover renders \\u and \\x character escapes and retired ✗ attributes" {
+test "test_lsp_hover_renders_unicode_and_hex_character_escapes_and_retired_attributes" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 

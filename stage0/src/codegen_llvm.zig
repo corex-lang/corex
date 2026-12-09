@@ -1157,12 +1157,16 @@ fn formatLlvmGlobalIdent(allocator: std.mem.Allocator, raw_name: []const u8) ![]
     return std.fmt.allocPrint(allocator, "@\"{s}\"", .{escaped});
 }
 
-/// Resolves `(def_id, sym_idx)` to a 0-based index in `emitter.input.bodies` (`null` if external).
+/// Resolves `(def_id, raw_sym_idx)` to a 0-based index in `emitter.input.bodies` (`null` if external).
 fn resolveBodyIndex(
     emitter: *const LlvmModuleEmitter,
     def_id: DefId,
-    sym_idx: SymbolIndex,
+    raw_sym_idx: SymbolIndex,
 ) ?u32 {
+    const sym_idx = if (!raw_sym_idx.isNone())
+        emitter.input.sym_table.unwrapAliasSymbolIdx(raw_sym_idx)
+    else
+        .none;
     if (!sym_idx.isNone()) {
         if (emitter.sym_to_body.get(sym_idx.asInt())) |found_sym| return found_sym;
         if (sym_idx.asInt() < emitter.input.sym_table.symbols.items.len) {
@@ -21456,10 +21460,17 @@ fn emitStd01IntrinsicOpLlvm(
                 const src_val_ty = try formatLlvmValueType(emitter, src_raw_ty);
                 defer emitter.allocator.free(src_val_ty);
                 if (is_direct_reg and std.mem.eql(u8, val_ty, src_val_ty)) {
-                    try state.print(
-                        "  %_v_{d} = call {s} asm sideeffect \"\", \"=r,0\"({s} {s})\n",
-                        .{ dst_raw, val_ty, val_ty, src_ssa },
-                    );
+                    if (std.mem.eql(u8, val_ty, "ptr")) {
+                        try state.print(
+                            "  %_v_{d} = call ptr asm sideeffect \"\", \"=r,0,~{{memory}}\"(ptr {s})\n",
+                            .{ dst_raw, src_ssa },
+                        );
+                    } else {
+                        try state.print(
+                            "  %_v_{d} = call {s} asm sideeffect \"\", \"=r,0\"({s} {s})\n",
+                            .{ dst_raw, val_ty, val_ty, src_ssa },
+                        );
+                    }
                 } else if (is_small_int_reg and std.mem.eql(u8, val_ty, src_val_ty)) {
                     const t_id = state.nextTmp();
                     try state.print(
@@ -24842,12 +24853,13 @@ fn emitSingleChunkThunkLlvm(emitter: *LlvmModuleEmitter, cthunk: ChunkThunkSpecL
     const is_result_ret = !callee_ret_ty.isPrimitiveOrSentinel() and
         emitter.input.pool.getNode(callee_ret_ty).tag == .result_ty;
     if (callee_recipe.swifterror_kind != .none) {
-        try state.writeAll(
-            "  %_ct_ce = load ptr, ptr %_cx_call_err, align 8\n" ++
-                "  %_ct_ci = ptrtoint ptr %_ct_ce to i64\n" ++
-                "  %_ct_he = icmp ne i64 %_ct_ci, 0\n" ++
+        try state.print(
+            "  %_ct_ce = load ptr, ptr %_cx_call_err, align {d}\n" ++
+                "  %_ct_ci = ptrtoint ptr %_ct_ce to {s}\n" ++
+                "  %_ct_he = icmp ne {s} %_ct_ci, 0\n" ++
                 "  br i1 %_ct_he, label %ct_err, label %ct_ok\n" ++
                 "ct_err:\n",
+            .{ emitter.cfg.target.ptrBytes(), ptr_int, ptr_int },
         );
         state.setLabelOwned(try emitter.allocator.dupe(u8, "ct_err"));
         if (is_result_ret and !(try isZeroSizedType(emitter, callee_ret_ty))) {
@@ -25646,7 +25658,53 @@ fn compileLlvmIrWithDriver(
         return allocator.dupe(u8, out_path) catch return error.OutOfMemory;
     }
 
-    if (!cfg.is_fuzz_instrumented or input.artifact_kind != .executable) {
+    var shim_obj_owned: ?[]u8 = null;
+    defer if (shim_obj_owned) |so_p| allocator.free(so_p);
+    if (cfg.is_fuzz_instrumented and input.artifact_kind != .static_library) {
+        const has_user_sancov = codegen_c.hasUserDefinedSanCovRuntime(input);
+        if (!has_user_sancov or cfg.target.isWindows()) {
+            const shim_c_path = std.fmt.allocPrint(allocator, "{s}/sancov_shim.c", .{scratch_dir}) catch
+                return error.OutOfMemory;
+            defer allocator.free(shim_c_path);
+            const shim_obj_path = std.fmt.allocPrint(
+                allocator,
+                "{s}/sancov_shim{s}",
+                .{ scratch_dir, cfg.target.objectExtension() },
+            ) catch return error.OutOfMemory;
+            shim_obj_owned = shim_obj_path;
+
+            const shim_src = if (has_user_sancov)
+                codegen_c.SANCOV_WIN32_ANCHORS_C_SOURCE
+            else
+                codegen_c.SANCOV_STANDALONE_FALLBACK_C_SOURCE;
+            codegen_abi.atomicWriteOutputFile(io, allocator, shim_c_path, shim_src) catch
+                return error.BackendFailure;
+            var shim_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer shim_argv.deinit(allocator);
+            shim_argv.appendSlice(allocator, &.{
+                zig_exe,
+                "cc",
+                "-c",
+                "-target",
+                zig_triple,
+                "-std=c99",
+                "-O2",
+            }) catch return error.OutOfMemory;
+            if (cfg.target.isFreestanding() or is_sdkless_msvc_obj) {
+                shim_argv.appendSlice(allocator, &.{ "-ffreestanding", "-nostdlib" }) catch return error.OutOfMemory;
+            }
+            if (input.artifact_kind == .shared_library and !cfg.target.isWasm() and !cfg.target.isWindows()) {
+                shim_argv.append(allocator, "-fPIC") catch return error.OutOfMemory;
+            }
+            shim_argv.appendSlice(allocator, &.{ shim_c_path, "-o", shim_obj_path }) catch return error.OutOfMemory;
+            codegen_c.runZigCcCommand(allocator, io, input.environ_map, input.diagnostic_sink, shim_argv.items) catch
+                return error.CompilerDriverFailed;
+        }
+    }
+
+    if (!cfg.is_fuzz_instrumented or cfg.target.isFreestanding() or
+        input.artifact_kind != .executable or input.link_mode != .auto)
+    {
         var merged_libs: std.ArrayListUnmanaged([]const u8) = .empty;
         defer merged_libs.deinit(allocator);
         merged_libs.appendSlice(allocator, input.extra_libs) catch return error.OutOfMemory;
@@ -25662,15 +25720,22 @@ fn compileLlvmIrWithDriver(
                 merged_libs.append(allocator, lib_name) catch return error.OutOfMemory;
             }
         }
+        var link_objs_buf: [2][]const u8 = .{ mod_obj_path, "" };
+        var link_objs_len: usize = 1;
+        if (shim_obj_owned) |so_path| {
+            link_objs_buf[1] = so_path;
+            link_objs_len = 2;
+        }
 
         codegen_link.linkCrossTarget(io, allocator, .{
             .target = cfg.target,
-            .object_paths = &.{mod_obj_path},
+            .object_paths = link_objs_buf[0..link_objs_len],
             .output_path = out_path,
             .artifact_kind = input.artifact_kind,
             .link_mode = input.link_mode,
             .is_release_mode = cfg.is_release_mode,
             .has_dwarf_tables = has_dwarf_tables,
+            .is_fuzz_instrumented = cfg.is_fuzz_instrumented,
             .is_nostdlib = cfg.target.isFreestanding(),
             .extra_libs = merged_libs.items,
             .lib_dirs = input.lib_dirs,
@@ -25710,42 +25775,8 @@ fn compileLlvmIrWithDriver(
         link_argv.append(allocator, "-Wl,--compress-debug-sections=zstd") catch return error.OutOfMemory;
     }
     link_argv.append(allocator, mod_obj_path) catch return error.OutOfMemory;
-
-    var shim_obj_owned: ?[]u8 = null;
-    defer if (shim_obj_owned) |so_p| allocator.free(so_p);
-    if (cfg.is_fuzz_instrumented) {
-        const has_user_sancov = codegen_c.hasUserDefinedSanCovRuntime(input);
-        if (!has_user_sancov or cfg.target.isWindows()) {
-            const shim_c_path = std.fmt.allocPrint(allocator, "{s}/sancov_shim.c", .{scratch_dir}) catch
-                return error.OutOfMemory;
-            defer allocator.free(shim_c_path);
-            const shim_obj_path = std.fmt.allocPrint(
-                allocator,
-                "{s}/sancov_shim{s}",
-                .{ scratch_dir, cfg.target.objectExtension() },
-            ) catch return error.OutOfMemory;
-            shim_obj_owned = shim_obj_path;
-
-            const shim_src = if (has_user_sancov)
-                codegen_c.SANCOV_WIN32_ANCHORS_C_SOURCE
-            else
-                codegen_c.SANCOV_STANDALONE_FALLBACK_C_SOURCE;
-            codegen_abi.atomicWriteOutputFile(io, allocator, shim_c_path, shim_src) catch
-                return error.BackendFailure;
-            codegen_c.runZigCcCommand(allocator, io, input.environ_map, input.diagnostic_sink, &.{
-                zig_exe,
-                "cc",
-                "-c",
-                "-target",
-                zig_triple,
-                "-std=c99",
-                "-O2",
-                shim_c_path,
-                "-o",
-                shim_obj_path,
-            }) catch return error.CompilerDriverFailed;
-            link_argv.append(allocator, shim_obj_path) catch return error.OutOfMemory;
-        }
+    if (shim_obj_owned) |so_path| {
+        link_argv.append(allocator, so_path) catch return error.OutOfMemory;
     }
 
     codegen_c.appendFuzzLinkLibsAndDirs(

@@ -1752,7 +1752,7 @@ pub fn render_bench_csv(out: &mut Writer, results: &[(str, BenchStats)], /) -> u
 
 // --------- Synthesized `cli/router.zig` Runner Hooks ----------
 /| Executes an infallible `bench` item synthesized by `corex bench` (`stage0/src/cli/router.zig`).
-@expect(W0205, reason: "locked cli/router.zig bench runner hook")
+@expect(bool-predicate-naming, reason: "locked cli/router.zig bench runner hook")
 pub fn run_bench_item(
     name: str,
     bench_fn: fn(&mut Bencher),
@@ -1785,7 +1785,7 @@ pub fn run_bench_item(
 }
 
 /| Executes a fallible `bench "…" -> unit!E` item synthesized by `corex bench` (`stage0/src/cli/router.zig`).
-@expect(W0205, reason: "locked cli/router.zig bench runner hook")
+@expect(bool-predicate-naming, reason: "locked cli/router.zig bench runner hook")
 pub fn run_bench_item_fallible[E](
     name: str,
     bench_fn: fn(&mut Bencher) -> unit!E,

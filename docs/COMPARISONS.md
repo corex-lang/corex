@@ -111,7 +111,7 @@ CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swi
 
 -   **Zero-Heap `@cli_command` DFA & Monochrome Unicode Renderer (`cx.cli`):** Compiles `@cli_command`, `@cli_subcommand`, `@arg`, and `@flag` schemas into `.rodata` help menus and `bash`/`zsh`/`fish`/`pwsh` completions at `comptime` (`E0510` on duplicate/unsorted flags), parses `argv` with `0` heap allocations (`195 B` stack OSA `<= 2` typo suggestions), and renders 8-lane multiline diagnostics, box tables, and `@no_alloc` Myers unified diffs (`< 4 KB` freestanding `.wasm`, `~71 KiB` native CLI).
 -   **`simdjson`-Class 64-Byte Tape JSON, Lossless `#soa` TOML v1.1 & `@secret`-Safe `@derive` (`cx.serde`):** Unifies zero-copy `8 B` `TapeWord` JSON (`4 x Simd[u8, 16]` + borrow-free SWAR, `Schubfach` / `Eisel–Lemire` floats, bounded LSP `Content-Length` framing), lossless `#soa` `8 B` `TomlToken` + `16 B` `TomlCstNode` TOML v1.1 (`TomlEditor` surgical edits preserving every `#` comment), and OOM-DoS-capped LEB128/ZigZag binary wire encoding – while rejecting `@secret` serialization at compile time (`E0402`).
--   **FoundationDB-Style `--sim`, `SanCov` + `TORC8` `--fuzz` & `1.4826 * MAD` `corex bench` (`cx.test`, `cx.bench`):** Executes multi-seed deterministic virtual-clock, `SimVfs` crash-rollback, and `0..N_alloc` `System`+`Arena` OOM countdown simulations (`W0332` under `--sim-strict`), greybox `SanCov` + `TORC8` I2S fuzzing with `@derive(Arbitrary)` `ChoiceSpan` 5-pass internal shortlex shrinking, and `@no_alloc` MAD-trimmed microbenchmarks reporting `allocs/op`, `Peak Mem`, and untrimmed `P95`/`P99` tail latencies.
+-   **FoundationDB-Style `--sim`, `SanCov` + `TORC8` `--fuzz` & `1.4826 * MAD` `corex bench` (`cx.test`, `cx.bench`):** Executes multi-seed deterministic virtual-clock, `SimVfs` crash-rollback, and `0..N_alloc` `System`+`Arena` OOM countdown simulations (`W0332` under `--sim-strict`), graybox `SanCov` + `TORC8` I2S fuzzing with `@derive(Arbitrary)` `ChoiceSpan` 5-pass internal shortlex shrinking, and `@no_alloc` MAD-trimmed microbenchmarks reporting `allocs/op`, `Peak Mem`, and untrimmed `P95`/`P99` tail latencies.
 
 ---
 
@@ -501,7 +501,7 @@ pub fn write_status(out: &mut Writer, hdr: FrameHeader?, node: str) -> unit!IoEr
     let seq_num = if hdr is .Some(active) => active.seq else 0_u64;
     out.print(
         f#"
-            {"node": "{node}", "state": "{state}", "seq": {seq_num}}
+            {{"node": "{node}", "state": "{state}", "seq": {seq_num}}}
             "#,
     )
 }
@@ -558,47 +558,62 @@ pub fn run_sandboxed_tool(sandbox_root: Path, rel_cfg: str, tool_exe: Path) -> O
 
 use cx.cli;
 use cx.mem.Arena;
-use cx.serde.{self, json};
+use cx.serde.{self, json, toml};
 use cx.str.String;
 use cx.test.assert_eq;
 
+/| Command-line options parsed into stack memory with zero heap allocations.
 @derive(Copy, Equatable)
 @cli_command(name: "cx-serve", version: "0.1.0", about: "Zero-alloc CLI demo")
 pub struct ServeOpts {
+    /| Worker thread count (`-j` / `--jobs`).
     @arg(short: .Some('j'), long: "jobs", value_name: "N", help: "Worker threads")
     pub jobs: u16 = 4,
+    /| Suppresses startup status banner (`-q` / `--quiet` / `--no-quiet`).
     @flag(short: .Some('q'), long: "quiet", help: "Suppress banner", negatable: true)
     pub quiet: bool = false,
 }
 
+/| Service endpoint configuration derived across JSON, TOML, and property-test generators.
 @derive(Equatable, Debug, Serialize, Deserialize, Arbitrary) @serde(deny_unknown_fields: true)
 pub struct ServiceConfig {
+    /| Logical service identifier mapped from `"service-name"`.
     @serde(rename: .Some("service-name"))
     pub name: String,
+    /| Bound TCP listener port.
     pub port: u16 = 8080,
 }
 
-test "zero-alloc CLI and zero-copy SIMD JSON round-trip" {
+test "zero-alloc CLI, SIMD JSON round-trip, and comment-preserving TomlEditor" {
     let argv: [str; 3] = ["cx-serve", "-j", "8"];
     let opts = cli.parse_from_slice[ServeOpts](&argv) catch unreachable;
-    assert_eq(opts.jobs, 8_u16);
+    assert_eq(&opts.jobs, &8_u16);
 
     var arena = Arena.new();
-    defer own arena.release();
+    defer arena.release();
     let cfg = json.from_str[ServiceConfig](
         &mut arena,
-        "{\"service-name\":\"edge\",\"port\":9000}",
+        r#"{"service-name":"edge","port":9000}"#,
     ) catch unreachable;
-    assert_eq(cfg.port, 9000_u16);
+    assert_eq(&cfg.port, &9000_u16);
+
+    let cst = toml.parse_cst(&mut arena, "[package]\nversion = \"0.1.0\" # keep note\n")
+        catch unreachable;
+    var edit_arena = Arena.new();
+    defer edit_arena.release();
+    var editor = toml.TomlEditor.new(&mut edit_arena, &cst);
+    let pkg_sec: [str; 1] = ["package"];
+    editor.set_key(&pkg_sec, "version", r#""0.2.0""#);
+    assert(editor.apply_to_str().contains("# keep note"));
 }
 
 bench "SIMD JSON tape parse (zero heap allocs)" (bencher: &mut Bencher) {
     var arena = Arena.new();
-    defer own arena.release();
+    defer arena.release();
     bencher.iter(|| -> usize {
         let cp = arena.checkpoint();
         defer arena.restore(cp);
-        let tape = json.parse_tape(&mut arena, b"{\"ok\":true,\"n\":42}") catch unreachable;
+        let tape = json.parse_tape(&mut arena, br#"{"ok":true,"n":42}"#) catch unreachable;
         tape.words.len()
     });
 }

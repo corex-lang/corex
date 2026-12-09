@@ -3720,10 +3720,14 @@ pub const Parser = struct {
             .kw_async, .kw_unsafe, .kw_extern, .kw_fn => {
                 if (self.peekKind() == .kw_async and
                     self.peekKindNth(1) == .ident and
-                    std.mem.eql(u8, self.peekLexemeNth(1), "test") and
                     self.peekKindNth(2) == .string_lit)
                 {
-                    return self.parseTestItem(item_cst, &has_error);
+                    const async_item_kw = self.peekLexemeNth(1);
+                    if (std.mem.eql(u8, async_item_kw, "test")) {
+                        return self.parseTestItem(item_cst, &has_error);
+                    } else if (std.mem.eql(u8, async_item_kw, "bench")) {
+                        return self.parseBenchItem(item_cst, &has_error);
+                    }
                 }
                 if (self.peekKind() == .kw_unsafe and self.peekKindNth(1) == .kw_impl) {
                     _ = try self.consumeLeaf(.token_leaf, .{});
@@ -5746,6 +5750,9 @@ pub const Parser = struct {
         has_error: *bool,
     ) anyerror!NodeIndex {
         self.cst.nodes.items(.kind)[item_cst.asInt()] = .bench_item;
+        if (self.peekKind() == .kw_async) {
+            _ = try self.consumeLeaf(.token_leaf, .{});
+        }
         _ = try self.consumeLeaf(.bench_introducer, .{});
         const name_str_tok = try self.expectToken(
             .string_lit,

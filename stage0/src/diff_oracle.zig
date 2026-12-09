@@ -905,7 +905,7 @@ pub fn runFourTierDiffOracleOnDb(
             .tier_a_c99 = .{
                 .target = host_spec,
                 .is_release_mode = false,
-                .is_fuzz_instrumented = false,
+                .is_fuzz_instrumented = db.active_fuzz_instrumented,
                 .has_line_directives = false,
             },
         },
@@ -924,7 +924,7 @@ pub fn runFourTierDiffOracleOnDb(
                 .target = host_spec,
                 .opt_level = .release_fast_o2,
                 .is_release_mode = true,
-                .is_fuzz_instrumented = false,
+                .is_fuzz_instrumented = db.active_fuzz_instrumented,
             },
         },
         "tier_b_llvm",

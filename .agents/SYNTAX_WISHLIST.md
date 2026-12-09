@@ -48,7 +48,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   **`corex fmt`:** Automatically sorts parameter doc entries inside `/|` to match the exact parameter declaration order in the signature.
     -   **`corex check` (`W0xxx`):** Emits a warning (with Jaro–Winkler typo suggestion) if a `/|` parameter entry names a non-existent parameter or duplicates an entry.
 -   **Real Call-Site Evidence:**
-    -   Immediately applicable across `614+` multi-parameter `pub fn` and method items across `core/*.cx` and `stdlib/cx/*.cx` (`+129` in `Phase 11.2a`, `+116` in `Phase 11.2b`, and `+118` in `Phase 11.3`: `serde.cx` `62` (`3011, 7187, 12368, 13440`), `test.cx` `31` (`2070, 3523, 5035`), `cli.cx` `14` (`2492, 3495, 5377`), `bench.cx` `11` (`1345, 1412, 1519`)).
+    -   Immediately applicable across `614+` multi-parameter `pub fn` and method items across `core/*.cx` and `stdlib/cx/*.cx` (`+129` in `Phase 11.2a`, `+116` in `Phase 11.2b`, and `+118` in `Phase 11.3`: `serde.cx` `62` (`2979, 7104, 12471, 13543`), `test.cx` `31` (`2054, 3614, 5126`), `cli.cx` `14` (`2517, 3535, 5466`), `bench.cx` `11` (`1321, 1342, 1418`)).
 
 ### `SW-002` – Structured `/|` Return Value & `T!E` Error-Variant Docstring Syntax with Hover & Error-Set Validation
 
@@ -83,12 +83,12 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Category:** `New Syntax` (User-Proposed)
 -   **Problem & Friction:**
     -   Implementing a trait or inherent helper identically across several concrete primitive or sibling types currently forces copy-pasting the entire `impl` block `N` times (the exact boilerplate problem Rust works around with `macro_rules!`, which CoreX intentionally omits).
-    -   In `stdlib/cx/mod.cx:346-440`, `impl Hash` is repeated across `12` separate blocks (`95` lines) where `7` integer types (`u16`, `u32`, `u128`, `i8`, `i16`, `i32`, `i128`) have byte-for-byte identical `@to_le_bytes(self.*)` bodies; `Phase 11.3` (`cx.serde` `Serialize` / `Deserialize`) will face the same `12–16x` primitive repetition.
+    -   In `stdlib/cx/mod.cx:384-503`, `impl Hash` is repeated across `12` separate blocks (`95` lines) where `7` integer types (`u16`, `u32`, `u128`, `i8`, `i16`, `i32`, `i128`) have byte-for-byte identical `@to_le_bytes(self.*)` bodies; `Phase 11.3` (`cx.serde` `Serialize` / `Deserialize`) hit the same `12–17x` primitive repetition.
 -   **Candidate CoreX Design(s):**
     -   Allow a closed **`|`-separated type list** (or closed primitive `type` group alias, rather than `[u8, u16]` which already denotes slice types `[T]`) as the target of an `impl` block, desugaring statically to one concrete `impl` per listed type and type-checking the body with `Self` bound to each member type:
 
         ```cx
-        // Before (55+ lines across 7 identical blocks in stdlib/cx/mod.cx:354-432):
+        // Before (55+ lines across 7 identical blocks in stdlib/cx/mod.cx:400-478):
         impl Hash for u16 { … }
         impl Hash for u32 { … }
         impl Hash for u128 { … }
@@ -109,10 +109,10 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   **Grammar & Coherence Soundness:** `100%` unambiguous (`|` is not valid inside a single concrete `Type` outside `[]` bounds, whereas `[u8, …]` collides with slices and `(u8, …)` collides with tuples). Because the union is a closed finite list of concrete types, Pass-1 / Sema simply expands and coherence-checks each concrete `(Trait, Type_k)` pair individually – avoiding open-ended blanket-`impl` solver conflicts while preserving zero-cost monomorphization.
     -   **`corex lsp`:** Hover, go-to-definition, and find-references map all `K` expanded symbols cleanly back to the shared `impl` method span.
 -   **Real Call-Site Evidence:**
-    -   `stdlib/cx/mod.cx:372-490` (`12` scalar `impl Hash` blocks collapsible into `2–3` blocks, saving ~70 LOC),
-    -   `stdlib/cx/str.cx:3661-3744` (`Display` / `Debug` / `Hash` forwarding shared across `String | CowStr`),
+    -   `stdlib/cx/mod.cx:384-503` (`12` scalar `impl Hash` blocks collapsible into `2–3` blocks, saving ~70 LOC),
+    -   `stdlib/cx/str.cx:3720-3810` (`Display` / `Debug` / `Hash` forwarding shared across `String | CowStr`),
     -   `stdlib/cx/crypto.cx:182-343` (`5` `@secret` key wrappers `Key16 | Key32 | Ed25519SigningKey | X25519Secret | P256Secret` sharing identical `zeroize(&mut self.bytes)` `AutoDrop` bodies) and `core/simd.cx:64-326` (`7` SIMD vector wrapper families),
-    -   `Phase 11.3` `STD-04` (`+73` repeated scalar `impl` blocks): `stdlib/cx/cli.cx:1582-1657` (`6` `CliFlagTarget`) & `2601-2754` (`17` `FromCliStr`), `stdlib/cx/serde.cx:3476-3669` (`17` `Serialize` + `17` `Deserialize`), and `stdlib/cx/test.cx:5187-5313` (`16` `Arbitrary`).
+    -   `Phase 11.3` `STD-04` (`+73` repeated scalar `impl` blocks): `stdlib/cx/cli.cx:1627-1704` (`6` `CliFlagTarget`) & `2641-2795` (`17` `FromCliStr`), `stdlib/cx/serde.cx:3473-3666` (`17` `Serialize` + `17` `Deserialize`), and `stdlib/cx/test.cx:5335-5475` (`16` `Arbitrary`).
 
 ### `SW-005` – Civil Calendar, Timezone & Zero-Allocation Date/Time Formatting in `cx.time`
 
@@ -124,7 +124,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (pure `stdlib/cx/time.cx` types and traits; unused calendar helpers tree-shake to `0` bytes).
 -   **Real Call-Site Evidence:**
-    -   `stdlib/cx/serde.cx:8935-9060` (`126`-LOC `try_classify_toml_datetime` hand-rolled RFC 3339 / TOML v1.1 date-time validator), plus `corex lsp` trace/log timestamps, `corex test` / `corex bench` run reports, and `pkg_cache` metadata.
+    -   `stdlib/cx/serde.cx:8891-9016` (`126`-LOC `try_classify_toml_datetime` hand-rolled RFC 3339 / TOML v1.1 date-time validator), plus `corex lsp` trace/log timestamps, `corex test` / `corex bench` run reports, and `pkg_cache` metadata.
 
 ### `SW-006` – Statement-Terminated Braced Control Flow (`if` / `match` / `loop`) Before Next-Line `(expr)`
 
@@ -158,15 +158,15 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 
 -   **Category:** `Syntax Refinement`
 -   **Problem & Friction:**
-    -   Matching on a shared or mutable reference to a non-`Copy` enum (`self: &CowStr` where `CowStr` holds `Owned(String)`) currently lacks safe `&payload` / `&mut payload` variant projection across `@repr(C)` tagged enums, forcing manual `unsafe` pointer-offset helpers (`CowStr.as_owned_ref(&self) -> *String` in `stdlib/cx/str.cx:3054-3062`) to borrow the inner `String` without moving it.
+    -   Matching on a shared or mutable reference to a non-`Copy` enum (`self: &CowStr` where `CowStr` holds `Owned(String)`) currently lacks safe `&payload` / `&mut payload` variant projection across `@repr(C)` tagged enums, forcing manual `unsafe` pointer-offset calculations (`payload_off` in `stdlib/cx/str.cx:3082-3091, 3754-3762`) to borrow the inner `String` without moving it.
 -   **Candidate CoreX Design(s):**
     -   Support explicit `&binding` / `&mut binding` pattern bindings (or Rust-RFC-2005-style borrow propagation when matching `&Enum` / `&mut Enum`), projecting a lifetime-checked `&T` / `&mut T` directly to the variant payload across both native and `@repr(C)` tagged enums:
 
         ```cx
-        // Before (requires unsafe pointer offset helper in stdlib/cx/str.cx:3054-3062 & 3728-3732):
+        // Before (requires unsafe payload_off pointer math in stdlib/cx/str.cx:3082-3091 & 3754-3762):
         match self.* {
             .Borrowed(slice) => .Borrowed(slice),
-            .Owned(_) => .Owned(unsafe { self.as_owned_ref().*.clone() }),
+            .Owned(_) => .Owned(unsafe { ((&raw self.* as *u8).add(payload_off) as *String).*.clone() }),
         }
 
         // After (100% safe MVS borrow projection):
@@ -180,7 +180,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   **`TokenKind` Delta:** `0` (uses existing `&` / `&mut` in `Pattern` + `MIR` variant-field `.place_addr` projection).
     -   **`MIR` SAST:** Propagates the scrutinee's loan provenance directly onto `&owned_str` (`Pass 2` NLL + `Pass 3` region escape).
 -   **Real Call-Site Evidence:**
-    -   `stdlib/cx/str.cx:3054-3062, 3728-3732` (`CowStr`), plus upcoming `Phase 11.2a`–`11.3` recursive/owned ADTs (`cx.io`, `cx.serde.JsonValue`, `cx.serde.TomlValue`, and `compiler/*.cx` AST/HIR enums).
+    -   `stdlib/cx/str.cx:3082-3091, 3754-3762` (`CowStr`), plus recursive/owned ADTs across `cx.io`, `cx.serde.JsonValue`, `cx.serde.TomlValue`, and `compiler/*.cx` AST/HIR enums.
 
 ### `SW-008` – First-Class AI-Agent Toolchain, Structured Diagnostics & Zero-Hallucination Context (`Dedicated DR Recommended`)
 
@@ -268,7 +268,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (reuses `TokenKind.bang_eq` `!=` in `@cfg` evaluator and `corex.toml` target predicates).
 -   **Real Call-Site Evidence:**
-    -   `94` `@cfg(not (target.os == "…"))` sites across `stdlib/cx/fs.cx` (`41`), `stdlib/cx/process.cx` (`12`), `core/sys/linux.cx` (`11`), `stdlib/cx/io.cx` (`7`), `stdlib/cx/path.cx` (`5`), `core/sys/macos.cx` (`4`), `stdlib/cx/cli.cx` (`2`: `870, 1940`), `stdlib/cx/net.cx` (`2`), `stdlib/cx/serde.cx` (`1`: `4729`), `stdlib/cx/test.cx` (`1`: `482`), `stdlib/cx/env.cx` (`1`), and `core/sys/*.cx` (`7`).
+    -   `85+` `@cfg(not (target.os == "…"))` sites across `stdlib/cx/fs.cx` (`41`), `stdlib/cx/process.cx` (`12`), `core/sys/linux.cx` (`11`), `stdlib/cx/io.cx` (`7`), `stdlib/cx/path.cx` (`5`), `core/sys/macos.cx` (`4`), `stdlib/cx/net.cx` (`2`), `stdlib/cx/env.cx` (`1`), and `core/sys/*.cx` (`7`), plus negated `@cfg(not (…))` OS/arch gates in `stdlib/cx/cli.cx` (`925, 1975`), `stdlib/cx/serde.cx` (`4695`), and `stdlib/cx/test.cx` (`573`).
 
 ### `SW-012` – `@linear` Obligation Discharge Along `errdefer` + `?` Early-Return Paths
 
@@ -403,44 +403,44 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`cx.mem` / inherent `[u8]` helpers lowered to single unaligned load + `bswap` on mismatched endianness).
 -   **Real Call-Site Evidence:**
-    -   `49+` sites across `stdlib/cx/crypto.cx:1366-1376, 1709, 4494-4497, 4592-4597, 4668-4679, 4935-4982`, `stdlib/cx/net.cx` (DNS/TLS big-endian framing), `stdlib/cx/http.cx:3028-3040`, `stdlib/cx/serde.cx:13067, 13079`, and `stdlib/cx/test.cx:4389, 6921`.
+    -   `49+` sites across `stdlib/cx/crypto.cx:1366-1376, 1709, 4494-4497, 4592-4597, 4668-4679, 4935-4982`, `stdlib/cx/net.cx` (DNS/TLS big-endian framing), `stdlib/cx/http.cx:3028-3040`, `stdlib/cx/serde.cx:13146, 13158`, and `stdlib/cx/test.cx:4537, 7204`.
 
 ### `SW-018` – `@simd_store_unaligned(dst_ptr, vec_val)` Intrinsic Symmetric to `@simd_load_unaligned`
 
 -   **Category:** `Stdlib Ergonomics`
 -   **Problem & Friction:**
-    -   `core.simd` exposes `@simd_load_unaligned[T, N](ptr)` (`align 1` vector load), whereas `Simd[T, N].store_unaligned` (`core/simd.cx:198-204`) currently falls back to `@ptr_copy_nonoverlapping` across byte pointers because there is no symmetric `@simd_store_unaligned(dst_ptr, vec_val)` intrinsic emitting `store <N x T> %v, ptr %p, align 1`.
+    -   `core.simd` exposes `@simd_load_unaligned[T, N](ptr)` (`align 1` vector load), whereas `store_u32x4_le` (`core/simd.cx:198-204`) currently falls back to `@memcpy` across byte pointers because there is no symmetric `@simd_store_unaligned(dst_ptr, vec_val)` intrinsic emitting `store <N x T> %v, ptr %p, align 1`.
 -   **Candidate CoreX Design(s):**
     -   Add `@simd_store_unaligned[T, N](dst: *mut T, vec: [T; N])` in `INTRINSIC_NAME_MAP` lowering directly to `align 1` LLVM vector store, `memcpy` in Tier A C99, and byte-exact write in `MirVm`.
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`1` intrinsic catalog entry).
 -   **Real Call-Site Evidence:**
-    -   `core/simd.cx:198-204` (`Simd.store_unaligned`), `stdlib/cx/crypto.cx` (`BLAKE3` / `SHA-256` / `ChaCha20` block writes), `stdlib/cx/serde.cx:4687-4696` (`4` Stage-1 JSON SIMD block loads/classifications), and `stdlib/cx/test.cx:3671, 3689, 4284` (`3` `SanCov` SIMD counter sweeps).
+    -   `core/simd.cx:198-204` (`store_u32x4_le`), `stdlib/cx/crypto.cx` (`BLAKE3` / `SHA-256` / `ChaCha20` block writes), `stdlib/cx/serde.cx:4653-4663` (`4` Stage-1 JSON SIMD block loads/classifications), and `stdlib/cx/test.cx:3819, 3837, 4432` (`3` `SanCov` SIMD counter sweeps).
 
 ### `SW-019` – Non-`@linear` Rest Pattern (`..`) in `@linear` Struct Destructuring & `with` Struct-Literal Disambiguation
 
 -   **Category:** `Syntax Refinement`
 -   **Problem & Friction:**
-    -   Destructuring `own self` inside a `@linear` terminal consumer (`let Self { inner, record_buf, .. } = own self;`) currently requires listing every scalar/non-`@linear` field as `field: _` when `..` is rejected on `@linear` structs (`14` scalar wildcard lines repeated twice in `TlsClientStream.{close_notify, close_abort}` at `stdlib/cx/net.cx:8115-8132, 8161-8178`).
-    -   Separately, `with context.slot = Struct { a: 1 } { body }` requires parentheses `(Struct { a: 1 })` (`stdlib/cx/async.cx:1404-1407`, `2` sites) because header struct-literal gating matches `if` / `while` headers even after `=`.
+    -   Destructuring `own self` inside a `@linear` terminal consumer (`let Self { inner, record_buf, .. } = own self;`) currently requires listing every scalar/non-`@linear` field as `field: _` when `..` is rejected on `@linear` structs (`14` scalar wildcard lines repeated twice in `TlsClientStream.{close_notify, close_abort}` at `stdlib/cx/net.cx:8471-8489, 8517-8535`).
+    -   Separately, `with context.slot = Struct { a: 1 } { body }` requires parentheses `(Struct { a: 1 })` (`stdlib/cx/async.cx:1464-1467`, `2` sites) because header struct-literal gating matches `if` / `while` headers even after `=`.
 -   **Candidate CoreX Design(s):**
     -   Permit `..` in `@linear` struct destructuring patterns whenever every omitted field is non-`@linear` (`Copy` or `AutoDrop`, emitting normal `ElaborateDrops` for omitted `AutoDrop` fields while still rejecting `E0304` if any omitted field carries a `@linear` obligation), and allow unparenthesized struct literals on the RHS of `with context.<slot> = …` when followed by `{ body }`.
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`TypeChecker` pattern rest check + `Parser.parseWithExpr` lookahead).
 -   **Real Call-Site Evidence:**
-    -   `stdlib/cx/net.cx:8115-8132, 8161-8178` (`28` wildcard lines across `TlsClientStream.{close_notify, close_abort}`) and `stdlib/cx/async.cx:1404-1407` (`2` `with` sites).
+    -   `stdlib/cx/net.cx:8471-8489, 8517-8535` (`28` wildcard lines across `TlsClientStream.{close_notify, close_abort}`) and `stdlib/cx/async.cx:1464-1467` (`2` `with` sites).
 
 ### `SW-020` – Region-Free Error Provenance on Pointer-Free `Result` Error Types (`E0306` Precision)
 
 -   **Category:** `Syntax Refinement` / `SAST Ergonomics`
 -   **Problem & Friction:**
-    -   Passing a local borrow (`raw_buf.as_slice()`) into `fn parse(buf: &[u8]) -> BorrowedView!HttpError` conservatively merges `raw_buf`'s region provenance into the entire `Result` value, forcing `stdlib/cx/http.cx:429-447` to define an identity `match` helper (`clone_http_err`) called `7` times so returning `.Err(err)` does not trigger `E0306` even though `HttpError` is `Copy` and contains zero references or pointers.
+    -   Passing a local borrow (`raw_buf.as_slice()`) into `fn parse(buf: &[u8]) -> BorrowedView!HttpError` conservatively merges `raw_buf`'s region provenance into the entire `Result` value, forcing `stdlib/cx/http.cx:432-450` to define an identity `match` helper (`clone_http_err`) called `7` times so returning `.Err(err)` does not trigger `E0306` even though `HttpError` is `Copy` and contains zero references or pointers.
 -   **Candidate CoreX Design(s):**
     -   In `mir_sast.zig` Pass 3 (`computeProvenance`), strip borrow/region provenance whenever downcasting or extracting a variant payload whose concrete type `E` satisfies `!hasProvenanceCarrier(E)` and `!isContextAllocCarrier(E)`.
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`mir_sast.zig` downcast provenance transfer refinement).
 -   **Real Call-Site Evidence:**
-    -   `stdlib/cx/http.cx:429-447` + `7` `clone_http_err` call sites (`1296, 2711, 2772, 2802, 2824, 2889, 2904`) and `stdlib/cx/cli.cx:1677-1710` (`parse_into_cli_slot` stack-env provenance scrubbing).
+    -   `stdlib/cx/http.cx:432-450` + `7` `clone_http_err` call sites (`1312, 2640, 2646, 2678, 2692, 2897, 2912`) and `stdlib/cx/cli.cx:1755-1820` (`parse_into_cli_slot` / `classify_cli_env_error` stack-env provenance scrubbing).
 
 ### `SW-021` – Typed `MemoryOrder` / Contextual `.Acquire`..`.SeqCst` Arguments in `@atomic_*` Intrinsics
 
@@ -484,7 +484,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (HIR/MIR `bin_op` `.eq`/`.ne` deref lowering on `&T` + `Option[&T]` / `Result[&T, E]` structural equality).
 -   **Real Call-Site Evidence:**
-    -   Hit directly during `STD-03` `HashMap` Wyhash v4.3 verification (`tests/unit/phase11_std03_gates_test.zig:888-899`, `4` sites) and applicable across all `HashMap.get`, `BTreeMap.get`, and slice accessor call sites.
+    -   Hit directly during `STD-03` `HashMap` Wyhash v4.3 verification (`tests/unit/phase11_std03_gates_test.zig:928-931`, `4` sites) and applicable across all `HashMap.get`, `BTreeMap.get`, and slice accessor call sites.
 
 ### `SW-023` – Auto-Borrow Fixed-Array Range Slicing (`arr[a..b]`) & `[u8; N] == b"…"` Byte-Literal Equality
 
@@ -507,7 +507,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`TypeChecker` bidirectional slice-expected propagation on `.range_index` + byte-string `==` coercion).
 -   **Real Call-Site Evidence:**
-    -   `20+` sites in `tests/unit/phase11_std03_gates_test.zig:760, 1875, 2472, 2558, 2583, 2595, 2824`, `tests/unit/phase11_std04_gates_test.zig:1535` (`exp_utf8[0..4]`), and byte-protocol parsers across `stdlib/cx/{net,http,crypto,serde}.cx`.
+    -   `20+` sites in `tests/unit/phase11_std03_gates_test.zig:760, 1875, 2472, 2558, 2583, 2595, 2824`, `tests/unit/phase11_std04_gates_test.zig:1530, 1540` (`exp_utf8[0..4]`), and byte-protocol parsers across `stdlib/cx/{net,http,crypto,serde}.cx`.
 
 ### `SW-024` – Compile-Time Type Reification (`@Type(meta_id)`) & Safe Enum Variant Reflection (`@variant_init` / `EnumInfo` Layout Fields)
 
@@ -531,7 +531,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`2` `@intrinsic` entries + `2` `EnumInfo` mirror fields).
 -   **Real Call-Site Evidence:**
-    -   `59` `@type_info_id` calls, `166` `@ptr_read` / `@ptr_write` raw reflection sites, and `~1,150+` LOC across `stdlib/cx/cli.cx:1714-1936, 3869-3890`, `stdlib/cx/serde.cx:915-1780`, and `stdlib/cx/test.cx:1174-1290, 5557-5680` (also removing the `@derive(Arbitrary)` inline multi-field generic-container variant limitation).
+    -   `59` `@type_info_id` calls, `166` `@ptr_read` / `@ptr_write` raw reflection sites, and `~1,150+` LOC across `stdlib/cx/cli.cx:1822-1970, 3910-3995`, `stdlib/cx/serde.cx:625-1780`, and `stdlib/cx/test.cx:1265-1381, 5693-5900` (also removing the `@derive(Arbitrary)` inline multi-field generic-container variant limitation).
 
 ### `SW-025` – Implicit `T -> .Some(T)` Value Lifting on Optional `T? = .None` `@attribute_schema` Keys
 
@@ -587,7 +587,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   Propagate the LHS place's `str` type as `expected_ty` when type-checking `lhs = f"…"` inside `comptime` contexts (and/or provide `ComptimeStrBuilder` in `cx.meta`):
 
         ```cx
-        // Before (46 two-line sites in stdlib/cx/cli.cx:1309-3490):
+        // Before (46 two-line sites in stdlib/cx/cli.cx:3181-3530):
         let next_s: str = f"{out}{line_s}\n";
         out = next_s;
 
@@ -598,7 +598,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Compiler & Tooling Impact:**
     -   **`TokenKind` Delta:** `0` (`TypeChecker` assignment RHS expected-type propagation in `pure_comptime_depth > 0`).
 -   **Real Call-Site Evidence:**
-    -   `46` sites across `stdlib/cx/cli.cx:1309-3490` (`render_help_text` and `render_completions` for `Bash`, `Zsh`, `Fish`, and `Pwsh`).
+    -   `46` sites across `stdlib/cx/cli.cx:3181-3530` (`render_help_text` and `render_completions` for `Bash`, `Zsh`, `Fish`, and `Pwsh`).
 
 ---
 

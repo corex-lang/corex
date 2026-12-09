@@ -23484,10 +23484,12 @@ const HirLowerer = struct {
             tables.attr_instances
         else
             &.{};
-        if (!decl_fid.isNone() and (decl_fid != self.store.file_id or attr_slice.len == 0)) {
+        if (!decl_fid.isNone()) {
             if (self.eval_hook.compiler_db) |db| {
-                if (db.getFileAttrInstances(decl_fid) catch null) |cross_attrs| {
-                    attr_slice = cross_attrs;
+                if (db.getFileAttrInstances(decl_fid) catch null) |file_attrs| {
+                    if (!nom_sym.def_id.isNone() or decl_fid != self.store.file_id or attr_slice.len == 0) {
+                        attr_slice = file_attrs;
+                    }
                 }
             }
         }
@@ -23514,7 +23516,16 @@ const HirLowerer = struct {
             } else false;
             if (attr_inst.target_symbol == target_member_sym and is_same_schema) {
                 const schema_rec = self.pool.getNode(unwrapped_schema);
-                const schema_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(schema_rec.rhs)).*;
+                var schema_sym_idx = SymbolIndex.fromInt(schema_rec.rhs);
+                if (!schema_sym_idx.isNone() and schema_sym_idx.asInt() < self.sym_table.symbols.items.len) {
+                    const raw_schema = self.sym_table.getSymbol(schema_sym_idx).*;
+                    if (!raw_schema.def_id.isNone() and raw_schema.owner_def_id.isNone()) {
+                        if (self.sym_table.def_to_symbol.get(raw_schema.def_id.asInt())) |live_schema| {
+                            schema_sym_idx = live_schema;
+                        }
+                    }
+                }
+                const schema_sym = self.sym_table.getSymbol(schema_sym_idx).*;
                 var field_consts: std.ArrayListUnmanaged(u32) = .empty;
                 defer field_consts.deinit(self.allocator);
                 if (!schema_sym.target_scope.isNone()) {

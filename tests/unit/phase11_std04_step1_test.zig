@@ -2157,3 +2157,258 @@ test "test_phase11_std04_specialized_mir_bundle_survives_recursive_def_mir_growt
     try std.testing.expect(report.is_all_matching);
     try std.testing.expectEqual(@as(i64, 42), report.outcomes[0].return_scalar_i64);
 }
+
+test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_invalidation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // [1] `[F-02]` Incremental `CompilerDb` `setSimMode` & `setFuzzInstrumented` `@cfg(sim_mode)` / `@cfg(fuzz_mode)` invalidation:
+    {
+        const cfg_src =
+            \\@cfg(sim_mode)
+            \\fn mode_tag() -> i32 { 10 }
+            \\@cfg(not sim_mode)
+            \\fn mode_tag() -> i32 { 20 }
+            \\@cfg(fuzz_mode)
+            \\fn fuzz_bonus() -> i32 { 5 }
+            \\@cfg(not fuzz_mode)
+            \\fn fuzz_bonus() -> i32 { 1 }
+            \\pub fn main() -> i32 { mode_tag() + fuzz_bonus() }
+        ;
+
+        var db = try CompilerDb.init(allocator);
+        defer db.deinit();
+        db.setTargetSpec(TargetSpec.host());
+        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        const app_fid = FileId.fromInt(0);
+        _ = try db.setInput(app_fid, cfg_src, .low);
+
+        var rep_default = try runOracleDiagnosed(
+            allocator,
+            "cfg_default",
+            &db,
+            app_fid,
+            .{ .io = io, .extra_file_ids = &core_fids },
+        );
+        defer rep_default.deinit(allocator);
+        try std.testing.expect(rep_default.is_all_matching);
+        try std.testing.expectEqual(@as(i64, 21), rep_default.outcomes[0].return_scalar_i64);
+
+        db.setSimMode(true);
+        var rep_sim = try runOracleDiagnosed(
+            allocator,
+            "cfg_sim_on",
+            &db,
+            app_fid,
+            .{ .io = io, .extra_file_ids = &core_fids },
+        );
+        defer rep_sim.deinit(allocator);
+        try std.testing.expect(rep_sim.is_all_matching);
+        try std.testing.expectEqual(@as(i64, 11), rep_sim.outcomes[0].return_scalar_i64);
+
+        db.setFuzzInstrumented(true);
+        const sig_sim_fuzz = try db.resolveSignatures(app_fid);
+        db.setFuzzInstrumented(false);
+        const sig_sim_only = try db.resolveSignatures(app_fid);
+        try std.testing.expect(!corex.query_db.Fingerprint128.eql(
+            sig_sim_fuzz.signatures_fingerprint,
+            sig_sim_only.signatures_fingerprint,
+        ));
+
+        db.setFuzzInstrumented(true);
+        var rep_sim_fuzz = try runOracleDiagnosed(
+            allocator,
+            "cfg_sim_and_fuzz",
+            &db,
+            app_fid,
+            .{ .io = io, .extra_file_ids = &core_fids },
+        );
+        defer rep_sim_fuzz.deinit(allocator);
+        try std.testing.expect(rep_sim_fuzz.is_all_matching);
+        try std.testing.expectEqual(@as(i64, 15), rep_sim_fuzz.outcomes[0].return_scalar_i64);
+
+        db.setSimMode(false);
+        db.setFuzzInstrumented(false);
+        var rep_restored = try runOracleDiagnosed(
+            allocator,
+            "cfg_restored",
+            &db,
+            app_fid,
+            .{ .io = io, .extra_file_ids = &core_fids },
+        );
+        defer rep_restored.deinit(allocator);
+        try std.testing.expect(rep_restored.is_all_matching);
+        try std.testing.expectEqual(@as(i64, 21), rep_restored.outcomes[0].return_scalar_i64);
+    }
+
+    // [2] `[F-02]` Intra-file `@serde(rename: .Some("old"))` -> `@serde(rename: .Some("new_name"))` edit invalidates HIR/MIR reflection:
+    {
+        const intra_v1_src =
+            \\@attribute_schema(targets: [.Field])
+            \\pub struct SerdeOptAttr {
+            \\    pub rename: str? = .None,
+            \\}
+            \\pub struct PayloadRecord {
+            \\    @SerdeOptAttr(rename: .Some("old"))
+            \\    pub value: i32,
+            \\}
+            \\fn generic_renamed_len[T]() -> i32 {
+            \\    const N_LEN: usize = comptime {
+            \\        let fld = @type_info[T]().as_struct().fields[0];
+            \\        if fld.get_attr[SerdeOptAttr]() is .Some(attr_v) {
+            \\            if attr_v.rename is .Some(name_s) { name_s.len() } else { 0_usize }
+            \\        } else {
+            \\            0_usize
+            \\        }
+            \\    };
+            \\    N_LEN as i32
+            \\}
+            \\pub fn main() -> i32 {
+            \\    const DIRECT_LEN: usize = comptime {
+            \\        let fld = @type_info[PayloadRecord]().as_struct().fields[0];
+            \\        if fld.get_attr[SerdeOptAttr]() is .Some(attr_v) {
+            \\            if attr_v.rename is .Some(name_s) { name_s.len() } else { 0_usize }
+            \\        } else {
+            \\            0_usize
+            \\        }
+            \\    };
+            \\    (DIRECT_LEN as i32) * 10 + generic_renamed_len[PayloadRecord]()
+            \\}
+        ;
+        const intra_v2_src =
+            \\@attribute_schema(targets: [.Field])
+            \\pub struct SerdeOptAttr {
+            \\    pub rename: str? = .None,
+            \\}
+            \\pub struct PayloadRecord {
+            \\    @SerdeOptAttr(rename: .Some("new_name"))
+            \\    pub value: i32,
+            \\}
+            \\fn generic_renamed_len[T]() -> i32 {
+            \\    const N_LEN: usize = comptime {
+            \\        let fld = @type_info[T]().as_struct().fields[0];
+            \\        if fld.get_attr[SerdeOptAttr]() is .Some(attr_v) {
+            \\            if attr_v.rename is .Some(name_s) { name_s.len() } else { 0_usize }
+            \\        } else {
+            \\            0_usize
+            \\        }
+            \\    };
+            \\    N_LEN as i32
+            \\}
+            \\pub fn main() -> i32 {
+            \\    const DIRECT_LEN: usize = comptime {
+            \\        let fld = @type_info[PayloadRecord]().as_struct().fields[0];
+            \\        if fld.get_attr[SerdeOptAttr]() is .Some(attr_v) {
+            \\            if attr_v.rename is .Some(name_s) { name_s.len() } else { 0_usize }
+            \\        } else {
+            \\            0_usize
+            \\        }
+            \\    };
+            \\    (DIRECT_LEN as i32) * 10 + generic_renamed_len[PayloadRecord]()
+            \\}
+        ;
+
+        var db = try CompilerDb.init(allocator);
+        defer db.deinit();
+        db.setTargetSpec(TargetSpec.host());
+        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        const app_fid = FileId.fromInt(0);
+        _ = try db.setInput(app_fid, intra_v1_src, .low);
+
+        var rep_v1 = try runOracleDiagnosed(
+            allocator,
+            "intra_attr_v1",
+            &db,
+            app_fid,
+            .{ .io = io, .extra_file_ids = &core_fids },
+        );
+        defer rep_v1.deinit(allocator);
+        try std.testing.expect(rep_v1.is_all_matching);
+        try std.testing.expectEqual(@as(i64, 33), rep_v1.outcomes[0].return_scalar_i64);
+
+        _ = try db.setInput(app_fid, intra_v2_src, .low);
+        var rep_v2 = try runOracleDiagnosed(
+            allocator,
+            "intra_attr_v2",
+            &db,
+            app_fid,
+            .{ .io = io, .extra_file_ids = &core_fids },
+        );
+        defer rep_v2.deinit(allocator);
+        try std.testing.expect(rep_v2.is_all_matching);
+        try std.testing.expectEqual(@as(i64, 88), rep_v2.outcomes[0].return_scalar_i64);
+    }
+
+    // [3] `[F-05]` Long generic symbol (> 160 chars) specialization mangling clamps prefix without overflowing `name_buf`:
+    {
+        const long_ident =
+            "very_long_generic_specialization_identifier_" ++
+            "very_long_generic_specialization_identifier_" ++
+            "very_long_generic_specialization_identifier_" ++
+            "very_long_generic_specialization_identifier_";
+        const long_refl_ident =
+            "very_long_reflective_specialization_ident_" ++
+            "very_long_reflective_specialization_ident_" ++
+            "very_long_reflective_specialization_ident_" ++
+            "very_long_reflective_specialization_ident_";
+        const long_src = try std.fmt.allocPrint(
+            allocator,
+            "fn {s}[T](val: T) -> i32 {{ _ = val; @size_of[T]() as i32 }}\n" ++
+                "fn {s}[T]() -> i32 {{ const SZ: usize = comptime {{ @type_info[T]().size }}; SZ as i32 }}\n" ++
+                "pub fn main() -> i32 {{ {s}[i32](1) + {s}[i64](2) + {s}[i32]() + {s}[i64]() }}\n",
+            .{ long_ident, long_refl_ident, long_ident, long_ident, long_refl_ident, long_refl_ident },
+        );
+        defer allocator.free(long_src);
+
+        var db = try CompilerDb.init(allocator);
+        defer db.deinit();
+        db.setTargetSpec(TargetSpec.host());
+        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        const app_fid = FileId.fromInt(0);
+        _ = try db.setInput(app_fid, long_src, .low);
+
+        const opt_mod = try db.optimizeMirModule(app_fid, false);
+        var mono_mangled_count: usize = 0;
+        for (opt_mod.bodies.items) |body_item| {
+            const name_txt = db.interner.get(body_item.name);
+            if (std.mem.indexOf(u8, name_txt, "$mono") != null) {
+                try std.testing.expect(name_txt.len <= 192);
+                mono_mangled_count += 1;
+            }
+        }
+        try std.testing.expect(mono_mangled_count >= 2);
+
+        var rep_long = try runOracleDiagnosed(
+            allocator,
+            "long_spec_mangle",
+            &db,
+            app_fid,
+            .{ .io = io, .extra_file_ids = &core_fids },
+        );
+        defer rep_long.deinit(allocator);
+        try std.testing.expect(rep_long.is_all_matching);
+        try std.testing.expectEqual(@as(i64, 24), rep_long.outcomes[0].return_scalar_i64);
+
+        var spec_mangled_count: usize = 0;
+        var spec_it = db.specialized_mir_cache.entries.valueIterator();
+        while (spec_it.next()) |spec_entry| {
+            for (spec_entry.bundle_ptr.bodies.items) |body_item| {
+                const name_txt = db.interner.get(body_item.name);
+                if (std.mem.indexOf(u8, name_txt, "$spec_") != null) {
+                    try std.testing.expect(name_txt.len <= 192);
+                    spec_mangled_count += 1;
+                }
+            }
+        }
+        try std.testing.expect(spec_mangled_count >= 2);
+
+        // `[F-06]` Verify `SANCOV_STANDALONE_FALLBACK_C_SOURCE` freestanding `#if __STDC_HOSTED__ == 1` guard:
+        try std.testing.expect(
+            std.mem.indexOf(
+                u8,
+                corex.codegen_c.SANCOV_STANDALONE_FALLBACK_C_SOURCE,
+                "#if __STDC_HOSTED__ == 1 && (!defined(__wasm__) || defined(__wasi__))",
+            ) != null,
+        );
+    }
+}

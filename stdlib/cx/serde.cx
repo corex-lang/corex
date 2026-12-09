@@ -5256,7 +5256,7 @@ pub mod json {
         force_swar: bool,
         /,
     ) -> JsonTape!SerdeError {
-        if raw_utf8.len() > limits.max_bytes {
+        if raw_utf8.len() > limits.max_bytes or raw_utf8.len() > 0x7FFF_FF00_usize {
             return .Err(make_json_err(raw_utf8, .PayloadTooLarge, raw_utf8.len(), 0_u32, 0_u8));
         }
         if not is_valid_utf8(raw_utf8) {
@@ -8955,38 +8955,72 @@ pub mod toml {
     }
 
     /| Validates `_` underscore placement inside a TOML numeric digit sequence (`every _ must sit between two valid base digits`).
-    fn validate_and_strip_underscores(bytes: &[u8], base: u32, dst: &mut [u8; 128], /) -> usize? {
+    fn is_valid_toml_digit_segment(bytes: &[u8], base: u32, /) -> bool {
         let len: usize = bytes.len();
         if len == 0_usize {
-            return .None;
+            return false;
         }
-        var out_len = 0_usize;
         var prev_was_digit = false;
-        var i = 0_usize;
-        while i < len {
-            let ch_b: u8 = read_byte_at(bytes, i)?;
+        var idx = 0_usize;
+        while idx < len {
+            let ch_b: u8 = bytes[idx];
             if ch_b == b'_' {
-                let next_b: u8 = read_byte_at(bytes, i + 1_usize)?;
-                if not prev_was_digit or not is_toml_digit_for_base(next_b, base) {
-                    return .None;
+                let next_idx: usize = idx + 1_usize;
+                if not prev_was_digit
+                    or next_idx >= len
+                    or not is_toml_digit_for_base(bytes[next_idx], base) {
+                    return false;
                 }
                 prev_was_digit = false;
             } else if is_toml_digit_for_base(ch_b, base) {
-                if out_len >= 128_usize {
-                    return .None;
-                }
-                dst[out_len & 127_usize] = ch_b;
-                out_len += 1_usize;
                 prev_was_digit = true;
             } else {
-                return .None;
+                return false;
             }
-            i += 1_usize;
+            idx += 1_usize;
         }
-        if not prev_was_digit or out_len == 0_usize {
-            return .None;
+        prev_was_digit
+    }
+
+    /| Strips `_` and leading `+` from validated TOML numeric `raw_bytes` without digit loss and parses an IEEE-754 `f64`.
+    @std_cap_boundary(clears: [unsafe_op])
+    fn parse_stripped_toml_f64(raw_bytes: &[u8], /) -> f64? {
+        if raw_bytes.len() <= 1_024_usize {
+            var stack_buf: [u8; 1_024] = [0_u8; 1_024];
+            var out_len = 0_usize;
+            var idx = 0_usize;
+            while idx < raw_bytes.len() {
+                let ch_b: u8 = raw_bytes[idx];
+                if ch_b != b'_'
+                    and not (idx == 0_usize and ch_b == b'+')
+                    and out_len < stack_buf.len() {
+                    stack_buf[out_len] = if ch_b == b'E' => b'e' else ch_b;
+                    out_len += 1_usize;
+                }
+                idx += 1_usize;
+            }
+            let clean_slice: &[u8] = unsafe {
+                @slice_from_raw_parts(stack_buf.as_ptr(), out_len)
+            };
+            let clean_str: str = unsafe {
+                @str_from_utf8_unchecked(clean_slice)
+            };
+            return parse_float[f64](clean_str).ok();
         }
-        .Some(out_len)
+
+        var heap_buf = Vec[u8].with_capacity(raw_bytes.len());
+        var idx = 0_usize;
+        while idx < raw_bytes.len() {
+            let ch_b: u8 = raw_bytes[idx];
+            if ch_b != b'_' and not (idx == 0_usize and ch_b == b'+') {
+                heap_buf.push(if ch_b == b'E' => b'e' else ch_b);
+            }
+            idx += 1_usize;
+        }
+        let clean_str: str = unsafe {
+            @str_from_utf8_unchecked(heap_buf.as_slice())
+        };
+        parse_float[f64](clean_str).ok()
     }
 
     /| Parses decimal digits (ignoring `_`) into `u128`, returning `.None` on empty input, non-digit, or `> u128.MAX`.
@@ -9063,14 +9097,17 @@ pub mod toml {
                 let body: &[u8] = unsafe {
                     @slice_from_raw_parts(bytes.as_ptr().add(2_usize), len - 2_usize)
                 };
-                var clean_buf: [u8; 128] = [0_u8; 128];
-                let clean_len: usize = validate_and_strip_underscores(body, radix, &mut clean_buf) orelse {
+                if not is_valid_toml_digit_segment(body, radix) {
                     return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, pfx));
-                };
+                }
                 var acc = 0_u64;
                 var i = 0_usize;
-                while i < clean_len {
-                    let cb: u8 = clean_buf[i & 127_usize];
+                while i < body.len() {
+                    let cb: u8 = body[i];
+                    if cb == b'_' {
+                        i += 1_usize;
+                        continue;
+                    }
                     let dv: u64 = if cb >= b'0' and cb <= b'9' => (cb - b'0') as u64
                         else if cb >= b'a' and cb <= b'f' => ((cb - b'a') + 10_u8) as u64
                         else ((cb - b'A') + 10_u8) as u64;
@@ -9120,15 +9157,19 @@ pub mod toml {
             if body.len() > 1_usize and read_byte_at(body, 0_usize) == .Some(b'0') {
                 return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, b'0'));
             }
-            var clean_buf: [u8; 128] = [0_u8; 128];
-            let clean_len: usize = validate_and_strip_underscores(body, 10_u32, &mut clean_buf) orelse {
+            if not is_valid_toml_digit_segment(body, 10_u32) {
                 return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, 0_u8));
-            };
+            }
             var acc = 0_u64;
             var overflow_u64 = false;
             var i = 0_usize;
-            while i < clean_len {
-                let dv = (clean_buf[i & 127_usize] - b'0') as u64;
+            while i < body.len() {
+                let cb: u8 = body[i];
+                if cb == b'_' {
+                    i += 1_usize;
+                    continue;
+                }
+                let dv = (cb - b'0') as u64;
                 if acc > (u64.MAX - dv) / 10_u64 {
                     overflow_u64 = true;
                     break;
@@ -9140,10 +9181,7 @@ pub mod toml {
                 if spec == .V1_0 {
                     return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, 0_u8));
                 }
-                let clean_digits: &[u8] = unsafe {
-                    @slice_from_raw_parts(clean_buf.as_ptr(), clean_len)
-                };
-                let mag128: u128 = parse_toml_u128_digits(clean_digits) orelse {
+                let mag128: u128 = parse_toml_u128_digits(body) orelse {
                     return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, 0_u8));
                 };
                 if is_neg and mag128 > (i128.MAX as u128) + 1_u128 {
@@ -9171,15 +9209,9 @@ pub mod toml {
         }
 
         // Validate TOML float syntax (`optional +/-, integer part without leading zeros, optional .frac, optional e[+-]exp`) & strip `_`:
-        var clean_flt: [u8; 128] = [0_u8; 128];
-        var flt_len = 0_usize;
         var pos = 0_usize;
         let first_ch: u8 = read_byte_at(bytes, 0_usize) orelse 0_u8;
-        if first_ch == b'-' {
-            clean_flt[0] = b'-';
-            flt_len = 1_usize;
-            pos = 1_usize;
-        } else if first_ch == b'+' {
+        if first_ch == b'-' or first_ch == b'+' {
             pos = 1_usize;
         }
 
@@ -9202,15 +9234,8 @@ pub mod toml {
         if int_seg_len > 1_usize and read_byte_at(int_seg, 0_usize) == .Some(b'0') {
             return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, b'0'));
         }
-        var part_buf: [u8; 128] = [0_u8; 128];
-        let int_clean_n: usize = validate_and_strip_underscores(int_seg, 10_u32, &mut part_buf) orelse {
+        if not is_valid_toml_digit_segment(int_seg, 10_u32) {
             return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, 0_u8));
-        };
-        var k = 0_usize;
-        while k < int_clean_n and flt_len < 120_usize {
-            clean_flt[flt_len & 127_usize] = part_buf[k & 127_usize];
-            flt_len += 1_usize;
-            k += 1_usize;
         }
 
         if read_byte_at(bytes, pos) == .Some(b'.') {
@@ -9230,18 +9255,8 @@ pub mod toml {
             let frac_seg: &[u8] = unsafe {
                 @slice_from_raw_parts(bytes.as_ptr().add(frac_start), frac_seg_len)
             };
-            let frac_clean_n: usize = validate_and_strip_underscores(frac_seg, 10_u32, &mut part_buf) orelse {
+            if not is_valid_toml_digit_segment(frac_seg, 10_u32) {
                 return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, b'.'));
-            };
-            if flt_len < 126_usize {
-                clean_flt[flt_len & 127_usize] = b'.';
-                flt_len += 1_usize;
-            }
-            var fk = 0_usize;
-            while fk < frac_clean_n and flt_len < 124_usize {
-                clean_flt[flt_len & 127_usize] = part_buf[fk & 127_usize];
-                flt_len += 1_usize;
-                fk += 1_usize;
             }
         }
 
@@ -9251,15 +9266,7 @@ pub mod toml {
                 return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, ech));
             }
             pos += 1_usize;
-            if flt_len < 125_usize {
-                clean_flt[flt_len & 127_usize] = b'e';
-                flt_len += 1_usize;
-            }
             if read_byte_at(bytes, pos) is .Some(sch) and (sch == b'+' or sch == b'-') {
-                if flt_len < 125_usize {
-                    clean_flt[flt_len & 127_usize] = sch;
-                    flt_len += 1_usize;
-                }
                 pos += 1_usize;
             }
             if pos >= len {
@@ -9268,27 +9275,15 @@ pub mod toml {
             let exp_seg: &[u8] = unsafe {
                 @slice_from_raw_parts(bytes.as_ptr().add(pos), len - pos)
             };
-            let exp_clean_n: usize = validate_and_strip_underscores(exp_seg, 10_u32, &mut part_buf) orelse {
+            if not is_valid_toml_digit_segment(exp_seg, 10_u32) {
                 return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, ech));
-            };
-            var ek = 0_usize;
-            while ek < exp_clean_n and flt_len < 127_usize {
-                clean_flt[flt_len & 127_usize] = part_buf[ek & 127_usize];
-                flt_len += 1_usize;
-                ek += 1_usize;
             }
         }
 
-        let clean_slice: &[u8] = unsafe {
-            @slice_from_raw_parts(clean_flt.as_ptr(), flt_len)
-        };
-        let clean_str: str = unsafe {
-            @str_from_utf8_unchecked(clean_slice)
-        };
-        let flt_v: f64 = parse_float[f64](clean_str) catch {
+        let parsed_flt: f64 = parse_stripped_toml_f64(bytes) orelse {
             return .Err(make_toml_err(source, .InvalidNumber, start_off, depth, 0_u8));
         };
-        .Ok((.Float, .Float, @bit_cast[u64](flt_v)))
+        .Ok((.Float, .Float, @bit_cast[u64](parsed_flt)))
     }
 
     // --- Logical DOM Construction & Duplicate/Reopen Validation ---
@@ -9499,7 +9494,6 @@ pub mod toml {
         base_table: u32,
         key_path: &[TomlSpan],
         val_dom_id: u32,
-        in_inline_table: bool,
         header_epoch: u32,
         byte_off: usize,
         /,
@@ -9526,7 +9520,7 @@ pub mod toml {
                         make_toml_err(source, .ReopenedTableOrInlineExtension, byte_off, 0_u16, 0_u8),
                     );
                 }
-                if sub_origin == .InlineSealed and not in_inline_table {
+                if sub_origin == .InlineSealed {
                     return .Err(
                         make_toml_err(source, .ReopenedTableOrInlineExtension, byte_off, 0_u16, 0_u8),
                     );
@@ -9537,14 +9531,12 @@ pub mod toml {
                     );
                 }
                 if sub_origin == .ImplicitSuper {
-                    nodes_mut[sub_usize].origin = if in_inline_table => .InlineSealed
-                        else .DottedKey;
+                    nodes_mut[sub_usize].origin = .DottedKey;
                     nodes_mut[sub_usize].defined_epoch = header_epoch;
                 }
                 cur_tbl = sub_id;
             } else {
-                let origin: TableOrigin = if in_inline_table => .InlineSealed else .DottedKey;
-                let new_sub: u32 = alloc_dom_node(arena, dom, .Table, origin, byte_off);
+                let new_sub: u32 = alloc_dom_node(arena, dom, .Table, .DottedKey, byte_off);
                 let nodes_mut: &mut [TomlDomNode] = dom.nodes.as_mut_slice();
                 let new_usize = new_sub as usize;
                 if new_usize < nodes_mut.len() {
@@ -10054,7 +10046,6 @@ pub mod toml {
                         itbl_dom_id,
                         seg_scratch.as_slice(),
                         val_dom_id,
-                        true,
                         my_inline_epoch,
                         next_tok.byte_offset as usize,
                     )?;
@@ -10219,7 +10210,7 @@ pub mod toml {
         max_bytes: usize,
         /,
     ) -> (TomlCstArena, TomlDomArena)!SerdeError {
-        if source.len() > max_bytes {
+        if source.len() > max_bytes or source.len() > 0xFFFF_FF00_usize {
             return .Err(make_toml_err(source, .PayloadTooLarge, source.len(), 0_u16, 0_u8));
         }
         let tok_buf: TomlTokenBuffer = lex_toml_lossless(arena, source)?;
@@ -10425,7 +10416,6 @@ pub mod toml {
                 active_dom_table,
                 seg_scratch.as_slice(),
                 val_dom_id,
-                false,
                 header_epoch,
                 cur_tok.byte_offset as usize,
             )?;
@@ -10662,24 +10652,7 @@ pub mod toml {
                     and raw_s != "0"
                     and raw_s != "+0"
                     and raw_s != "-0" {
-                    var clean_buf: [u8; 128] = [0_u8; 128];
-                    var clean_len = 0_usize;
-                    var idx = 0_usize;
-                    while idx < raw_b.len() and clean_len < 127_usize {
-                        let ch_b: u8 = read_byte_at(raw_b, idx) orelse break;
-                        if ch_b != b'_' and not (idx == 0_usize and ch_b == b'+') {
-                            clean_buf[clean_len & 127_usize] = ch_b;
-                            clean_len += 1_usize;
-                        }
-                        idx += 1_usize;
-                    }
-                    let clean_slice: &[u8] = unsafe {
-                        @slice_from_raw_parts(clean_buf.as_ptr(), clean_len)
-                    };
-                    let clean_str: str = unsafe {
-                        @str_from_utf8_unchecked(clean_slice)
-                    };
-                    let parsed_f64: f64 = parse_float[f64](clean_str) catch {
+                    let parsed_f64: f64 = parse_stripped_toml_f64(raw_b) orelse {
                         return .Err(
                             SerdeError { kind: .InvalidNumber, byte_offset: node.byte_offset, .. },
                         );
@@ -11594,7 +11567,7 @@ pub mod toml {
     }
 
     // ------- TomlEditor CST Lookup & Disjoint Edit Helpers --------
-    /| Decodes a CST `KeySegment` token for `TomlEditor` matching (`stripping surrounding quotes on basic/literal keys`).
+    /| Decodes a CST `KeySegment` token for `TomlEditor` matching (`decoding escaped basic keys and stripping quotes`).
     fn matches_editor_key_segment(cst: &TomlCstArena, seg_node_idx: u32, expected: str, /) -> bool {
         let seg_node: TomlCstNode = get_cst_node(cst, seg_node_idx);
         let tok: TomlToken = get_toml_token(&cst.tokens, seg_node.first_token);
@@ -11602,6 +11575,18 @@ pub mod toml {
         let raw_s: str = slice_source_str(cst.tokens.source, s_b, e_b);
         if tok.kind == .BareKeyOrScalar {
             return raw_s == expected;
+        }
+        if tok.kind == .BasicStr and tok.flags.has_escapes {
+            var unesc_buf = Vec[u8].new();
+            let decoded_span: TomlSpan = decode_toml_string_token(
+                &mut unesc_buf,
+                &cst.tokens,
+                seg_node.first_token,
+                .V1_1,
+                0_u16,
+            ) catch return false;
+            return resolve_toml_span_parse(cst.tokens.source, unesc_buf.as_slice(), decoded_span)
+                == expected;
         }
         if (tok.kind == .BasicStr or tok.kind == .LiteralStr) and raw_s.len() >= 2_usize {
             let unquoted: str = slice_source_str(cst.tokens.source, s_b + 1_u32, e_b - 1_u32);
@@ -11710,8 +11695,126 @@ pub mod toml {
         }
     }
 
-    /| Inserts or replaces a `ByteTextEdit` inside `edits` while preserving call order for zero-length insertions.
-    fn record_sorted_edit(edits: &mut Vec[ByteTextEdit], new_edit: ByteTextEdit, /) {
+    /| Inserts, coalesces, or supersedes `new_edit` inside `edits` so `finish_edits()` stays strictly sorted and disjoint.
+    fn record_sorted_edit(edits: &mut Vec[ByteTextEdit], var new_edit: ByteTextEdit, /) {
+        if new_edit.start_byte == new_edit.end_byte and new_edit.replacement.is_empty() {
+            return;
+        }
+
+        // [1] When recording a deletion `[del_s .. del_e]`, merge overlapping deletions and drop contained edits:
+        if new_edit.replacement.is_empty() and new_edit.start_byte < new_edit.end_byte {
+            var del_start: u32 = new_edit.start_byte;
+            var del_end: u32 = new_edit.end_byte;
+            var merged_any = true;
+            while merged_any {
+                merged_any = false;
+                let scan_slice: &[ByteTextEdit] = edits.as_slice();
+                var scan_i = 0_usize;
+                while scan_i < scan_slice.len() {
+                    let cand: ByteTextEdit = scan_slice[scan_i];
+                    if cand.replacement.is_empty() and cand.start_byte < cand.end_byte {
+                        let ov_start: u32 = if del_start > cand.start_byte => del_start
+                            else cand.start_byte;
+                        let ov_end: u32 = if del_end < cand.end_byte => del_end else cand.end_byte;
+                        if ov_start < ov_end {
+                            if cand.start_byte < del_start {
+                                del_start = cand.start_byte;
+                                merged_any = true;
+                            }
+                            if cand.end_byte > del_end {
+                                del_end = cand.end_byte;
+                                merged_any = true;
+                            }
+                        }
+                    }
+                    scan_i += 1_usize;
+                }
+            }
+
+            var write_idx = 0_usize;
+            {
+                let mut_slice: &mut [ByteTextEdit] = edits.as_mut_slice();
+                var read_idx = 0_usize;
+                while read_idx < mut_slice.len() {
+                    let cur: ByteTextEdit = mut_slice[read_idx];
+                    let is_superseded: bool = if cur.start_byte < cur.end_byte {
+                        let ov_start: u32 = if del_start > cur.start_byte => del_start
+                            else cur.start_byte;
+                        let ov_end: u32 = if del_end < cur.end_byte => del_end else cur.end_byte;
+                        ov_start < ov_end
+                            or (del_start <= cur.start_byte and cur.end_byte <= del_end)
+                    } else {
+                        del_start < cur.start_byte and cur.end_byte < del_end
+                    };
+                    if not is_superseded and write_idx < mut_slice.len() {
+                        mut_slice[write_idx] = cur;
+                        write_idx += 1_usize;
+                    }
+                    read_idx += 1_usize;
+                }
+            }
+            while edits.len() > write_idx {
+                _ = edits.pop();
+            }
+            new_edit = ByteTextEdit {
+                start_byte: del_start,
+                end_byte: del_end,
+                replacement: "",
+            };
+        } else if new_edit.start_byte < new_edit.end_byte {
+            // [2] Non-empty replacement (e.g., `set_key` value update) drops any prior sub-edits inside its span:
+            var write_idx = 0_usize;
+            var is_enclosed_by_existing = false;
+            {
+                let mut_slice: &mut [ByteTextEdit] = edits.as_mut_slice();
+                var read_idx = 0_usize;
+                while read_idx < mut_slice.len() {
+                    let cur: ByteTextEdit = mut_slice[read_idx];
+                    if cur.start_byte < cur.end_byte
+                        and cur.start_byte <= new_edit.start_byte
+                        and new_edit.end_byte <= cur.end_byte
+                        and not (
+                            cur.start_byte == new_edit.start_byte
+                                and cur.end_byte == new_edit.end_byte
+                        ) {
+                        is_enclosed_by_existing = true;
+                    }
+                    let is_sub_edit: bool = if cur.start_byte < cur.end_byte {
+                        new_edit.start_byte <= cur.start_byte
+                            and cur.end_byte <= new_edit.end_byte
+                            and not (
+                                cur.start_byte == new_edit.start_byte
+                                    and cur.end_byte == new_edit.end_byte
+                            )
+                    } else {
+                        new_edit.start_byte < cur.start_byte and cur.end_byte < new_edit.end_byte
+                    };
+                    if not is_sub_edit and write_idx < mut_slice.len() {
+                        mut_slice[write_idx] = cur;
+                        write_idx += 1_usize;
+                    }
+                    read_idx += 1_usize;
+                }
+            }
+            while edits.len() > write_idx {
+                _ = edits.pop();
+            }
+            if is_enclosed_by_existing {
+                return;
+            }
+        } else {
+            // [3] Zero-length insertion strictly inside an already-replaced/deleted span is superseded:
+            let check_slice: &[ByteTextEdit] = edits.as_slice();
+            var chk_i = 0_usize;
+            while chk_i < check_slice.len() {
+                let cur: ByteTextEdit = check_slice[chk_i];
+                if cur.start_byte < new_edit.start_byte and new_edit.end_byte < cur.end_byte {
+                    return;
+                }
+                chk_i += 1_usize;
+            }
+        }
+
         let is_zero_len: bool = new_edit.start_byte == new_edit.end_byte;
         let len: usize = edits.len();
         var pos = 0_usize;
@@ -14295,8 +14398,8 @@ test "toml lossless #soa CST, v1.1 vs v1.0 spec gating, sealing rules, and two-p
 test "toml surgical TomlEditor trivia preservation across set_key, remove_key, and array edits" {
     var cst_arena = Arena.new();
     defer cst_arena.release();
-    var _edit_arena = Arena.new();
-    defer _edit_arena.release();
+    var edit_arena = Arena.new();
+    defer edit_arena.release();
     var manifest_buf = String.from_str(
         "# Manifest header\n[package]\nname = \"demo\"\nversion = \"0.1.0\" # inline version note\n",
     );
@@ -14307,7 +14410,7 @@ test "toml surgical TomlEditor trivia preservation across set_key, remove_key, a
     let original_manifest: str = manifest_buf.as_str();
 
     let cst: toml.TomlCstArena = toml.parse_cst(&mut cst_arena, original_manifest) catch unreachable;
-    var editor = toml.TomlEditor.new(&mut _edit_arena, &cst);
+    var editor = toml.TomlEditor.new(&mut edit_arena, &cst);
 
     let pkg_sec: [str; 1] = ["package"];
     let rel_sec: [str; 2] = ["profile", "release"];
@@ -14351,10 +14454,10 @@ test "toml surgical TomlEditor trivia preservation across set_key, remove_key, a
     // Reparse patched output and test `array_remove`:
     var cst_arena2 = Arena.new();
     defer cst_arena2.release();
-    var _edit_arena2 = Arena.new();
-    defer _edit_arena2.release();
+    var edit_arena2 = Arena.new();
+    defer edit_arena2.release();
     let cst2: toml.TomlCstArena = toml.parse_cst(&mut cst_arena2, patched) catch unreachable;
-    var editor2 = toml.TomlEditor.new(&mut _edit_arena2, &cst2);
+    var editor2 = toml.TomlEditor.new(&mut edit_arena2, &cst2);
     assert(editor2.array_remove(&pkg_sec, "features", "\"simd\""));
     let patched2: str = editor2.apply_to_str();
     assert(not patched2.contains("\"simd\""));
@@ -14499,11 +14602,11 @@ test "serde red-team regressions checkpoints, partial-init drop, nested AOT, Tom
     // [3] Sequential zero-length insertions via `TomlEditor.set_key` and `array_push_unique`:
     var ed_cst_arena = Arena.new();
     defer ed_cst_arena.release();
-    var _ed_arena = Arena.new();
-    defer _ed_arena.release();
+    var ed_arena = Arena.new();
+    defer ed_arena.release();
     let base_doc = "[package]\nname = \"demo\"\ntags = [\"core\"]\nempty_arr = []\n";
     let ed_cst: toml.TomlCstArena = toml.parse_cst(&mut ed_cst_arena, base_doc) catch unreachable;
-    var multi_ed = toml.TomlEditor.new(&mut _ed_arena, &ed_cst);
+    var multi_ed = toml.TomlEditor.new(&mut ed_arena, &ed_cst);
     let pkg_path: [str; 1] = ["package"];
     let rel_path: [str; 2] = ["profile", "release"];
     multi_ed.set_key(&pkg_path, "license", "\"MIT\"");

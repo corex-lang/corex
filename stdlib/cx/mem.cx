@@ -2541,6 +2541,7 @@ pub fn enable_alloc_telemetry() {
     let tls: &mut AllocTelemetryTls = unsafe {
         &mut tls_ptr.*
     };
+    tls.exempt_depth = 0_u8;
     tls.alloc_seq = 0_u64;
     tls.fail_alloc_idx = u64.MAX;
     tls.cumulative_allocs = 0_u64;
@@ -2565,6 +2566,7 @@ pub fn disable_alloc_telemetry() {
         &mut tls_ptr.*
     };
     tls.mode = ALLOC_MODE_OFF;
+    tls.exempt_depth = 0_u8;
     tls.fail_alloc_idx = u64.MAX;
     tls.hook_ctx = @default_init[*mut opaque]();
     tls.on_alloc_event = .None;
@@ -2633,6 +2635,7 @@ pub fn configure_sim_fault_allocator(
     let tls: &mut AllocTelemetryTls = unsafe {
         &mut tls_ptr.*
     };
+    tls.exempt_depth = 0_u8;
     tls.alloc_seq = 0_u64;
     tls.fail_alloc_idx = fail_alloc_idx;
     tls.cumulative_allocs = 0_u64;

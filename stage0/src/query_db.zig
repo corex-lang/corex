@@ -3872,6 +3872,51 @@ fn hashSymbolDeprecationMeta(
     }
 }
 
+/// Appends a canonical, span-independent hash of `attrs` (`@attribute_schema` instances) into `hasher`.
+fn hashAttrInstancesCanonical(
+    hasher: *StructuralHasher,
+    pool: *const InternPool,
+    sym_table: *const SymbolTable,
+    interner: *const StringInterner,
+    attrs: []const type_system.AttrInstance,
+) void {
+    hasher.updateU32(@intCast(attrs.len));
+    for (attrs) |attr_inst| {
+        hashTypeCanonical(hasher, pool, sym_table, attr_inst.schema_type_id);
+        hasher.updateU32(attr_inst.owner_def_id.asInt());
+        if (!attr_inst.target_symbol.isNone() and attr_inst.target_symbol.asInt() < sym_table.symbols.items.len) {
+            const target_sym = sym_table.getSymbol(attr_inst.target_symbol).*;
+            hasher.updateU8(1);
+            hasher.updateU8(@backingInt(target_sym.kind));
+            hasher.updateU32(target_sym.def_id.asInt());
+            hasher.updateU32(target_sym.owner_def_id.asInt());
+            hasher.updateU16(target_sym.member_ordinal);
+            hasher.updateBytes(target_sym.name_text);
+        } else {
+            hasher.updateU8(0);
+        }
+        hasher.updateU32(@intCast(attr_inst.fields.len));
+        for (attr_inst.fields) |fld_init| {
+            hashSymbolTextCanonical(hasher, interner, fld_init.field_name);
+            hasher.updateU16(fld_init.field_ordinal);
+            hasher.updateU8(@backingInt(fld_init.value));
+            switch (fld_init.value) {
+                .bool_val => |flag_val| hasher.updateU8(@intFromBool(flag_val)),
+                .char_val => |cp_val| hasher.updateU32(cp_val),
+                .int_val => |int_val| {
+                    const bits: u128 = @bitCast(int_val);
+                    hasher.updateU64(@truncate(bits));
+                    hasher.updateU64(@truncate(bits >> 64));
+                },
+                .float_val => |flt_val| hasher.updateU64(@bitCast(flt_val)),
+                .str_val => |str_sym| hashSymbolTextCanonical(hasher, interner, str_sym),
+                .enum_tag => |tag_ord| hasher.updateU32(tag_ord),
+                .none_opt => {},
+            }
+        }
+    }
+}
+
 /// Scans the declaration header of `cst_node` for the identifier token matching `wanted_name`.
 fn findHeaderIdentSpanInCst(
     source: []const u8,
@@ -5466,6 +5511,8 @@ pub const CompilerDb = struct {
                 hasher.updateU8(self.target_layout.ptr_align_log2);
                 hasher.updateU8(self.target_layout.cache_line_align_log2);
                 hasher.updateU8(self.target_layout.simd_align_log2);
+                hasher.updateU8(@intFromBool(self.is_sim_mode));
+                hasher.updateU8(@intFromBool(self.active_fuzz_instrumented));
             },
             CONFIG_KEY_COMPTIME_LIMIT => {
                 hasher.updateU64(self.comptime_step_limit);
@@ -6806,13 +6853,15 @@ pub const CompilerDb = struct {
         self.bumpConfigInput(CONFIG_KEY_INCLUDE_TESTS);
     }
 
-    /// Updates `active_fuzz_instrumented` governing `.std_core` `__sanitizer_cov_*` tree-shaking roots.
+    /// Updates `active_fuzz_instrumented` (`@cfg(fuzz_mode)` & SanCov roots) and invalidates affected queries.
     pub fn setFuzzInstrumented(self: *CompilerDb, is_enabled: bool) void {
+        if (self.active_fuzz_instrumented == is_enabled) return;
         self.active_fuzz_instrumented = is_enabled;
         self.symbol_table.cfg_env.is_fuzz_mode = is_enabled;
+        self.bumpConfigInput(CONFIG_KEY_TARGET_LAYOUT);
     }
 
-    /// Updates `is_sim_mode` (`--sim` / `--sim-strict` SAST `W0332` & `@cfg(sim)`) and invalidates affected queries.
+    /// Updates `is_sim_mode` (`--sim` / `--sim-strict` SAST `W0332` & `@cfg(sim_mode)`) and invalidates affected queries.
     pub fn setSimMode(self: *CompilerDb, is_enabled: bool) void {
         if (self.is_sim_mode == is_enabled) return;
         self.is_sim_mode = is_enabled;
@@ -8883,14 +8932,15 @@ pub const CompilerDb = struct {
                 primary_idx = bi;
             }
         }
-        for (bundle_ptr.bodies.items, 0..) |*b_ptr, bi| {
+        for (bundle_ptr.bodies.items, 0..) |*body_ptr, body_idx| {
             var name_buf: [192]u8 = undefined;
-            const base_name = if (b_ptr.name != .empty) self.interner.get(b_ptr.name) else "spec_fn";
-            const mangled = if (bi == primary_idx)
-                std.fmt.bufPrint(&name_buf, "{s}$spec_{x:0>16}", .{ base_name, key_hash }) catch base_name
+            const base_name = if (body_ptr.name != .empty) self.interner.get(body_ptr.name) else "spec_fn";
+            const prefix = base_name[0..@min(base_name.len, 152)];
+            const mangled = if (body_idx == primary_idx)
+                std.fmt.bufPrint(&name_buf, "{s}$spec_{x:0>16}", .{ prefix, key_hash }) catch unreachable
             else
-                std.fmt.bufPrint(&name_buf, "{s}$spec_{x:0>16}_c{d}", .{ base_name, key_hash, bi }) catch base_name;
-            b_ptr.name = try self.interner.intern(mangled);
+                std.fmt.bufPrint(&name_buf, "{s}$spec_{x:0>16}_c{d}", .{ prefix, key_hash, body_idx }) catch unreachable;
+            body_ptr.name = try self.interner.intern(mangled);
         }
 
         if (diagnostic_sink) |ext_sink| {
@@ -9532,11 +9582,12 @@ pub const CompilerDb = struct {
                     const scope_kind = ctx.db.symbol_table.scope_arena.getScope(sym.scope_id).kind;
                     if (scope_kind == .trait_scope) {
                         var owner_trait_idx: SymbolIndex = .none;
-                        for (ctx.db.symbol_table.symbols.items, 0..) |cand_t, raw_ti| {
-                            if (cand_t.kind == .trait_sym and cand_t.target_scope == sym.scope_id) {
-                                owner_trait_idx = SymbolIndex.fromInt(@intCast(raw_ti));
-                                try ctx.enqueueDef(cand_t.def_id);
-                                break;
+                        if (ctx.db.symbol_table.trait_scope_to_symbol.get(sym.scope_id.asInt())) |mapped_trait_idx| {
+                            if (!mapped_trait_idx.isNone() and
+                                mapped_trait_idx.asInt() < ctx.db.symbol_table.countSymbols())
+                            {
+                                owner_trait_idx = mapped_trait_idx;
+                                try ctx.enqueueDef(ctx.db.symbol_table.getSymbol(mapped_trait_idx).def_id);
                             }
                         }
                         if (!sym.name.isNone()) {
@@ -9997,8 +10048,8 @@ pub const CompilerDb = struct {
     ) ModuleCompileError!codegen_abi.CodegenArtifact {
         self.setTargetSpec(backend.targetSpec());
         const prev_fuzz_inst = self.active_fuzz_instrumented;
-        self.active_fuzz_instrumented = backend.isFuzzInstrumented();
-        defer self.active_fuzz_instrumented = prev_fuzz_inst;
+        self.setFuzzInstrumented(backend.isFuzzInstrumented());
+        defer self.setFuzzInstrumented(prev_fuzz_inst);
 
         var reachable_files: std.ArrayListUnmanaged(FileId) = .empty;
         defer reachable_files.deinit(self.allocator);
@@ -12109,6 +12160,8 @@ pub const CompilerDb = struct {
         hasher.updateU8(@intFromBool(is_including_tests));
         hasher.updateU8(@intFromBool(is_core_allowed));
         hasher.updateU8(@intFromBool(is_stdlib));
+        hasher.updateU8(@intFromBool(eff_cfg.is_sim_mode));
+        hasher.updateU8(@intFromBool(eff_cfg.is_fuzz_mode));
         if (!Fingerprint128.eql(pkg_cfg_fp, Fingerprint128.ZERO)) {
             hasher.updateFingerprint(pkg_cfg_fp);
         }
@@ -12130,6 +12183,9 @@ pub const CompilerDb = struct {
             const entry = (try self.extractItemTree(file_id)).entries[sig_entry_idx];
             const sig_fp = try self.getItemTreeSigProj(entry.def_id);
             hasher.updateFingerprint(sig_fp);
+            if (entry.kind == .const_decl) {
+                hasher.updateFingerprint(entry.body_fingerprint);
+            }
         }
 
         // Resolve registered root packages (`core/root.cx` / `cx`) deduplicating shared `FileId`s:
@@ -12406,6 +12462,17 @@ pub const CompilerDb = struct {
         if (is_eligible_for_sig_reuse) {
             if (self.resolved_signatures.get(file_id.asInt())) |prev_sigs| {
                 var probe_hasher = hasher;
+                if (self.file_side_tables.getPtr(file_id.asInt())) |prev_st_ptr| {
+                    hashAttrInstancesCanonical(
+                        &probe_hasher,
+                        &self.type_pool,
+                        &self.symbol_table,
+                        &self.interner,
+                        prev_st_ptr.attr_instances,
+                    );
+                } else {
+                    probe_hasher.updateU32(0);
+                }
                 probe_hasher.updateU32(prev_sigs.warning_count);
                 if (Fingerprint128.eql(probe_hasher.final(), prev_sigs.signatures_fingerprint)) {
                     try self.ensureFreshSignatureAstAndSideTables(file_id);
@@ -12725,6 +12792,17 @@ pub const CompilerDb = struct {
         }
 
         const final_item_count: u32 = @intCast((try self.extractItemTree(file_id)).entries.len);
+        if (self.file_side_tables.getPtr(file_id.asInt())) |live_st_ptr| {
+            hashAttrInstancesCanonical(
+                &hasher,
+                &self.type_pool,
+                &self.symbol_table,
+                &self.interner,
+                live_st_ptr.attr_instances,
+            );
+        } else {
+            hasher.updateU32(0);
+        }
         hasher.updateU32(sig_warn_count);
         const resolved_fp = hasher.final();
         try self.resolved_signatures.put(self.allocator, file_id.asInt(), .{
@@ -13806,6 +13884,13 @@ pub const CompilerDb = struct {
                     }
                 }
             }
+            hashAttrInstancesCanonical(
+                &hasher,
+                &self.type_pool,
+                &self.symbol_table,
+                &self.interner,
+                st_ptr.attr_instances,
+            );
         } else {
             hasher.updateU8(0);
         }

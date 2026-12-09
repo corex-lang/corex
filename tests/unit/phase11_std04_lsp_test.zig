@@ -736,7 +736,9 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
     }
 
     const def_specs = [_]struct {
+        /// Zero-based cursor coordinate inside `src/app.cx`.
         position: LineChar,
+        /// Expected target `file://` URI returned by `textDocument/definition`.
         expected_uri: []const u8,
     }{
         .{ .position = parse_from_slice_pos, .expected_uri = std04_uris[0] },
@@ -819,6 +821,77 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         try appendLspFrame(allocator, &turn_2, ren_json);
     }
 
+    const mod_cx_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/mod.cx");
+    defer allocator.free(mod_cx_uri);
+    const schema_and_derive_probes = [_]struct {
+        /// Zero-based cursor coordinate inside `src/app.cx`.
+        position: LineChar,
+        /// Expected substring inside the `textDocument/hover` Markdown card.
+        expected_hover: []const u8,
+        /// Expected target `file://` URI returned by `textDocument/definition`.
+        expected_def_uri: []const u8,
+    }{
+        .{
+            .position = locateOffset(app_cx, "@cli_command(name:", 2),
+            .expected_hover = "pub struct CliCommandAttr",
+            .expected_def_uri = std04_uris[0],
+        },
+        .{
+            .position = locateOffset(app_cx, "@arg(short:", 2),
+            .expected_hover = "pub struct ArgAttr",
+            .expected_def_uri = std04_uris[0],
+        },
+        .{
+            .position = locateOffset(app_cx, "@flag(short:", 2),
+            .expected_hover = "pub struct FlagAttr",
+            .expected_def_uri = std04_uris[0],
+        },
+        .{
+            .position = locateOffset(app_cx, "@serde(rename_all:", 2),
+            .expected_hover = "pub struct SerdeAttr",
+            .expected_def_uri = std04_uris[1],
+        },
+        .{
+            .position = locateOffset(app_cx, "Default, Serialize, Deserialize, Arbitrary)", 1),
+            .expected_hover = "pub trait Default",
+            .expected_def_uri = mod_cx_uri,
+        },
+        .{
+            .position = locateOffset(app_cx, "Serialize, Deserialize, Arbitrary)\npub struct AppPayload", 2),
+            .expected_hover = "pub trait Serialize",
+            .expected_def_uri = std04_uris[1],
+        },
+        .{
+            .position = locateOffset(app_cx, "Deserialize, Arbitrary)\npub struct AppPayload", 2),
+            .expected_hover = "pub trait Deserialize",
+            .expected_def_uri = std04_uris[1],
+        },
+        .{
+            .position = locateOffset(app_cx, "Arbitrary)\npub struct AppPayload", 2),
+            .expected_hover = "pub trait Arbitrary",
+            .expected_def_uri = std04_uris[2],
+        },
+    };
+    for (schema_and_derive_probes, 0..) |probe, i| {
+        const h_json = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ 100 + i, app_uri, probe.position.line, probe.position.character },
+        );
+        defer allocator.free(h_json);
+        try appendLspFrame(allocator, &turn_2, h_json);
+
+        const d_json = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/definition\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ 110 + i, app_uri, probe.position.line, probe.position.character },
+        );
+        defer allocator.free(d_json);
+        try appendLspFrame(allocator, &turn_2, d_json);
+    }
+
     var out_2 = try executeSessionTranscript(allocator, &session, turn_2.items);
     defer out_2.deinit(allocator);
     for (out_2.frames) |frame_json| {
@@ -897,6 +970,26 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
     const cross_refs_frame = findFrameByIdFragment(out_2.frames, "\"id\":35").?;
     try std.testing.expect(std.mem.indexOf(u8, cross_refs_frame, std04_uris[3]) != null);
     try std.testing.expect(std.mem.indexOf(u8, cross_refs_frame, app_uri) != null);
+
+    // Assert `@cli_command`, `@arg`, `@flag`, `@serde` (under `use cx.serde;`), and `@derive` hover + `F12` definition:
+    for (schema_and_derive_probes, 0..) |probe, i| {
+        var h_id_buf: [24]u8 = undefined;
+        const h_frame = findFrameByIdFragment(
+            out_2.frames,
+            try std.fmt.bufPrint(&h_id_buf, "\"id\":{d}", .{100 + i}),
+        ).?;
+        try std.testing.expect(std.mem.indexOf(u8, h_frame, probe.expected_hover) != null);
+        if (i == 3) {
+            try std.testing.expect(std.mem.indexOf(u8, h_frame, "mod serde") == null);
+        }
+
+        var d_id_buf: [24]u8 = undefined;
+        const d_frame = findFrameByIdFragment(
+            out_2.frames,
+            try std.fmt.bufPrint(&d_id_buf, "\"id\":{d}", .{110 + i}),
+        ).?;
+        try std.testing.expect(std.mem.indexOf(u8, d_frame, probe.expected_def_uri) != null);
+    }
 
     // Assert `references`, `prepareRename`, and `rename` (`F2`) across local, struct field, and function:
     for (rename_specs, 0..) |ren_spec, i| {
@@ -1165,4 +1258,264 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
     try std.testing.expect(
         std.mem.indexOf(u8, findFrameByIdFragment(out_v5.frames, "\"id\":86").?, "\"items\":[]") != null,
     );
+}
+
+test "test_lsp_phase11_std04_unimported_schema_derive_and_type_dot_completion" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ws_dir = try createTempWorkspaceDir(allocator, io, "unimported_schema_derive");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        allocator.free(ws_dir);
+    }
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "corex.toml",
+        "[package]\nname = \"lsp-std04-unimported\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    );
+
+    // Deliberately omits `use cx.serde;`, `use cx.cli;`, and `use cx.test;` to verify fallback resolution:
+    const main_cx =
+        "/# Un-Imported Schema, Derive & Static Type Completion Fixture\n" ++
+        "/#\n" ++
+        "/# Verifies `@cli_command`, `@cli_subcommand`, `@arg`, `@flag`, `@serde`, `@my_schema`,\n" ++
+        "/# un-imported `@derive(Default, Serialize, Deserialize, Arbitrary, From)`, and `Type.<cursor>`.\n\n" ++
+        "/| Custom user-defined schema exercised via snake_case `@my_schema`.\n" ++
+        "@attribute_schema(targets: .Struct)\n" ++
+        "pub struct MySchemaAttr {\n" ++
+        "    /| Schema tag label.\n" ++
+        "    pub tag: str = \"default\",\n" ++
+        "}\n\n" ++
+        "/| Unit-like struct with empty `target_scope` deriving static constructors.\n" ++
+        "@my_schema(tag: \"unit\")\n" ++
+        "@derive(Copy, Equatable, Clone, Debug, Default, Serialize, Deserialize, Arbitrary)\n" ++
+        "pub struct EmptyDerived {}\n\n" ++
+        "/| Wire DTO using `@serde`, `@cli_command`, `@arg`, and `@flag` without `use` imports.\n" ++
+        "@cli_command(name: \"unimp\", version: \"0.1.0\")\n" ++
+        "@serde(rename_all: .KebabCase)\n" ++
+        "@derive(Copy, Equatable, Clone, Debug, Default, Serialize, Deserialize, Arbitrary)\n" ++
+        "pub struct WireDto {\n" ++
+        "    /| Positional input path.\n" ++
+        "    @arg(positional: true)\n" ++
+        "    pub input_path: str = \"in.toml\",\n" ++
+        "    /| Quiet output flag.\n" ++
+        "    @flag(short: .Some('q'), long: \"quiet\")\n" ++
+        "    @serde(skip: true)\n" ++
+        "    pub is_quiet: bool = false,\n" ++
+        "}\n\n" ++
+        "impl WireDto {\n" ++
+        "    /| Explicit constructor coexisting with derived static associated functions.\n" ++
+        "    pub fn new() -> WireDto {\n" ++
+        "        _ = EmptyDerived.;\n" ++
+        "        WireDto.\n" ++
+        "    }\n" ++
+        "}\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/main.cx", main_cx);
+
+    const ws_uri = try resolvePathToFileUri(allocator, io, ws_dir);
+    defer allocator.free(ws_uri);
+    const main_path = try std.fmt.allocPrint(allocator, "{s}/src/main.cx", .{ws_dir});
+    defer allocator.free(main_path);
+    const main_uri = try resolvePathToFileUri(allocator, io, main_path);
+    defer allocator.free(main_uri);
+
+    const cli_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/cli.cx");
+    defer allocator.free(cli_uri);
+    const serde_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/serde.cx");
+    defer allocator.free(serde_uri);
+    const test_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/test.cx");
+    defer allocator.free(test_uri);
+    const mod_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/mod.cx");
+    defer allocator.free(mod_uri);
+
+    var session = try lsp_server.LspSession.init(allocator, io, null, null, .{});
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    var inbound: std.ArrayListUnmanaged(u8) = .empty;
+    defer inbound.deinit(allocator);
+    {
+        const init_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{" ++
+                "\"rootUri\":\"{s}\",\"capabilities\":{{\"general\":{{\"positionEncodings\":[\"utf-8\"]}}}}}}}}",
+            .{ws_uri},
+        );
+        defer allocator.free(init_req);
+        try appendLspFrame(allocator, &inbound, init_req);
+    }
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try appendDidOpenFrame(allocator, &inbound, main_uri, 1, main_cx);
+
+    const probes = [_]struct {
+        /// Zero-based cursor coordinate inside `src/main.cx`.
+        position: LineChar,
+        /// Expected substring inside the `textDocument/hover` Markdown response.
+        expected_hover: []const u8,
+        /// Expected target `file://` URI returned by `textDocument/definition`.
+        expected_def_uri: []const u8,
+    }{
+        // Cursor directly on leading `@` of `@my_schema` and on `my_schema`:
+        .{
+            .position = locateOffset(main_cx, "@my_schema(tag:", 0),
+            .expected_hover = "pub struct MySchemaAttr",
+            .expected_def_uri = main_uri,
+        },
+        .{
+            .position = locateOffset(main_cx, "@my_schema(tag:", 3),
+            .expected_hover = "pub struct MySchemaAttr",
+            .expected_def_uri = main_uri,
+        },
+        // Un-imported `@cli_command`, `@arg`, `@flag`, and `@serde` (container & field):
+        .{
+            .position = locateOffset(main_cx, "@cli_command(name:", 0),
+            .expected_hover = "pub struct CliCommandAttr",
+            .expected_def_uri = cli_uri,
+        },
+        .{
+            .position = locateOffset(main_cx, "@arg(positional:", 2),
+            .expected_hover = "pub struct ArgAttr",
+            .expected_def_uri = cli_uri,
+        },
+        .{
+            .position = locateOffset(main_cx, "@flag(short:", 2),
+            .expected_hover = "pub struct FlagAttr",
+            .expected_def_uri = cli_uri,
+        },
+        .{
+            .position = locateOffset(main_cx, "@serde(rename_all:", 2),
+            .expected_hover = "pub struct SerdeAttr",
+            .expected_def_uri = serde_uri,
+        },
+        .{
+            .position = locateOffset(main_cx, "@serde(skip:", 0),
+            .expected_hover = "pub struct SerdeAttr",
+            .expected_def_uri = serde_uri,
+        },
+        // Un-imported `@derive(Default, Serialize, Deserialize, Arbitrary)`:
+        .{
+            .position = locateOffset(main_cx, "Default, Serialize, Deserialize, Arbitrary)\npub struct WireDto", 2),
+            .expected_hover = "pub trait Default",
+            .expected_def_uri = mod_uri,
+        },
+        .{
+            .position = locateOffset(main_cx, "Serialize, Deserialize, Arbitrary)\npub struct WireDto", 2),
+            .expected_hover = "pub trait Serialize",
+            .expected_def_uri = serde_uri,
+        },
+        .{
+            .position = locateOffset(main_cx, "Deserialize, Arbitrary)\npub struct WireDto", 2),
+            .expected_hover = "pub trait Deserialize",
+            .expected_def_uri = serde_uri,
+        },
+        .{
+            .position = locateOffset(main_cx, "Arbitrary)\npub struct WireDto", 2),
+            .expected_hover = "pub trait Arbitrary",
+            .expected_def_uri = test_uri,
+        },
+    };
+
+    for (probes, 0..) |probe, i| {
+        const h_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ 10 + i, main_uri, probe.position.line, probe.position.character },
+        );
+        defer allocator.free(h_req);
+        try appendLspFrame(allocator, &inbound, h_req);
+
+        const d_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/definition\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ 40 + i, main_uri, probe.position.line, probe.position.character },
+        );
+        defer allocator.free(d_req);
+        try appendLspFrame(allocator, &inbound, d_req);
+    }
+
+    const empty_dot_pos = locateOffset(main_cx, "_ = EmptyDerived.;\n", "_ = EmptyDerived.".len);
+    const wire_dot_pos = locateOffset(main_cx, "WireDto.\n", "WireDto.".len);
+    for ([_]LineChar{ empty_dot_pos, wire_dot_pos }, 0..) |comp_pos, i| {
+        const comp_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/completion\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ 80 + i, main_uri, comp_pos.line, comp_pos.character },
+        );
+        defer allocator.free(comp_req);
+        try appendLspFrame(allocator, &inbound, comp_req);
+    }
+
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var out = try executeSessionTranscript(allocator, &session, inbound.items);
+    defer out.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), out.exit_code);
+    for (out.frames) |frame_json| {
+        try std.testing.expect(std.mem.indexOf(u8, frame_json, "-32603") == null);
+    }
+
+    for (probes, 0..) |probe, i| {
+        var h_id_buf: [24]u8 = undefined;
+        const h_frame = findFrameByIdFragment(
+            out.frames,
+            try std.fmt.bufPrint(&h_id_buf, "\"id\":{d}", .{10 + i}),
+        ).?;
+        try std.testing.expect(std.mem.indexOf(u8, h_frame, probe.expected_hover) != null);
+        try std.testing.expect(std.mem.indexOf(u8, h_frame, "mod serde") == null);
+
+        var d_id_buf: [24]u8 = undefined;
+        const d_frame = findFrameByIdFragment(
+            out.frames,
+            try std.fmt.bufPrint(&d_id_buf, "\"id\":{d}", .{40 + i}),
+        ).?;
+        try std.testing.expect(std.mem.indexOf(u8, d_frame, probe.expected_def_uri) != null);
+    }
+
+    // Verify hover range on `@my_schema` covers the leading `@` (`character: 0..10`):
+    const h_at_schema = findFrameByIdFragment(out.frames, "\"id\":10").?;
+    const h_ident_schema = findFrameByIdFragment(out.frames, "\"id\":11").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_at_schema, "\"character\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_at_schema, "\"character\":10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_ident_schema, "\"character\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_ident_schema, "\"character\":10") != null);
+
+    // Verify `EmptyDerived.` (empty `target_scope`) and `WireDto.` (explicit `new` + `@derive`) static completions:
+    const expected_type_names = [_][]const u8{ "EmptyDerived", "WireDto" };
+    for ([_]usize{ 80, 81 }, 0..) |comp_id, idx| {
+        var c_id_buf: [24]u8 = undefined;
+        const comp_frame = findFrameByIdFragment(
+            out.frames,
+            try std.fmt.bufPrint(&c_id_buf, "\"id\":{d}", .{comp_id}),
+        ).?;
+        const ty_name = expected_type_names[idx];
+        var detail_buf: [128]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 1), countOccurrences(comp_frame, "\"label\":\"default\""));
+        const exp_def_detail = try std.fmt.bufPrint(&detail_buf, "\"detail\":\"fn() -> {s}\"", .{ty_name});
+        try std.testing.expect(std.mem.indexOf(u8, comp_frame, exp_def_detail) != null);
+        try std.testing.expectEqual(@as(usize, 1), countOccurrences(comp_frame, "\"label\":\"deserialize\""));
+        const exp_de_detail = try std.fmt.bufPrint(
+            &detail_buf,
+            "\"detail\":\"fn(&mut Deserializer) -> {s}!SerdeError\"",
+            .{ty_name},
+        );
+        try std.testing.expect(std.mem.indexOf(u8, comp_frame, exp_de_detail) != null);
+        try std.testing.expectEqual(@as(usize, 1), countOccurrences(comp_frame, "\"label\":\"arbitrary\""));
+        const exp_arb_detail = try std.fmt.bufPrint(
+            &detail_buf,
+            "\"detail\":\"fn(&mut ChoiceCursor) -> {s}!ArbitraryError\"",
+            .{ty_name},
+        );
+        try std.testing.expect(std.mem.indexOf(u8, comp_frame, exp_arb_detail) != null);
+        if (idx == 1) {
+            try std.testing.expectEqual(@as(usize, 1), countOccurrences(comp_frame, "\"label\":\"new\""));
+        }
+    }
 }

@@ -5571,9 +5571,10 @@ fn specializeClosureTemplateRecursive(
     }
     spec.def_id = spec_def;
     spec.symbol_index = .none;
-    var name_buf: [128]u8 = undefined;
+    var name_buf: [192]u8 = undefined;
     const base_name = if (clos_name != .empty) interner.get(clos_name) else "closure";
-    const mangled = std.fmt.bufPrint(&name_buf, "{s}$mono{d}", .{ base_name, instance_count.* }) catch base_name;
+    const prefix = base_name[0..@min(base_name.len, 152)];
+    const mangled = std.fmt.bufPrint(&name_buf, "{s}$mono{d}", .{ prefix, instance_count.* }) catch unreachable;
     spec.name = try interner.intern(mangled);
 
     const new_body_idx = concrete_bodies.items.len;
@@ -6723,17 +6724,18 @@ fn runPassD5MonomorphizeAndPromote(
                 spec.is_async = true;
                 spec.is_contextless = false;
             }
-            var name_buf: [128]u8 = undefined;
+            var name_buf: [192]u8 = undefined;
             const base_name = if (tmpl_name != .empty)
                 interner.get(tmpl_name)
             else if (is_async_spec)
                 "async_anon"
             else
                 "anon";
+            const prefix = base_name[0..@min(base_name.len, 152)];
             const mangled = if (is_async_spec)
-                std.fmt.bufPrint(&name_buf, "{s}$asyncmono{d}", .{ base_name, async_instance_count }) catch base_name
+                std.fmt.bufPrint(&name_buf, "{s}$asyncmono{d}", .{ prefix, async_instance_count }) catch unreachable
             else
-                std.fmt.bufPrint(&name_buf, "{s}$mono{d}", .{ base_name, instance_count }) catch base_name;
+                std.fmt.bufPrint(&name_buf, "{s}$mono{d}", .{ prefix, instance_count }) catch unreachable;
             spec.name = try interner.intern(mangled);
 
             const new_body_idx = concrete_bodies.items.len;

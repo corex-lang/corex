@@ -3155,3 +3155,643 @@ test "test_std04_redteam_and_audit_regressions" {
         .e0402_unsatisfied_trait_bound,
     );
 }
+
+test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const closed_fd_probe_src =
+        \\/# Closed-FD SimVfs Reactor Probe (`cx.__std04_probe`)
+        \\/#
+        \\/# Verifies `SIM_OP_FS_CLOSE` and `SIM_OP_FS_RENAME_ATOMIC` (`abort`) return `SIM_FAULT_EBADF` (`-9`)
+        \\/# on already-closed `SimVfs` descriptors while keeping `__std04_parse_tape_swar` live.
+        \\
+        \\use core.async.{IoSubmission, SIM_OP_FS_CLOSE, SIM_OP_FS_RENAME_ATOMIC};
+        \\use cx.mem.Arena;
+        \\use cx.serde.__std04_parse_tape_swar;
+        \\
+        \\// ---------------------------------------- TYPES ----------------------------------------
+        \\/| Typed callback signature matching word `3` (`submit_io`) of `ReactorVTable`.
+        \\type ProbeSubmitFn = extern "C" fn(*mut opaque, *IoSubmission) -> i64;
+        \\
+        \\// -------------------------------------- INTERNALS --------------------------------------
+        \\/| Submits `(op_kind, op_flags, fd_val)` directly to `context.reactor.vtable.submit_io`.
+        \\@std_cap_boundary(clears: [ffi, unsafe_op, indirect_opaque])
+        \\fn submit_raw_sim_op(op_kind: u8, op_flags: u8, fd_val: i32, /) -> i64 {
+        \\    let reactor_slot = context.reactor;
+        \\    let vt_ptr: *u8 = unsafe {
+        \\        (&raw reactor_slot as **u8).read()
+        \\    };
+        \\    if vt_ptr.is_null() {
+        \\        return 0_i64;
+        \\    }
+        \\    let slot_ptr = unsafe {
+        \\        vt_ptr.add(3_usize * @size_of[usize]()) as *(ProbeSubmitFn?)
+        \\    };
+        \\    if slot_ptr.is_null() {
+        \\        return 0_i64;
+        \\    }
+        \\    let opt_submit: ProbeSubmitFn? = unsafe {
+        \\        slot_ptr.read()
+        \\    };
+        \\    let submit_cb: ProbeSubmitFn = opt_submit orelse return 0_i64;
+        \\    let sub = IoSubmission {
+        \\        kind: op_kind,
+        \\        flags: op_flags,
+        \\        worker_id: 0_u16,
+        \\        fd_or_handle: fd_val,
+        \\        offset_or_ns: 0_u64,
+        \\        buf_ptr: @default_init[*mut u8](),
+        \\        buf_len: 0_u32,
+        \\        slot_index: 0_u32,
+        \\    };
+        \\    let reactor_ctx_slot = context.reactor_ctx;
+        \\    let state_ptr: *mut opaque = unsafe {
+        \\        (&raw reactor_ctx_slot as **mut opaque).read()
+        \\    };
+        \\    unsafe {
+        \\        submit_cb(state_ptr, &raw sub)
+        \\    }
+        \\}
+        \\
+        \\// ------------------------------------- PUBLIC API --------------------------------------
+        \\/| Returns `true` iff `SIM_OP_FS_CLOSE` and `SIM_OP_FS_RENAME_ATOMIC` (`abort`) return `-9` (`EBADF`) on `closed_fd`.
+        \\pub fn is_closed_fd_close_and_abort_ebadf(closed_fd: i32, /) -> bool {
+        \\    var tape_arena = Arena.new();
+        \\    let swar_ok: bool = __std04_parse_tape_swar(&mut tape_arena, b"0") is .Ok(_);
+        \\    own tape_arena.release();
+        \\    swar_ok
+        \\        and submit_raw_sim_op(SIM_OP_FS_CLOSE, 0_u8, closed_fd) == -9_i64
+        \\        and submit_raw_sim_op(SIM_OP_FS_RENAME_ATOMIC, 2_u8, closed_fd) == -9_i64
+        \\}
+    ++ "\n";
+
+    const tier1_app_src =
+        \\/# STD-04 Tier-1 Security, Soundness, and Boundary Regression Probe
+        \\/#
+        \\/# Exercises `[T1-01]` through `[T1-08]` across `cx.cli`, `cx.serde`, `cx.test`, and `cx.mem`:
+        \\/# UTF-8-safe ANSI truncation, `125`/`324`/`1100`-digit TOML floats, nested inline-table sealing,
+        \\/# `TomlEditor` edit coalescing, `apply_in_memory` OOM/bounds guards, `>= 10,000`-line diagnostic
+        \\/# gutter alignment, `SimVfs` `64 MiB` + `EBADF` enforcement, `exempt_depth` resets, and `align: 32` `Arbitrary`.
+        \\
+        \\use cx.__std04_probe;
+        \\use cx.cli.{
+        \\    self,
+        \\    ByteTextEdit,
+        \\    ColAlign,
+        \\    ColumnSpec,
+        \\    DiagReportView,
+        \\    LabeledSpanView,
+        \\    SourceSpanView,
+        \\    TermCaps,
+        \\    TransactionalPatcher,
+        \\};
+        \\use cx.env;
+        \\use cx.fs.{File, Mmap, StagedAtomicFile};
+        \\use cx.io.{IoErrorKind, SliceWriter, Writer};
+        \\use cx.mem.Arena;
+        \\use cx.serde;
+        \\use cx.str.{self, String};
+        \\use cx.test.{ChoiceCursor, sim};
+        \\
+        \\// ---------------------------------------- TYPES ----------------------------------------
+        \\/| Decoded TOML float quadruple verifying `125`-digit, `324`-digit subnormal, and `1100`-digit lossless parsing.
+        \\@derive(Copy, Equatable, Deserialize)
+        \\struct LongFloatDoc {
+        \\    /| `125`-digit mantissa float (`0.000…005e124 == 5.0`).
+        \\    f125: f64,
+        \\    /| `324`-digit subnormal float (`5e-324`, raw IEEE-754 bits `0x1`).
+        \\    f324: f64,
+        \\    /| `1100`-digit heap-fallback float (`0.000…025e1100 == 25.0`).
+        \\    f1100: f64,
+        \\    /| `> 64`-bit integer literal with underscores read as `f64` (`1e20`).
+        \\    big_int: f64,
+        \\}
+        \\
+        \\/| Leaf `{ x, y }` table inside `NestedInlineMid`.
+        \\@derive(Copy, Equatable, Deserialize)
+        \\struct NestedInlineLeaf {
+        \\    /| First integer field.
+        \\    x: i64,
+        \\    /| Second integer field.
+        \\    y: i64,
+        \\}
+        \\
+        \\/| Outer `{ a }` inline table wrapper.
+        \\@derive(Copy, Equatable, Deserialize)
+        \\struct NestedInlineMid {
+        \\    /| Dotted-key sub-table `a`.
+        \\    a: NestedInlineLeaf,
+        \\}
+        \\
+        \\/| Root document `{ tbl = { a.x = 1, a.y = 2 } }`.
+        \\@derive(Copy, Equatable, Deserialize)
+        \\struct NestedInlineDoc {
+        \\    /| Outer inline table `tbl`.
+        \\    tbl: NestedInlineMid,
+        \\}
+        \\
+        \\/| `32 B`-aligned scalar pair exercising over-aligned `[T; N]` and enum `@derive(Arbitrary)` staging.
+        \\@repr(C, align: 32) @derive(Copy, Equatable, Arbitrary)
+        \\struct AlignedPair32 {
+        \\    /| Low 64-bit word.
+        \\    lo: u64,
+        \\    /| High 64-bit word.
+        \\    hi: u64,
+        \\}
+        \\
+        \\/| `32 B`-aligned array-field struct exercising `@derive(Arbitrary)` struct + `[u64; 4]` composition.
+        \\@repr(C, align: 32) @derive(Copy, Equatable, Arbitrary)
+        \\struct AlignedBlock32 {
+        \\    /| Four 64-bit lanes inside a `32 B`-aligned struct.
+        \\    lanes: [u64; 4],
+        \\}
+        \\
+        \\/| Fixed-array wrapper exercising `impl[T: Arbitrary, const N: usize] Arbitrary for [T; N]` at `align: 32`.
+        \\@derive(Copy, Equatable, Arbitrary)
+        \\struct AlignedArrayHolder {
+        \\    /| Two `32 B`-aligned pairs staged via `Arbitrary` array buffer.
+        \\    pairs: [AlignedPair32; 2],
+        \\}
+        \\
+        \\/| `32 B`-aligned payload enum exercising `derive_arbitrary` `.Enum` staging alignment.
+        \\@repr(C, align: 32) @derive(Copy, Equatable, Arbitrary)
+        \\enum AlignedPacket32 {
+        \\    /| Empty idle state.
+        \\    Idle,
+        \\    /| `32 B`-aligned pair payload variant.
+        \\    Frame(AlignedPair32),
+        \\}
+        \\
+        \\/| Minimal CLI schema testing `env.get_var_buf` `.BufferTooSmall` rejection vs `.NotPresent` default.
+        \\@derive(Copy, Equatable)
+        \\@cli_command(name: "t108-env", version: "0.1.0", about: "Env buffer guard probe")
+        \\struct EnvBufGuardCli {
+        \\    /| Port option backed by `COREX_T108_OVERSIZED_ENV`.
+        \\    @arg(long: "port", value_name: "PORT", help: "Port", env: .Some("COREX_T108_OVERSIZED_ENV"))
+        \\    port: u16 = 8080,
+        \\}
+        \\
+        \\// -------------------------------------- INTERNALS --------------------------------------
+        \\/| Verifies `[T1-01]`: `skip_ansi_escape` never splits multi-byte UTF-8 scalars after bare `0x1B`.
+        \\fn is_ansi_utf8_truncation_ok() -> bool {
+        \\    var scratch: [u8; 2_048] = [0_u8; 2_048];
+        \\    let mono_caps = TermCaps {
+        \\        color_enabled: false,
+        \\        is_tty: false,
+        \\        sync_output_2026: false,
+        \\        width_cols: 80,
+        \\    };
+        \\    let cols: [ColumnSpec; 1] = [
+        \\        ColumnSpec { header: "Cell", align: ColAlign.Left, min_width: 4, max_width: 4 },
+        \\    ];
+        \\    let row0: [str; 1] = ["\x1Béabcdef"];
+        \\    let row1: [str; 1] = ["\x1B╭──────"];
+        \\    let row2: [str; 1] = ["\x1B(Bhello"];
+        \\    let rows: [&[str]; 3] = [&row0, &row1, &row2];
+        \\
+        \\    var tbl_sw = SliceWriter.new(&mut scratch);
+        \\    var tbl_writer: Writer = tbl_sw.as_writer();
+        \\    if cli.render_box_table(&mut tbl_writer, &cols, &rows, caps: mono_caps) is .Err(_) {
+        \\        return false;
+        \\    }
+        \\    let written: &[u8] = tbl_sw.written();
+        \\    if not str.is_valid_utf8(written) {
+        \\        return false;
+        \\    }
+        \\    let rendered: str = str.from_utf8(written) catch return false;
+        \\    rendered.contains("éab\x1B[0m…")
+        \\        and rendered.contains("╭──\x1B[0m…")
+        \\        and rendered.contains("\x1B(Bhel\x1B[0m…")
+        \\}
+        \\
+        \\/| Verifies `[T1-02]`: lossless `125`-digit, `324`-digit subnormal, and `1100`-digit TOML floats.
+        \\fn is_arbitrary_toml_floats_ok() -> bool {
+        \\    var doc_buf = String.with_capacity(1_800_usize);
+        \\    doc_buf.push_str("f125 = 0.");
+        \\    var idx = 0_usize;
+        \\    while idx < 123_usize {
+        \\        doc_buf.push_char('0');
+        \\        idx += 1_usize;
+        \\    }
+        \\    doc_buf.push_str("5e124\nf324 = 0.");
+        \\    var sub_i = 0_usize;
+        \\    while sub_i < 323_usize {
+        \\        doc_buf.push_char('0');
+        \\        sub_i += 1_usize;
+        \\    }
+        \\    doc_buf.push_str("5\nf1100 = +0.");
+        \\    var big_i = 0_usize;
+        \\    while big_i < 1_098_usize {
+        \\        doc_buf.push_char('0');
+        \\        big_i += 1_usize;
+        \\    }
+        \\    doc_buf.push_str("2_5e1100\nbig_int = +100_000_000_000_000_000_000\n");
+        \\
+        \\    var arena = Arena.new();
+        \\    let parsed: LongFloatDoc = serde.toml.from_str[LongFloatDoc](&mut arena, doc_buf.as_str()) catch {
+        \\        own arena.release();
+        \\        return false;
+        \\    };
+        \\    own arena.release();
+        \\
+        \\    @bit_cast[u64](parsed.f125) == @bit_cast[u64](5.0)
+        \\        and @bit_cast[u64](parsed.f324) == 1_u64
+        \\        and @bit_cast[u64](parsed.f1100) == @bit_cast[u64](25.0)
+        \\        and @bit_cast[u64](parsed.big_int) == @bit_cast[u64](1e20)
+        \\}
+        \\
+        \\/| Verifies `[T1-03]`: nested closed inline-table extension rejection vs dotted-key inline acceptance.
+        \\fn is_nested_inline_sealing_ok() -> bool {
+        \\    var arena = Arena.new();
+        \\    let rejected_ok: bool = match serde.toml.parse_cst(
+        \\        &mut arena,
+        \\        "tbl = { a = { x = 1 }, a.y = 2 }\n",
+        \\    ) {
+        \\        .Err(err) => err.kind == serde.SerdeErrorKind.ReopenedTableOrInlineExtension,
+        \\        .Ok(_) => false,
+        \\    };
+        \\    let accepted_ok: bool = match serde.toml.from_str[NestedInlineDoc](
+        \\        &mut arena,
+        \\        "tbl = { a.x = 1, a.y = 2 }\n",
+        \\    ) {
+        \\        .Ok(doc) => doc.tbl.a.x == 1_i64 and doc.tbl.a.y == 2_i64,
+        \\        .Err(_) => false,
+        \\    };
+        \\    own arena.release();
+        \\    rejected_ok and accepted_ok
+        \\}
+        \\
+        \\/| Verifies `[T1-04]`: `TomlEditor` overlapping deletion coalescing, `set_key`+`remove_key`, and escaped keys.
+        \\fn is_toml_editor_coalescing_ok() -> bool {
+        \\    var cst_arena = Arena.new();
+        \\    var ed_arena = Arena.new();
+        \\    var patch_arena = Arena.new();
+        \\
+        \\    let source_doc = "[package]\n\"esc\\nkey\" = \"old\"\ntags = [\"alpha\", \"beta\", \"gamma\"]\nobsolete = \"v1\" # note\n";
+        \\    let cst = serde.toml.parse_cst(&mut cst_arena, source_doc) catch {
+        \\        own patch_arena.release();
+        \\        own ed_arena.release();
+        \\        own cst_arena.release();
+        \\        return false;
+        \\    };
+        \\    var editor = serde.toml.TomlEditor.new(&mut ed_arena, &cst);
+        \\    let pkg_sec: [str; 1] = ["package"];
+        \\
+        \\    editor.set_key(&pkg_sec, "esc\nkey", "\"new\"");
+        \\    let rm_beta: bool = editor.array_remove(&pkg_sec, "tags", "\"beta\"");
+        \\    let rm_gamma: bool = editor.array_remove(&pkg_sec, "tags", "\"gamma\"");
+        \\    editor.set_key(&pkg_sec, "obsolete", "\"v2\"");
+        \\    let rm_obs: bool = editor.remove_key(&pkg_sec, "obsolete");
+        \\
+        \\    let edits: &[ByteTextEdit] = editor.finish_edits();
+        \\    var patcher = TransactionalPatcher.new(&mut patch_arena);
+        \\    let stage_ok: bool = patcher.stage_edits("corex.toml", edits) is .Ok(_);
+        \\    let patched: str = TransactionalPatcher.apply_in_memory(&mut patch_arena, source_doc, edits) catch {
+        \\        own patch_arena.release();
+        \\        own ed_arena.release();
+        \\        own cst_arena.release();
+        \\        return false;
+        \\    };
+        \\    let reparse_ok: bool = serde.toml.parse_cst(&mut cst_arena, patched) is .Ok(_);
+        \\    let content_ok: bool = rm_beta
+        \\        and rm_gamma
+        \\        and rm_obs
+        \\        and stage_ok
+        \\        and reparse_ok
+        \\        and patched.contains("\"esc\\nkey\" = \"new\"")
+        \\        and patched.contains("\"alpha\"")
+        \\        and not patched.contains("beta")
+        \\        and not patched.contains("gamma")
+        \\        and not patched.contains("obsolete");
+        \\
+        \\    own patch_arena.release();
+        \\    own ed_arena.release();
+        \\    own cst_arena.release();
+        \\    content_ok
+        \\}
+        \\
+        \\/| Verifies `[T1-05]`: `TransactionalPatcher.apply_in_memory` OOM error return (`0` panic) and bounds guard.
+        \\fn is_patcher_oom_and_bounds_ok() -> bool {
+        \\    let valid_edits: [ByteTextEdit; 1] = [
+        \\        ByteTextEdit { start_byte: 0_u32, end_byte: 5_u32, replacement: "world" },
+        \\    ];
+        \\    var oom_arena = Arena.new();
+        \\    cx.mem.configure_sim_fault_allocator(0_u64);
+        \\    let oom_res = TransactionalPatcher.apply_in_memory(&mut oom_arena, "hello", &valid_edits);
+        \\    cx.mem.disable_alloc_telemetry();
+        \\    own oom_arena.release();
+        \\
+        \\    let oom_ok: bool = match oom_res {
+        \\        .Err(patch_err) => match patch_err {
+        \\            .Io(io_err) => io_err.kind() == IoErrorKind.OutOfMemory,
+        \\            _ => false,
+        \\        },
+        \\        .Ok(_) => false,
+        \\    };
+        \\
+        \\    var bounds_arena = Arena.new();
+        \\    let oob_edits: [ByteTextEdit; 1] = [
+        \\        ByteTextEdit { start_byte: 2_u32, end_byte: 99_u32, replacement: "x" },
+        \\    ];
+        \\    let oob_ok: bool = match TransactionalPatcher.apply_in_memory(
+        \\        &mut bounds_arena,
+        \\        "hello",
+        \\        &oob_edits,
+        \\    ) {
+        \\        .Err(patch_err) => match patch_err {
+        \\            .OutOfBoundsEdit { end_byte, source_len } => end_byte == 99_u32 and source_len == 5_u32,
+        \\            _ => false,
+        \\        },
+        \\        .Ok(_) => false,
+        \\    };
+        \\    own bounds_arena.release();
+        \\    oom_ok and oob_ok
+        \\}
+        \\
+        \\/| Verifies `[T1-06]`: `>= 10,000`-line diagnostic gutter alignment across source, caret, and multiline rows.
+        \\fn is_high_line_gutter_aligned_ok() -> bool {
+        \\    var big_src = String.with_capacity(14_600_usize);
+        \\    var line_idx = 0_usize;
+        \\    while line_idx < 14_500_usize {
+        \\        big_src.push_char('\n');
+        \\        line_idx += 1_usize;
+        \\    }
+        \\    let fn_start_byte = big_src.len() as u32;
+        \\    big_src.push_str("fn big_file() {\n");
+        \\    let body_line_byte = big_src.len() as u32;
+        \\    big_src.push_str("    let broken = 42;\n");
+        \\    big_src.push_str("}\n");
+        \\    let fn_end_byte = (big_src.len() - 1_usize) as u32;
+        \\
+        \\    let spans: [LabeledSpanView; 2] = [
+        \\        LabeledSpanView {
+        \\            span: SourceSpanView {
+        \\                file_path: "mega.cx",
+        \\                source: big_src.as_str(),
+        \\                start_byte: fn_start_byte,
+        \\                end_byte: fn_end_byte,
+        \\                start_line: 14_500_u32,
+        \\                end_line: 14_502_u32,
+        \\            },
+        \\            label: "enclosing high-line scope",
+        \\            is_primary: false,
+        \\        },
+        \\        LabeledSpanView {
+        \\            span: SourceSpanView {
+        \\                file_path: "mega.cx",
+        \\                source: big_src.as_str(),
+        \\                start_byte: body_line_byte + 8_u32,
+        \\                end_byte: body_line_byte + 14_u32,
+        \\                start_line: 14_501_u32,
+        \\                end_line: 14_501_u32,
+        \\            },
+        \\            label: "primary high-line caret",
+        \\            is_primary: true,
+        \\        },
+        \\    ];
+        \\    let report = DiagReportView {
+        \\        severity: .Error,
+        \\        code: "E0401",
+        \\        title: "high line number alignment check",
+        \\        spans: &spans,
+        \\        ..
+        \\    };
+        \\    let mono_caps = TermCaps {
+        \\        color_enabled: false,
+        \\        is_tty: false,
+        \\        sync_output_2026: false,
+        \\        width_cols: 100,
+        \\    };
+        \\    var scratch: [u8; 2_048] = [0_u8; 2_048];
+        \\    var diag_sw = SliceWriter.new(&mut scratch);
+        \\    var diag_writer: Writer = diag_sw.as_writer();
+        \\    if cli.render_diagnostic(&mut diag_writer, &report, caps: mono_caps) is .Err(_) {
+        \\        return false;
+        \\    }
+        \\    let rendered: str = str.from_utf8(diag_sw.written()) catch return false;
+        \\    rendered.contains("mega.cx:14502:9\n")
+        \\        and rendered.contains("\n14501 │ ╭─fn big_file() {\n")
+        \\        and rendered.contains("\n14502 │ │     let broken = 42;\n")
+        \\        and rendered.contains(
+        \\            "\n      │ │         ────── ▸ primary high-line caret\n",
+        \\        )
+        \\        and rendered.contains("\n14503 │ ╰─}\n")
+        \\        and rendered.contains("\n      │ ╰▸")
+        \\}
+        \\
+        \\/| Verifies `[T1-07]`: `SimVfs` `pwrite` wraparound, `128 MiB` `set_len` cap, and closed-FD `EBADF` checks.
+        \\fn is_sim_vfs_caps_and_ebadf_ok() -> bool {
+        \\    let sim_cfg = sim.SimConfig {
+        \\        seed: 0x7107_2026_u64,
+        \\        schedule_mode: .Pct,
+        \\        pct_depth: 1,
+        \\        oom_mode: .Off,
+        \\        max_steps: 10_000,
+        \\        check_determinism: false,
+        \\    };
+        \\    let sim_res = sim.run_with_seed(
+        \\        sim_cfg,
+        \\        || {
+        \\            var vfs_file = File.create("vfs_bounds.bin") catch unreachable;
+        \\            let staged = StagedAtomicFile.create("staged_ebadf.bin") catch {
+        \\                vfs_file.close();
+        \\                unreachable
+        \\            };
+        \\            let wrap_ok: bool = match vfs_file.pwrite_all(b"wrap", u64.MAX - 2_u64) {
+        \\                .Err(io_err) => io_err.os_error() == .Some(28),
+        \\                .Ok(_) => false,
+        \\            };
+        \\            let cap_ok: bool = match vfs_file.pwrite_all(b"overcap!", 67_108_860_u64) {
+        \\                .Err(io_err) => io_err.os_error() == .Some(28),
+        \\                .Ok(_) => false,
+        \\            };
+        \\            let setlen_cap_ok: bool = match vfs_file.set_len(134_217_728_u64) {
+        \\                .Err(fs_err) => fs_err.os_error() == .Some(28),
+        \\                .Ok(_) => false,
+        \\            };
+        \\            let setlen_small_ok: bool = vfs_file.set_len(32_u64) is .Ok(_);
+        \\            let raw_fd_val = (vfs_file.as_raw_fd() as isize) as i32;
+        \\
+        \\            sim.crash_remount_vfs();
+        \\
+        \\            let close_abort_ebadf: bool = __std04_probe.is_closed_fd_close_and_abort_ebadf(
+        \\                raw_fd_val,
+        \\            );
+        \\            let sync_ebadf: bool = match vfs_file.sync(.CrashSafe) {
+        \\                .Err(fs_err) => fs_err.os_error() == .Some(9),
+        \\                .Ok(_) => false,
+        \\            };
+        \\            let stat_ebadf: bool = match vfs_file.metadata() {
+        \\                .Err(fs_err) => fs_err.os_error() == .Some(9),
+        \\                .Ok(_) => false,
+        \\            };
+        \\            let mmap_ebadf: bool = match Mmap.open_read_only(&vfs_file) {
+        \\                .Err(fs_err) => fs_err.os_error() == .Some(9),
+        \\                .Ok(mapped) => {
+        \\                    mapped.close();
+        \\                    false
+        \\                },
+        \\            };
+        \\            let publish_ebadf: bool = match staged.publish() {
+        \\                .Err(fs_err) => fs_err.os_error() == .Some(9),
+        \\                .Ok(_) => false,
+        \\            };
+        \\            vfs_file.close();
+        \\
+        \\            if not (
+        \\                wrap_ok
+        \\                    and cap_ok
+        \\                    and setlen_cap_ok
+        \\                    and setlen_small_ok
+        \\                    and close_abort_ebadf
+        \\                    and sync_ebadf
+        \\                    and stat_ebadf
+        \\                    and mmap_ebadf
+        \\                    and publish_ebadf
+        \\            ) {
+        \\                unreachable
+        \\            }
+        \\        },
+        \\    );
+        \\    sim_res is .Ok(_)
+        \\}
+        \\
+        \\/| Verifies `[T1-08]`: `exempt_depth` resets, `align: 32` `@derive(Arbitrary)`, and `env` `BufferTooSmall`.
+        \\fn is_exempt_reset_and_align32_ok() -> bool {
+        \\    cx.mem.enter_alloc_exempt();
+        \\    if cx.mem.snapshot_alloc_telemetry().exempt_depth != 1_u8 {
+        \\        cx.mem.disable_alloc_telemetry();
+        \\        return false;
+        \\    }
+        \\    cx.mem.enable_alloc_telemetry();
+        \\    let reset_on_enable: bool = cx.mem.snapshot_alloc_telemetry().exempt_depth == 0_u8;
+        \\
+        \\    cx.mem.enter_alloc_exempt();
+        \\    cx.mem.configure_sim_fault_allocator(u64.MAX);
+        \\    let reset_on_sim: bool = cx.mem.snapshot_alloc_telemetry().exempt_depth == 0_u8;
+        \\
+        \\    cx.mem.enter_alloc_exempt();
+        \\    cx.mem.disable_alloc_telemetry();
+        \\    let reset_on_disable: bool = cx.mem.snapshot_alloc_telemetry().exempt_depth == 0_u8;
+        \\
+        \\    if @align_of[AlignedPair32]() != 32_usize
+        \\        or @align_of[AlignedBlock32]() != 32_usize
+        \\        or @align_of[AlignedPacket32]() != 32_usize {
+        \\        return false;
+        \\    }
+        \\    var raw_choices: [u8; 128] = [0_u8; 128];
+        \\    raw_choices[0] = 1_u8;
+        \\    var cur = ChoiceCursor.fast(&raw_choices);
+        \\    let pkt: AlignedPacket32 = AlignedPacket32.arbitrary(&mut cur) catch return false;
+        \\    let holder: AlignedArrayHolder = AlignedArrayHolder.arbitrary(&mut cur) catch return false;
+        \\    let blk: AlignedBlock32 = AlignedBlock32.arbitrary(&mut cur) catch return false;
+        \\    let pkt_addr = (&raw pkt) as usize;
+        \\    let holder_addr = (&raw holder) as usize;
+        \\    let blk_addr = (&raw blk) as usize;
+        \\    let align_ok: bool = (pkt_addr % 32_usize) == 0_usize
+        \\        and (holder_addr % 32_usize) == 0_usize
+        \\        and (blk_addr % 32_usize) == 0_usize
+        \\        and (
+        \\            match pkt {
+        \\                .Idle => false,
+        \\                .Frame(pair) => pair.lo == 0_u64 and pair.hi == 0_u64,
+        \\            }
+        \\        )
+        \\        and holder.pairs[0].lo == 0_u64
+        \\        and holder.pairs[1].hi == 0_u64
+        \\        and blk.lanes[0] == 0_u64;
+        \\
+        \\    var long_env = String.with_capacity(300_usize);
+        \\    var env_i = 0_usize;
+        \\    while env_i < 300_usize {
+        \\        long_env.push_char('9');
+        \\        env_i += 1_usize;
+        \\    }
+        \\    unsafe {
+        \\        env.set_var("COREX_T108_OVERSIZED_ENV", long_env.as_str())
+        \\    } catch {};
+        \\    let bare_argv: [str; 1] = ["t108-env"];
+        \\    let env_guard_ok: bool = match cli.parse_from_slice[EnvBufGuardCli](&bare_argv) {
+        \\        .Err(cli_err) => match cli_err {
+        \\            .InvalidValue { flag, raw, reason } => {
+        \\                _ = raw;
+        \\                _ = reason;
+        \\                flag == "COREX_T108_OVERSIZED_ENV"
+        \\            },
+        \\            _ => false,
+        \\        },
+        \\        .Ok(_) => false,
+        \\    };
+        \\    unsafe {
+        \\        env.remove_var("COREX_T108_OVERSIZED_ENV")
+        \\    } catch {};
+        \\
+        \\    reset_on_enable and reset_on_sim and reset_on_disable and align_ok and env_guard_ok
+        \\}
+        \\
+        \\// ------------------------------------- PUBLIC API --------------------------------------
+        \\/| Entrypoint verifying `[T1-01]` through `[T1-08]` across all 4 tiers in `--dev` and `--release`.
+        \\pub fn main() -> i32 {
+        \\    if not is_ansi_utf8_truncation_ok() {
+        \\        return 1;
+        \\    }
+        \\    if not is_arbitrary_toml_floats_ok() {
+        \\        return 2;
+        \\    }
+        \\    if not is_nested_inline_sealing_ok() {
+        \\        return 3;
+        \\    }
+        \\    if not is_toml_editor_coalescing_ok() {
+        \\        return 4;
+        \\    }
+        \\    if not is_patcher_oom_and_bounds_ok() {
+        \\        return 5;
+        \\    }
+        \\    if not is_high_line_gutter_aligned_ok() {
+        \\        return 6;
+        \\    }
+        \\    if not is_sim_vfs_caps_and_ebadf_ok() {
+        \\        return 7;
+        \\    }
+        \\    if not is_exempt_reset_and_align32_ok() {
+        \\        return 8;
+        \\    }
+        \\    0
+        \\}
+    ++ "\n";
+
+    try verifyFourTierDevAndRelease(
+        allocator,
+        io,
+        "std04_tier1_security_regressions",
+        tier1_app_src,
+        closed_fd_probe_src,
+        0,
+    );
+
+    try expectCompileFail(
+        allocator,
+        io,
+        "std04_t108_overaligned_cli_subcommand_e0510",
+        \\use cx.cli;
+        \\@repr(C, align: 32)
+        \\@cli_command(name: "run", version: "0.1.0")
+        \\struct Align32SubOpts {
+        \\    @flag(long: "fast")
+        \\    fast: bool = false,
+        \\}
+        \\@cli_command(name: "bad-align32-cli", version: "0.1.0")
+        \\enum BadAlign32SubCmd {
+        \\    @cli_subcommand(name: "run")
+        \\    Run(Align32SubOpts),
+        \\}
+        \\pub fn main() -> i32 {
+        \\    let argv: [str; 2] = ["bad-align32-cli", "run"];
+        \\    _ = cli.parse_from_slice[BadAlign32SubCmd](&argv).ok();
+        \\    0
+        \\}
+    ++ "\n",
+        .e0510_compile_assertion_failed,
+    );
+}

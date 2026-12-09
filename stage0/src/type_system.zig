@@ -9667,16 +9667,12 @@ pub fn resolveConcreteTraitMethodImpl(
     const proto_sym = sym_table.getSymbol(proto_sym_idx).*;
     if (proto_sym.kind != .fn_sym) return null;
 
-    var trait_sym_idx: SymbolIndex = .none;
-    var owner_trait_ty: TypeId = .err_ty;
-    for (sym_table.symbols.items, 0..) |cand_sym, sym_i| {
-        if (cand_sym.kind == .trait_sym and cand_sym.target_scope == proto_sym.scope_id) {
-            trait_sym_idx = SymbolIndex.fromInt(@intCast(sym_i));
-            owner_trait_ty = cand_sym.type_id;
-            break;
-        }
-    }
-    if (trait_sym_idx.isNone() or owner_trait_ty.isError()) return null;
+    const trait_sym_idx = sym_table.trait_scope_to_symbol.get(proto_sym.scope_id.asInt()) orelse return null;
+    if (trait_sym_idx.isNone() or trait_sym_idx.asInt() >= sym_table.symbols.items.len) return null;
+    const trait_sym = sym_table.getSymbol(trait_sym_idx).*;
+    if (trait_sym.kind != .trait_sym) return null;
+    const owner_trait_ty = trait_sym.type_id;
+    if (owner_trait_ty.isError()) return null;
 
     const proto_sig = pool.getFnSignatureView(proto_sym.type_id) orelse return null;
     var resolved_self_ty: ?TypeId = null;
@@ -12801,14 +12797,43 @@ pub const TypeChecker = struct {
         const cx_id = self.interner.lookup("cx") orelse return .none;
         const sub_id = self.interner.lookup(submod_name) orelse return .none;
         var cx_scope: ScopeId = .none;
-        var sym_i: usize = 0;
-        while (sym_i < self.sym_table.symbols.items.len) : (sym_i += 1) {
-            const sym = self.sym_table.symbols.items[sym_i];
-            if (sym.kind == .module_sym and sym.name == cx_id and !sym.target_scope.isNone() and
-                self.sym_table.scope_arena.getScope(sym.target_scope).pkg_id == .std_core)
-            {
-                cx_scope = sym.target_scope;
-                break;
+        if (!self.sym_table.cx_prelude_scope.isNone() and
+            self.sym_table.scope_arena.getScope(self.sym_table.cx_prelude_scope).pkg_id == .std_core)
+        {
+            cx_scope = self.sym_table.cx_prelude_scope;
+        } else if (!self.sym_table.cx_root_scope.isNone() and
+            self.sym_table.scope_arena.getScope(self.sym_table.cx_root_scope).pkg_id == .std_core)
+        {
+            cx_scope = self.sym_table.cx_root_scope;
+        } else if (self.sym_table.named_module_scopes.get(cx_id.asInt())) |named_scope| {
+            if (!named_scope.isNone() and self.sym_table.scope_arena.getScope(named_scope).pkg_id == .std_core) {
+                cx_scope = named_scope;
+            }
+        }
+        if (cx_scope.isNone()) {
+            if (self.db) |db_ptr| {
+                if (db_ptr.root_module_files.get(cx_id.asInt())) |cx_fid| {
+                    if (self.sym_table.file_module_scopes.get(cx_fid.asInt())) |file_scope| {
+                        if (!file_scope.isNone() and
+                            self.sym_table.scope_arena.getScope(file_scope).pkg_id == .std_core)
+                        {
+                            cx_scope = file_scope;
+                        }
+                    }
+                }
+            }
+        }
+        if (cx_scope.isNone() and !self.sym_table.prelude_scope.isNone()) {
+            const prel_cx_idx = self.sym_table.unwrapUseAlias(
+                self.sym_table.lookupInScopeDirect(self.sym_table.prelude_scope, cx_id, NamespaceMask.ALL),
+            );
+            if (!prel_cx_idx.isNone()) {
+                const prel_sym = self.sym_table.getSymbol(prel_cx_idx).*;
+                if (prel_sym.kind == .module_sym and !prel_sym.target_scope.isNone() and
+                    self.sym_table.scope_arena.getScope(prel_sym.target_scope).pkg_id == .std_core)
+                {
+                    cx_scope = prel_sym.target_scope;
+                }
             }
         }
         if (cx_scope.isNone()) return .none;
@@ -17743,6 +17768,14 @@ pub const TypeChecker = struct {
         };
     }
 
+    /// Target `.std_core` submodule and canonical `@attribute_schema` struct name for short-alias lookup.
+    const ImportedSchemaSpec = struct {
+        /// Submodule name under `cx.*` (`"cli"` or `"serde"`).
+        mod_name: []const u8,
+        /// Canonical `@attribute_schema` struct identifier inside `cx.<mod_name>`.
+        schema_name: []const u8,
+    };
+
     /// Resolves `attr_name` (`@arg`, `@flag`, `@cli_command`, `@cli_subcommand`, `@serde`) to its schema `SymbolIndex`.
     fn lookupAttributeSchemaSymbolForTarget(
         self: *TypeChecker,
@@ -17766,7 +17799,6 @@ pub const TypeChecker = struct {
         }
 
         // Fallback to imported `.std_core` `cx.cli` (`use cx.cli;`) or `cx.serde` (`use cx.serde;`) module scopes:
-        const ImportedSchemaSpec = struct { mod_name: []const u8, schema_name: []const u8 };
         const fallback_spec: ?ImportedSchemaSpec = if (std.mem.eql(u8, attr_name, "cli_command") or
             std.mem.eql(u8, attr_name, "CliCommandAttr"))
             .{ .mod_name = "cli", .schema_name = "CliCommandAttr" }
@@ -19623,6 +19655,14 @@ pub const TypeChecker = struct {
                 );
             }
             if (fn_ast.tag == .bench_decl) {
+                if (is_async_fn) {
+                    try self.emitDiagnosticSimple(
+                        .e0401_type_mismatch,
+                        fn_sym.decl_span,
+                        "`bench` declaration cannot be `async`; wrap async work with `block_on(...)` inside the body",
+                        "`async` is not supported on `bench` declarations",
+                    );
+                }
                 const expected_bencher_ref = try self.pool.internRef(.bencher_ty, true);
                 if (param_types.items.len != 1 or (!param_types.items[0].isError() and param_types.items[0] != expected_bencher_ref)) {
                     try self.emitDiagnosticSimple(
@@ -19630,6 +19670,22 @@ pub const TypeChecker = struct {
                         fn_sym.decl_span,
                         "`bench` declaration must accept a single `b: &mut Bencher` parameter",
                         "expected `(b: &mut Bencher)` parameter",
+                    );
+                }
+            } else {
+                if (param_types.items.len > 1) {
+                    try self.emitDiagnosticSimple(
+                        .e0401_type_mismatch,
+                        fn_sym.decl_span,
+                        "`test` declaration accepts at most one parameter (`&[u8]` or `T: Arbitrary`)",
+                        "expected `0` or `1` parameter on `test` declaration",
+                    );
+                } else if (is_async_fn and param_types.items.len == 1) {
+                    try self.emitDiagnosticSimple(
+                        .e0401_type_mismatch,
+                        fn_sym.decl_span,
+                        "parameterized fuzz/property `test` declaration cannot be `async`",
+                        "`async` is only supported on `0`-parameter `test` declarations",
                     );
                 }
             }
@@ -27737,12 +27793,12 @@ pub const TypeChecker = struct {
                                             spec_node.main_token,
                                         );
                                         const dec = symbol_resolver.decodeDr24PlainStringAlloc(self.allocator, raw_lit) catch null;
-                                        defer if (dec) |b| self.allocator.free(b);
+                                        defer if (dec) |decoded_buf| self.allocator.free(decoded_buf);
                                         const cooked = if (dec == null)
                                             (lexer.cookStringLiteral(self.allocator, raw_lit) catch null)
                                         else
                                             null;
-                                        defer if (cooked) |b| self.allocator.free(b);
+                                        defer if (cooked) |cooked_buf| self.allocator.free(cooked_buf);
                                         const fld_name = dec orelse cooked orelse
                                             (if (raw_lit.len >= 2) raw_lit[1 .. raw_lit.len - 1] else "");
                                         resolved_fld_sym = try self.interner.intern(fld_name);

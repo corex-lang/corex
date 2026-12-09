@@ -1001,7 +1001,7 @@ test "test_drift_guard_phase7_abi_codegen_seam_layouts_and_core" {
 
     // [4] Verify all `core/**/*.cx` and `stdlib/cx/**/*.cx` files obey `< 150` cols, 90/65-char dividers, and `corex fmt --check`:
     try walkCxDirectoryFormatting(std.testing.allocator, std.testing.io, "core", 14);
-    try walkCxDirectoryFormatting(std.testing.allocator, std.testing.io, "stdlib/cx", 16);
+    try walkCxDirectoryFormatting(std.testing.allocator, std.testing.io, "stdlib/cx", 20);
 
     // [5] Verify Phase 7 diagnostics (`E0006`, `E0007`, `E0008`) and test-suite references:
     const phase7_specs = [_]struct {
@@ -2347,59 +2347,106 @@ test "test_drift_guard_phase111c_core_stdlib_and_comparisons_zero_warnings" {
             }
             try std.testing.expectEqual(@as(usize, 0), proj_sink.diagnostics.items.len);
         }
-    }
 
-    // [2] Verify every ```cx showcase in `docs/COMPARISONS.md` parses cleanly and formats idempotently:
-    const raw_comparisons_md = try std.Io.Dir.cwd().readFileAlloc(
-        io,
-        "docs/COMPARISONS.md",
-        allocator,
-        .limited(2 * 1024 * 1024),
-    );
-    defer allocator.free(raw_comparisons_md);
-    var lf_buf = try std.ArrayList(u8).initCapacity(allocator, raw_comparisons_md.len);
-    defer lf_buf.deinit(allocator);
-    for (raw_comparisons_md) |ch| {
-        if (ch != '\r') lf_buf.appendAssumeCapacity(ch);
-    }
-    const comparisons_md = lf_buf.items;
-    try std.testing.expect(std.mem.indexOf(u8, comparisons_md, "Compiler-Integrated Linter & Hygiene") != null);
+        // [2] Verify Phase 11.3 (`STD-04`) attribute, derive, intrinsic, and `--format=csv` table parity:
+        try std.testing.expect(corex.type_system.BUILTIN_ATTRIBUTE_MAP.has("bench"));
+        try std.testing.expect(corex.type_system.BUILTIN_ATTRIBUTE_MAP.has("no_fuzz_instrument"));
+        try std.testing.expect(corex.type_system.BUILTIN_ATTRIBUTE_MAP.has("test"));
+        try std.testing.expect(corex.type_system.INTRINSIC_NAME_MAP.has("black_box"));
+        try std.testing.expect(corex.type_system.INTRINSIC_NAME_MAP.has("default_init"));
+        try std.testing.expect(corex.type_system.INTRINSIC_NAME_MAP.has("tls_alloc_state"));
+        try std.testing.expect(corex.type_system.INTRINSIC_NAME_MAP.has("type_info_id"));
+        try std.testing.expectEqual(@as(usize, 2), @sizeOf(corex.symbol_resolver.DeriveMask));
+        const std04_derives = corex.symbol_resolver.DeriveMask{
+            .has_arbitrary = true,
+            .has_deserialize = true,
+            .has_serialize = true,
+        };
+        try std.testing.expect(std04_derives.has_arbitrary and std04_derives.has_deserialize and std04_derives.has_serialize);
 
-    var showcase_count: usize = 0;
-    var scan_pos: usize = 0;
-    while (std.mem.indexOfPos(u8, comparisons_md, scan_pos, "```cx\n")) |fence_open| {
-        const block_start = fence_open + "```cx\n".len;
-        const fence_close = std.mem.indexOfPos(u8, comparisons_md, block_start, "\n```") orelse
-            return error.UnclosedCxCodeFenceInComparisons;
-        scan_pos = fence_close + "\n```".len;
-        showcase_count += 1;
+        var bench_csv_sink = corex.DiagnosticSink.init(allocator);
+        defer bench_csv_sink.deinit();
+        const parsed_bench_csv = try router.parseArgs(&.{ "bench", "--format=csv" }, &bench_csv_sink);
+        try std.testing.expect(!bench_csv_sink.hasErrors());
+        try std.testing.expectEqual(router.BenchReportFormat.csv, parsed_bench_csv.action.execute_subcommand.bench_format);
 
-        const raw_snippet = comparisons_md[block_start .. fence_close + 1];
-        const snippet_fid = FileId.fromInt(@intCast(500 + showcase_count));
-
-        var fm_arena = corex.BumpArena.init(allocator);
-        defer fm_arena.deinit();
-        const extracted_opt = try corex.pkg_manifest.extractScriptFrontmatter(
-            &fm_arena,
-            snippet_fid,
-            raw_snippet,
-            null,
+        // [3] Verify every ```cx showcase in `docs/COMPARISONS.md` formats idempotently and `/#` modules pass `CompilerDb`:
+        const raw_comparisons_md = try std.Io.Dir.cwd().readFileAlloc(
+            io,
+            "docs/COMPARISONS.md",
+            allocator,
+            .limited(2 * 1024 * 1024),
         );
-        const body_slice = if (extracted_opt) |ext|
-            raw_snippet[ext.prefix_end_byte..]
-        else
-            raw_snippet;
-
-        var fmt_res = try corex.fmt_engine.formatSource(allocator, body_slice, snippet_fid);
-        defer fmt_res.deinit(allocator);
-        if (fmt_res.has_syntax_errors or fmt_res.is_changed) {
-            std.debug.print(
-                "Showcase #{d} in `docs/COMPARISONS.md` failed check (err={}, changed={}):\n{s}\n",
-                .{ showcase_count, fmt_res.has_syntax_errors, fmt_res.is_changed, fmt_res.formatted_text },
-            );
+        defer allocator.free(raw_comparisons_md);
+        var lf_buf = try std.ArrayList(u8).initCapacity(allocator, raw_comparisons_md.len);
+        defer lf_buf.deinit(allocator);
+        for (raw_comparisons_md) |ch| {
+            if (ch != '\r') lf_buf.appendAssumeCapacity(ch);
         }
-        try std.testing.expect(!fmt_res.has_syntax_errors);
-        try std.testing.expect(!fmt_res.is_changed);
+        const comparisons_md = lf_buf.items;
+        try std.testing.expect(std.mem.indexOf(u8, comparisons_md, "Compiler-Integrated Linter") != null);
+
+        var showcase_count: usize = 0;
+        var checked_module_showcases: usize = 0;
+        var scan_pos: usize = 0;
+        while (std.mem.indexOfPos(u8, comparisons_md, scan_pos, "```cx\n")) |fence_open| {
+            const block_start = fence_open + "```cx\n".len;
+            const fence_close = std.mem.indexOfPos(u8, comparisons_md, block_start, "\n```") orelse
+                return error.UnclosedCxCodeFenceInComparisons;
+            scan_pos = fence_close + "\n```".len;
+            showcase_count += 1;
+
+            const raw_snippet = comparisons_md[block_start .. fence_close + 1];
+            const snippet_fid = FileId.fromInt(@intCast(500 + showcase_count));
+
+            var fm_arena = corex.BumpArena.init(allocator);
+            defer fm_arena.deinit();
+            const extracted_opt = try corex.pkg_manifest.extractScriptFrontmatter(
+                &fm_arena,
+                snippet_fid,
+                raw_snippet,
+                null,
+            );
+            const body_slice = if (extracted_opt) |ext|
+                raw_snippet[ext.prefix_end_byte..]
+            else
+                raw_snippet;
+
+            var fmt_res = try corex.fmt_engine.formatSource(allocator, body_slice, snippet_fid);
+            defer fmt_res.deinit(allocator);
+            if (fmt_res.has_syntax_errors or fmt_res.is_changed) {
+                std.debug.print(
+                    "Showcase #{d} in `docs/COMPARISONS.md` failed check (err={}, changed={}):\n{s}\n",
+                    .{ showcase_count, fmt_res.has_syntax_errors, fmt_res.is_changed, fmt_res.formatted_text },
+                );
+            }
+            try std.testing.expect(!fmt_res.has_syntax_errors);
+            try std.testing.expect(!fmt_res.is_changed);
+
+            if (std.mem.startsWith(u8, body_slice, "/#")) {
+                checked_module_showcases += 1;
+                try db.setFilePackageId(snippet_fid, .root);
+                try db.setFilePath(snippet_fid, "docs/showcase_check.cx");
+                _ = try db.setInput(snippet_fid, body_slice, .low);
+                var lint_and_snippet: [all_fids.len + 1]FileId = undefined;
+                @memcpy(lint_and_snippet[0..all_fids.len], &all_fids);
+                lint_and_snippet[all_fids.len] = snippet_fid;
+                try db.setExplicitLintTargetFiles(&lint_and_snippet);
+                _ = try db.parseCst(snippet_fid);
+                _ = try db.resolveSignatures(snippet_fid);
+                const sc_sink = try db.projectFileDiagnostics(snippet_fid);
+                if (sc_sink.diagnostics.items.len > 0) {
+                    for (sc_sink.diagnostics.items) |diag_item| {
+                        std.debug.print(
+                            "Showcase #{d} semantic/lint failure [{s}]: {s}\n",
+                            .{ showcase_count, diag_item.code.asCodeStr(), diag_item.message },
+                        );
+                    }
+                }
+                try std.testing.expectEqual(@as(usize, 0), sc_sink.diagnostics.items.len);
+            }
+        }
+        try std.testing.expect(showcase_count >= 13);
+        try std.testing.expect(checked_module_showcases >= 4);
     }
-    try std.testing.expect(showcase_count >= 12);
 }

@@ -1021,6 +1021,14 @@ const CapabilityDisplayEntry = struct {
     label: []const u8,
 };
 
+/// `.std_core` submodule and canonical declaration name for `@attribute_schema` and `@derive` fallbacks.
+const StdCoreSymbolSpec = struct {
+    /// Mounted `.std_core` submodule under `cx` (`""` for the `cx` root prelude scope).
+    submod_name: []const u8,
+    /// Canonical `PascalCase` struct or trait symbol name inside `submod_name`.
+    symbol_name: []const u8,
+};
+
 /// Cursor probe coordinate and request ID for LSP unit tests.
 const TestCursorSpec = struct {
     /// JSON-RPC request identifier.
@@ -1426,6 +1434,36 @@ const RETIRED_BUILTIN_ATTR_SET = std.StaticStringMap(void).initComptime(.{
     .{ "packed", {} },
     .{ "repr_c", {} },
     .{ "zero_pad", {} },
+});
+
+/// $O(1)$ fallback map from built-in `.std_core` `@attribute_schema` spellings to their `cx.<submod>` struct declarations.
+const STD_CORE_ATTR_SCHEMA_MAP = std.StaticStringMap(StdCoreSymbolSpec).initComptime(.{
+    .{ "ArgAttr", StdCoreSymbolSpec{ .submod_name = "cli", .symbol_name = "ArgAttr" } },
+    .{ "CliCommandAttr", StdCoreSymbolSpec{ .submod_name = "cli", .symbol_name = "CliCommandAttr" } },
+    .{ "CliSubcommandAttr", StdCoreSymbolSpec{ .submod_name = "cli", .symbol_name = "CliSubcommandAttr" } },
+    .{ "FlagAttr", StdCoreSymbolSpec{ .submod_name = "cli", .symbol_name = "FlagAttr" } },
+    .{ "SerdeAttr", StdCoreSymbolSpec{ .submod_name = "serde", .symbol_name = "SerdeAttr" } },
+    .{ "SerdeContainerAttr", StdCoreSymbolSpec{ .submod_name = "serde", .symbol_name = "SerdeContainerAttr" } },
+    .{ "arg", StdCoreSymbolSpec{ .submod_name = "cli", .symbol_name = "ArgAttr" } },
+    .{ "cli_command", StdCoreSymbolSpec{ .submod_name = "cli", .symbol_name = "CliCommandAttr" } },
+    .{ "cli_subcommand", StdCoreSymbolSpec{ .submod_name = "cli", .symbol_name = "CliSubcommandAttr" } },
+    .{ "flag", StdCoreSymbolSpec{ .submod_name = "cli", .symbol_name = "FlagAttr" } },
+    .{ "serde", StdCoreSymbolSpec{ .submod_name = "serde", .symbol_name = "SerdeAttr" } },
+});
+
+/// $O(1)$ fallback map from `@derive(…)` trait arguments to their canonical `.std_core` / `cx` prelude declarations.
+const DERIVE_FALLBACK_TRAIT_MAP = std.StaticStringMap(StdCoreSymbolSpec).initComptime(.{
+    .{ "Arbitrary", StdCoreSymbolSpec{ .submod_name = "test", .symbol_name = "Arbitrary" } },
+    .{ "Clone", StdCoreSymbolSpec{ .submod_name = "", .symbol_name = "Clone" } },
+    .{ "Comparable", StdCoreSymbolSpec{ .submod_name = "", .symbol_name = "Comparable" } },
+    .{ "Copy", StdCoreSymbolSpec{ .submod_name = "", .symbol_name = "Copy" } },
+    .{ "Debug", StdCoreSymbolSpec{ .submod_name = "", .symbol_name = "Debug" } },
+    .{ "Default", StdCoreSymbolSpec{ .submod_name = "", .symbol_name = "Default" } },
+    .{ "Deserialize", StdCoreSymbolSpec{ .submod_name = "serde", .symbol_name = "Deserialize" } },
+    .{ "Equatable", StdCoreSymbolSpec{ .submod_name = "", .symbol_name = "Equatable" } },
+    .{ "From", StdCoreSymbolSpec{ .submod_name = "", .symbol_name = "FromError" } },
+    .{ "Hash", StdCoreSymbolSpec{ .submod_name = "", .symbol_name = "Hash" } },
+    .{ "Serialize", StdCoreSymbolSpec{ .submod_name = "serde", .symbol_name = "Serialize" } },
 });
 
 /// $O(1)$ hover documentation catalog for built-in `@attribute` keys in `type_system.BUILTIN_ATTRIBUTE_MAP`.
@@ -1872,10 +1910,24 @@ const BUILTIN_ATTR_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
 /// $O(1)$ hover documentation catalog for built-in primitive types and Constrained Type Groups.
 const BUILTIN_PRIM_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     .{
+        "Copy",
+        HoverDocSpec{
+            .signature = "pub trait Copy",
+            .summary = "Marker trait and Constrained Type Group for bitwise-copyable value types exempt from MVS move invalidation.",
+        },
+    },
+    .{
         "Float",
         HoverDocSpec{
             .signature = "type_group Float = f32 | f64",
             .summary = "Bind-Once Constrained Type Group matching IEEE-754 floating-point scalars (`f32`, `f64`).",
+        },
+    },
+    .{
+        "FromError",
+        HoverDocSpec{
+            .signature = "pub trait FromError[E]",
+            .summary = "Automatic error-conversion contract backing postfix `?` propagation and `@from` / `@derive(From)` variants.",
         },
     },
     .{
@@ -3354,13 +3406,23 @@ fn resolveOutboundUri(
     }
     const raw_vpath = session.vfs.getFilePath(file_id);
     const vfs_path = if (raw_vpath.len > 0) raw_vpath else "untitled.cx";
-    if (session.workspace_root_dir) |ws_root| {
-        const is_abs_path = std.mem.startsWith(u8, vfs_path, "/") or
-            (vfs_path.len >= 2 and std.ascii.isAlphabetic(vfs_path[0]) and vfs_path[1] == ':');
-        if (!is_abs_path) {
+    const is_abs_path = std.mem.startsWith(u8, vfs_path, "/") or
+        (vfs_path.len >= 2 and std.ascii.isAlphabetic(vfs_path[0]) and vfs_path[1] == ':');
+    if (!is_abs_path) {
+        const is_std_core = session.db.symbol_table.getFilePackageId(file_id) == .std_core;
+        if (session.workspace_root_dir) |ws_root| {
             const joined = try std.fmt.allocPrint(arena_alloc, "{s}/{s}", .{ ws_root, vfs_path });
-            return encodePathToFileUri(arena_alloc, joined);
+            if (!is_std_core) {
+                return encodePathToFileUri(arena_alloc, joined);
+            }
+            if (std.Io.Dir.cwd().openFile(session.io, joined, .{ .mode = .read_only })) |ws_file| {
+                ws_file.close(session.io);
+                return encodePathToFileUri(arena_alloc, joined);
+            } else |_| {}
         }
+        if (std.Io.Dir.cwd().realPathFileAlloc(session.io, vfs_path, arena_alloc)) |real_os_path| {
+            return encodePathToFileUri(arena_alloc, real_os_path);
+        } else |_| {}
     }
     return encodePathToFileUri(arena_alloc, vfs_path);
 }
@@ -7553,6 +7615,271 @@ fn findInterpHoleTokenAtByte(
     return best_hit;
 }
 
+/// Converts a `snake_case` attribute identifier into `PascalCase` inside `out_buf` without heap allocation.
+fn toPascalCaseBuf(snake_name: []const u8, out_buf: []u8) []const u8 {
+    var write_pos: usize = 0;
+    var should_cap = true;
+    for (snake_name) |byte_val| {
+        if (byte_val == '_') {
+            should_cap = true;
+            continue;
+        }
+        if (write_pos >= out_buf.len) break;
+        out_buf[write_pos] = if (should_cap and byte_val >= 'a' and byte_val <= 'z')
+            byte_val - ('a' - 'A')
+        else
+            byte_val;
+        write_pos += 1;
+        should_cap = false;
+    }
+    return out_buf[0..write_pos];
+}
+
+/// Returns `true` when `tok_idx` is a trait identifier argument directly inside `@derive(…)`.
+fn isInsideDeriveAttributeArgs(
+    token_buffer: *const TokenBuffer,
+    source_text: []const u8,
+    tok_idx: TokenIndex,
+) bool {
+    const raw_tok: usize = tok_idx.asInt();
+    if (raw_tok < 3 or raw_tok >= token_buffer.countTokens()) return false;
+    if (!isUserIdentifierToken(token_buffer.getToken(tok_idx).kind)) return false;
+
+    var scan: usize = raw_tok;
+    var steps: usize = 0;
+    while (scan > 0 and steps < 64) : (steps += 1) {
+        scan -= 1;
+        const scan_kind = token_buffer.getToken(TokenIndex.fromInt(@intCast(scan))).kind;
+        if (scan_kind == .comma or isIdentifierOrKeywordToken(scan_kind)) {
+            continue;
+        } else if (scan_kind == .lparen) {
+            if (scan < 2) return false;
+            const name_tok = TokenIndex.fromInt(@intCast(scan - 1));
+            const at_tok = TokenIndex.fromInt(@intCast(scan - 2));
+            return token_buffer.getToken(at_tok).kind == .at and
+                std.mem.eql(u8, symbol_resolver.extractTokenSlice(source_text, token_buffer, name_tok), "derive");
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+/// Unwraps `raw_idx` to its live canonical `SymbolIndex` and ensures Pass-2 signatures are resolved on its file.
+fn ensureResolvedTargetSymbol(session: *LspSession, raw_idx: SymbolIndex) SymbolIndex {
+    var canon_idx = resolveLiveCanonicalSymbol(session, raw_idx);
+    if (canon_idx.isNone() or canon_idx.asInt() >= session.db.symbol_table.countSymbols()) return .none;
+    const sym = session.db.symbol_table.getSymbol(canon_idx).*;
+    if (!sym.decl_span.file_id.isNone() and !session.db.resolved_signatures.contains(sym.decl_span.file_id.asInt())) {
+        _ = session.db.resolveSignatures(sym.decl_span.file_id) catch {};
+        canon_idx = resolveLiveCanonicalSymbol(session, canon_idx);
+    }
+    if (canon_idx.isNone() or canon_idx.asInt() >= session.db.symbol_table.countSymbols()) return .none;
+    return canon_idx;
+}
+
+/// Resolves the mounted `.std_core` `cx` root scope (when `submod_name` is `""`) or `cx.<submod_name>` module scope.
+fn resolveStdCoreTargetScope(session: *LspSession, submod_name: []const u8) !ScopeId {
+    var cx_scope = session.db.symbol_table.cx_prelude_scope;
+    if (cx_scope.isNone()) {
+        if (session.db.interner.lookup("cx")) |cx_id| {
+            var sym_i: usize = 0;
+            while (sym_i < session.db.symbol_table.symbols.items.len) : (sym_i += 1) {
+                const sym = session.db.symbol_table.symbols.items[sym_i];
+                if (sym.kind == .module_sym and sym.name == cx_id and !sym.target_scope.isNone() and
+                    session.db.symbol_table.scope_arena.getScope(sym.target_scope).pkg_id == .std_core)
+                {
+                    cx_scope = sym.target_scope;
+                    break;
+                }
+            }
+        }
+    }
+    if (cx_scope.isNone() or cx_scope.asInt() >= session.db.symbol_table.scope_arena.countScopes()) return .none;
+
+    const cx_fid = session.db.symbol_table.scope_arena.getScope(cx_scope).file_id;
+    if (!cx_fid.isNone() and !session.db.resolved_signatures.contains(cx_fid.asInt())) {
+        _ = session.db.resolveSignatures(cx_fid) catch {};
+    }
+    if (submod_name.len == 0) return cx_scope;
+
+    const sub_id = session.db.interner.lookup(submod_name) orelse return .none;
+    const raw_sub_idx = session.db.symbol_table.lookupInScopeDirect(cx_scope, sub_id, NamespaceMask.ALL);
+    const sub_idx = session.db.symbol_table.unwrapUseAlias(raw_sub_idx);
+    if (sub_idx.isNone() or sub_idx.asInt() >= session.db.symbol_table.countSymbols()) return .none;
+    const sub_sym = session.db.symbol_table.getSymbol(sub_idx).*;
+    if (sub_sym.kind != .module_sym or sub_sym.target_scope.isNone()) return .none;
+    const sub_rec = session.db.symbol_table.scope_arena.getScope(sub_sym.target_scope);
+    if (sub_rec.pkg_id != .std_core) return .none;
+    if (!sub_rec.file_id.isNone() and !session.db.resolved_signatures.contains(sub_rec.file_id.asInt())) {
+        _ = session.db.resolveSignatures(sub_rec.file_id) catch {};
+    }
+    return session.db.symbol_table.getSymbol(sub_idx).target_scope;
+}
+
+/// Resolves the innermost lexical module scope for `enclosing_def_id` in `file_id`.
+fn resolveCursorModuleScope(session: *const LspSession, file_id: FileId, enclosing_def_id: DefId) ScopeId {
+    if (!enclosing_def_id.isNone()) {
+        if (session.db.symbol_table.def_to_symbol.get(enclosing_def_id.asInt())) |enc_idx| {
+            if (!enc_idx.isNone() and enc_idx.asInt() < session.db.symbol_table.countSymbols()) {
+                const enc_scope = session.db.symbol_table.getSymbol(enc_idx).scope_id;
+                if (!enc_scope.isNone()) return enc_scope;
+            }
+        }
+    }
+    return session.db.symbol_table.file_module_scopes.get(file_id.asInt()) orelse .none;
+}
+
+/// Looks up `cand_name` lexically in `TYPE_ONLY` and returns its canonical `SymbolIndex` iff `is_attribute_schema`.
+fn lookupLexicalSchemaCandidate(
+    session: *LspSession,
+    search_scope: ScopeId,
+    cand_name: []const u8,
+) SymbolIndex {
+    if (search_scope.isNone() or cand_name.len == 0) return .none;
+    const cand_id = session.db.interner.lookup(cand_name) orelse return .none;
+    switch (session.db.symbol_table.lookupLexical(search_scope, cand_id, NamespaceMask.TYPE_ONLY)) {
+        .found => |found_idx| {
+            const canon_idx = ensureResolvedTargetSymbol(session, found_idx);
+            if (!canon_idx.isNone()) {
+                const sym = session.db.symbol_table.getSymbol(canon_idx).*;
+                if (sym.kind == .struct_sym and sym.flags.is_attribute_schema) {
+                    return canon_idx;
+                }
+            }
+        },
+        else => {},
+    }
+    return .none;
+}
+
+/// Resolves an `@<attr_name>` identifier to its `is_attribute_schema` `struct` symbol across lexical and `.std_core` scopes.
+fn resolveAttributeSchemaCursorSymbol(
+    session: *LspSession,
+    file_id: FileId,
+    enclosing_def_id: DefId,
+    attr_name: []const u8,
+) !SymbolIndex {
+    const search_scope = resolveCursorModuleScope(session, file_id, enclosing_def_id);
+
+    // [1] Lexical `TYPE_ONLY` lookup of `<ident>`, `<PascalCase(ident)>`, and `<PascalCase(ident)>Attr`:
+    const direct_hit = lookupLexicalSchemaCandidate(session, search_scope, attr_name);
+    if (!direct_hit.isNone()) return direct_hit;
+
+    if (attr_name.len > 0 and attr_name[0] >= 'a' and attr_name[0] <= 'z') {
+        var pascal_buf: [120]u8 = undefined;
+        const pascal_name = toPascalCaseBuf(attr_name, &pascal_buf);
+        const pascal_hit = lookupLexicalSchemaCandidate(session, search_scope, pascal_name);
+        if (!pascal_hit.isNone()) return pascal_hit;
+
+        var suffixed_buf: [128]u8 = undefined;
+        if (std.fmt.bufPrint(&suffixed_buf, "{s}Attr", .{pascal_name})) |with_attr| {
+            const suffixed_hit = lookupLexicalSchemaCandidate(session, search_scope, with_attr);
+            if (!suffixed_hit.isNone()) {
+                if (std.mem.eql(u8, attr_name, "serde") and !enclosing_def_id.isNone()) {
+                    if (session.db.symbol_table.def_to_symbol.get(enclosing_def_id.asInt())) |enc_idx| {
+                        const enc_kind = session.db.symbol_table.getSymbol(enc_idx).kind;
+                        const hit_mask = session.db.symbol_table.getSymbol(suffixed_hit).attr_target_mask;
+                        const is_container_miss = (enc_kind == .struct_sym and !hit_mask.has_struct_target) or
+                            (enc_kind == .enum_sym and !hit_mask.has_enum_target);
+                        if (is_container_miss) {
+                            const cont_hit = lookupLexicalSchemaCandidate(session, search_scope, "SerdeContainerAttr");
+                            if (!cont_hit.isNone()) return cont_hit;
+                        }
+                    }
+                }
+                return suffixed_hit;
+            }
+        } else |_| {}
+    }
+
+    // [2] Fallback `.std_core` `cx.cli` and `cx.serde` submodule scopes (strictly requiring `is_attribute_schema`):
+    if (STD_CORE_ATTR_SCHEMA_MAP.get(attr_name)) |spec| {
+        const sub_scope = try resolveStdCoreTargetScope(session, spec.submod_name);
+        if (!sub_scope.isNone()) {
+            var cand_idx: SymbolIndex = .none;
+            if (session.db.interner.lookup(spec.symbol_name)) |primary_id| {
+                cand_idx = ensureResolvedTargetSymbol(
+                    session,
+                    session.db.symbol_table.lookupInScopeDirect(sub_scope, primary_id, NamespaceMask.TYPE_ONLY),
+                );
+            }
+            if (cand_idx.isNone() and std.mem.eql(u8, spec.symbol_name, "SerdeContainerAttr")) {
+                if (session.db.interner.lookup("SerdeAttr")) |alt_id| {
+                    cand_idx = ensureResolvedTargetSymbol(
+                        session,
+                        session.db.symbol_table.lookupInScopeDirect(sub_scope, alt_id, NamespaceMask.TYPE_ONLY),
+                    );
+                }
+            }
+            if (!cand_idx.isNone()) {
+                const cand_sym = session.db.symbol_table.getSymbol(cand_idx).*;
+                if (cand_sym.kind == .struct_sym and cand_sym.flags.is_attribute_schema) {
+                    return cand_idx;
+                }
+            }
+        }
+    }
+    return .none;
+}
+
+/// Resolves a `@derive(…)` argument to its canonical trait symbol across lexical, `.std_core`, and `cx` prelude scopes.
+fn resolveDeriveTraitCursorSymbol(
+    session: *LspSession,
+    file_id: FileId,
+    enclosing_def_id: DefId,
+    trait_lex: []const u8,
+) !SymbolIndex {
+    const search_scope = resolveCursorModuleScope(session, file_id, enclosing_def_id);
+    var builtin_fallback: SymbolIndex = .none;
+
+    if (!search_scope.isNone()) {
+        if (session.db.interner.lookup(trait_lex)) |trait_id| {
+            switch (session.db.symbol_table.lookupLexical(search_scope, trait_id, NamespaceMask.TYPE_ONLY)) {
+                .found => |found_idx| {
+                    const canon_idx = ensureResolvedTargetSymbol(session, found_idx);
+                    if (!canon_idx.isNone()) {
+                        if (!session.db.symbol_table.getSymbol(canon_idx).flags.is_builtin) {
+                            return canon_idx;
+                        }
+                        builtin_fallback = canon_idx;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    if (DERIVE_FALLBACK_TRAIT_MAP.get(trait_lex)) |spec| {
+        const target_scope = try resolveStdCoreTargetScope(session, spec.submod_name);
+        if (!target_scope.isNone()) {
+            if (session.db.interner.lookup(spec.symbol_name)) |target_id| {
+                const canon_idx = ensureResolvedTargetSymbol(
+                    session,
+                    session.db.symbol_table.lookupInScopeDirect(target_scope, target_id, NamespaceMask.TYPE_ONLY),
+                );
+                if (!canon_idx.isNone()) {
+                    return canon_idx;
+                }
+            }
+        }
+        if (session.db.interner.lookup(spec.symbol_name)) |pre_id| {
+            const pre_idx = session.db.symbol_table.lookupInScopeDirect(
+                session.db.symbol_table.prelude_scope,
+                pre_id,
+                NamespaceMask.TYPE_ONLY,
+            );
+            if (!pre_idx.isNone()) return pre_idx;
+        }
+        if (symbol_resolver.BUILTIN_TYPE_AND_GROUP_MAP.get(spec.symbol_name)) |b_tid| {
+            if (session.db.symbol_table.type_to_symbol.get(b_tid.toU32())) |b_sym| {
+                return b_sym;
+            }
+        }
+    }
+    return builtin_fallback;
+}
+
 /// Resolves the semantic symbol and type at `(file_id, pos)` across AST side tables, `use` trees, and declarations.
 fn resolveCursorTarget(
     session: *LspSession,
@@ -7569,7 +7896,7 @@ fn resolveCursorTarget(
 
     var tok_idx = findTokenAtCursorByte(&parsed_art.token_buffer, cursor_byte);
     if (tok_idx.isNone()) return result;
-    // Normalize `&self` / `&mut self` / `own self` receiver prefix clicks onto the adjacent `self` token:
+    // Normalize `&self` / `&mut self` / `own self` and `@<ident>` prefix clicks onto the adjacent focal token:
     {
         const raw_idx = tok_idx.asInt();
         const total_toks = parsed_art.token_buffer.countTokens();
@@ -7586,6 +7913,10 @@ fn resolveCursorTarget(
             }
         } else if ((init_kind == .kw_mut or init_kind == .kw_own) and raw_idx + 1 < total_toks and
             parsed_art.token_buffer.getToken(TokenIndex.fromInt(raw_idx + 1)).kind == .kw_self_val)
+        {
+            tok_idx = TokenIndex.fromInt(raw_idx + 1);
+        } else if (init_kind == .at and raw_idx + 1 < total_toks and
+            isIdentifierOrKeywordToken(parsed_art.token_buffer.getToken(TokenIndex.fromInt(raw_idx + 1)).kind))
         {
             tok_idx = TokenIndex.fromInt(raw_idx + 1);
         }
@@ -7618,6 +7949,38 @@ fn resolveCursorTarget(
             }
             break;
         }
+    }
+
+    // [1a] Resolve `@<attr>` (`is_attribute_schema` structs) and `@derive(…)` trait arguments before value/group lookups:
+    if (tok_idx.asInt() > 0 and
+        parsed_art.token_buffer.getToken(TokenIndex.fromInt(tok_idx.asInt() - 1)).kind == .at)
+    {
+        if (!INTRINSIC_HOVER_MAP.has(tok_lex) and !BUILTIN_ATTR_HOVER_MAP.has(tok_lex)) {
+            const schema_sym_idx = try resolveAttributeSchemaCursorSymbol(
+                session,
+                file_id,
+                result.enclosing_def_id,
+                tok_lex,
+            );
+            if (!schema_sym_idx.isNone()) {
+                result.symbol_index = schema_sym_idx;
+                result.type_id = session.db.symbol_table.getSymbol(schema_sym_idx).type_id;
+            }
+        }
+        return result;
+    }
+    if (isInsideDeriveAttributeArgs(&parsed_art.token_buffer, src, tok_idx)) {
+        const derive_sym_idx = try resolveDeriveTraitCursorSymbol(
+            session,
+            file_id,
+            result.enclosing_def_id,
+            tok_lex,
+        );
+        if (!derive_sym_idx.isNone()) {
+            result.symbol_index = derive_sym_idx;
+            result.type_id = session.db.symbol_table.getSymbol(derive_sym_idx).type_id;
+        }
+        return result;
     }
 
     // [2] Inspect enclosing `DefId` `BodySemanticSideTables` for exact token symbol/type hit:
@@ -9296,15 +9659,16 @@ fn handleHoverRequest(
                 const name_lex = symbol_resolver.extractTokenSlice(live_src, &parsed_cst.token_buffer, name_tok);
                 const maybe_at_spec: ?HoverDocSpec = INTRINSIC_HOVER_MAP.get(name_lex) orelse
                     BUILTIN_ATTR_HOVER_MAP.get(name_lex);
+                const full_at_span = Span.init(fid, at_rec.byte_offset, name_rec.byte_offset +| name_rec.byte_len);
                 if (maybe_at_spec) |doc_spec| {
                     const doc_md = try std.fmt.allocPrint(
                         arena_alloc,
                         "```corex\n{s}\n```\n\n{s}",
                         .{ doc_spec.signature, doc_spec.summary },
                     );
-                    const full_at_span = Span.init(fid, at_rec.byte_offset, name_rec.byte_offset +| name_rec.byte_len);
                     return writeMarkdownHoverFrame(session, fid, full_at_span, doc_md, out_writer, rpc_id);
                 }
+                receiver_prefix_span = full_at_span;
                 if (cur_rec.kind == .at) {
                     pos = byteOffsetToLspPosition(session, fid, name_rec.byte_offset);
                 }
@@ -11663,41 +12027,78 @@ fn populateDotTargetCompletions(
                     }
                 }
             }
-            const nom_idx = unwrapTypeToNominalSymbol(&session.db.type_pool, &session.db.symbol_table, raw_ty);
-            if (nom_idx.isNone()) return;
+            const raw_nom_idx = unwrapTypeToNominalSymbol(&session.db.type_pool, &session.db.symbol_table, raw_ty);
+            if (raw_nom_idx.isNone()) return;
+            const nom_idx = resolveLiveCanonicalSymbol(session, raw_nom_idx);
+            if (nom_idx.isNone() or nom_idx.asInt() >= session.db.symbol_table.countSymbols()) return;
             const nom_sym = session.db.symbol_table.getSymbol(nom_idx).*;
-            if (nom_sym.target_scope.isNone()) return;
+            if (!nom_sym.target_scope.isNone()) {
+                for (session.db.symbol_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
+                    if (out_items.items.len >= MAX_COMPLETION_ITEMS) break;
+                    const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
+                    if (mem_sym.kind == .field_sym) continue;
+                    if (mem_sym.kind == .fn_sym and hasMethodSelfReceiver(&session.db.symbol_table, mem_idx)) continue;
 
-            for (session.db.symbol_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
-                if (out_items.items.len >= MAX_COMPLETION_ITEMS) break;
-                const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
-                if (mem_sym.kind == .field_sym) continue;
-                if (mem_sym.kind == .fn_sym and hasMethodSelfReceiver(&session.db.symbol_table, mem_idx)) continue;
-
-                const def_scope = session.db.symbol_table.scope_arena.getScope(mem_sym.scope_id);
-                if (!mem_sym.flags.is_builtin and !mem_sym.visibility.isVisibleFrom(
-                    def_scope.enclosing_module,
-                    def_scope.pkg_id,
-                    caller_scope,
-                    caller_pkg_id,
-                    &session.db.symbol_table.scope_arena,
-                )) {
-                    continue;
+                    const def_scope = session.db.symbol_table.scope_arena.getScope(mem_sym.scope_id);
+                    if (!mem_sym.flags.is_builtin and !mem_sym.visibility.isVisibleFrom(
+                        def_scope.enclosing_module,
+                        def_scope.pkg_id,
+                        caller_scope,
+                        caller_pkg_id,
+                        &session.db.symbol_table.scope_arena,
+                    )) {
+                        continue;
+                    }
+                    const detail_str: []const u8 = if (!mem_sym.type_id.isError() and mem_sym.type_id != .unit_ty)
+                        try arena_alloc.dupe(
+                            u8,
+                            session.db.type_pool.formatType(mem_sym.type_id, &session.db.symbol_table, &type_buf),
+                        )
+                    else
+                        "";
+                    try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
+                        .label = mem_sym.name_text,
+                        .kind = toLspCompletionKind(mem_sym.kind, &session.db.symbol_table.scope_arena, mem_sym.scope_id),
+                        .detail = detail_str,
+                        .sort_tier = if (mem_sym.kind == .enum_variant_sym) 0 else 1,
+                        .is_deprecated = mem_sym.extra_flags.is_deprecated or
+                            session.db.symbol_table.getDeprecatedMeta(mem_idx) != null,
+                    });
                 }
-                const detail_str: []const u8 = if (!mem_sym.type_id.isError() and mem_sym.type_id != .unit_ty)
-                    try arena_alloc.dupe(
-                        u8,
-                        session.db.type_pool.formatType(mem_sym.type_id, &session.db.symbol_table, &type_buf),
-                    )
-                else
-                    "";
+            }
+
+            // `@derive(Default, Deserialize, Arbitrary)` synthesized static associated functions:
+            const nom_label = if (nom_sym.name_text.len > 0) nom_sym.name_text else "Self";
+            if (nom_sym.derive_mask.has_default) {
                 try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
-                    .label = mem_sym.name_text,
-                    .kind = toLspCompletionKind(mem_sym.kind, &session.db.symbol_table.scope_arena, mem_sym.scope_id),
-                    .detail = detail_str,
-                    .sort_tier = if (mem_sym.kind == .enum_variant_sym) 0 else 1,
-                    .is_deprecated = mem_sym.extra_flags.is_deprecated or
-                        session.db.symbol_table.getDeprecatedMeta(mem_idx) != null,
+                    .label = "default",
+                    .kind = 2,
+                    .detail = try std.fmt.allocPrint(arena_alloc, "fn() -> {s}", .{nom_label}),
+                    .sort_tier = 1,
+                });
+            }
+            if (nom_sym.derive_mask.has_deserialize) {
+                try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
+                    .label = "deserialize",
+                    .kind = 2,
+                    .detail = try std.fmt.allocPrint(
+                        arena_alloc,
+                        "fn(&mut Deserializer) -> {s}!SerdeError",
+                        .{nom_label},
+                    ),
+                    .sort_tier = 1,
+                });
+            }
+            if (nom_sym.derive_mask.has_arbitrary) {
+                try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
+                    .label = "arbitrary",
+                    .kind = 2,
+                    .detail = try std.fmt.allocPrint(
+                        arena_alloc,
+                        "fn(&mut ChoiceCursor) -> {s}!ArbitraryError",
+                        .{nom_label},
+                    ),
+                    .sort_tier = 1,
                 });
             }
         },
@@ -12672,15 +13073,18 @@ fn handleCompletionRequest(
                 } else if (session.db.interner.lookup(recv_lex)) |recv_name_id| {
                     switch (session.db.symbol_table.lookupLexical(mod_scope, recv_name_id, NamespaceMask.ALL)) {
                         .found => |found_idx| {
-                            const found_sym = session.db.symbol_table.getSymbol(
-                                session.db.symbol_table.unwrapAliasSymbolIdx(found_idx),
-                            ).*;
-                            if (found_sym.kind == .module_sym) {
-                                resolved_dot_target = .{ .module_ns = found_sym.target_scope };
-                            } else if (found_sym.namespace == .type_ns) {
-                                resolved_dot_target = .{ .type_ns = found_sym.type_id };
-                            } else if (!found_sym.type_id.isError()) {
-                                resolved_dot_target = .{ .value_expr = found_sym.type_id };
+                            const canon_recv_idx = ensureResolvedTargetSymbol(session, found_idx);
+                            parsed_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse
+                                return writeNullResultFrame(session, out_writer, rpc_id);
+                            if (!canon_recv_idx.isNone()) {
+                                const found_sym = session.db.symbol_table.getSymbol(canon_recv_idx).*;
+                                if (found_sym.kind == .module_sym) {
+                                    resolved_dot_target = .{ .module_ns = found_sym.target_scope };
+                                } else if (found_sym.namespace == .type_ns) {
+                                    resolved_dot_target = .{ .type_ns = found_sym.type_id };
+                                } else if (!found_sym.type_id.isError()) {
+                                    resolved_dot_target = .{ .value_expr = found_sym.type_id };
+                                }
                             }
                         },
                         else => {},
@@ -13837,7 +14241,16 @@ fn handleCodeLensRequest(
         try body_writer.writeAll(",\"arguments\":[");
         try writeJsonString(body_writer, target_uri);
         try body_writer.writeByte(',');
-        try writeJsonString(body_writer, entry.name_text);
+        const decoded_lens_name = symbol_resolver.decodeDr24PlainStringAlloc(arena_alloc, entry.name_text) catch null;
+        const lens_name: []const u8 = if (decoded_lens_name) |unescaped|
+            unescaped
+        else if (entry.name_text.len >= 2 and
+            entry.name_text[0] == '"' and
+            entry.name_text[entry.name_text.len - 1] == '"')
+            entry.name_text[1 .. entry.name_text.len - 1]
+        else
+            entry.name_text;
+        try writeJsonString(body_writer, lens_name);
         try body_writer.writeAll("]}}");
         lens_count += 1;
     }
@@ -14130,6 +14543,12 @@ fn validateRenamableSymbolAtCursor(
     const unwrapped_idx = resolveLiveCanonicalSymbol(session, target.symbol_index);
     if (unwrapped_idx.isNone() or unwrapped_idx.asInt() >= session.db.symbol_table.countSymbols()) return null;
     const unwrapped_sym = session.db.symbol_table.getSymbol(unwrapped_idx).*;
+    if (target.token_index.asInt() > 0 and
+        parsed_art.token_buffer.getToken(TokenIndex.fromInt(target.token_index.asInt() - 1)).kind == .at and
+        !std.mem.eql(u8, cursor_lexeme, unwrapped_sym.name_text))
+    {
+        return null;
+    }
 
     const is_explicit_alias = (raw_sym.kind == .use_alias_sym and
         unwrapped_idx != target.symbol_index and
@@ -15483,9 +15902,10 @@ pub fn encodePathToFileUri(allocator: std.mem.Allocator, raw_path: []const u8) !
     var uri_buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer uri_buf.deinit(allocator);
 
+    const has_win_drive = raw_path.len >= 2 and std.ascii.isAlphabetic(raw_path[0]) and raw_path[1] == ':';
     if (std.mem.startsWith(u8, raw_path, "//")) {
         try uri_buf.appendSlice(allocator, "file:");
-    } else if (raw_path.len >= 2 and std.ascii.isAlphabetic(raw_path[0]) and raw_path[1] == ':') {
+    } else if (has_win_drive) {
         try uri_buf.appendSlice(allocator, "file:///");
     } else if (std.mem.startsWith(u8, raw_path, "/")) {
         try uri_buf.appendSlice(allocator, "file://");
@@ -15493,8 +15913,9 @@ pub fn encodePathToFileUri(allocator: std.mem.Allocator, raw_path: []const u8) !
         try uri_buf.appendSlice(allocator, "file:///");
     }
 
-    for (raw_path) |raw_ch| {
-        const ch_val: u8 = if (raw_ch == '\\') '/' else raw_ch;
+    for (raw_path, 0..) |raw_ch, byte_idx| {
+        const norm_ch: u8 = if (has_win_drive and byte_idx == 0) std.ascii.toLower(raw_ch) else raw_ch;
+        const ch_val: u8 = if (norm_ch == '\\') '/' else norm_ch;
         const is_unreserved = std.ascii.isAlphanumeric(ch_val) or
             ch_val == '/' or ch_val == '-' or ch_val == '_' or
             ch_val == '.' or ch_val == '~' or ch_val == ':' or ch_val == '@';

@@ -4148,12 +4148,16 @@ pub const MirVm = struct {
         }
     }
 
-    /// Attempts to resolve `(def_id, sym_idx)` without trapping when the body is not registered.
+    /// Attempts to resolve `(def_id, raw_sym_idx)` without trapping when the body is not registered.
     fn tryResolveOrLoadCallable(
         self: *MirVm,
         def_id: DefId,
-        sym_idx: SymbolIndex,
+        raw_sym_idx: SymbolIndex,
     ) VmEvalError!?u32 {
+        const sym_idx = if (!raw_sym_idx.isNone())
+            self.sym_table.unwrapAliasSymbolIdx(raw_sym_idx)
+        else
+            .none;
         const resolved_def = if (!def_id.isNone())
             def_id
         else if (!sym_idx.isNone() and sym_idx.asInt() < self.sym_table.symbols.items.len) blk: {
@@ -15353,7 +15357,16 @@ pub const MirVm = struct {
                     const schema_snap = try self.allocSnapshotForType(unwrapped_schema, true);
                     const schema_rec = self.pool.getNode(unwrapped_schema);
                     if (schema_rec.tag == .struct_ty) {
-                        const schema_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(schema_rec.rhs)).*;
+                        var schema_sym_idx = SymbolIndex.fromInt(schema_rec.rhs);
+                        if (!schema_sym_idx.isNone() and schema_sym_idx.asInt() < self.sym_table.symbols.items.len) {
+                            const raw_schema = self.sym_table.getSymbol(schema_sym_idx).*;
+                            if (!raw_schema.def_id.isNone() and raw_schema.owner_def_id.isNone()) {
+                                if (self.sym_table.def_to_symbol.get(raw_schema.def_id.asInt())) |live_schema| {
+                                    schema_sym_idx = live_schema;
+                                }
+                            }
+                        }
+                        const schema_sym = self.sym_table.getSymbol(schema_sym_idx).*;
                         if (!schema_sym.target_scope.isNone()) {
                             var f_ord: u32 = 0;
                             for (self.sym_table.getScopeMembers(schema_sym.target_scope)) |sf_idx| {
@@ -15661,7 +15674,16 @@ pub const MirVm = struct {
                     if (attr_inst.target_symbol == target_member_sym and is_same_schema) {
                         if (out_store) |store_ptr| {
                             const schema_rec = self.pool.getNode(unwrapped_schema);
-                            const schema_sym = self.sym_table.getSymbol(SymbolIndex.fromInt(schema_rec.rhs)).*;
+                            var schema_sym_idx = SymbolIndex.fromInt(schema_rec.rhs);
+                            if (!schema_sym_idx.isNone() and schema_sym_idx.asInt() < self.sym_table.symbols.items.len) {
+                                const raw_schema = self.sym_table.getSymbol(schema_sym_idx).*;
+                                if (!raw_schema.def_id.isNone() and raw_schema.owner_def_id.isNone()) {
+                                    if (self.sym_table.def_to_symbol.get(raw_schema.def_id.asInt())) |live_schema| {
+                                        schema_sym_idx = live_schema;
+                                    }
+                                }
+                            }
+                            const schema_sym = self.sym_table.getSymbol(schema_sym_idx).*;
                             var elem_indices: std.ArrayListUnmanaged(u32) = .empty;
                             defer elem_indices.deinit(self.allocator);
                             if (!schema_sym.target_scope.isNone()) {
@@ -15669,10 +15691,20 @@ pub const MirVm = struct {
                                 for (self.sym_table.getScopeMembers(schema_sym.target_scope)) |sf_idx| {
                                     const sf_sym = self.sym_table.getSymbol(sf_idx).*;
                                     if (sf_sym.kind != .field_sym) continue;
-                                    var field_cv: ComptimeValue = .{ .int_val = 0 };
+                                    var field_cv: ComptimeValue = try convertAttrArgValue(
+                                        self.pool,
+                                        store_ptr,
+                                        .none_opt,
+                                        sf_sym.type_id,
+                                    );
                                     for (attr_inst.fields) |init_f| {
                                         if (init_f.field_ordinal == f_ord) {
-                                            field_cv = convertAttrArgValue(init_f.value, sf_sym.type_id);
+                                            field_cv = try convertAttrArgValue(
+                                                self.pool,
+                                                store_ptr,
+                                                init_f.value,
+                                                sf_sym.type_id,
+                                            );
                                             break;
                                         }
                                     }
@@ -16549,8 +16581,26 @@ pub const MirVm = struct {
 
 // ------------ HIR Comptime Evaluation Hook Adapter ------------
 
-/// Converts an `AttrArgValue` into a `hir.ComptimeValue`.
-fn convertAttrArgValue(arg_val: AttrArgValue, field_ty: TypeId) ComptimeValue {
+/// Converts an `AttrArgValue` into a `hir.ComptimeValue`, wrapping `.optional_ty` `.Some(…)` payloads.
+fn convertAttrArgValue(
+    pool: *const InternPool,
+    store_ptr: *hir.HirStore,
+    arg_val: AttrArgValue,
+    field_ty: TypeId,
+) std.mem.Allocator.Error!ComptimeValue {
+    const unwrapped_f = pool.unwrapUnderlyingType(field_ty);
+    const f_node = pool.getNode(unwrapped_f);
+    if (f_node.tag == .optional_ty and arg_val != .none_opt) {
+        const inner_cv = try convertAttrArgValue(pool, store_ptr, arg_val, TypeId.fromInt(f_node.lhs));
+        const inner_idx = try store_ptr.appendConst(inner_cv);
+        return .{
+            .variant = .{
+                .type_id = field_ty,
+                .tag_ordinal = 1,
+                .payload_const_idx = inner_idx,
+            },
+        };
+    }
     return switch (arg_val) {
         .bool_val => |flag| .{ .bool_val = flag },
         .char_val => |cp| .{ .char_val = cp },
@@ -16616,6 +16666,18 @@ pub fn evalHirSubtreeWithMirVm(
     var cta_it = source_store.call_type_args.iterator();
     while (cta_it.next()) |cta_entry| {
         try temp_store.call_type_args.put(allocator, cta_entry.key_ptr.*, cta_entry.value_ptr.*);
+    }
+    var pab_it = source_store.parallel_assign_blocks.iterator();
+    while (pab_it.next()) |pab_entry| {
+        try temp_store.parallel_assign_blocks.put(allocator, pab_entry.key_ptr.*, pab_entry.value_ptr.*);
+    }
+    var lmm_it = source_store.labeled_matches.iterator();
+    while (lmm_it.next()) |lmm_entry| {
+        try temp_store.labeled_matches.put(allocator, lmm_entry.key_ptr.*, lmm_entry.value_ptr.*);
+    }
+    var eof_it = source_store.embed_origin_files.iterator();
+    while (eof_it.next()) |eof_entry| {
+        try temp_store.embed_origin_files.put(allocator, eof_entry.key_ptr.*, eof_entry.value_ptr.*);
     }
 
     const expr_node = temp_store.getNode(hir_id);
@@ -16834,7 +16896,7 @@ fn remapSubtreeLocalsForWrapper(
                 try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(right_id), remap, visited);
             }
         },
-        .hir_unary_op, .hir_project_arg, .hir_defer => {
+        .hir_unary_op, .hir_project_arg, .hir_defer, .hir_const_decl, .hir_ctx_set, .hir_ctx_region_push, .hir_break => {
             if (node.tag == .hir_defer and (node.data.lhs >> 1) > 0) {
                 const old_err = (node.data.lhs >> 1) - 1;
                 const new_err = try getOrCloneWrapperLocal(allocator, store, old_err, remap);
@@ -16843,10 +16905,10 @@ fn remapSubtreeLocalsForWrapper(
             }
             try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(node.data.rhs), remap, visited);
         },
-        .hir_field_proj, .hir_bitfield_read, .hir_cast, .hir_return, .hir_yield, .hir_loop, .hir_break => {
+        .hir_field_proj, .hir_bitfield_read, .hir_cast, .hir_return, .hir_yield, .hir_loop, .hir_await => {
             try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(node.data.lhs), remap, visited);
         },
-        .hir_index_proj, .hir_assign => {
+        .hir_index_proj, .hir_assign, .hir_orelse => {
             try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(node.data.lhs), remap, visited);
             try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(node.data.rhs), remap, visited);
         },
@@ -16857,6 +16919,15 @@ fn remapSubtreeLocalsForWrapper(
                 try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(sub_id), remap, visited);
             }
         },
+        .hir_slice_range => {
+            try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(node.data.lhs), remap, visited);
+            if (node.data.rhs + 3 <= store.extra_data.items.len) {
+                const start_id = store.extra_data.items[node.data.rhs];
+                const end_id = store.extra_data.items[node.data.rhs + 1];
+                try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(start_id), remap, visited);
+                try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(end_id), remap, visited);
+            }
+        },
         .hir_call, .hir_subscript_call => {
             try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(node.data.lhs), remap, visited);
             const args = try allocator.dupe(u32, store.getLenPrefixedExtra(node.data.rhs));
@@ -16865,19 +16936,70 @@ fn remapSubtreeLocalsForWrapper(
                 try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(raw_arg), remap, visited);
             }
         },
-        .hir_intrinsic_call, .hir_construct => {
-            const kind_check = node.tag == .hir_construct and
-                @as(u8, @truncate(node.data.lhs)) == @backingInt(hir.HirConstructKind.array_repeat);
-            if (kind_check) {
+        .hir_intrinsic_call => {
+            if (node.data.rhs + 2 <= store.extra_data.items.len) {
+                const type_len = store.extra_data.items[node.data.rhs];
+                const val_len = store.extra_data.items[node.data.rhs + 1];
+                const val_start = node.data.rhs + 2 + type_len;
+                if (val_start + val_len <= store.extra_data.items.len) {
+                    const val_args = try allocator.dupe(u32, store.extra_data.items[val_start .. val_start + val_len]);
+                    defer allocator.free(val_args);
+                    for (val_args) |raw_arg| {
+                        try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(raw_arg), remap, visited);
+                    }
+                }
+            }
+        },
+        .hir_construct => {
+            const ckind: hir.HirConstructKind = @fromBackingInt(@intCast(@as(u8, @truncate(node.data.lhs))));
+            if (ckind == .array_repeat) {
                 if (node.data.rhs + 2 <= store.extra_data.items.len) {
                     const elem_id = store.extra_data.items[node.data.rhs + 1];
                     try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(elem_id), remap, visited);
                 }
-            } else {
+            } else if (ckind == .fmt_args) {
+                if (node.data.rhs + 2 <= store.extra_data.items.len) {
+                    const piece_len = store.extra_data.items[node.data.rhs];
+                    const hole_len = store.extra_data.items[node.data.rhs + 1];
+                    const pieces_start = node.data.rhs + 2;
+                    const holes_start = pieces_start + piece_len;
+                    if (holes_start + hole_len * 3 <= store.extra_data.items.len) {
+                        const pieces = try allocator.dupe(u32, store.extra_data.items[pieces_start .. pieces_start + piece_len]);
+                        defer allocator.free(pieces);
+                        for (pieces) |raw_piece| {
+                            try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(raw_piece), remap, visited);
+                        }
+                        var hole_nodes = try allocator.alloc(u32, hole_len);
+                        defer allocator.free(hole_nodes);
+                        for (0..hole_len) |hole_i| {
+                            hole_nodes[hole_i] = store.extra_data.items[holes_start + hole_i * 3];
+                        }
+                        for (hole_nodes) |raw_hole| {
+                            try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(raw_hole), remap, visited);
+                        }
+                    }
+                }
+            } else if (ckind == .fmt_value) {
+                if (node.data.rhs < store.extra_data.items.len) {
+                    const fmt_val_id = store.extra_data.items[node.data.rhs];
+                    try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(fmt_val_id), remap, visited);
+                }
+            } else if (ckind != .bitfield_zero) {
                 const items = try allocator.dupe(u32, store.getLenPrefixedExtra(node.data.rhs));
                 defer allocator.free(items);
                 for (items) |raw_item| {
                     try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(raw_item), remap, visited);
+                }
+            }
+        },
+        .hir_closure => {
+            if (node.data.lhs < store.functions.items.len) {
+                const fn_meta = store.functions.items[node.data.lhs];
+                for (0..fn_meta.capture_len) |cap_i| {
+                    const pair_off = fn_meta.capture_extra_start + cap_i * 2;
+                    if (pair_off + 1 >= store.extra_data.items.len) break;
+                    const outer_slot = store.extra_data.items[pair_off];
+                    store.extra_data.items[pair_off] = try getOrCloneWrapperLocal(allocator, store, outer_slot, remap);
                 }
             }
         },
@@ -16891,6 +17013,9 @@ fn remapSubtreeLocalsForWrapper(
             }
         },
         .hir_match => {
+            if (store.labeled_matches.getPtr(hir_id.asInt())) |fsm_ptr| {
+                fsm_ptr.scrutinee_local = try getOrCloneWrapperLocal(allocator, store, fsm_ptr.scrutinee_local, remap);
+            }
             try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(node.data.lhs), remap, visited);
             if (node.data.rhs + 2 <= store.extra_data.items.len) {
                 const arm_start = store.extra_data.items[node.data.rhs];
@@ -16903,11 +17028,61 @@ fn remapSubtreeLocalsForWrapper(
                 }
             }
         },
-        else => {},
+        .hir_cond_if, .hir_cond_while => {
+            var cursor = node.data.lhs;
+            if (cursor < store.extra_data.items.len) {
+                const clause_count = store.extra_data.items[cursor];
+                cursor += 1;
+                var clause_i: u32 = 0;
+                while (clause_i < clause_count and cursor < store.extra_data.items.len) : (clause_i += 1) {
+                    const kind_raw = store.extra_data.items[cursor];
+                    cursor += 1;
+                    if (kind_raw == @backingInt(hir.HirCondClauseKind.is_match)) {
+                        if (cursor + 2 <= store.extra_data.items.len) {
+                            const scrut_id = store.extra_data.items[cursor];
+                            const pat_idx = store.extra_data.items[cursor + 1];
+                            cursor += 2;
+                            try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(scrut_id), remap, visited);
+                            try remapPatternLocalsForWrapper(allocator, store, pat_idx, remap);
+                        }
+                    } else if (cursor < store.extra_data.items.len) {
+                        const bool_id = store.extra_data.items[cursor];
+                        cursor += 1;
+                        try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(bool_id), remap, visited);
+                    }
+                }
+                if (cursor < store.extra_data.items.len) {
+                    const primary_body_id = store.extra_data.items[cursor];
+                    try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(primary_body_id), remap, visited);
+                }
+                if (cursor + 1 < store.extra_data.items.len) {
+                    if (node.tag == .hir_cond_if) {
+                        const else_body_id = store.extra_data.items[cursor + 1];
+                        try remapSubtreeLocalsForWrapper(allocator, store, HirIndex.fromInt(else_body_id), remap, visited);
+                    } else if (store.extra_data.items[cursor + 1] != hir.NONE_U32) {
+                        const res_opt_old = store.extra_data.items[cursor + 1];
+                        store.extra_data.items[cursor + 1] = try getOrCloneWrapperLocal(allocator, store, res_opt_old, remap);
+                    }
+                }
+            }
+        },
+        .hir_module,
+        .hir_fn_decl,
+        .hir_param_decl,
+        .hir_struct_decl,
+        .hir_enum_decl,
+        .hir_const_val,
+        .hir_global_ref,
+        .hir_continue,
+        .hir_unreachable,
+        .hir_ctx_get,
+        .hir_ctx_region_pop,
+        .hir_error_hole,
+        => {},
     }
 }
 
-/// Remaps `.bind` pattern local slots inside `store.patterns[pat_idx]`.
+/// Remaps `.bind`, `.at_pat`, and `.slice_pat` pattern local slots inside `store.patterns[pat_idx]`.
 fn remapPatternLocalsForWrapper(
     allocator: std.mem.Allocator,
     store: *HirStore,
@@ -16920,6 +17095,25 @@ fn remapPatternLocalsForWrapper(
         .bind => |*bind_rec| {
             bind_rec.local_id = try getOrCloneWrapperLocal(allocator, store, bind_rec.local_id, remap);
             store.patterns.items[pat_idx] = pat;
+        },
+        .at_pat => |*at_rec| {
+            const sub_pat = at_rec.sub_pat;
+            at_rec.local_id = try getOrCloneWrapperLocal(allocator, store, at_rec.local_id, remap);
+            store.patterns.items[pat_idx] = pat;
+            try remapPatternLocalsForWrapper(allocator, store, sub_pat, remap);
+        },
+        .slice_pat => |*slice_rec| {
+            const child_total: usize = @as(usize, slice_rec.prefix_len) + @as(usize, slice_rec.suffix_len);
+            const prefix_start = slice_rec.prefix_start;
+            if (slice_rec.has_rest and slice_rec.rest_local_id != hir.NONE_U32) {
+                slice_rec.rest_local_id = try getOrCloneWrapperLocal(allocator, store, slice_rec.rest_local_id, remap);
+                store.patterns.items[pat_idx] = pat;
+            }
+            if (prefix_start + child_total <= store.extra_data.items.len) {
+                const subs = try allocator.dupe(u32, store.extra_data.items[prefix_start .. prefix_start + child_total]);
+                defer allocator.free(subs);
+                for (subs) |sub_idx| try remapPatternLocalsForWrapper(allocator, store, sub_idx, remap);
+            }
         },
         .tuple => |tup| {
             const subs = try allocator.dupe(u32, store.extra_data.items[tup.sub_start .. tup.sub_start + tup.sub_len]);
@@ -16946,7 +17140,7 @@ fn remapPatternLocalsForWrapper(
             try remapPatternLocalsForWrapper(allocator, store, op.lhs_pat, remap);
             try remapPatternLocalsForWrapper(allocator, store, op.rhs_pat, remap);
         },
-        else => {},
+        .wildcard, .lit_bool, .lit_int_range, .lit_float, .lit_str => {},
     }
 }
 
@@ -16974,6 +17168,8 @@ fn getOrCloneWrapperLocal(
         .is_param = false,
         .is_temp = orig_decl.is_temp,
         .is_comptime = orig_decl.is_comptime,
+        .is_cond_binding = orig_decl.is_cond_binding,
+        .is_ref_capture = orig_decl.is_ref_capture,
         .symbol_index = orig_decl.symbol_index,
     });
     try remap.put(allocator, old_local_id, new_id);

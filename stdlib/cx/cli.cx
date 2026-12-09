@@ -678,7 +678,7 @@ fn append_sgr_param(
     append_u8_dec(buf, pos, code)
 }
 
-/| Advances `idx` past an ANSI CSI (`\x1B[…`) or OSC (`\x1B]…`) escape sequence starting at `bytes[idx] == 0x1B`.
+/| Advances `idx` past an ANSI CSI/OSC/ECMA-48 escape sequence at `bytes[start_idx] == 0x1B` without splitting UTF-8 scalars.
 fn skip_ansi_escape(bytes: &[u8], start_idx: usize, /) -> usize {
     let next1: usize = start_idx + 1_usize;
     if next1 >= bytes.len() {
@@ -709,6 +709,19 @@ fn skip_ansi_escape(bytes: &[u8], start_idx: usize, /) -> usize {
             idx += 1_usize;
         }
         return bytes.len();
+    }
+    if intro < 0x20_u8 or intro >= 0x7F_u8 {
+        return start_idx + 1_usize;
+    }
+    if intro <= 0x2F_u8 {
+        var idx: usize = start_idx + 2_usize;
+        while idx < bytes.len() and bytes[idx] >= 0x20_u8 and bytes[idx] <= 0x2F_u8 {
+            idx += 1_usize;
+        }
+        if idx < bytes.len() and bytes[idx] >= 0x30_u8 and bytes[idx] <= 0x7E_u8 {
+            idx += 1_usize;
+        }
+        return idx;
     }
     start_idx + 2_usize
 }
@@ -1019,6 +1032,16 @@ fn severity_badge(severity: DiagSeverity, /) -> str {
         .Note => glyphs.BULLET,
         .Help => glyphs.POINTER,
     }
+}
+
+/| Returns the base-10 digit count (`1..=10`) required to format `val`.
+fn decimal_digits_u32(var val: u32, /) -> usize {
+    var digits = 1_usize;
+    while val >= 10_u32 {
+        val /= 10_u32;
+        digits = digits +% 1_usize;
+    }
+    digits
 }
 
 // ---------------- Myers Diff & Patcher Helpers ----------------
@@ -1679,7 +1702,7 @@ impl CliFlagTarget for i32 {
     }
 }
 
-/| Constructs a fieldless `enum` variant value of `E` (`<= 512 B`, `16 B`-aligned) from `(tag_bytes, disc)`.
+/| Constructs a fieldless `enum` variant value of `E` (`<= 512 B`, `<= 16 B`-aligned) from `(tag_bytes, disc)`.
 @std_cap_boundary(clears: [unsafe_op])
 fn make_fieldless_enum_from_disc[E](tag_bytes: usize, disc: i128, /) -> E {
     comptime {
@@ -1687,12 +1710,44 @@ fn make_fieldless_enum_from_disc[E](tag_bytes: usize, disc: i128, /) -> E {
             @size_of[E]() <= 512_usize,
             "CLI subcommand enum exceeds 512 B stack envelope",
         );
+        @compile_assert(
+            @align_of[E]() <= @align_of[u128](),
+            "CLI subcommand enum alignment exceeds 16 B stack envelope",
+        );
     }
     var raw_words: [u128; 32] = [0_u128; 32];
     let base_ptr = (&raw mut raw_words) as *mut u8;
     write_enum_tag_raw(base_ptr, tag_bytes, disc);
     unsafe {
         @ptr_read(base_ptr as *E)
+    }
+}
+
+/| Maps a non-`NotPresent` `env.VarError` to `.InvalidValue` without borrowing stack `env_buf` (`E0306` safe).
+fn classify_cli_env_error(env_key: str, var_err: env.VarError, /) -> CliError? {
+    match var_err {
+        .NotPresent => .None,
+        .BufferTooSmall => .Some(
+            .InvalidValue {
+                flag: env_key,
+                raw: "<env>",
+                reason: "environment variable value exceeds 256-byte @no_alloc buffer",
+            },
+        ),
+        .NotUnicode => .Some(
+            .InvalidValue {
+                flag: env_key,
+                raw: "<env>",
+                reason: "environment variable value is not valid UTF-8",
+            },
+        ),
+        .InvalidName => .Some(
+            .InvalidValue {
+                flag: env_key,
+                raw: "<env>",
+                reason: "invalid environment variable name",
+            },
+        ),
     }
 }
 
@@ -3847,7 +3902,16 @@ pub fn parse_from_slice[T](raw_args: &[str], /) -> T!CliError {
                     let is_flag_seen: bool = if F_ORD < MAX_SCHEMA_FIELDS => seen_fields[F_ORD]
                         else false;
                     if not is_flag_seen {
-                        raw_env = env.get_var_buf(env_key, &mut env_buf) catch "";
+                        match env.get_var_buf(env_key, &mut env_buf) {
+                            .Ok(val) => {
+                                raw_env = val;
+                            },
+                            .Err(var_err) => {
+                                if classify_cli_env_error(env_key, var_err) is .Some(cli_err) {
+                                    return .Err(cli_err);
+                                }
+                            },
+                        }
                     }
                     if not raw_env.is_empty() {
                         if CliFlagTarget.parse_cli_flag(&mut @field(out, fld), raw_env) is .Err(
@@ -3882,10 +3946,20 @@ pub fn parse_from_slice[T](raw_args: &[str], /) -> T!CliError {
                         or env_inner_name == "Path";
                     let is_arg_seen: bool = if F_ORD < MAX_SCHEMA_FIELDS => seen_fields[F_ORD]
                         else false;
-                    if not is_borrowed_env
-                        and not is_arg_seen
-                        and env.get_var_buf(env_key, &mut env_buf) is .Ok(raw_env)
-                        and not raw_env.is_empty() {
+                    var raw_env = "";
+                    if not is_borrowed_env and not is_arg_seen {
+                        match env.get_var_buf(env_key, &mut env_buf) {
+                            .Ok(val) => {
+                                raw_env = val;
+                            },
+                            .Err(var_err) => {
+                                if classify_cli_env_error(env_key, var_err) is .Some(cli_err) {
+                                    return .Err(cli_err);
+                                }
+                            },
+                        }
+                    }
+                    if not raw_env.is_empty() {
                         let f_raw_ptr: *mut u8 = unsafe {
                             (&raw mut @field(out, fld)) as *mut u8
                         };
@@ -3979,6 +4053,10 @@ pub fn parse_from_slice[T](raw_args: &[str], /) -> T!CliError {
                             @compile_assert(
                                 @size_of[T]() <= 512_usize,
                                 "CLI subcommand enum exceeds 512 B stack envelope",
+                            );
+                            @compile_assert(
+                                @align_of[T]() <= @align_of[u128](),
+                                "CLI subcommand enum alignment exceeds 16 B stack envelope",
                             );
                         }
                         var raw_words: [u128; 32] = [0_u128; 32];
@@ -4343,8 +4421,18 @@ pub fn parse_from_slice[T](raw_args: &[str], /) -> T!CliError {
                                         };
                                         var raw_env = "";
                                         if not is_flag_seen {
-                                            raw_env = env.get_var_buf(env_key, &mut sub_env_buf)
-                                                catch "";
+                                            match env.get_var_buf(env_key, &mut sub_env_buf) {
+                                                .Ok(val) => {
+                                                    raw_env = val;
+                                                },
+                                                .Err(var_err) => {
+                                                    if classify_cli_env_error(env_key, var_err) is .Some(
+                                                        cli_err,
+                                                    ) {
+                                                        return .Err(cli_err);
+                                                    }
+                                                },
+                                            }
                                         }
                                         if not raw_env.is_empty() {
                                             let fl_ptr: *mut u8 = unsafe {
@@ -4384,8 +4472,18 @@ pub fn parse_from_slice[T](raw_args: &[str], /) -> T!CliError {
                                         };
                                         var raw_env = "";
                                         if not is_borrowed_env and not is_arg_seen {
-                                            raw_env = env.get_var_buf(env_key, &mut sub_env_buf)
-                                                catch "";
+                                            match env.get_var_buf(env_key, &mut sub_env_buf) {
+                                                .Ok(val) => {
+                                                    raw_env = val;
+                                                },
+                                                .Err(var_err) => {
+                                                    if classify_cli_env_error(env_key, var_err) is .Some(
+                                                        cli_err,
+                                                    ) {
+                                                        return .Err(cli_err);
+                                                    }
+                                                },
+                                            }
                                         }
                                         if not raw_env.is_empty() {
                                             let ar_ptr: *mut u8 = unsafe {
@@ -5105,7 +5203,17 @@ impl TransactionalPatcher {
             if not is_utf8_char_boundary(source, end_u) {
                 return .Err(.InvalidUtf8Boundary { offset: edit.end_byte });
             }
-            total_out = (total_out - (end_u - start_u)) + edit.replacement.len();
+            let shrunk_len: usize = total_out -| (end_u -| start_u);
+            if shrunk_len > (isize.MAX as usize)
+                or edit.replacement.len() > (isize.MAX as usize) -| shrunk_len {
+                return .Err(
+                    .OutOfBoundsEdit {
+                        end_byte: edit.end_byte,
+                        source_len: if src_len > (u32.MAX as usize) => u32.MAX else src_len as u32,
+                    },
+                );
+            }
+            total_out = shrunk_len +% edit.replacement.len();
             idx += 1_usize;
         }
 
@@ -5113,7 +5221,9 @@ impl TransactionalPatcher {
             return .Ok(source);
         }
 
-        let out_buf: &mut [u8] = arena.alloc_slice[u8](total_out, zeroed: false);
+        let out_buf: &mut [u8] = arena.try_alloc_slice[u8](total_out, zeroed: false) catch {
+            return .Err(.Io(IoError.from_kind(.OutOfMemory, op: .Write)));
+        };
         var src_cursor = 0_usize;
         var dst_cursor = 0_usize;
         var apply_i = 0_usize;
@@ -5551,6 +5661,10 @@ pub fn render_diagnostic(
         cursor += 1_usize;
     }
 
+    let raw_digits: usize = decimal_digits_u32(max_line +| 1_u32);
+    let gutter_digits: usize = if raw_digits > 4_usize => raw_digits else 4_usize;
+    let gutter_pad_cols: usize = gutter_digits + 1_usize;
+
     var line_no: u32 = min_line;
     var should_render_lines: bool = min_line <= max_line
         and cur_line == min_line
@@ -5561,7 +5675,12 @@ pub fn render_diagnostic(
         let (line_text, next_cursor) = extract_line_from_cursor(primary.source, cursor);
         cursor = next_cursor;
 
-        out.print(f"{line_no +| 1_u32:4} ")?;
+        let disp_line: u32 = line_no +| 1_u32;
+        let line_digits: usize = decimal_digits_u32(disp_line);
+        if gutter_digits > line_digits {
+            out.write_splat(b' ', gutter_digits - line_digits)?;
+        }
+        out.print(f"{disp_line} ")?;
         gutter_style.write_styled(&mut out.*, glyphs.VERT, caps: caps)?;
         out.write_byte(b' ')?;
 
@@ -5598,7 +5717,7 @@ pub fn render_diagnostic(
                 lanes[close_i].is_active = false;
                 if not closed_sp.label.is_empty() {
                     let lane_style: Style = if closed_sp.is_primary => accent else secondary_style;
-                    write_str(&mut out.*, "     ")?;
+                    out.write_splat(b' ', gutter_pad_cols)?;
                     gutter_style.write_styled(&mut out.*, glyphs.VERT, caps: caps)?;
                     out.write_byte(b' ')?;
                     var pad_lane = 0_usize;
@@ -5649,7 +5768,7 @@ pub fn render_diagnostic(
                 );
                 let sp_style: Style = if sp_item.is_primary => accent else secondary_style;
 
-                write_str(&mut out.*, "     ")?;
+                out.write_splat(b' ', gutter_pad_cols)?;
                 gutter_style.write_styled(&mut out.*, glyphs.VERT, caps: caps)?;
                 out.write_byte(b' ')?;
 

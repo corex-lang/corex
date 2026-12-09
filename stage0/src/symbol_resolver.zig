@@ -3871,6 +3871,8 @@ pub const SymbolTable = struct {
     owner_def_members: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(SymbolIndex)) = .empty,
     /// Maps nominal `TypeId.toU32()` to its defining `SymbolIndex` for field/variant/method lookup.
     type_to_symbol: std.AutoHashMapUnmanaged(u32, SymbolIndex) = .empty,
+    /// Maps `.trait_scope` `ScopeId.asInt()` to its owning `.trait_sym` `SymbolIndex` in $O(1)$.
+    trait_scope_to_symbol: std.AutoHashMapUnmanaged(u32, SymbolIndex) = .empty,
     /// Registered `@from` (`FromError`) `(source_err_ty, target_err_ty)` pairs for `?` upcasting (`DR-07`).
     from_error_pairs: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Maps `(source_err_ty, target_err_ty)` to the conversion `fn` or `impl` `DefId` when backed by `@from`.
@@ -4002,6 +4004,7 @@ pub const SymbolTable = struct {
         self.external_module_scopes.deinit(self.allocator);
         self.def_to_symbol.deinit(self.allocator);
         self.type_to_symbol.deinit(self.allocator);
+        self.trait_scope_to_symbol.deinit(self.allocator);
         self.from_error_pairs.deinit(self.allocator);
         self.from_error_fn_defs.deinit(self.allocator);
         self.from_error_fn_syms.deinit(self.allocator);
@@ -4075,6 +4078,7 @@ pub const SymbolTable = struct {
         self.external_module_scopes.clearRetainingCapacity();
         self.def_to_symbol.clearRetainingCapacity();
         self.type_to_symbol.clearRetainingCapacity();
+        self.trait_scope_to_symbol.clearRetainingCapacity();
         self.from_error_pairs.clearRetainingCapacity();
         self.from_error_fn_defs.clearRetainingCapacity();
         self.from_error_fn_syms.clearRetainingCapacity();
@@ -5265,6 +5269,9 @@ pub const SymbolTable = struct {
 
         if (!record.owner_def_id.isNone()) {
             try self.registerOwnerDefMember(record.owner_def_id, sym_idx);
+        }
+        if (record.kind == .trait_sym and !record.target_scope.isNone()) {
+            try self.trait_scope_to_symbol.put(self.allocator, record.target_scope.asInt(), sym_idx);
         }
         return sym_idx;
     }

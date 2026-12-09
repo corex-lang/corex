@@ -1,4 +1,4 @@
-/# Unified Verification, Deterministic `Context` Simulation, and Greybox Fuzzing (`cx.test`)
+/# Unified Verification, Deterministic `Context` Simulation, and Graybox Fuzzing (`cx.test`)
 /#
 /# Implements rich Myers unified-diff and hex assertions, CRLF-normalized golden `.snap` snapshot
 /# verification, `comptime`-reflected `@derive(Arbitrary)` over `ChoiceCursor`, single-stream
@@ -54,6 +54,7 @@ use cx.math;
 use cx.mem.{
     AllocStats,
     Arena,
+    Layout,
     System,
     configure_sim_fault_allocator,
     disable_alloc_telemetry,
@@ -972,20 +973,45 @@ fn record_runner_outcome(did_pass: bool, was_skipped: bool, /) {
     }
 }
 
-/| Spawns `current_exe()` isolated to `COREX_TEST_SINGLE_CHILD=name` and returns `true` if it exited non-zero.
-fn did_child_test_panic(name: str, /) -> bool {
+/| Spawns `current_exe()` isolated to `COREX_TEST_SINGLE_CHILD=name` and verifies panic exit (plus `expected_panic_msg` in `stderr`).
+fn did_child_test_panic(name: str, expected_panic_msg: str, /) -> bool {
     let exe_path: PathBuf = env.current_exe() catch {
+        eprintln(f"  {glyphs.FAIL} {name} (failed to resolve current executable for panic check)");
         return false;
     };
-    let status_res = Command
+    if expected_panic_msg.is_empty() {
+        let status_res = Command
+            .new(exe_path.as_path())
+            .env("COREX_TEST_SINGLE_CHILD", name)
+            .stdout(Stdio.null())
+            .stderr(Stdio.null())
+            .status();
+        if status_res is .Ok(exit_status) and not exit_status.is_success() {
+            return true;
+        }
+        eprintln(f"  {glyphs.FAIL} {name} (expected panic, but test returned normally)");
+        return false;
+    }
+    let out_res = Command
         .new(exe_path.as_path())
         .env("COREX_TEST_SINGLE_CHILD", name)
-        .stdout(Stdio.null())
-        .stderr(Stdio.null())
-        .status();
-    if status_res is .Ok(exit_status) {
-        return not exit_status.is_success();
+        .output();
+    if out_res is .Ok(child_out) {
+        if child_out.status.is_success() {
+            eprintln(
+                f"  {glyphs.FAIL} {name} (expected panic containing `{expected_panic_msg}`, but test returned normally)",
+            );
+            return false;
+        }
+        if contains_substr_bytes(child_out.stderr.as_slice(), expected_panic_msg.as_bytes()) {
+            return true;
+        }
+        eprintln(
+            f"  {glyphs.FAIL} {name} (panic stderr did not contain expected substring `{expected_panic_msg}`)",
+        );
+        return false;
     }
+    eprintln(f"  {glyphs.FAIL} {name} (failed to spawn child process for expected panic check)");
     false
 }
 
@@ -1740,6 +1766,9 @@ pub mod sim {
 
     /| Virtual file descriptor base distinguishing `SimVfs` FDs from `SimReactor` loopback FDs.
     const SIM_VFS_FD_BASE: i32 = 10_000;
+
+    /| Maximum byte size (`64 MiB`) permitted per virtual `SimVfs` file before returning `ENOSPC`.
+    pub const MAX_SIM_VFS_FILE_BYTES: usize = 67_108_864_usize;
 
     /| FNV-1a 64-bit offset basis initializing `SimWorld.exec_digest`.
     const FNV64_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325_u64;
@@ -2802,10 +2831,19 @@ pub mod sim {
 
             // `flags == 5`; `File.set_len(size)`:
             if sub.flags == 5_u8 {
+                if sub.offset_or_ns > (MAX_SIM_VFS_FILE_BYTES as u64) {
+                    return SIM_FAULT_ENOSPC;
+                }
                 let target_len = sub.offset_or_ns as usize;
+                if target_len > MAX_SIM_VFS_FILE_BYTES {
+                    return SIM_FAULT_ENOSPC;
+                }
                 let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
                 if inode_idx < inodes_mut.len() {
                     let cache_vec: &mut Vec[u8] = &mut inodes_mut[inode_idx].unflushed_page_cache;
+                    if target_len > cache_vec.len() {
+                        cache_vec.reserve(target_len - cache_vec.len());
+                    }
                     while cache_vec.len() > target_len {
                         _ = cache_vec.pop();
                     }
@@ -2833,6 +2871,9 @@ pub mod sim {
 
             // Read (`0` sequential, `2` positional `pread`):
             if sub.flags == 0_u8 or sub.flags == 2_u8 {
+                if sub.flags == 2_u8 and sub.offset_or_ns > (MAX_SIM_VFS_FILE_BYTES as u64) {
+                    return 0_i64;
+                }
                 let start_off: usize = if sub.flags == 2_u8 => sub.offset_or_ns as usize
                     else fd_cursor;
                 let inodes_ref: &[SimVfsInode] = self.vfs_inodes.as_slice();
@@ -2872,20 +2913,31 @@ pub mod sim {
                     cur_len = inodes_ref[inode_idx].unflushed_page_cache.len();
                 }
             }
+            if sub.flags == 3_u8 and sub.offset_or_ns > (MAX_SIM_VFS_FILE_BYTES as u64) {
+                return SIM_FAULT_ENOSPC;
+            }
             let write_off: usize = if sub.flags == 3_u8 => sub.offset_or_ns as usize
                 else if is_append => cur_len
                 else fd_cursor;
+            if write_off > MAX_SIM_VFS_FILE_BYTES
+                or src_bytes.len() > MAX_SIM_VFS_FILE_BYTES - write_off {
+                return SIM_FAULT_ENOSPC;
+            }
+            let end_off: usize = write_off + src_bytes.len();
             {
                 let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
                 if inode_idx < inodes_mut.len() {
                     let page_vec: &mut Vec[u8] = &mut inodes_mut[inode_idx].unflushed_page_cache;
-                    while page_vec.len() < write_off +% src_bytes.len() {
+                    if end_off > page_vec.len() {
+                        page_vec.reserve(end_off - page_vec.len());
+                    }
+                    while page_vec.len() < end_off {
                         page_vec.push(0_u8);
                     }
                     let page_slice: &mut [u8] = page_vec.as_mut_slice();
                     var k: usize = 0;
                     while k < src_bytes.len() {
-                        let dst_i: usize = write_off +% k;
+                        let dst_i: usize = write_off + k;
                         if dst_i < page_slice.len() {
                             page_slice[dst_i] = src_bytes[k];
                         }
@@ -2897,7 +2949,7 @@ pub mod sim {
             if sub.flags == 1_u8 {
                 let fds_mut: &mut [SimVfsOpenFd] = self.vfs_fds.as_mut_slice();
                 if fd_slot < fds_mut.len() {
-                    fds_mut[fd_slot].cursor = (write_off +% src_bytes.len()) as u64;
+                    fds_mut[fd_slot].cursor = end_off as u64;
                 }
             }
             src_bytes.len() as i64
@@ -2947,11 +2999,14 @@ pub mod sim {
 
         /| Handles `SIM_OP_FS_SYNC`: commits `unflushed_page_cache -> synced_bytes` when `mode >= CrashSafe`.
         fn handle_sim_fs_sync(&mut self, sub: &IoSubmission, /) -> i64 {
-            if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
-                return SIM_FAULT_EIO;
+            if sub.fd_or_handle < 0 {
+                return SIM_FAULT_EBADF;
             }
             let raw_slot: i32 = sub.fd_or_handle - SIM_VFS_FD_BASE;
             if raw_slot < 0 {
+                if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+                    return SIM_FAULT_EIO;
+                }
                 return 0_i64;
             }
             let fd_slot = raw_slot as usize;
@@ -2961,7 +3016,13 @@ pub mod sim {
                 if fd_slot >= fds_view.len() {
                     return SIM_FAULT_EBADF;
                 }
+                if not fds_view[fd_slot].is_open {
+                    return SIM_FAULT_EBADF;
+                }
                 inode_idx = fds_view[fd_slot].inode_idx;
+            }
+            if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+                return SIM_FAULT_EIO;
             }
             if sub.flags >= 1_u8 {
                 let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
@@ -2993,6 +3054,9 @@ pub mod sim {
                 if fd_slot >= fds_view.len() {
                     return SIM_FAULT_EBADF;
                 }
+                if not fds_view[fd_slot].is_open {
+                    return SIM_FAULT_EBADF;
+                }
                 inode_idx = fds_view[fd_slot].inode_idx;
             }
             let inodes_view: &[SimVfsInode] = self.vfs_inodes.as_slice();
@@ -3016,6 +3080,15 @@ pub mod sim {
         fn handle_sim_fs_close(&mut self, fd_val: i32, /) -> i64 {
             if fd_val >= SIM_VFS_FD_BASE {
                 let fd_slot = (fd_val - SIM_VFS_FD_BASE) as usize;
+                {
+                    let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
+                    if fd_slot >= fds_view.len() {
+                        return SIM_FAULT_EBADF;
+                    }
+                    if not fds_view[fd_slot].is_open {
+                        return SIM_FAULT_EBADF;
+                    }
+                }
                 let fds_mut: &mut [SimVfsOpenFd] = self.vfs_fds.as_mut_slice();
                 if fd_slot < fds_mut.len() {
                     fds_mut[fd_slot].is_open = false;
@@ -3038,13 +3111,11 @@ pub mod sim {
         /| Handles `SIM_OP_FS_RENAME_ATOMIC` (`StagedAtomicFile.create`, `.publish`, `.abort`).
         @std_cap_boundary(clears: [unsafe_op])
         fn handle_sim_fs_rename_atomic(&mut self, sub: &IoSubmission, /) -> i64 {
-            if self.vfs_io_err_ppm > 0_u32
-                and sub.flags != 2_u8
-                and self.prng.hit_ppm(self.vfs_io_err_ppm) {
-                return SIM_FAULT_EIO;
-            }
             // `flags == 0`; `StagedAtomicFile.create`:
             if sub.flags == 0_u8 {
+                if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+                    return SIM_FAULT_EIO;
+                }
                 let req_ptr = sub.buf_ptr as *SimFsPathReq;
                 if req_ptr.is_null() {
                     return SIM_FAULT_EIO;
@@ -3079,8 +3150,14 @@ pub mod sim {
                     if fd_slot >= fds_view.len() {
                         return SIM_FAULT_EBADF;
                     }
+                    if not fds_view[fd_slot].is_open {
+                        return SIM_FAULT_EBADF;
+                    }
                     src_inode = fds_view[fd_slot].inode_idx;
                     dst_copy.push_str(fds_view[fd_slot].staged_dst_path.as_str());
+                }
+                if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+                    return SIM_FAULT_EIO;
                 }
                 {
                     let fds_mut: &mut [SimVfsOpenFd] = self.vfs_fds.as_mut_slice();
@@ -3127,24 +3204,35 @@ pub mod sim {
             // `flags == 2`; `StagedAtomicFile.abort`:
             if sub.flags == 2_u8 {
                 let raw_slot: i32 = sub.fd_or_handle - SIM_VFS_FD_BASE;
-                if raw_slot >= 0 {
-                    let fd_slot = raw_slot as usize;
-                    var tmp_inode: usize? = .None;
-                    {
-                        let fds_mut: &mut [SimVfsOpenFd] = self.vfs_fds.as_mut_slice();
-                        if fd_slot < fds_mut.len() {
-                            tmp_inode = .Some(fds_mut[fd_slot].inode_idx);
-                            fds_mut[fd_slot].is_open = false;
-                        }
+                if raw_slot < 0 {
+                    return SIM_FAULT_EBADF;
+                }
+                let fd_slot = raw_slot as usize;
+                var rm_inode: usize = 0;
+                {
+                    let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
+                    if fd_slot >= fds_view.len() {
+                        return SIM_FAULT_EBADF;
                     }
-                    if tmp_inode is .Some(rm_inode) {
-                        let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
-                        if rm_inode < inodes_mut.len() {
-                            inodes_mut[rm_inode].is_deleted = true;
-                        }
+                    if not fds_view[fd_slot].is_open {
+                        return SIM_FAULT_EBADF;
+                    }
+                    rm_inode = fds_view[fd_slot].inode_idx;
+                }
+                {
+                    let fds_mut: &mut [SimVfsOpenFd] = self.vfs_fds.as_mut_slice();
+                    if fd_slot < fds_mut.len() {
+                        fds_mut[fd_slot].is_open = false;
                     }
                 }
+                let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+                if rm_inode < inodes_mut.len() {
+                    inodes_mut[rm_inode].is_deleted = true;
+                }
                 return 0_i64;
+            }
+            if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+                return SIM_FAULT_EIO;
             }
             0_i64
         }
@@ -3176,6 +3264,9 @@ pub mod sim {
             {
                 let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
                 if fd_slot >= fds_view.len() {
+                    return SIM_FAULT_EBADF;
+                }
+                if not fds_view[fd_slot].is_open {
                     return SIM_FAULT_EBADF;
                 }
                 inode_idx = fds_view[fd_slot].inode_idx;
@@ -3618,7 +3709,7 @@ pub mod sim {
 }
 
 // ------------ SanitizerCoverage Fuzzer & Shrinker -------------
-/| In-process `SanitizerCoverage` greybox fuzzer, `TORC` mutator, and 5-pass shortlex shrinker (`STD-04` §3.3).
+/| In-process `SanitizerCoverage` graybox fuzzer, `TORC` mutator, and 5-pass shortlex shrinker (`STD-04` §3.3).
 pub mod fuzz {
     pub use cx.test.{Arbitrary, ArbitraryError, ChoiceCursor, ChoiceKind, ChoiceSpan};
 
@@ -5409,18 +5500,26 @@ impl[T: Arbitrary, const N: usize] Arbitrary for [T; N] {
         defer cursor.exit_depth();
         let tok: u16 = cursor.begin_span(.Group, (N & 0xFF_usize) as u8);
         defer cursor.end_span(tok);
-        var stack_words: [u128; 16] = [0_u128; 16];
+        let elem_align: usize = @align_of[T]();
         let needed_bytes: usize = @size_of[[T; N]]();
-        let heap_cap: usize = if needed_bytes <= 256_usize => 0_usize
-            else (needed_bytes / 16_usize) + 2_usize;
-        var heap_words = Vec[u128].with_capacity(heap_cap);
-        var wi: usize = 0;
-        while wi < heap_cap {
-            heap_words.push(0_u128);
-            wi += 1;
+        var stack_words: [u128; 16] = [0_u128; 16];
+        let use_stack: bool = needed_bytes <= 256_usize and elem_align <= @align_of[u128]();
+        let alloc_layout = Layout { size: needed_bytes, alignment: elem_align };
+        var heap_ptr = @default_init[*mut u8]();
+        if not use_stack and needed_bytes > 0_usize {
+            heap_ptr = System.handle().alloc(alloc_layout) catch return .Err(.Exhausted);
+            unsafe {
+                @memset(heap_ptr as *mut opaque, 0_u8, needed_bytes);
+            }
         }
-        let base_ptr: *mut T = if needed_bytes <= 256_usize => (&raw mut stack_words) as *mut T
-            else heap_words.as_mut_ptr() as *mut T;
+        defer {
+            if not heap_ptr.is_null() and needed_bytes > 0_usize {
+                System.handle().dealloc(heap_ptr, alloc_layout);
+            }
+        }
+        let base_ptr = if needed_bytes == 0_usize => elem_align as *mut T
+            else if use_stack => (&raw mut stack_words) as *mut T
+            else heap_ptr as *mut T;
         var init_count: usize = 0;
         var is_complete = false;
         defer {
@@ -5444,11 +5543,10 @@ impl[T: Arbitrary, const N: usize] Arbitrary for [T; N] {
             i += 1;
         }
         is_complete = true;
-        .Ok(
-            unsafe {
-                @ptr_read((base_ptr as *u8) as *[T; N])
-            },
-        )
+        let out_arr: [T; N] = unsafe {
+            @ptr_read((base_ptr as *u8) as *[T; N])
+        };
+        .Ok(own out_arr)
     }
 }
 
@@ -5635,17 +5733,25 @@ pub fn derive_arbitrary[T](cursor: &mut ChoiceCursor, /) -> T!ArbitraryError {
                 0_u32,
                 (VARIANT_COUNT - 1_usize) as u32,
             );
+            let enum_align: usize = @align_of[T]();
             var stack_words: [u128; 16] = [0_u128; 16];
-            let heap_cap: usize = if enum_bytes <= 256_usize => 0_usize
-                else (enum_bytes / 16_usize) + 2_usize;
-            var heap_words = Vec[u128].with_capacity(heap_cap);
-            var wi: usize = 0;
-            while wi < heap_cap {
-                heap_words.push(0_u128);
-                wi += 1;
+            let use_stack: bool = enum_bytes <= 256_usize and enum_align <= @align_of[u128]();
+            let alloc_layout = Layout { size: enum_bytes, alignment: enum_align };
+            var heap_ptr = @default_init[*mut u8]();
+            if not use_stack and enum_bytes > 0_usize {
+                heap_ptr = System.handle().alloc(alloc_layout) catch return .Err(.Exhausted);
+                unsafe {
+                    @memset(heap_ptr as *mut opaque, 0_u8, enum_bytes);
+                }
             }
-            let base_ptr: *mut u8 = if enum_bytes <= 256_usize => (&raw mut stack_words) as *mut u8
-                else heap_words.as_mut_ptr() as *mut u8;
+            defer {
+                if not heap_ptr.is_null() and enum_bytes > 0_usize {
+                    System.handle().dealloc(heap_ptr, alloc_layout);
+                }
+            }
+            let base_ptr = if enum_bytes == 0_usize => enum_align as *mut u8
+                else if use_stack => (&raw mut stack_words) as *mut u8
+                else heap_ptr;
 
             comptime for vinfo in e_info.variants {
                 if chosen_idx == vinfo.index {
@@ -5926,11 +6032,10 @@ pub fn derive_arbitrary[T](cursor: &mut ChoiceCursor, /) -> T!ArbitraryError {
                     }
                 }
             }
-            return .Ok(
-                unsafe {
-                    @ptr_read(base_ptr as *T)
-                },
-            );
+            let result_val: T = unsafe {
+                @ptr_read(base_ptr as *T)
+            };
+            return .Ok(own result_val);
         } else {
             @compile_error("`@derive(Arbitrary)` requires a `struct` or `enum` type");
         }
@@ -6170,11 +6275,10 @@ pub fn run_unit_test(
     /,
     *,
     should_panic: bool = false,
+    expected_panic_msg: str = "",
     timeout_ms: u64 = 5_000,
     sim_liveness: bool = false,
 ) -> bool {
-    _ = timeout_ms;
-    _ = sim_liveness;
     let single_mode: u8 = classify_single_child_env(name);
     if single_mode == 2_u8 {
         return true;
@@ -6198,24 +6302,24 @@ pub fn run_unit_test(
             record_runner_outcome(true, true);
             return true;
         }
-        let panicked: bool = did_child_test_panic(name);
-        if not panicked {
-            eprintln(f"  {glyphs.FAIL} {name} (expected panic, but test returned normally)");
-        }
+        let panicked: bool = did_child_test_panic(name, expected_panic_msg);
         record_runner_outcome(panicked, false);
         return panicked;
     }
 
     let (is_sim_runner, sim_seed_val) = read_runner_sim_env();
-    if not has_reactor and is_sim_runner {
+    if not has_reactor and (is_sim_runner or sim_liveness) {
+        let eff_seed: u64 = if is_sim_runner => sim_seed_val
+            else (read_env_u64_opt("COREX_SIM_SEED") orelse 0x9E37_79B9_7F4A_7C15_u64);
         let sim_cfg = sim.SimConfig {
-            seed: sim_seed_val,
+            seed: eff_seed,
             schedule_mode: .Pct,
             pct_depth: 2,
             oom_mode: .Off,
             max_steps: 100_000,
             check_determinism: false,
         };
+        let sim_started = Instant.now();
         if sim.run_with_seed(
             sim_cfg,
             || {
@@ -6223,6 +6327,14 @@ pub fn run_unit_test(
             },
         ) is .Err(_) {
             eprintln(f"  {glyphs.FAIL} {name} (simulation invariant violation)");
+            record_runner_outcome(false, false);
+            return false;
+        }
+        let sim_elapsed_ms: u64 = Instant.now().duration_since(sim_started).as_millis();
+        if timeout_ms > 0_u64 and sim_elapsed_ms > timeout_ms {
+            eprintln(
+                f"  {glyphs.FAIL} {name} (exceeded timeout budget: {sim_elapsed_ms} ms > {timeout_ms} ms)",
+            );
             record_runner_outcome(false, false);
             return false;
         }
@@ -6236,13 +6348,22 @@ pub fn run_unit_test(
         enable_alloc_telemetry();
     }
     let before: AllocStats = snapshot_alloc_telemetry();
+    let started_at = Instant.now();
     test_fn();
+    let elapsed_ms: u64 = Instant.now().duration_since(started_at).as_millis();
     if was_off {
         reset_and_release_tls_scratch_arenas();
     }
     let after: AllocStats = snapshot_alloc_telemetry();
     if was_off {
         disable_alloc_telemetry();
+    }
+    if not has_reactor and timeout_ms > 0_u64 and elapsed_ms > timeout_ms {
+        eprintln(
+            f"  {glyphs.FAIL} {name} (exceeded timeout budget: {elapsed_ms} ms > {timeout_ms} ms)",
+        );
+        record_runner_outcome(false, false);
+        return false;
     }
     let leaked_sys: bool = was_off and after.live_system_blocks > before.live_system_blocks;
     let leaked_slab: bool = was_off and after.live_arena_slabs > before.live_arena_slabs;
@@ -6268,11 +6389,10 @@ pub fn run_unit_test_fallible[E](
     /,
     *,
     should_panic: bool = false,
+    expected_panic_msg: str = "",
     timeout_ms: u64 = 5_000,
     sim_liveness: bool = false,
 ) -> bool {
-    _ = timeout_ms;
-    _ = sim_liveness;
     let single_mode: u8 = classify_single_child_env(name);
     if single_mode == 2_u8 {
         return true;
@@ -6298,26 +6418,26 @@ pub fn run_unit_test_fallible[E](
             record_runner_outcome(true, true);
             return true;
         }
-        let panicked: bool = did_child_test_panic(name);
-        if not panicked {
-            eprintln(f"  {glyphs.FAIL} {name} (expected panic or error, but returned Ok)");
-        }
+        let panicked: bool = did_child_test_panic(name, expected_panic_msg);
         record_runner_outcome(panicked, false);
         return panicked;
     }
 
     let (is_sim_runner, sim_seed_val) = read_runner_sim_env();
-    if not has_reactor and is_sim_runner {
+    if not has_reactor and (is_sim_runner or sim_liveness) {
         var did_err = false;
         let err_ptr = &raw mut did_err;
+        let eff_seed: u64 = if is_sim_runner => sim_seed_val
+            else (read_env_u64_opt("COREX_SIM_SEED") orelse 0x9E37_79B9_7F4A_7C15_u64);
         let sim_cfg = sim.SimConfig {
-            seed: sim_seed_val,
+            seed: eff_seed,
             schedule_mode: .Pct,
             pct_depth: 2,
             oom_mode: .Off,
             max_steps: 100_000,
             check_determinism: false,
         };
+        let sim_started = Instant.now();
         if sim.run_with_seed(
             sim_cfg,
             || {
@@ -6332,8 +6452,16 @@ pub fn run_unit_test_fallible[E](
             record_runner_outcome(false, false);
             return false;
         }
+        let sim_elapsed_ms: u64 = Instant.now().duration_since(sim_started).as_millis();
         if did_err {
             eprintln(f"  {glyphs.FAIL} {name} (returned .Err)");
+            record_runner_outcome(false, false);
+            return false;
+        }
+        if timeout_ms > 0_u64 and sim_elapsed_ms > timeout_ms {
+            eprintln(
+                f"  {glyphs.FAIL} {name} (exceeded timeout budget: {sim_elapsed_ms} ms > {timeout_ms} ms)",
+            );
             record_runner_outcome(false, false);
             return false;
         }
@@ -6347,7 +6475,9 @@ pub fn run_unit_test_fallible[E](
         enable_alloc_telemetry();
     }
     let before: AllocStats = snapshot_alloc_telemetry();
+    let started_at = Instant.now();
     let res: unit!E = test_fn();
+    let elapsed_ms: u64 = Instant.now().duration_since(started_at).as_millis();
     if was_off {
         reset_and_release_tls_scratch_arenas();
     }
@@ -6357,6 +6487,13 @@ pub fn run_unit_test_fallible[E](
     }
     if res is .Err(_) {
         eprintln(f"  {glyphs.FAIL} {name} (returned .Err)");
+        record_runner_outcome(false, false);
+        return false;
+    }
+    if not has_reactor and timeout_ms > 0_u64 and elapsed_ms > timeout_ms {
+        eprintln(
+            f"  {glyphs.FAIL} {name} (exceeded timeout budget: {elapsed_ms} ms > {timeout_ms} ms)",
+        );
         record_runner_outcome(false, false);
         return false;
     }
@@ -6373,7 +6510,7 @@ pub fn run_unit_test_fallible[E](
     true
 }
 
-/| Replays committed `.cxfuzz` corpus seeds and enters greybox `SanCov` fuzzing when instrumented.
+/| Replays committed `.cxfuzz` corpus seeds and enters graybox `SanCov` fuzzing when instrumented.
 @expect(bool-predicate-naming, reason: "locked cli/router.zig test runner hook")
 @std_cap_boundary(clears: [unsafe_op])
 pub fn run_fuzz_bytes(name: str, target_fn: fn(&[u8]), /) -> bool {
@@ -6522,9 +6659,15 @@ pub fn run_fuzz_bytes_fallible[E](name: str, target_fn: fn(&[u8]) -> unit!E, /) 
     true
 }
 
-/| Executes a structured `@derive(Arbitrary)` property test (`0x00` simplest seed + 64 PRNG runs).
+/| Executes a structured `@derive(Arbitrary)` property test (`0x00` simplest seed + `prop_runs` PRNG runs).
 @expect(bool-predicate-naming, reason: "locked cli/router.zig test runner hook")
-pub fn run_prop_test[T: Arbitrary](name: str, target_fn: fn(T), /) -> bool {
+pub fn run_prop_test[T: Arbitrary](
+    name: str,
+    target_fn: fn(T),
+    /,
+    *,
+    prop_runs: u32 = 64,
+) -> bool {
     if classify_single_child_env(name) == 2_u8 {
         return true;
     }
@@ -6532,6 +6675,7 @@ pub fn run_prop_test[T: Arbitrary](name: str, target_fn: fn(T), /) -> bool {
         record_runner_outcome(true, true);
         return true;
     }
+    let total_runs: usize = if (prop_runs as usize) > 1_usize => prop_runs as usize else 1_usize;
     let zero_seed: [u8; 64] = [0_u8; 64];
     var zero_cur = ChoiceCursor.fast(&zero_seed);
     if arbitrary_value[T](&mut zero_cur) is .Ok(zero_val) {
@@ -6541,7 +6685,7 @@ pub fn run_prop_test[T: Arbitrary](name: str, target_fn: fn(T), /) -> bool {
     var prng = sim.SimPrng.from_seed(wyhash.hash(name.as_bytes(), 0x9209_7E57_u64));
     var raw_buf: [u8; 128] = [0_u8; 128];
     var run_i: usize = 0;
-    while run_i < 64_usize {
+    while run_i < total_runs {
         var w_i: usize = 0;
         while w_i < 16_usize {
             let word_bytes: [u8; 8] = @to_le_bytes(prng.next_u64());
@@ -6567,7 +6711,13 @@ pub fn run_prop_test[T: Arbitrary](name: str, target_fn: fn(T), /) -> bool {
 
 /| Executes a fallible `fn(T) -> unit!E` property test with `ChoiceSpan` shortlex shrinking on `.Err`.
 @expect(bool-predicate-naming, reason: "locked cli/router.zig test runner hook")
-pub fn run_prop_test_fallible[T: Arbitrary, E](name: str, target_fn: fn(T) -> unit!E, /) -> bool {
+pub fn run_prop_test_fallible[T: Arbitrary, E](
+    name: str,
+    target_fn: fn(T) -> unit!E,
+    /,
+    *,
+    prop_runs: u32 = 64,
+) -> bool {
     if classify_single_child_env(name) == 2_u8 {
         return true;
     }
@@ -6575,12 +6725,13 @@ pub fn run_prop_test_fallible[T: Arbitrary, E](name: str, target_fn: fn(T) -> un
         record_runner_outcome(true, true);
         return true;
     }
+    let total_runs: usize = if (prop_runs as usize) > 1_usize => prop_runs as usize else 1_usize;
     let shrink_ms: u64 = read_env_u64_opt("COREX_FUZZ_SHRINK_TIME_MS")
         orelse fuzz.DEFAULT_SHRINK_BUDGET_MS;
     var prng = sim.SimPrng.from_seed(wyhash.hash(name.as_bytes(), 0x9209_7E57_u64));
     var raw_buf: [u8; 128] = [0_u8; 128];
     var run_i: usize = 0;
-    while run_i <= 64_usize {
+    while run_i <= total_runs {
         if run_i > 0_usize {
             var w_i: usize = 0;
             while w_i < 16_usize {
