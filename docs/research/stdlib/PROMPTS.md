@@ -20,7 +20,7 @@ While [`docs/research/DR-15.md`](../DR-15.md) established the top-level 5-Tier A
 | **`STD-05`** | `docs/research/stdlib/STD-05.md` | Wave `0.x`  | `PLAN.md`, `DR-{08,15,17,20,22}.md`, `STD-{02,03}.md`                                           | Phase 13.1     | Multi-Core `io_uring`/`IOCP`/`kqueue` Reactors, `HTTP/2` + `HPACK`, `WS`, & `@secret` `TLS 1.3`     |
 | **`STD-06`** | `docs/research/stdlib/STD-06.md` | Wave `0.x`  | `PLAN.md`, `DR-{15,19,20,22}.md`, `STD-{01,04}.md`                                              | Phase 13.3     | 120fps Tear-Free `cx.tui` Engine (`DECSET 2026`, Kitty Input, Cached Flexbox/Cassowary)             |
 | **`STD-07`** | `docs/research/stdlib/STD-07.md` | Wave `0.x`  | `PLAN.md`, `DR-{10,15,20,22}.md`, `STD-{01,03}.md`                                              | Phase 13.4     | Direct `@gpu_kernel` (`MIR → SPIR-V/WGSL`) & Cross-OS GPUI-Style `cx.ui` (`< 3 KB` Wasm)            |
-| **`STD-08`** | `docs/research/stdlib/STD-08.md` | Wave 9C     | `PLAN.md`, `AGENTS.md`, `DR-{26,27}.md`, `STD-{01,04}.md`, `xulbux/{ansi,console,color}.py`     | Phase 11.4     | `XulbuX`-Grade `cx.color`, `cx.ansi`, `cx.cli` v2 (Widgets, Live Progress, Help) & Civil `cx.time`  |
+| **`STD-08`** | `docs/research/stdlib/STD-08.md` | Wave 9C     | `PLAN.md`, `AGENTS.md`, `DR-{26,27}.md`, `STD-{01,04}.md`, `xulbux/{ansi,console,color}.py`     | Phase 11.4e    | `XulbuX`-Grade `cx.color`, `cx.ansi`, `cx.cli` v2 (Widgets, Live Progress, Help) & Civil `cx.time`  |
 
 ---
 
