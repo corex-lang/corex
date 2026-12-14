@@ -375,7 +375,13 @@ fn jac384_double(pt: &JacPoint384, neg_inv: u64, /): JacPoint384 {
 }
 
 /| Complete constant-time Jacobian point addition on `P-384`.
-fn jac384_add_ct(pt_p: &JacPoint384, pt_q: &JacPoint384, neg_inv: u64, mont_one: &U384, /): JacPoint384 {
+fn jac384_add_ct(
+    pt_p: &JacPoint384,
+    pt_q: &JacPoint384,
+    neg_inv: u64,
+    mont_one: &U384,
+    /,
+): JacPoint384 {
     let dbl_p: JacPoint384 = jac384_double(pt_p, neg_inv);
     let z1z1: U384 = u384_mont_mul(&pt_p.z, &pt_p.z, &P384_MOD, neg_inv);
     let z2z2: U384 = u384_mont_mul(&pt_q.z, &pt_q.z, &P384_MOD, neg_inv);

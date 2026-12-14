@@ -410,7 +410,14 @@ fn compute_toml_line(source: str, byte_offset: usize, /): u32 {
 }
 
 /| Constructs a `SerdeError` with 1-based `line` and `byte_offset`.
-fn make_toml_err(source: str, kind: SerdeErrorKind, byte_offset: usize, depth: u16, aux: u8, /): SerdeError {
+fn make_toml_err(
+    source: str,
+    kind: SerdeErrorKind,
+    byte_offset: usize,
+    depth: u16,
+    aux: u8,
+    /,
+): SerdeError {
     SerdeError {
         kind,
         code_aux: aux,
@@ -3966,7 +3973,13 @@ fn toml_ser_enum_newtype_end(ctx: *mut opaque, /): unit!SerdeError {
 }
 
 /| Opens externally tagged struct enum variant.
-fn toml_ser_enum_struct_begin(ctx: *mut opaque, ordinal: u32, name: str, len: usize?, /): unit!SerdeError {
+fn toml_ser_enum_struct_begin(
+    ctx: *mut opaque,
+    ordinal: u32,
+    name: str,
+    len: usize?,
+    /,
+): unit!SerdeError {
     toml_ser_enum_newtype_begin(ctx, ordinal, name)?;
     toml_ser_map_begin(ctx, len)
 }

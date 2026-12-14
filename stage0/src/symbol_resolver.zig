@@ -1884,9 +1884,7 @@ pub fn computeModStemFromRelPath(raw_mod_rel: []const u8) []const u8 {
         rel_view = rel_view["core/".len..];
     }
     if (std.mem.eql(u8, rel_view, "lib.cx") or
-        std.mem.eql(u8, rel_view, "main.cx") or
-        std.mem.eql(u8, rel_view, "root.cx") or
-        std.mem.eql(u8, rel_view, "mod.cx"))
+        std.mem.eql(u8, rel_view, "main.cx"))
     {
         return "";
     }
@@ -1911,21 +1909,22 @@ pub fn isModuleStemPrefix(prefix: []const u8, caller_stem: []const u8) bool {
         (caller_stem.len == prefix.len or caller_stem[prefix.len] == '/');
 }
 
-/// Returns the owning directory prefix if `target_stem` contains an `"internal"` path segment, or `null` if unjailed.
+/// Returns the owning directory prefix before the deepest `"internal"` path segment, or `null` if unjailed.
 pub fn findInternalJailOwnerPrefix(target_stem: []const u8) ?[]const u8 {
+    var deepest_owner: ?[]const u8 = null;
     if (std.mem.eql(u8, target_stem, "internal") or std.mem.startsWith(u8, target_stem, "internal/")) {
-        return "";
+        deepest_owner = "";
     }
     var scan_offset: usize = 0;
     while (scan_offset < target_stem.len) {
         const rel_hit = std.mem.indexOfPos(u8, target_stem, scan_offset, "/internal") orelse break;
         const after_pos = rel_hit + "/internal".len;
         if (after_pos == target_stem.len or target_stem[after_pos] == '/') {
-            return target_stem[0..rel_hit];
+            deepest_owner = target_stem[0..rel_hit];
         }
         scan_offset = rel_hit + 1;
     }
-    return null;
+    return deepest_owner;
 }
 
 /// Packs `(caller_fid, use_item_cst)` into a 64-bit lookup key for `SymbolTable.use_spec_target_files`.

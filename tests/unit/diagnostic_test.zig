@@ -327,3 +327,49 @@ test "test_diagnostic_renderer_multiline_elision_diff_and_colored_mode" {
     try DiagnosticRenderer.init(&source_map, &interner, StyleConfig.COLORED).renderAll(&color_writer, &sink);
     try std.testing.expect(std.mem.indexOf(u8, color_writer.buffered(), "\x1b[") != null);
 }
+
+test "test_diagnostic_catalog_non_legacy_explanations_forbid_retired_syntax" {
+    const banned_legacy_snippets = [_][]const u8{
+        "#soa",
+        "continue :",
+        "@ subpat",
+        "-> unit",
+        "-> bool",
+        "cx.*",
+        "core.*",
+    };
+
+    for (diag.DIAGNOSTIC_CATALOG) |entry| {
+        const tag_name = @tagName(entry.code);
+        const is_retired_syntax_diag = std.mem.startsWith(u8, entry.title, "retired ") or
+            std.mem.indexOf(u8, tag_name, "retired") != null;
+        if (is_retired_syntax_diag) continue;
+
+        for (banned_legacy_snippets) |banned| {
+            try std.testing.expect(std.mem.indexOf(u8, entry.explanation, banned) == null);
+        }
+    }
+
+    // Verify canonical post-11.4a explanations on updated diagnostic descriptors:
+    const e0112_desc = DiagnosticCode.e0112_retired_path_separator.asDescriptor();
+    try std.testing.expect(std.mem.indexOf(u8, e0112_desc.explanation, "`/` for module paths") != null);
+
+    const e0218_desc = DiagnosticCode.e0218_direct_core_import_forbidden.asDescriptor();
+    try std.testing.expect(std.mem.indexOf(u8, e0218_desc.explanation, "`cx/…`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, e0218_desc.explanation, "`core/…`") != null);
+
+    const e0416_desc = DiagnosticCode.e0416_invalid_dollar_length_expr.asDescriptor();
+    try std.testing.expect(std.mem.indexOf(u8, e0416_desc.explanation, "`@soa` slice") != null);
+
+    const e0418_desc = DiagnosticCode.e0418_irrefutable_is_binding.asDescriptor();
+    try std.testing.expect(std.mem.indexOf(u8, e0418_desc.explanation, "`y := subpat`") != null);
+
+    const e0437_desc = DiagnosticCode.e0437_invalid_labeled_match_continue.asDescriptor();
+    try std.testing.expect(std.mem.indexOf(u8, e0437_desc.explanation, "`continue ^label state`") != null);
+
+    const w0202_desc = DiagnosticCode.w0202_non_idiomatic_construct.asDescriptor();
+    try std.testing.expect(std.mem.indexOf(u8, w0202_desc.explanation, "`: unit`") != null);
+
+    const w0205_desc = DiagnosticCode.w0205_bool_predicate_naming.asDescriptor();
+    try std.testing.expect(std.mem.indexOf(u8, w0205_desc.explanation, "`: bool`") != null);
+}

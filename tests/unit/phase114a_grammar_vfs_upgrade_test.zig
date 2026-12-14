@@ -250,7 +250,7 @@ test "test_phase114a_parser_retired_and_malformed_syntax_diagnostics_e0241_to_e0
             .expected_code = .e0252_invalid_use_placement_or_alias,
         },
         .{
-            .label = "E0253 retired {self, ...} in use tree",
+            .label = "E0253 retired {self, …} in use tree",
             .source = "use cx/io.{self, Write};\n",
             .expected_code = .e0253_retired_use_tree_self_item,
         },
@@ -280,7 +280,7 @@ test "test_phase114a_parser_retired_and_malformed_syntax_diagnostics_e0241_to_e0
             .expected_code = .e0262_retired_if_match_guard,
         },
         .{
-            .label = "E0263 retired let...else statement",
+            .label = "E0263 retired let…else statement",
             .source = "pub fn old_let_else(opt_v: i32?): i32 { let .Some(num) = opt_v else { return 0; }; return num; }\n",
             .expected_code = .e0263_retired_let_else_stmt,
         },
@@ -441,7 +441,7 @@ test "test_phase114a_vfs_module_topology_and_semantic_diagnostics_e0023_to_e0025
             \\    let .Some(refutable_local) = opt_in;
             \\    _ = refutable_local;
             \\    return ^fsm match 1_i32 {
-            \\        var bound_v where mutate_in_guard(&mut bound_v) => break ^fsm bound_v,
+            \\        var bound_v where mutate_in_guard(&mut bound_v) => break bound_v,
             \\        _ => 0_i32,
             \\    };
             \\}
@@ -2584,5 +2584,908 @@ test "test_phase114a_cross_target_object_emission_incremental_reparse_and_struct
             try std.testing.expect(!upg_p2.is_changed);
             try std.testing.expectEqualStrings(upg_p1.upgraded_source, upg_p2.upgraded_source);
         }
+    }
+}
+
+test "test_phase114a_post_audit_ir_bug01_slice_subcaptures_and_subslices_nll_exclusivity_e0305" {
+    const allocator = std.testing.allocator;
+
+    const negative_slice_cases = [_]struct {
+        label: []const u8,
+        source: []const u8,
+    }{
+        .{
+            .label = "simultaneous &head and ..&mut mid in slice pattern",
+            .source =
+            \\pub fn bad_simul_head_and_mut_mid(items: &mut [i32]): i32 => match items {
+            \\    [&head_ref, ..&mut mid_rw] => {
+            \\        if mid_rw.len() > 0_usize {
+            \\            mid_rw[0_usize] = head_ref.*;
+            \\        }
+            \\        head_ref.*
+            \\    },
+            \\    _ => 0_i32,
+            \\};
+            ,
+        },
+        .{
+            .label = "simultaneous &_head and ..&mut mid with unused head ref",
+            .source =
+            \\pub fn bad_unused_head_and_mut_mid(items: &mut [i32]): i32 => match items {
+            \\    [&_head_ref, ..&mut mid_rw] => {
+            \\        if mid_rw.len() > 0_usize {
+            \\            mid_rw[0_usize] = 7_i32;
+            \\        }
+            \\        1_i32
+            \\    },
+            \\    _ => 0_i32,
+            \\};
+            ,
+        },
+        .{
+            .label = "mutating s[0] while shared subslice s[1..3] is live",
+            .source =
+            \\pub fn bad_mutate_while_subslice_live(items: &mut [i32]): i32 {
+            \\    let mid_ro: &[i32] = items[1_usize..3_usize];
+            \\    items[0_usize] = 99_i32;
+            \\    return mid_ro[0_usize];
+            \\}
+            ,
+        },
+        .{
+            .label = "mutating s[0] while pattern element borrow &head is live",
+            .source =
+            \\pub fn bad_mutate_while_head_live(items: &mut [i32]): i32 {
+            \\    if items is [&head_ref, ..] {
+            \\        items[0_usize] = 99_i32;
+            \\        return head_ref.*;
+            \\    }
+            \\    return 0_i32;
+            \\}
+            ,
+        },
+        .{
+            .label = "passing (s, mid) as two &mut [i32] arguments simultaneously",
+            .source =
+            \\fn touch_two_mut(left_sl: &mut [i32], right_sl: &mut [i32]): i32 {
+            \\    if left_sl.len() > 0_usize and right_sl.len() > 0_usize {
+            \\        left_sl[0_usize] += right_sl[0_usize];
+            \\    }
+            \\    return 1_i32;
+            \\}
+            \\pub fn bad_pass_slice_and_subslice(items: &mut [i32]): i32 {
+            \\    let mid_rw: &mut [i32] = items[1_usize..3_usize];
+            \\    return touch_two_mut(items, mid_rw);
+            \\}
+            ,
+        },
+    };
+
+    for (negative_slice_cases, 0..) |neg_case, idx| {
+        var neg_bundle = try corex.lowerAndVerifySourceMirSast(
+            allocator,
+            FileId.fromInt(@intCast(6100 + idx)),
+            neg_case.source,
+            corex.TargetLayout.NATIVE_64,
+            .{},
+        );
+        defer neg_bundle.deinit();
+        if (!hasDiagnosticCode(&neg_bundle.diagnostics, .e0305_exclusivity_violation)) {
+            std.debug.print("IR-BUG-01 case `{s}` missed E0305\n", .{neg_case.label});
+        }
+        try std.testing.expect(hasDiagnosticCode(&neg_bundle.diagnostics, .e0305_exclusivity_violation));
+    }
+
+    // Positive NLL cases: sequential borrows, disjoint match arms, scalar copy + ..&mut, shared borrows, & in-place advance:
+    const positive_slice_src =
+        \\fn step_one_mut(target_sl: &mut [i32]) {
+        \\    if target_sl.len() > 0_usize {
+        \\        target_sl[0_usize] += 1_i32;
+        \\    }
+        \\}
+        \\pub fn valid_slice_nll_flows(items: &mut [i32], ro_items: &[i32]): i32 {
+        \\    if items.len() >= 4_usize {
+        \\        {
+        \\            let mid_first: &mut [i32] = items[1_usize..3_usize];
+        \\            mid_first[0_usize] += 5_i32;
+        \\        }
+        \\        items[0_usize] = 10_i32;
+        \\        let mid_second: &mut [i32] = items[0_usize..2_usize];
+        \\        mid_second[1_usize] += 2_i32;
+        \\    }
+        \\    match items {
+        \\        [&mut head_rw, 0_i32, ..] => {
+        \\            head_rw.* += 3_i32;
+        \\        },
+        \\        [head_copy, ..&mut mid_rw, tail_copy] => {
+        \\            if mid_rw.len() > 0_usize {
+        \\                mid_rw[0_usize] += head_copy + tail_copy;
+        \\            }
+        \\        },
+        \\        _ => {},
+        \\    }
+        \\    var filled = 0_usize;
+        \\    let target_len = items.len();
+        \\    while filled < target_len {
+        \\        step_one_mut(items[filled..target_len]);
+        \\        filled +%= 1_usize;
+        \\    }
+        \\    var cursor: &mut [i32] = items;
+        \\    if cursor.len() > 1_usize {
+        \\        cursor = cursor[1_usize..cursor.len()];
+        \\        step_one_mut(cursor);
+        \\    }
+        \\    return match ro_items {
+        \\        [&first_ro, ..&mid_ro, &last_ro] => first_ro.* + last_ro.* + (mid_ro.len() as i32),
+        \\        _ => 0_i32,
+        \\    };
+        \\}
+    ;
+    var pos_bundle = try corex.lowerAndVerifySourceMirSast(
+        allocator,
+        FileId.fromInt(6120),
+        positive_slice_src,
+        corex.TargetLayout.NATIVE_64,
+        .{},
+    );
+    defer pos_bundle.deinit();
+    if (pos_bundle.diagnostics.hasErrors()) {
+        for (pos_bundle.diagnostics.asSlice()) |diag_item| {
+            std.debug.print("[IR-BUG-01 pos] {s}: {s}\n", .{ diag_item.code.asCodeStr(), diag_item.message });
+        }
+    }
+    try std.testing.expect(!pos_bundle.diagnostics.hasErrors());
+}
+
+test "test_phase114a_post_audit_ir_bug02_03_04_06_linear_drops_soa_own_multi_impl_and_fsm_break" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // [1] Paired negative checks for `[IR-BUG-03]` (`for _ in own linear_arr` -> `E0304`)
+    // and `[FE-BUG-1]` / `[IR-BUG-06]` (unlabeled `break` in `^fsm match` -> `E0456`, bare/value mismatch -> `E0401`):
+    {
+        const bad_linear_wild_for_src =
+            \\@linear
+            \\pub struct LinPermit {
+            \\    pub code: i32,
+            \\}
+            \\pub fn leak_linear_wildcard(permits: own [LinPermit; 2]) {
+            \\    for _ in own permits {}
+            \\}
+        ;
+        var lin_bundle = try corex.lowerAndVerifySourceMirSast(
+            allocator,
+            FileId.fromInt(6130),
+            bad_linear_wild_for_src,
+            corex.TargetLayout.NATIVE_64,
+            .{},
+        );
+        defer lin_bundle.deinit();
+        try std.testing.expect(hasDiagnosticCode(&lin_bundle.diagnostics, .e0304_resource_or_memory_leak));
+
+        var fsm_db = try CompilerDb.init(allocator);
+        defer fsm_db.deinit();
+        const fid_unlabeled = FileId.fromInt(6131);
+        try fsm_db.setFilePackageId(fid_unlabeled, .root);
+        try fsm_db.setFilePath(fid_unlabeled, "d:/p114a_fsm_neg/src/unlabeled.cx");
+        _ = try fsm_db.setInput(
+            fid_unlabeled,
+            \\pub fn bad_unlabeled_fsm_break(seed: i32): i32 => ^fsm match seed {
+            \\    0_i32 => break 9_i32,
+            \\    other => other,
+            \\};
+            ,
+            .low,
+        );
+        const unlabeled_sink = try fsm_db.projectFileDiagnostics(fid_unlabeled);
+        try std.testing.expect(hasDiagnosticCode(unlabeled_sink, .e0456_invalid_control_label_target));
+
+        const fid_mismatch = FileId.fromInt(6132);
+        try fsm_db.setFilePackageId(fid_mismatch, .root);
+        try fsm_db.setFilePath(fid_mismatch, "d:/p114a_fsm_neg/src/mismatch.cx");
+        _ = try fsm_db.setInput(
+            fid_mismatch,
+            \\pub fn bad_bare_fsm_break_in_valued_match(seed: i32): i32 => ^fsm match seed {
+            \\    0_i32 => break ^fsm,
+            \\    other => other,
+            \\};
+            ,
+            .low,
+        );
+        const mismatch_sink = try fsm_db.projectFileDiagnostics(fid_mismatch);
+        try std.testing.expect(hasDiagnosticCode(mismatch_sink, .e0401_type_mismatch));
+    }
+
+    // [2] Positive 4-tier execution + `@drop_trace` + zero-leak heap telemetry across
+    // `[IR-BUG-02]`, `[IR-BUG-03]` (3a & 3b), `[IR-BUG-04]`, and `[FE-BUG-1]` / `[IR-BUG-06]`:
+    const scratch_dir = try createScratchWorkspace(allocator, io, "post_audit_ir_all");
+    defer removeScratchWorkspace(allocator, io, scratch_dir);
+    const pkg_dir = try std.fmt.allocPrint(allocator, "{s}/ws", .{scratch_dir});
+    defer allocator.free(pkg_dir);
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        pkg_dir,
+        "corex.toml",
+        "[package]\nname = \"p114a-post-audit-ir\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    );
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        pkg_dir,
+        "src/types.cx",
+        \\use cx/str.String;
+        \\
+        \\pub trait Drop {
+        \\    fn drop(&mut self);
+        \\}
+        \\
+        \\pub struct Crumb {
+        \\    pub tag_id: i64,
+        \\}
+        \\
+        \\impl Drop for Crumb {
+        \\    pub fn drop(&mut self) {
+        \\        @drop_trace(self.tag_id);
+        \\    }
+        \\}
+        \\
+        \\@linear
+        \\pub struct LinToken {
+        \\    pub val: i32,
+        \\}
+        \\
+        \\pub fn consume_token(tok: own LinToken): i32 {
+        \\    let LinToken { val } = own tok;
+        \\    val
+        \\}
+        \\
+        \\pub struct NestedMeta {
+        \\    pub code: i32,
+        \\    pub crumb: Crumb,
+        \\    pub note: String,
+        \\}
+        \\
+        \\@linear
+        \\pub struct LinEnvelope {
+        \\    pub tok: LinToken,
+        \\    pub meta: NestedMeta,
+        \\    pub pair_extra: (i32, Crumb),
+        \\}
+        \\
+        \\@linear
+        \\pub struct LinSlot {
+        \\    pub tok: LinToken,
+        \\    pub dropped: Crumb,
+        \\}
+        \\
+        \\@linear
+        \\pub enum LinPacket {
+        \\    Alpha(LinToken, Crumb),
+        \\    Bravo(LinToken, Crumb),
+        \\}
+        \\
+        \\pub struct SoaOwnedRow {
+        \\    pub code: i32,
+        \\    pub text: String,
+        \\}
+        \\
+        \\@derive(Copy, Equatable)
+        \\pub struct Vec2i {
+        \\    pub dx: i32,
+        \\    pub dy: i32,
+        \\}
+        \\
+        \\impl Vec2i {
+        \\    pub fn add(self, rhs: Vec2i): Vec2i => Vec2i {
+        \\        dx: self.dx + rhs.dx,
+        \\        dy: self.dy + rhs.dy,
+        \\    };
+        \\}
+        \\
+        \\pub struct BuildSum {
+        \\    pub total: i32,
+        \\}
+        \\
+        \\@builder_item
+        \\pub fn push_amt(acc: &mut BuildSum, delta: i32) {
+        \\    acc.total += delta;
+        \\}
+        \\
+        \\pub fn eval_builder(body: @builder |&mut BuildSum|): i32 {
+        \\    var acc = BuildSum { total: 0_i32 };
+        \\    body(&mut acc);
+        \\    acc.total
+        \\}
+        \\
+        \\pub fn generic_echo[T: Copy](item: T): T => item;
+        \\
+        \\@derive(Copy, Equatable)
+        \\pub struct TargetAlpha {
+        \\    pub base: i32,
+        \\}
+        \\
+        \\@derive(Copy, Equatable)
+        \\pub struct TargetBravo {
+        \\    pub base: i32,
+        \\}
+        \\
+        \\pub trait MultiEval {
+        \\    fn compute_rich_score(self, bonus: i32): i32;
+        \\}
+        \\
+        \\impl TargetAlpha | TargetBravo {
+        \\    pub fn inherent_rich(self): i32 {
+        \\        let echoed = generic_echo(self.base);
+        \\        let shifted = Vec2i { dx: echoed, dy: 1_i32 }.add(Vec2i { dx: 2_i32, dy: 3_i32 });
+        \\        let built = eval_builder() {
+        \\            push_amt(shifted.dx);
+        \\            push_amt(shifted.dy);
+        \\        };
+        \\        let rendered = f"score={built}";
+        \\        built + (rendered.as_str().len() as i32)
+        \\    }
+        \\}
+        \\
+        \\impl MultiEval for TargetAlpha | TargetBravo {
+        \\    pub fn compute_rich_score(self, bonus: i32): i32 {
+        \\        let echoed = generic_echo(bonus);
+        \\        let combined = Vec2i { dx: self.base, dy: echoed }.add(Vec2i { dx: 1_i32, dy: 2_i32 });
+        \\        combined.dx + combined.dy
+        \\    }
+        \\}
+        \\
+        \\@derive(Copy, Equatable)
+        \\pub enum FsmPhase {
+        \\    Step(i32),
+        \\    Done(i32),
+        \\}
+        ++ "\n",
+    );
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        pkg_dir,
+        "src/main.cx",
+        \\use ./types.{
+        \\    Crumb,
+        \\    FsmPhase,
+        \\    LinEnvelope,
+        \\    LinPacket,
+        \\    LinSlot,
+        \\    LinToken,
+        \\    MultiEval,
+        \\    NestedMeta,
+        \\    SoaOwnedRow,
+        \\    TargetAlpha,
+        \\    TargetBravo,
+        \\    consume_token,
+        \\};
+        \\use cx/col.Vec;
+        \\use cx/mem.{disable_alloc_telemetry, enable_alloc_telemetry, snapshot_alloc_telemetry};
+        \\use cx/str.String;
+        \\
+        \\fn unpack_or_packet(pkt: own LinPacket): i32 => match own pkt {
+        \\    .Alpha(tok, _) | .Bravo(tok, _) => consume_token(own tok),
+        \\};
+        \\
+        \\fn run_linear_unpacks_and_fsm(): i32 {
+        \\    let (tup_tok, _) = (LinToken { val: 2_i32 }, Crumb { tag_id: 801_i64 });
+        \\    var total = consume_token(own tup_tok);
+        \\
+        \\    let env = LinEnvelope {
+        \\        tok: LinToken { val: 3_i32 },
+        \\        meta: NestedMeta {
+        \\            code: 4_i32,
+        \\            crumb: Crumb { tag_id: 802_i64 },
+        \\            note: String.from_str("heap-linear-nested-meta-note-drop-check-0001"),
+        \\        },
+        \\        pair_extra: (5_i32, Crumb { tag_id: 803_i64 }),
+        \\    };
+        \\    let LinEnvelope {
+        \\        tok: env_tok,
+        \\        meta: NestedMeta { code: meta_code, .. },
+        \\        pair_extra: (pair_num, _),
+        \\    } = own env;
+        \\    total += consume_token(own env_tok) + meta_code + pair_num;
+        \\
+        \\    let slot_arr = [
+        \\        LinSlot { tok: LinToken { val: 6_i32 }, dropped: Crumb { tag_id: 804_i64 } },
+        \\        LinSlot { tok: LinToken { val: 7_i32 }, dropped: Crumb { tag_id: 805_i64 } },
+        \\    ];
+        \\    let [LinSlot { tok: s0, .. }, LinSlot { tok: s1, .. }] = own slot_arr;
+        \\    total += consume_token(own s0) + consume_token(own s1);
+        \\
+        \\    total += unpack_or_packet(own .Alpha(LinToken { val: 8_i32 }, Crumb { tag_id: 806_i64 }));
+        \\    total += unpack_or_packet(own .Bravo(LinToken { val: 9_i32 }, Crumb { tag_id: 807_i64 }));
+        \\
+        \\    // `[IR-BUG-03]` 3a: wildcard `for _ in own` over `Vec[String]` and `[String; N]`:
+        \\    var wild_vec = Vec[String].with_capacity(2_usize);
+        \\    wild_vec.push(own String.from_str("heap-wildcard-for-own-vec-element-alpha-0001"));
+        \\    wild_vec.push(own String.from_str("heap-wildcard-for-own-vec-element-bravo-0002"));
+        \\    for _ in own wild_vec {}
+        \\
+        \\    let wild_arr = [
+        \\        String.from_str("heap-wildcard-for-own-arr-element-alpha-0001"),
+        \\        String.from_str("heap-wildcard-for-own-arr-element-bravo-0002"),
+        \\    ];
+        \\    for _ in own wild_arr {}
+        \\
+        \\    // `[IR-BUG-03]` 3b: `for row in own` over `@soa [SoaOwnedRow; N]` and `@soa Vec[SoaOwnedRow]`:
+        \\    var soa_arr_full: @soa [SoaOwnedRow; 2] = @default_init[@soa [SoaOwnedRow; 2]]();
+        \\    soa_arr_full[0_usize] = SoaOwnedRow {
+        \\        code: 1_i32,
+        \\        text: String.from_str("heap-soa-arr-full-planar-string-0001"),
+        \\    };
+        \\    soa_arr_full[1_usize] = SoaOwnedRow {
+        \\        code: 2_i32,
+        \\        text: String.from_str("heap-soa-arr-full-planar-string-0002"),
+        \\    };
+        \\    for row_item in own soa_arr_full {
+        \\        total += row_item.code + (row_item.text.as_str().len() as i32) - 36_i32;
+        \\    }
+        \\
+        \\    var soa_arr_break: @soa [SoaOwnedRow; 3] = @default_init[@soa [SoaOwnedRow; 3]]();
+        \\    soa_arr_break[0_usize] = SoaOwnedRow {
+        \\        code: 1_i32,
+        \\        text: String.from_str("heap-soa-arr-break-planar-string-001"),
+        \\    };
+        \\    soa_arr_break[1_usize] = SoaOwnedRow {
+        \\        code: 2_i32,
+        \\        text: String.from_str("heap-soa-arr-break-planar-string-002"),
+        \\    };
+        \\    soa_arr_break[2_usize] = SoaOwnedRow {
+        \\        code: 3_i32,
+        \\        text: String.from_str("heap-soa-arr-break-planar-string-003"),
+        \\    };
+        \\    for row_item, row_idx in own soa_arr_break {
+        \\        total += row_item.code;
+        \\        if row_idx == 0_usize {
+        \\            break;
+        \\        }
+        \\    }
+        \\
+        \\    var soa_vec_full: @soa Vec[SoaOwnedRow] = @soa Vec[SoaOwnedRow].with_capacity(3_usize);
+        \\    soa_vec_full.push(own SoaOwnedRow {
+        \\        code: 3_i32,
+        \\        text: String.from_str("heap-soa-vec-full-planar-string-0001"),
+        \\    });
+        \\    soa_vec_full.push(own SoaOwnedRow {
+        \\        code: 4_i32,
+        \\        text: String.from_str("heap-soa-vec-full-planar-string-0002"),
+        \\    });
+        \\    for row_item in own soa_vec_full {
+        \\        total += row_item.code + (row_item.text.as_str().len() as i32) - 36_i32;
+        \\    }
+        \\
+        \\    var soa_vec_break: @soa Vec[SoaOwnedRow] = @soa Vec[SoaOwnedRow].with_capacity(3_usize);
+        \\    soa_vec_break.push(own SoaOwnedRow {
+        \\        code: 5_i32,
+        \\        text: String.from_str("heap-soa-vec-break-planar-string-001"),
+        \\    });
+        \\    soa_vec_break.push(own SoaOwnedRow {
+        \\        code: 6_i32,
+        \\        text: String.from_str("heap-soa-vec-break-planar-string-002"),
+        \\    });
+        \\    soa_vec_break.push(own SoaOwnedRow {
+        \\        code: 7_i32,
+        \\        text: String.from_str("heap-soa-vec-break-planar-string-003"),
+        \\    });
+        \\    for row_item, row_idx in own soa_vec_break {
+        \\        total += row_item.code;
+        \\        if row_idx == 0_usize {
+        \\            break;
+        \\        }
+        \\    }
+        \\
+        \\    var soa_vec_wild: @soa Vec[SoaOwnedRow] = @soa Vec[SoaOwnedRow].with_capacity(2_usize);
+        \\    soa_vec_wild.push(own SoaOwnedRow {
+        \\        code: 1_i32,
+        \\        text: String.from_str("heap-soa-vec-wild-planar-string-0001"),
+        \\    });
+        \\    soa_vec_wild.push(own SoaOwnedRow {
+        \\        code: 2_i32,
+        \\        text: String.from_str("heap-soa-vec-wild-planar-string-0002"),
+        \\    });
+        \\    for _ in own soa_vec_wild {}
+        \\
+        \\    // `[IR-BUG-04]`: Both `T1` (`TargetAlpha`, `ord == 0`) and `T2` (`TargetBravo`, `ord == 1`)
+        \\    // must preserve generic `call_type_args`, operator `+`, `@builder`, and `FmtArgs`:
+        \\    let alpha_val = TargetAlpha { base: 4_i32 };
+        \\    let bravo_val = TargetBravo { base: 5_i32 };
+        \\    total += alpha_val.inherent_rich() + bravo_val.inherent_rich();
+        \\    total += alpha_val.compute_rich_score(2_i32) + bravo_val.compute_rich_score(3_i32);
+        \\
+        \\    // `[FE-BUG-1]` / `[IR-BUG-06]`: `break ^fsm val` and bare `break ^unit_fsm` inside outer loop:
+        \\    var outer_iters = 0_i32;
+        \\    for step_seed in [1_i32, 2_i32] {
+        \\        outer_iters += 1_i32;
+        \\        let fsm_out: i32 = ^fsm match FsmPhase.Step(step_seed) {
+        \\            .Step(cur) => {
+        \\                let arm_crumb = Crumb { tag_id: 890_i64 + (step_seed as i64) };
+        \\                _ = &arm_crumb;
+        \\                if cur >= 3_i32 {
+        \\                    defer @drop_trace(880_i64 + (step_seed as i64));
+        \\                    break ^fsm cur * 2_i32;
+        \\                }
+        \\                continue ^fsm .Step(cur + 2_i32);
+        \\            },
+        \\            .Done(fin) => fin,
+        \\        };
+        \\        total += fsm_out;
+        \\        ^unit_fsm match step_seed {
+        \\            1_i32 => break ^unit_fsm,
+        \\            _ => {},
+        \\        }
+        \\    }
+        \\    if outer_iters != 2_i32 {
+        \\        return -91_i32;
+        \\    }
+        \\    total
+        \\}
+        \\
+        \\pub fn main(): i32 {
+        \\    enable_alloc_telemetry();
+        \\    let computed = run_linear_unpacks_and_fsm();
+        \\    let stats = snapshot_alloc_telemetry();
+        \\    disable_alloc_telemetry();
+        \\    if stats.live_system_blocks != 0_u64 or stats.live_arena_slabs != 0_u64 or stats.live_bytes != 0_u64 {
+        \\        return 71_i32;
+        \\    }
+        \\    if computed != 131_i32 {
+        \\        return 72_i32;
+        \\    }
+        \\    0_i32
+        \\}
+        ++ "\n",
+    );
+
+    const toml_path = try std.fmt.allocPrint(allocator, "{s}/corex.toml", .{pkg_dir});
+    defer allocator.free(toml_path);
+
+    var chk_res = try runCliInProcess(
+        allocator,
+        io,
+        null,
+        &.{ "--color=never", "check", "--sast-strict", "--deny-warnings", "--manifest-path", toml_path },
+    );
+    defer chk_res.deinit(allocator);
+    if (chk_res.exit_code != 0) {
+        std.debug.print("post_audit_ir check stderr:\n{s}\n", .{chk_res.stderr});
+    }
+    try std.testing.expectEqual(@as(u8, 0), chk_res.exit_code);
+
+    var diff_res = try runCliInProcess(
+        allocator,
+        io,
+        null,
+        &.{ "--color=never", "run", "--diff-backends", "--manifest-path", toml_path },
+    );
+    defer diff_res.deinit(allocator);
+    if (diff_res.exit_code != 0) {
+        std.debug.print("post_audit_ir diff-backends stderr:\n{s}\n", .{diff_res.stderr});
+    }
+    try std.testing.expectEqual(@as(u8, 0), diff_res.exit_code);
+}
+
+test "test_phase114a_post_audit_fe_bug02_to_09_frontend_vfs_pkg_and_cfg_regressions" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // [1] `[FE-BUG-2]`: Cross-file `OpenGrp`, 2-hop `OuterOpen`, and parenthesized `impl (i32 | Copy)` emit `E0442`:
+    {
+        var grp_db = try CompilerDb.init(allocator);
+        defer grp_db.deinit();
+        var grp_vfs = VfsSourceMap.init(allocator, &grp_db.interner);
+        defer grp_vfs.deinit(io);
+        try grp_db.setPackageSourceRoot(.root, "D:/p114a_fe2/src");
+
+        const groups_src =
+            \\pub type CrossOpenGrp = i32 | Copy;
+            \\pub type InnerOpenGrp = u16 | Equatable;
+            \\pub type ClosedIntPair = i32 | i64;
+        ++ "\n";
+        const bad_impl_src =
+            \\use ./groups.{CrossOpenGrp, InnerOpenGrp};
+            \\
+            \\pub type OuterTwoHopOpen = InnerOpenGrp | u32;
+            \\
+            \\impl CrossOpenGrp {
+            \\    pub fn tag_cross(self): i32 => 1_i32;
+            \\}
+            \\
+            \\impl OuterTwoHopOpen {
+            \\    pub fn tag_hop(self): i32 => 2_i32;
+            \\}
+            \\
+            \\impl (i32 | Copy) {
+            \\    pub fn tag_paren(self): i32 => 3_i32;
+            \\}
+        ++ "\n";
+        const good_impl_src =
+            \\use ./groups.ClosedIntPair;
+            \\
+            \\impl ClosedIntPair {
+            \\    pub fn is_non_neg(self): bool => (self as i64) >= 0_i64;
+            \\}
+        ++ "\n";
+
+        const fid_groups = try grp_vfs.setOverlay("D:/p114a_fe2/src/groups.cx", groups_src, .root);
+        const fid_bad = try grp_vfs.setOverlay("D:/p114a_fe2/src/bad_impl.cx", bad_impl_src, .root);
+        const fid_good = try grp_vfs.setOverlay("D:/p114a_fe2/src/good_impl.cx", good_impl_src, .root);
+        for ([_]struct { fid: FileId, path: []const u8, src: []const u8 }{
+            .{ .fid = fid_groups, .path = "D:/p114a_fe2/src/groups.cx", .src = groups_src },
+            .{ .fid = fid_bad, .path = "D:/p114a_fe2/src/bad_impl.cx", .src = bad_impl_src },
+            .{ .fid = fid_good, .path = "D:/p114a_fe2/src/good_impl.cx", .src = good_impl_src },
+        }) |entry| {
+            try grp_db.setFilePackageId(entry.fid, .root);
+            try grp_db.setFilePath(entry.fid, entry.path);
+            _ = try grp_db.setInput(entry.fid, entry.src, .low);
+        }
+        try grp_db.discoverAndMountReachableUseGraph(&.{ fid_bad, fid_good }, .{ .vfs_map = &grp_vfs });
+
+        const bad_sink = try grp_db.projectFileDiagnostics(fid_bad);
+        var count_e0442: usize = 0;
+        for (bad_sink.asSlice()) |diag_item| {
+            if (diag_item.code == .e0442_invalid_multi_target_impl) count_e0442 += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 3), count_e0442);
+
+        const good_sink = try grp_db.projectFileDiagnostics(fid_good);
+        try std.testing.expectEqual(@as(u32, 0), good_sink.error_count);
+    }
+
+    // [2] `[FE-BUG-3]` & `[FE-BUG-9]`: `TypeRefinementMode` threading through `fn(): T where` / `|A|: T where`,
+    // parenthesized `(T where self > 0)`, and multiline `return\n ^label for …` in `parseDivergingJumpExpr`:
+    {
+        var fn_db = try CompilerDb.init(allocator);
+        defer fn_db.deinit();
+        const fid_fn = FileId.fromInt(6145);
+        try fn_db.setFilePackageId(fid_fn, .root);
+        try fn_db.setFilePath(fid_fn, "d:/p114a_fe3_9/src/lib.cx");
+        const fe3_9_src =
+            \\pub type RefinedFnRet = fn(): (i32 where self > 0_i32);
+            \\
+            \\pub fn accept_fn_where[T](maker: fn(): T): T where T: Copy => maker();
+            \\
+            \\pub fn accept_clos_where[T](mapper: |i32|: T, seed: i32): T where T: Copy => mapper(seed);
+            \\
+            \\pub fn multiline_diverging_return_label(opt_in: i32?): i32 {
+            \\    let unwrapped = opt_in orelse return
+            \\        ^search for cand in [4_i32, 9_i32] {
+            \\            if cand > 5_i32 {
+            \\                break ^search cand;
+            \\            }
+            \\        } orelse 0_i32;
+            \\    return unwrapped;
+            \\}
+        ++ "\n";
+        _ = try fn_db.setInput(fid_fn, fe3_9_src, .low);
+        const fn_sink = try fn_db.projectFileDiagnostics(fid_fn);
+        if (fn_sink.error_count != 0) {
+            for (fn_sink.asSlice()) |diag_item| {
+                std.debug.print("[FE-BUG-3/9] {s}: {s}\n", .{ diag_item.code.asCodeStr(), diag_item.message });
+            }
+        }
+        try std.testing.expectEqual(@as(u32, 0), fn_sink.error_count);
+    }
+
+    // [3] `[FE-BUG-4]` & `[FE-BUG-5]`: Deepest `**/internal/**/internal/**` jailing (`E0025`)
+    // and mixed Windows drive-letter casing (`D:\` vs `d:/`) across `CompilerDb` & `VfsSourceMap`:
+    {
+        try std.testing.expectEqualStrings(
+            "a/internal/b",
+            corex.symbol_resolver.findInternalJailOwnerPrefix("a/internal/b/internal/secret").?,
+        );
+        try std.testing.expectEqualStrings(
+            "internal/sub",
+            corex.symbol_resolver.findInternalJailOwnerPrefix("internal/sub/internal/secret").?,
+        );
+        try std.testing.expectEqualStrings(
+            "",
+            corex.symbol_resolver.findInternalJailOwnerPrefix("internal/top_only").?,
+        );
+        try std.testing.expect(corex.symbol_resolver.findInternalJailOwnerPrefix("public/api") == null);
+
+        var jail_db = try CompilerDb.init(allocator);
+        defer jail_db.deinit();
+        var jail_vfs = VfsSourceMap.init(allocator, &jail_db.interner);
+        defer jail_vfs.deinit(io);
+        // Mixed uppercase drive + backslashes on `setPackageSourceRoot` vs lowercase `d:/` on `setFilePath`:
+        try jail_db.setPackageSourceRoot(.root, "D:\\MixedDriveCase\\src");
+
+        const secret_src = "pub fn hidden_val(): i32 => 55_i32;\n";
+        const allowed_src =
+            \\use ./internal/secret.hidden_val;
+            \\pub fn ok_call(): i32 => hidden_val();
+        ++ "\n";
+        const jailed_src =
+            \\use ./b/internal/secret.hidden_val;
+            \\pub fn illegal_outer_internal_call(): i32 => hidden_val();
+        ++ "\n";
+        const parent_rel_src =
+            \\use ../allowed.ok_call;
+            \\pub fn via_parent(): i32 => ok_call();
+        ++ "\n";
+
+        _ = try jail_vfs.setOverlay("D:/MixedDriveCase/src/a/internal/b/internal/secret.cx", secret_src, .root);
+        const fid_allowed = try jail_vfs.setOverlay(
+            "D:/MixedDriveCase/src/a/internal/b/allowed.cx",
+            allowed_src,
+            .root,
+        );
+        const fid_jailed = try jail_vfs.setOverlay(
+            "d:/MixedDriveCase/src/a/internal/outside.cx",
+            jailed_src,
+            .root,
+        );
+        const fid_parent = try jail_vfs.setOverlay(
+            "D:/MixedDriveCase/src/a/internal/b/sub/caller.cx",
+            parent_rel_src,
+            .root,
+        );
+
+        try jail_db.setFilePackageId(fid_allowed, .root);
+        try jail_db.setFilePath(fid_allowed, "d:/MixedDriveCase/src/a/internal/b/allowed.cx");
+        _ = try jail_db.setInput(fid_allowed, allowed_src, .low);
+
+        try jail_db.setFilePackageId(fid_jailed, .root);
+        try jail_db.setFilePath(fid_jailed, "d:/MixedDriveCase/src/a/internal/outside.cx");
+        _ = try jail_db.setInput(fid_jailed, jailed_src, .low);
+
+        try jail_db.setFilePackageId(fid_parent, .root);
+        try jail_db.setFilePath(fid_parent, "D:\\MixedDriveCase\\src\\a\\internal\\b\\sub\\caller.cx");
+        _ = try jail_db.setInput(fid_parent, parent_rel_src, .low);
+
+        // Note: `secret.cx` is intentionally left unmounted in `jail_db` so `probeAndMountExactModuleFile`
+        // exercises normalized drive-letter `startsWith` matching!
+        try jail_db.discoverAndMountReachableUseGraph(
+            &.{ fid_allowed, fid_jailed, fid_parent },
+            .{ .vfs_map = &jail_vfs },
+        );
+
+        const allowed_sink = try jail_db.projectFileDiagnostics(fid_allowed);
+        try std.testing.expectEqual(@as(u32, 0), allowed_sink.error_count);
+
+        const parent_sink = try jail_db.projectFileDiagnostics(fid_parent);
+        try std.testing.expectEqual(@as(u32, 0), parent_sink.error_count);
+
+        const jailed_sink = try jail_db.projectFileDiagnostics(fid_jailed);
+        try std.testing.expect(hasDiagnosticCode(jailed_sink, .e0025_private_or_jailed_module_import));
+    }
+
+    // [4] `[FE-BUG-6]`: Bare inline `"url@ver"` & non-snake alias emit `E0252`, while `use cx/async;` / `use ./str;` stay valid (`ISS-007`):
+    {
+        try expectParseEmitsCode(allocator, .{
+            .label = "bare inline URL use requires alias or symbol tree",
+            .source = "use \"github.com/org/pkg@v1.0.0\";\n",
+            .expected_code = .e0252_invalid_use_placement_or_alias,
+        }, 6160);
+        try expectParseEmitsCode(allocator, .{
+            .label = "non-snake module alias after as emits E0252",
+            .source = "use ./str as StrMod;\n",
+            .expected_code = .e0252_invalid_use_placement_or_alias,
+        }, 6162);
+
+        var facade_interner = try StringInterner.init(allocator);
+        defer facade_interner.deinit();
+        var facade_toks = corex.TokenBuffer.init(allocator);
+        defer facade_toks.deinit();
+        var facade_cst = corex.LosslessCstArena.init(allocator);
+        defer facade_cst.deinit();
+        var facade_ast = corex.AstArena.init(allocator);
+        defer facade_ast.deinit();
+        var facade_sink = DiagnosticSink.init(allocator);
+        defer facade_sink.deinit();
+
+        _ = try corex.parseSource(
+            "pub use ./async;\nuse cx/async;\nuse ./str;\nuse cx/async as async_rt;\nuse cx/str.{String};\n",
+            FileId.fromInt(6163),
+            &facade_toks,
+            &facade_cst,
+            &facade_ast,
+            &facade_sink,
+            &facade_interner,
+        );
+        try std.testing.expectEqual(@as(u32, 0), facade_sink.error_count);
+    }
+
+    // [5] `[FE-BUG-7]`: Comment & raw-string-safe `findFileTopCfgDirectiveEndByte` Early Cutoff & active retention:
+    {
+        var cfg_db = try CompilerDb.init(allocator);
+        defer cfg_db.deinit();
+        cfg_db.setTargetSpec(corex.TargetSpec.host());
+
+        const fid_inactive = FileId.fromInt(6170);
+        try cfg_db.setFilePackageId(fid_inactive, .root);
+        try cfg_db.setFilePath(fid_inactive, "d:/p114a_fe7/src/inactive.cx");
+        const tricky_inactive_src =
+            "/# leading module doc with ); decoy\n" ++
+            "// leading line comment with ); decoy\n" ++
+            "@cfg(\n" ++
+            "    // line comment ); inside @cfg\n" ++
+            "    target.os == \"wasi\" and (cfg.feature(\"decoy);feat\") or cfg.feature(r#\"raw ); string\"#))\n" ++
+            "    /| doc comment ); inside @cfg\n" ++
+            ") // comment between ) and ;\n" ++
+            ";\n" ++
+            "pub fn never_compiled(): NonExistentType => 0;\n";
+        _ = try cfg_db.setInput(fid_inactive, tricky_inactive_src, .low);
+        const inactive_sink = try cfg_db.projectFileDiagnostics(fid_inactive);
+        try std.testing.expectEqual(@as(u32, 0), inactive_sink.error_count);
+
+        const fid_active = FileId.fromInt(6171);
+        try cfg_db.setFilePackageId(fid_active, .root);
+        try cfg_db.setFilePath(fid_active, "d:/p114a_fe7/src/active.cx");
+        const tricky_active_src =
+            "@cfg(\n" ++
+            "    // ); comment inside active @cfg\n" ++
+            "    target.os != \"wasi\" and not cfg.feature(r#\")\"#)\n" ++
+            ") // trivia between ) and ;\n" ++
+            ";\n" ++
+            "pub fn active_kept(): i32 => 77_i32;\n";
+        _ = try cfg_db.setInput(fid_active, tricky_active_src, .low);
+        const active_sink = try cfg_db.projectFileDiagnostics(fid_active);
+        try std.testing.expectEqual(@as(u32, 0), active_sink.error_count);
+    }
+
+    // [6] `[FE-BUG-8]`: `src/root.cx` has module stem `"root"` (not `""`) and is no longer an implicit package root:
+    {
+        try std.testing.expectEqualStrings("root", corex.symbol_resolver.computeModStemFromRelPath("src/root.cx"));
+        try std.testing.expectEqualStrings("mod", corex.symbol_resolver.computeModStemFromRelPath("src/mod.cx"));
+        try std.testing.expectEqualStrings("", corex.symbol_resolver.computeModStemFromRelPath("src/lib.cx"));
+        try std.testing.expectEqualStrings("", corex.symbol_resolver.computeModStemFromRelPath("src/main.cx"));
+
+        const root_ws = try createScratchWorkspace(allocator, io, "post_audit_no_root_fallback");
+        defer removeScratchWorkspace(allocator, io, root_ws);
+        try writeWorkspaceFile(
+            allocator,
+            io,
+            root_ws,
+            "corex.toml",
+            "[package]\nname = \"no-legacy-root\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        );
+        try writeWorkspaceFile(
+            allocator,
+            io,
+            root_ws,
+            "src/root.cx",
+            "pub fn ordinary_root_submodule(): i32 => 19_i32;\n",
+        );
+
+        const manifest_path = try std.fmt.allocPrint(allocator, "{s}/corex.toml", .{root_ws});
+        defer allocator.free(manifest_path);
+        var check_without_lib = try runCliInProcess(
+            allocator,
+            io,
+            null,
+            &.{ "--color=never", "check", "--manifest-path", manifest_path },
+        );
+        defer check_without_lib.deinit(allocator);
+        try std.testing.expect(check_without_lib.exit_code != 0);
+
+        // Adding `src/lib.cx` that imports `use ./root.ordinary_root_submodule;` succeeds as submodule `root`:
+        try writeWorkspaceFile(
+            allocator,
+            io,
+            root_ws,
+            "src/lib.cx",
+            \\use ./root.ordinary_root_submodule;
+            \\pub fn exported_entry(): i32 => ordinary_root_submodule();
+            ++ "\n",
+        );
+        var check_sub_root = try runCliInProcess(
+            allocator,
+            io,
+            null,
+            &.{ "--color=never", "check", "--sast-strict", "--deny-warnings", "--manifest-path", manifest_path },
+        );
+        defer check_sub_root.deinit(allocator);
+        if (check_sub_root.exit_code != 0) {
+            std.debug.print("src/root.cx submodule check stderr:\n{s}\n", .{check_sub_root.stderr});
+        }
+        try std.testing.expectEqual(@as(u8, 0), check_sub_root.exit_code);
     }
 }

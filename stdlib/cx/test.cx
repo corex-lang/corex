@@ -804,7 +804,13 @@ fn push_hex_byte_upper(dst: &mut Vec[u8], val: u8, /) {
 }
 
 /| Formats a 16-byte-aligned hex + printable ASCII diff window around `mismatch_idx`.
-fn format_hex_ascii_window(label: str, data: &[u8], window_start: usize, window_end: usize, /): String {
+fn format_hex_ascii_window(
+    label: str,
+    data: &[u8],
+    window_start: usize,
+    window_end: usize,
+    /,
+): String {
     var out = Vec[u8].new();
     out.extend_from_slice(label.as_bytes());
     out.push(b'\n');
@@ -1225,7 +1231,12 @@ fn write_enum_tag_bytes(dst_ptr: *mut u8, tag_bytes: usize, disc: i128, /) {
 
 /| Writes an arbitrary primitive payload of kind `prim_ord` (`0..=18`) into `dst_ptr`.
 @std_cap_boundary(clears: [unsafe_op])
-fn write_arbitrary_prim_at(dst_ptr: *mut u8, prim_ord: u8, cursor: &mut ChoiceCursor, /): unit!ArbitraryError {
+fn write_arbitrary_prim_at(
+    dst_ptr: *mut u8,
+    prim_ord: u8,
+    cursor: &mut ChoiceCursor,
+    /,
+): unit!ArbitraryError {
     if dst_ptr.is_null() {
         return .Ok(());
     }

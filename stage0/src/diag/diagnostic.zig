@@ -434,7 +434,7 @@ pub const DiagnosticCode = enum(u16) {
     e0435_invalid_cfg_predicate = 139,
     /// `@builder_item` invoked outside an active `@builder` trailing block scope (`E0436`).
     e0436_builder_item_outside_scope = 140,
-    /// Invalid labeled `match` `continue :label` target or state payload (`E0437`).
+    /// Invalid labeled `match` `continue ^label` target or state payload (`E0437`).
     e0437_invalid_labeled_match_continue = 141,
     /// Postfix `.await` used outside an `async fn`, `async` closure, or `async` block (`E0438`).
     e0438_await_outside_async_context = 142,
@@ -1096,7 +1096,7 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .code_str = "E0112",
         .default_severity = .err,
         .title = "retired '::' path separator",
-        .explanation = "CoreX uses a unified `.` separator for modules, types, variants, and members; replace `::` with `.`.",
+        .explanation = "CoreX uses `/` for module paths and `.` for types, variants, and members; replace `::` accordingly.",
     },
     .{
         .code = .e0113_retired_logical_and,
@@ -1190,7 +1190,7 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .code_str = "E0218",
         .default_severity = .err,
         .title = "direct 'core' import forbidden outside kernel",
-        .explanation = "User code must import from `cx.*` instead of `core.*` unless compiled with `--internal-core`.",
+        .explanation = "User code must import from `cx/…` instead of `core/…` unless compiled with `--internal-core`.",
     },
     .{
         .code = .e0219_retired_logical_or,
@@ -1765,14 +1765,14 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .code_str = "E0416",
         .default_severity = .err,
         .title = "invalid '$' length sentinel outside indexable brackets",
-        .explanation = "`$` is valid only inside `target[…]` brackets over a fixed array, slice, `#soa` slice, or `str`.",
+        .explanation = "`$` is valid only inside `target[…]` brackets over a fixed array, slice, `@soa` slice, or `str`.",
     },
     .{
         .code = .e0418_irrefutable_is_binding,
         .code_str = "E0418",
         .default_severity = .err,
         .title = "irrefutable identifier pattern in 'is' test",
-        .explanation = "Bare `x is y` binds irrefutably; use `(y := x)` for a binding, `.Variant` for an enum variant, or `y @ subpat`.",
+        .explanation = "Bare `x is y` binds irrefutably; use `(y := x)` for a binding, `.Variant` for an enum variant, or `y := subpat`.",
     },
     .{
         .code = .e0419_invalid_call_arguments,
@@ -1905,7 +1905,7 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .code_str = "E0437",
         .default_severity = .err,
         .title = "invalid labeled 'match' continue target or payload",
-        .explanation = "`continue :label state` must target an enclosing labeled `match` and supply the next scrutinee value.",
+        .explanation = "`continue ^label state` must target an enclosing labeled `^label match` and supply the next scrutinee value.",
     },
     .{
         .code = .e0438_await_outside_async_context,
@@ -2158,7 +2158,7 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .code_str = "W0202",
         .default_severity = .warning,
         .title = "non-idiomatic syntax or redundant expression construct",
-        .explanation = "An expression or declaration uses redundant parentheses, `;`, explicit `-> unit`, or non-canonical surface spelling.",
+        .explanation = "An expression or declaration uses redundant parentheses, `;`, explicit `: unit`, or non-canonical surface spelling.",
     },
     .{
         .code = .w0203_single_char_ident,
@@ -2179,7 +2179,7 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .code_str = "W0205",
         .default_severity = .warning,
         .title = "boolean-returning function lacks predicate naming",
-        .explanation = "Non-mutating `-> bool` functions and methods should read as predicates (`is_`, `has_`, `can_`, `should_`, `contains`, …).",
+        .explanation = "Non-mutating `: bool` functions and methods should read as predicates (`is_`, `has_`, `can_`, `should_`, `contains`, …).",
     },
     .{
         .code = .w0206_getter_prefix_noise,

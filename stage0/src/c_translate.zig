@@ -3,7 +3,7 @@
 //! Lowers an arena-backed `c_frontend.CTranslationUnit` into canonical CoreX v1.0 `.cx` source bytes
 //! conforming to `DR-10` §2.1–2.4, `DR-20` (`Prune-06` & Seam #6), `DR-21`, and `DR-22` (`ADR-22F`).
 //!
-//! Emits exact-fit `cx.ffi` / `core.ffi` imports (zero `W0402` unused symbols), target-ABI-calibrated
+//! Emits exact-fit `cx/ffi` / `core/ffi` imports (zero `W0402` unused symbols), target-ABI-calibrated
 //! `MSVC` vs `SysV` / `AAPCS64` / `Wasm32` C bitfield byte arrays with synthesized getter/setter `impl`
 //! methods, deduplicated opaque/complete `@repr(C)` records, and SAL / Clang FFI boundary contracts.
 
@@ -33,7 +33,7 @@ const MacroConstValue = c_frontend.MacroConstValue;
 
 /// Configuration options governing `.cx` code emission from a parsed `CTranslationUnit`.
 pub const TranslateOptions = struct {
-    /// Emits `use core.ffi.{…};` instead of `use cx.ffi.{…};` when bootstrapping `core` internals.
+    /// Emits `use core/ffi.{…};` instead of `use cx/ffi.{…};` when bootstrapping `core` internals.
     is_internal_core: bool = false,
     /// Emits a 3-part `/#` module header comment at the top of the translated `.cx` buffer.
     has_header_comment: bool = false,
@@ -43,7 +43,7 @@ pub const TranslateOptions = struct {
     is_formatted: bool = true,
 };
 
-/// Ordered `cx.ffi` / `core.ffi` primitive symbols tracked for exact-fit `use` tree emission.
+/// Ordered `cx/ffi` / `core/ffi` primitive symbols tracked for exact-fit `use` tree emission.
 const FfiSymbolKind = enum(u4) {
     /// Platform `VaList` (`va_list` storage in structs, unions, locals, and typedefs).
     va_list = 0,
@@ -242,7 +242,7 @@ const CTranslator = struct {
     unit: *const CTranslationUnit,
     /// Translation options.
     options: TranslateOptions,
-    /// Bitmask of `cx.ffi` / `core.ffi` symbols referenced by emitted items.
+    /// Bitmask of `cx/ffi` / `core/ffi` symbols referenced by emitted items.
     ffi_imports: FfiImportMask = .{},
     /// Resolved `.cx` nominal identifier per `CDeclId.asInt()` for records, enums, and typedefs.
     decl_cx_names: []const []const u8 = &.{},
@@ -254,7 +254,7 @@ const CTranslator = struct {
     is_emitted_decl: []bool = &.{},
     /// Set of top-level `.cx` names already emitted (preventing duplicate `pub const` / symbol collisions).
     emitted_top_names: std.StringHashMapUnmanaged(void) = .empty,
-    /// Output `.cx` body byte builder (preceded by `use cx.ffi.{…};` at final assembly).
+    /// Output `.cx` body byte builder (preceded by `use cx/ffi.{…};` at final assembly).
     body_buf: std.ArrayListUnmanaged(u8) = .empty,
 
     /// Releases translator scratch state.
@@ -1306,7 +1306,7 @@ const CTranslator = struct {
         }
     }
 
-    /// Emits `impl StructName { pub fn <field>(&self) -> T … pub fn set_<field>(&mut self, value: T) … }`.
+    /// Emits `impl StructName { pub fn <field>(&self): T … pub fn set_<field>(&mut self, value: T) … }`.
     fn emitBitfieldAccessorImpl(
         self: *CTranslator,
         struct_cx_name: []const u8,
@@ -1913,11 +1913,11 @@ const CTranslator = struct {
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Canonical alphabetical table of `cx.ffi` / `core.ffi` symbols corresponding to `FfiSymbolKind`.
+/// Canonical alphabetical table of `cx/ffi` / `core/ffi` symbols corresponding to `FfiSymbolKind`.
 const FFI_SYMBOL_TABLE = [13]struct {
     /// Tracked `FfiSymbolKind` enum discriminant.
     kind: FfiSymbolKind,
-    /// Exported `.cx` symbol identifier in `cx.ffi` / `core.ffi`.
+    /// Exported `.cx` symbol identifier in `cx/ffi` / `core/ffi`.
     name: []const u8,
 }{
     .{ .kind = .va_list, .name = "VaList" },
@@ -2059,7 +2059,7 @@ fn appendEscapedCxStringLiteral(
 /// Parameters:
 /// - `allocator`   Allocator owning the returned UTF-8 `.cx` slice.
 /// - `unit`        Parsed `CTranslationUnit` produced by `c_frontend.parseCHeader`.
-/// - `options`     Controls `core.ffi` vs `cx.ffi`, C identifier preservation, and `corex fmt` pass.
+/// - `options`     Controls `core/ffi` vs `cx/ffi`, C identifier preservation, and `corex fmt` pass.
 pub fn translateUnit(
     allocator: std.mem.Allocator,
     unit: *const CTranslationUnit,

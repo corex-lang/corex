@@ -5,7 +5,7 @@
 //! (`missing-suppression-reason`), `W0004` (`prefer-expect-over-allow`), and above-line `W0202`
 //! (`non-idiomatic-syntax`) extraction and auto-fix synthesis.
 //!
-//! All 44 v1.0 built-in lint rules (`RuleId` `0..43`) fit in a single `RuleMask64` (`u64`) and emit
+//! All built-in lint rules (`RuleId`) fit in a single `RuleMask64` (`u64`) bitmask and emit
 //! `Severity.warning`. `SuppressionTable` is 100% immutable across `project_file_diagnostics` runs;
 //! mutable fulfillment state uses scratch-allocated bitmasks so `CompilerDb` memos stay thread-safe.
 
@@ -58,7 +58,7 @@ pub const SelectorItemSpan = extern struct {
     prune_start_byte: u32,
     /// Exclusive end byte covering this rule selector plus any trailing `, ` for surgical pruning.
     prune_end_byte: u32,
-    /// Matched built-in lint rule identifier (`0..43`).
+    /// Matched built-in `RuleId` lint rule identifier.
     rule_id: RuleId,
     /// Byte delta from `prune_start_byte` to the selector text itself (`0` unless leading `, ` is pruned).
     sel_offset_from_prune: u8 = 0,
@@ -186,7 +186,7 @@ pub const DisjointLineSpan = extern struct {
 
 /// Compact 24-byte configuration-oblivious lint fact cached by upstream `CompilerDb` stages (`DR-25` §4.2).
 pub const RawLintCandidate = extern struct {
-    /// Built-in lint rule identifier (`0..43`).
+    /// Built-in `RuleId` lint rule identifier.
     rule_id: RuleId,
     /// Rule-specific auto-fix variant tag (`0` = diagnostic-only).
     fix_kind: u8 = 0,
@@ -202,7 +202,7 @@ pub const RawLintCandidate = extern struct {
     aux_payload: u64 = 0,
 };
 
-/// Precompiled per-file 8-byte disabled-rule bitmask resolved from `LintDisabledMatrix` (`0` = all 44 enabled).
+/// Precompiled per-file 8-byte disabled-rule `RuleMask64` resolved from `LintDisabledMatrix` (`0` = all `RuleId`s enabled).
 pub const EffectiveFileRules = extern struct {
     /// Union of disabled `RuleId` bits from `corex.toml`, `[[lint.overrides]]`, and CLI `--disable`/`--only`.
     disabled_mask: RuleMask64 = 0,
@@ -227,7 +227,7 @@ pub const CommentDirectiveErrorKind = enum(u8) {
     category_or_blanket_forbidden,
     /// Non-suppressible `E0xxx` compiler error code passed to a lint directive.
     non_suppressible_error_code,
-    /// Warning code outside the 44 suppressible `DR-25` lint rules (e.g., `W0002`–`W0004`).
+    /// Warning code outside the suppressible `RuleId` / `RuleMask64` lint set (e.g., `W0002`–`W0004`).
     non_suppressible_warning_code,
     /// Malformed `kebab-case` rule slug containing whitespace around `-`.
     spaced_hyphen_in_slug,
@@ -492,7 +492,7 @@ pub const CliLintFilter = struct {
 
 /// Temporary parsed selector token span collected before computing comma-aware `prune_*` bounds.
 const RawSelectorItem = struct {
-    /// Resolved `DR-25` lint rule ordinal (`0..43`).
+    /// Resolved `RuleId` lint rule identifier within `RuleMask64`.
     rule_id: RuleId,
     /// Inclusive start byte offset of the selector token in the source buffer.
     start_byte: u32,

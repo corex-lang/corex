@@ -1258,7 +1258,15 @@ fn internBodyPlace(body: *MirBody, base_local: LocalId, projs: []const MirProjec
     }
     const proj_start: u24 = @intCast(body.projections.items.len);
     if (projs.len > 0) {
-        try body.projections.appendSlice(body.allocator, projs);
+        if (projs.len <= mir.MAX_PLACE_PROJ_DEPTH) {
+            var local_projs: [mir.MAX_PLACE_PROJ_DEPTH]MirProjection = undefined;
+            @memcpy(local_projs[0..projs.len], projs);
+            try body.projections.appendSlice(body.allocator, local_projs[0..projs.len]);
+        } else {
+            const duped_projs = try body.allocator.dupe(MirProjection, projs);
+            defer body.allocator.free(duped_projs);
+            try body.projections.appendSlice(body.allocator, duped_projs);
+        }
     }
     const new_idx: u32 = @intCast(body.places.items.len);
     try body.places.append(body.allocator, .{

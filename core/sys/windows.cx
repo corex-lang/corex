@@ -514,10 +514,27 @@ pub struct Win32CertContext {
 pub type Win32ThreadStartFn = extern "C" fn(*mut opaque): u32;
 
 /| Winsock2 `ConnectEx` extension function-pointer signature resolved via `SIO_GET_EXTENSION_FUNCTION_POINTER`.
-pub type Win32ConnectExFn = extern "C" fn(usize, *opaque, i32, *opaque, u32, *mut u32, *mut Win32Overlapped): i32;
+pub type Win32ConnectExFn = extern "C" fn(
+    usize,
+    *opaque,
+    i32,
+    *opaque,
+    u32,
+    *mut u32,
+    *mut Win32Overlapped,
+): i32;
 
 /| Winsock2 `AcceptEx` extension function-pointer signature resolved via `SIO_GET_EXTENSION_FUNCTION_POINTER`.
-pub type Win32AcceptExFn = extern "C" fn(usize, usize, *mut u8, u32, u32, u32, *mut u32, *mut Win32Overlapped): i32;
+pub type Win32AcceptExFn = extern "C" fn(
+    usize,
+    usize,
+    *mut u8,
+    u32,
+    u32,
+    u32,
+    *mut u32,
+    *mut Win32Overlapped,
+): i32;
 
 // --------------------------------------- CONSTS ----------------------------------------
 /| Win32 `STD_INPUT_HANDLE` (`0xFFFF_FFF6`).

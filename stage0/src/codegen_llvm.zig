@@ -2873,21 +2873,27 @@ fn emitRodataAndRuntimeHelpers(
         if (emitter.cfg.target.isWindows()) {
             _ = try emitter.markExternDeclared("_setmode");
             _ = try emitter.markExternDeclared("_write");
+            _ = try emitter.markExternDeclared("SetConsoleOutputCP");
+            _ = try emitter.markExternDeclared("SetConsoleCP");
             try emitter.writeAll(
                 "declare i32 @_setmode(i32, i32) nounwind\n" ++
-                    "declare i32 @_write(i32, ptr, i32) nounwind\n\n",
+                    "declare i32 @_write(i32, ptr, i32) nounwind\n" ++
+                    "declare i32 @SetConsoleOutputCP(i32) nounwind\n" ++
+                    "declare i32 @SetConsoleCP(i32) nounwind\n\n",
             );
         } else {
             _ = try emitter.markExternDeclared("write");
             try emitter.print("declare {s} @write(i32, ptr, {s}) nounwind\n\n", .{ ptr_int, ptr_int });
         }
 
-        // `@_cx_rt_init` sets `_O_BINARY` (`0x8000`) on Windows `stdout`/`stderr` so `\n` is never mangled:
+        // `@_cx_rt_init` sets `_O_BINARY` (`0x8000`) and `CP_UTF8` (`65001`) on Windows `stdout`/`stderr`:
         try emitter.print("define internal void @_cx_rt_init() {s} {{\nentry:\n", .{fn_attrs});
         if (emitter.cfg.target.isWindows()) {
             try emitter.writeAll(
                 "  %_sm1 = call i32 @_setmode(i32 1, i32 32768)\n" ++
-                    "  %_sm2 = call i32 @_setmode(i32 2, i32 32768)\n",
+                    "  %_sm2 = call i32 @_setmode(i32 2, i32 32768)\n" ++
+                    "  %_cp1 = call i32 @SetConsoleOutputCP(i32 65001)\n" ++
+                    "  %_cp2 = call i32 @SetConsoleCP(i32 65001)\n",
             );
         }
         try emitter.writeAll("  ret void\n}\n\n");

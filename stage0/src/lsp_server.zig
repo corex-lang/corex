@@ -655,6 +655,226 @@ pub const SemanticTokensCache = struct {
     }
 };
 
+// -------------- Dual-Bounded ImportMap LRU Cache --------------
+
+/// Compact 16-byte exported symbol summary cached per mounted `FileId` for `ImportMap` auto-imports (`DR-30`).
+const ImportMapExportSummary = struct {
+    /// Scope member `SymbolIndex` inside the target file's `module_scope`.
+    mem_idx: SymbolIndex,
+    /// Canonical unwrapped target `SymbolIndex` for cross-facade deduplication.
+    canon_idx: SymbolIndex,
+    /// Interned symbol identifier (`SymbolId` in `CompilerDb.interner`).
+    name_sym: SymbolId,
+    /// Disjoint identifier namespace of `canon_idx`.
+    namespace: Namespace,
+    /// `true` when `mem_idx` is an imported/alias re-export rather than a local definition (`W0217`).
+    is_reexport: bool,
+};
+
+/// Single per-file slot inside `ImportMapCache` invalidated only when `(signatures_fingerprint, module_scope)` changes.
+const ImportMapCacheEntry = struct {
+    /// Target `FileId` owning this summary slice (`.none` when unoccupied).
+    file_id: FileId = .none,
+    /// `ResolvedSignaturesArtifact.signatures_fingerprint` at cache insertion.
+    signatures_fingerprint: query_db.Fingerprint128 = query_db.Fingerprint128.ZERO,
+    /// `SymbolTable` root `module_scope` handle active at cache insertion.
+    module_scope: ScopeId = .none,
+    /// Owned contiguous array of non-`private`, non-module exported symbol summaries.
+    exports: []ImportMapExportSummary = &.{},
+    /// Previous (more-recently-used) slot index in the intrusive doubly-linked list (`NONE_SLOT` at head).
+    prev_slot: u32 = NONE_SLOT,
+    /// Next (less-recently-used) slot index in the intrusive doubly-linked list (`NONE_SLOT` at tail).
+    next_slot: u32 = NONE_SLOT,
+    /// `true` when this slot currently holds a live cached entry.
+    is_occupied: bool = false,
+
+    /// Sentinel slot index indicating an absent neighbor or free-list end.
+    const NONE_SLOT: u32 = std.math.maxInt(u32);
+};
+
+/// Dual-bounded $O(1)$ intrusive LRU cache of per-file exported symbol summaries for `completion` and `E0403` `codeAction`.
+const ImportMapCache = struct {
+    /// Backing allocator owning `slots` and per-entry `exports` slices.
+    allocator: std.mem.Allocator,
+    /// Maximum number of cached file entries (`<= MAX_IMPORT_MAP_CACHE_ENTRIES`).
+    max_entries: usize,
+    /// Maximum total byte footprint across all cached `exports` slices (`<= MAX_IMPORT_MAP_CACHE_BYTES`).
+    max_bytes: usize,
+    /// Pre-allocated contiguous slot pool of length `max_entries`.
+    slots: []ImportMapCacheEntry,
+    /// $O(1)$ map from `FileId.asInt()` to occupied slot index in `slots`.
+    file_to_slot: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Most-recently-used head slot (`ImportMapCacheEntry.NONE_SLOT` when empty).
+    mru_head: u32 = ImportMapCacheEntry.NONE_SLOT,
+    /// Least-recently-used tail slot (`ImportMapCacheEntry.NONE_SLOT` when empty).
+    lru_tail: u32 = ImportMapCacheEntry.NONE_SLOT,
+    /// Stack head of unoccupied slot indices (`ImportMapCacheEntry.NONE_SLOT` when full).
+    free_head: u32 = ImportMapCacheEntry.NONE_SLOT,
+    /// Current number of live entries in the cache.
+    entry_count: usize = 0,
+    /// Current total byte footprint (`sum(entry.exports.len * @sizeOf(ImportMapExportSummary))`).
+    total_bytes: usize = 0,
+
+    /// Initializes an `ImportMapCache` using canonical `MAX_IMPORT_MAP_CACHE_*` bounds.
+    fn init(allocator: std.mem.Allocator) !ImportMapCache {
+        const max_entries = MAX_IMPORT_MAP_CACHE_ENTRIES;
+        const slots = try allocator.alloc(ImportMapCacheEntry, max_entries);
+        var i: usize = 0;
+        while (i < max_entries) : (i += 1) {
+            slots[i] = .{
+                .next_slot = if (i + 1 < max_entries)
+                    @intCast(i + 1)
+                else
+                    ImportMapCacheEntry.NONE_SLOT,
+            };
+        }
+        return .{
+            .allocator = allocator,
+            .max_entries = max_entries,
+            .max_bytes = MAX_IMPORT_MAP_CACHE_BYTES,
+            .slots = slots,
+            .free_head = 0,
+        };
+    }
+
+    /// Releases all cached export summary slices, hash map storage, and slot array.
+    fn deinit(self: *ImportMapCache) void {
+        for (self.slots) |*slot| {
+            if (slot.is_occupied and slot.exports.len > 0) {
+                self.allocator.free(slot.exports);
+            }
+        }
+        self.allocator.free(self.slots);
+        self.file_to_slot.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    /// Looks up `(file_id, expected_fp, expected_scope)` in $O(1)$ time and promotes the slot to MRU on hit.
+    fn getMatchingExports(
+        self: *ImportMapCache,
+        file_id: FileId,
+        expected_fp: query_db.Fingerprint128,
+        expected_scope: ScopeId,
+    ) ?[]const ImportMapExportSummary {
+        const slot_idx = self.file_to_slot.get(file_id.asInt()) orelse return null;
+        const slot = &self.slots[slot_idx];
+        if (!slot.is_occupied or !slot.signatures_fingerprint.eql(expected_fp) or slot.module_scope != expected_scope) {
+            return null;
+        }
+        self.promoteSlotToMru(slot_idx);
+        return slot.exports;
+    }
+
+    /// Removes and frees any cached entry for `file_id` in $O(1)$ time.
+    fn removeFile(self: *ImportMapCache, file_id: FileId) void {
+        const kv = self.file_to_slot.fetchRemove(file_id.asInt()) orelse return;
+        self.releaseOccupiedSlot(kv.value);
+    }
+
+    /// Inserts or replaces `file_id`'s exported summary slice, enforcing both entry-count and byte-size LRU caps.
+    fn putCloned(
+        self: *ImportMapCache,
+        file_id: FileId,
+        sig_fp: query_db.Fingerprint128,
+        mod_scope: ScopeId,
+        items: []const ImportMapExportSummary,
+    ) !void {
+        const entry_bytes = items.len * @sizeOf(ImportMapExportSummary);
+        if (self.max_entries == 0 or entry_bytes > self.max_bytes) {
+            self.removeFile(file_id);
+            return;
+        }
+
+        if (self.file_to_slot.contains(file_id.asInt())) {
+            self.removeFile(file_id);
+        }
+
+        while (self.lru_tail != ImportMapCacheEntry.NONE_SLOT and
+            (self.entry_count >= self.max_entries or self.total_bytes + entry_bytes > self.max_bytes))
+        {
+            const victim_slot = self.lru_tail;
+            _ = self.file_to_slot.remove(self.slots[victim_slot].file_id.asInt());
+            self.releaseOccupiedSlot(victim_slot);
+        }
+
+        if (self.free_head == ImportMapCacheEntry.NONE_SLOT) return;
+        const cloned_items: []ImportMapExportSummary = if (items.len > 0)
+            try self.allocator.dupe(ImportMapExportSummary, items)
+        else
+            &.{};
+        errdefer if (cloned_items.len > 0) self.allocator.free(cloned_items);
+
+        const slot_idx = self.free_head;
+        self.free_head = self.slots[slot_idx].next_slot;
+        try self.file_to_slot.put(self.allocator, file_id.asInt(), slot_idx);
+
+        self.slots[slot_idx] = .{
+            .file_id = file_id,
+            .signatures_fingerprint = sig_fp,
+            .module_scope = mod_scope,
+            .exports = cloned_items,
+            .prev_slot = ImportMapCacheEntry.NONE_SLOT,
+            .next_slot = self.mru_head,
+            .is_occupied = true,
+        };
+        if (self.mru_head != ImportMapCacheEntry.NONE_SLOT) {
+            self.slots[self.mru_head].prev_slot = slot_idx;
+        } else {
+            self.lru_tail = slot_idx;
+        }
+        self.mru_head = slot_idx;
+        self.entry_count += 1;
+        self.total_bytes += entry_bytes;
+    }
+
+    /// Moves `slot_idx` to `mru_head` in $O(1)$ time.
+    fn promoteSlotToMru(self: *ImportMapCache, slot_idx: u32) void {
+        if (self.mru_head == slot_idx) return;
+        self.unlinkSlotFromList(slot_idx);
+        self.slots[slot_idx].prev_slot = ImportMapCacheEntry.NONE_SLOT;
+        self.slots[slot_idx].next_slot = self.mru_head;
+        if (self.mru_head != ImportMapCacheEntry.NONE_SLOT) {
+            self.slots[self.mru_head].prev_slot = slot_idx;
+        } else {
+            self.lru_tail = slot_idx;
+        }
+        self.mru_head = slot_idx;
+    }
+
+    /// Unlinks `slot_idx` from the doubly-linked MRU..LRU list in $O(1)$ time.
+    fn unlinkSlotFromList(self: *ImportMapCache, slot_idx: u32) void {
+        const prev_idx = self.slots[slot_idx].prev_slot;
+        const next_idx = self.slots[slot_idx].next_slot;
+        if (prev_idx != ImportMapCacheEntry.NONE_SLOT) {
+            self.slots[prev_idx].next_slot = next_idx;
+        } else {
+            self.mru_head = next_idx;
+        }
+        if (next_idx != ImportMapCacheEntry.NONE_SLOT) {
+            self.slots[next_idx].prev_slot = prev_idx;
+        } else {
+            self.lru_tail = prev_idx;
+        }
+    }
+
+    /// Frees `slot_idx`'s export buffer, updates counters, and pushes `slot_idx` onto `free_head`.
+    fn releaseOccupiedSlot(self: *ImportMapCache, slot_idx: u32) void {
+        if (!self.slots[slot_idx].is_occupied) return;
+        self.unlinkSlotFromList(slot_idx);
+        const freed_bytes = self.slots[slot_idx].exports.len * @sizeOf(ImportMapExportSummary);
+        if (self.slots[slot_idx].exports.len > 0) {
+            self.allocator.free(self.slots[slot_idx].exports);
+        }
+        self.total_bytes -|= freed_bytes;
+        self.entry_count -|= 1;
+        self.slots[slot_idx] = .{
+            .next_slot = self.free_head,
+            .is_occupied = false,
+        };
+        self.free_head = slot_idx;
+    }
+};
+
 // ---------------- LSP Wire Geometry & Records -----------------
 
 /// Zero-based LSP 3.17 `(line, character)` position under the negotiated `PositionEncoding`.
@@ -709,8 +929,10 @@ const CursorTarget = struct {
     type_id: TypeId = .err_ty,
     /// Enclosing top-level `DefId` (`DefId.NONE` when at module top level).
     enclosing_def_id: DefId = .NONE,
-    /// External module `FileId` when cursor rests on an external `mod child;` item.
+    /// External module `FileId` when cursor rests on a header `use` module segment or alias.
     external_mod_file_id: FileId = .none,
+    /// Canonical slash module specifier prefix up to the hovered segment in a header `use` item (`DR-30`).
+    external_mod_spec_text: []const u8 = "",
 };
 
 /// Single intra-file or cross-file reference occurrence with read/write access classification.
@@ -831,6 +1053,8 @@ pub const LspSession = struct {
     outbound_buf: std.Io.Writer.Allocating,
     /// Dual-bounded $O(1)$ LRU cache for semantic token delta snapshots.
     semantic_tokens_cache: SemanticTokensCache,
+    /// Dual-bounded $O(1)$ LRU cache of per-file exported symbol summaries (`ImportMap`).
+    import_map_cache: ImportMapCache,
     /// 256-slot priority pre-drain ring buffer for `$/cancelRequest` IDs.
     canceled_ring: CanceledRequestRing = .{},
     /// Current protocol lifecycle state.
@@ -898,6 +1122,9 @@ pub const LspSession = struct {
         var sem_cache = try SemanticTokensCache.init(allocator);
         errdefer sem_cache.deinit();
 
+        var imp_cache = try ImportMapCache.init(allocator);
+        errdefer imp_cache.deinit();
+
         var vfs = VfsSourceMap.init(allocator, &db.interner);
         vfs.allow_mutable_mmap = (@import("builtin").os.tag != .windows);
 
@@ -911,6 +1138,7 @@ pub const LspSession = struct {
             .turn_arena = BumpArena.init(allocator),
             .outbound_buf = std.Io.Writer.Allocating.init(allocator),
             .semantic_tokens_cache = sem_cache,
+            .import_map_cache = imp_cache,
             .log_writer = log_writer,
         };
     }
@@ -937,6 +1165,7 @@ pub const LspSession = struct {
         if (self.stdlib_repo_prefix) |std_pref| self.allocator.free(std_pref);
         if (self.manifest_path) |m_path| self.allocator.free(m_path);
         if (self.cached_stray_dotfile_dir) |dot_dir| self.allocator.free(dot_dir);
+        self.import_map_cache.deinit();
         self.semantic_tokens_cache.deinit();
         self.outbound_buf.deinit();
         self.turn_arena.deinit();
@@ -1075,6 +1304,10 @@ pub const MAX_CLIENT_URI_MAP_BYTES: usize = 1024 * 1024;
 pub const MAX_SEMANTIC_TOKEN_CACHE_ENTRIES: usize = 64;
 /// Maximum cumulative byte footprint retained in `SemanticTokensCache` (`8 MiB`).
 pub const MAX_SEMANTIC_TOKEN_CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of mounted-file export summaries retained in `ImportMapCache` (`512`).
+pub const MAX_IMPORT_MAP_CACHE_ENTRIES: usize = 512;
+/// Maximum cumulative byte footprint retained in `ImportMapCache` (`8 MiB`).
+pub const MAX_IMPORT_MAP_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum number of `CompletionItem`s returned by `textDocument/completion` (`256`).
 pub const MAX_COMPLETION_ITEMS: usize = 256;
 /// Maximum number of `SymbolInformation` items returned by `workspace/symbol` (`256`).
@@ -1304,7 +1537,7 @@ const CFG_KEY_SPEC_MAP = std.StaticStringMap(CfgKeySpec).initComptime(.{
         "cfg",
         CfgKeySpec{
             .kind = .namespace,
-            .signature = "mod cfg",
+            .signature = "@cfg(cfg.<key>)",
             .summary = "Compile-time build configuration and package feature namespace inside `@cfg(…)` predicates.",
         },
     },
@@ -1312,7 +1545,7 @@ const CFG_KEY_SPEC_MAP = std.StaticStringMap(CfgKeySpec).initComptime(.{
         "core",
         CfgKeySpec{
             .kind = .namespace,
-            .signature = "mod core",
+            .signature = "@cfg(core.<key>)",
             .summary = "Built-in root namespace qualifier inside `@cfg(…)` predicates.",
         },
     },
@@ -1385,7 +1618,7 @@ const CFG_KEY_SPEC_MAP = std.StaticStringMap(CfgKeySpec).initComptime(.{
         "target",
         CfgKeySpec{
             .kind = .namespace,
-            .signature = "mod target",
+            .signature = "@cfg(target.<key>)",
             .summary = "Compile-time target platform descriptor namespace (`os`, `arch`, `abi`, " ++
                 "`endian`, `ptr_width`, `cpu_has`) inside `@cfg(…)` predicates.",
         },
@@ -1406,14 +1639,6 @@ const CFG_KEY_SPEC_MAP = std.StaticStringMap(CfgKeySpec).initComptime(.{
             .summary = "Evaluates to `true` when compiling `test` and `bench` blocks (`corex test` / `corex bench`).",
         },
     },
-});
-
-/// $O(1)$ set of hub module basenames whose `mod child;` files reside directly in `parent_dir`.
-const HUB_MODULE_BASENAME_SET = std.StaticStringMap(void).initComptime(.{
-    .{ "lib.cx", {} },
-    .{ "main.cx", {} },
-    .{ "mod.cx", {} },
-    .{ "root.cx", {} },
 });
 
 /// $O(1)$ set of built-in root module namespace identifiers highlighted as `defaultLibrary` namespaces.
@@ -1481,6 +1706,163 @@ const DERIVE_FALLBACK_TRAIT_MAP = std.StaticStringMap(StdCoreSymbolSpec).initCom
     .{ "From", StdCoreSymbolSpec{ .submod_name = "", .symbol_name = "FromError" } },
     .{ "Hash", StdCoreSymbolSpec{ .submod_name = "", .symbol_name = "Hash" } },
     .{ "Serialize", StdCoreSymbolSpec{ .submod_name = "serde", .symbol_name = "Serialize" } },
+});
+
+/// $O(1)$ lookup table mapping LaTeX math symbol commands (`\cmd`) to monochrome UTF-8 Unicode glyphs.
+const LATEX_MATH_SYMBOL_MAP = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "Delta", "Δ" },
+    .{ "Gamma", "Γ" },
+    .{ "Lambda", "Λ" },
+    .{ "Leftarrow", "⇐" },
+    .{ "Leftrightarrow", "⇔" },
+    .{ "Omega", "Ω" },
+    .{ "Phi", "Φ" },
+    .{ "Pi", "Π" },
+    .{ "Psi", "Ψ" },
+    .{ "Rightarrow", "⇒" },
+    .{ "Sigma", "Σ" },
+    .{ "Theta", "Θ" },
+    .{ "Xi", "Ξ" },
+    .{ "alpha", "α" },
+    .{ "approx", "≈" },
+    .{ "beta", "β" },
+    .{ "cap", "∩" },
+    .{ "cdot", "·" },
+    .{ "cdots", "⋯" },
+    .{ "chi", "χ" },
+    .{ "cong", "≅" },
+    .{ "cup", "∪" },
+    .{ "delta", "δ" },
+    .{ "div", "÷" },
+    .{ "dots", "…" },
+    .{ "emptyset", "∅" },
+    .{ "epsilon", "ϵ" },
+    .{ "equiv", "≡" },
+    .{ "eta", "η" },
+    .{ "exists", "∃" },
+    .{ "forall", "∀" },
+    .{ "gamma", "γ" },
+    .{ "ge", "≥" },
+    .{ "geq", "≥" },
+    .{ "gg", "≫" },
+    .{ "iff", "⇔" },
+    .{ "implies", "⇒" },
+    .{ "in", "∈" },
+    .{ "infty", "∞" },
+    .{ "int", "∫" },
+    .{ "iota", "ι" },
+    .{ "kappa", "κ" },
+    .{ "lambda", "λ" },
+    .{ "land", "∧" },
+    .{ "langle", "⟨" },
+    .{ "lceil", "⌈" },
+    .{ "ldots", "…" },
+    .{ "le", "≤" },
+    .{ "leftarrow", "←" },
+    .{ "leftrightarrow", "↔" },
+    .{ "leq", "≤" },
+    .{ "lfloor", "⌊" },
+    .{ "ll", "≪" },
+    .{ "lnot", "¬" },
+    .{ "lor", "∨" },
+    .{ "mapsto", "↦" },
+    .{ "mid", "∣" },
+    .{ "mp", "∓" },
+    .{ "mu", "μ" },
+    .{ "nabla", "∇" },
+    .{ "ne", "≠" },
+    .{ "neg", "¬" },
+    .{ "neq", "≠" },
+    .{ "ni", "∋" },
+    .{ "notin", "∉" },
+    .{ "nu", "ν" },
+    .{ "omega", "ω" },
+    .{ "oplus", "⊕" },
+    .{ "otimes", "⊗" },
+    .{ "parallel", "∥" },
+    .{ "partial", "∂" },
+    .{ "phi", "ϕ" },
+    .{ "pi", "π" },
+    .{ "pm", "±" },
+    .{ "prod", "∏" },
+    .{ "propto", "∝" },
+    .{ "psi", "ψ" },
+    .{ "quad", "  " },
+    .{ "qquad", "    " },
+    .{ "rangle", "⟩" },
+    .{ "rceil", "⌉" },
+    .{ "rfloor", "⌋" },
+    .{ "rho", "ρ" },
+    .{ "rightarrow", "→" },
+    .{ "sigma", "σ" },
+    .{ "sim", "∼" },
+    .{ "simeq", "≃" },
+    .{ "subset", "⊂" },
+    .{ "subseteq", "⊆" },
+    .{ "sum", "∑" },
+    .{ "supset", "⊃" },
+    .{ "supseteq", "⊇" },
+    .{ "tau", "τ" },
+    .{ "theta", "θ" },
+    .{ "times", "×" },
+    .{ "to", "→" },
+    .{ "upsilon", "υ" },
+    .{ "varepsilon", "ε" },
+    .{ "varnothing", "∅" },
+    .{ "varphi", "φ" },
+    .{ "vartheta", "ϑ" },
+    .{ "vee", "∨" },
+    .{ "wedge", "∧" },
+    .{ "xi", "ξ" },
+    .{ "zeta", "ζ" },
+});
+
+/// $O(1)$ set of standard upright LaTeX operator names (`\log`, `\min`, `\max`, `\sin`, `\cos`, …).
+const LATEX_UPRIGHT_FN_SET = std.StaticStringMap(void).initComptime(.{
+    .{ "arccos", {} },
+    .{ "arcsin", {} },
+    .{ "arctan", {} },
+    .{ "arg", {} },
+    .{ "bmod", {} },
+    .{ "cos", {} },
+    .{ "cosh", {} },
+    .{ "cot", {} },
+    .{ "deg", {} },
+    .{ "det", {} },
+    .{ "dim", {} },
+    .{ "exp", {} },
+    .{ "gcd", {} },
+    .{ "hom", {} },
+    .{ "inf", {} },
+    .{ "ker", {} },
+    .{ "lcm", {} },
+    .{ "lg", {} },
+    .{ "lim", {} },
+    .{ "liminf", {} },
+    .{ "limsup", {} },
+    .{ "ln", {} },
+    .{ "log", {} },
+    .{ "max", {} },
+    .{ "min", {} },
+    .{ "mod", {} },
+    .{ "Pr", {} },
+    .{ "sec", {} },
+    .{ "sin", {} },
+    .{ "sinh", {} },
+    .{ "sup", {} },
+    .{ "tan", {} },
+    .{ "tanh", {} },
+});
+
+/// $O(1)$ lookup table mapping `\mathbb{X}` letters to Unicode blackboard-bold glyphs.
+const LATEX_BLACKBOARD_MAP = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "B", "𝔹" },
+    .{ "C", "ℂ" },
+    .{ "F", "𝔽" },
+    .{ "N", "ℕ" },
+    .{ "Q", "ℚ" },
+    .{ "R", "ℝ" },
+    .{ "Z", "ℤ" },
 });
 
 /// $O(1)$ hover documentation catalog for built-in `@attribute` keys in `type_system.BUILTIN_ATTRIBUTE_MAP`.
@@ -3375,6 +3757,112 @@ fn appendPercentDecodedNormalized(
     }
 }
 
+/// Normalizes `\` -> `/`, lowercases Windows drive letters, and lexically collapses `.` and `..` segments.
+fn normalizeLexicalPosixPathAlloc(
+    allocator: std.mem.Allocator,
+    raw_input: []const u8,
+    is_unc_authority: bool,
+) ![]u8 {
+    if (raw_input.len == 0) return allocator.dupe(u8, "");
+
+    var slash_buf = try allocator.alloc(u8, raw_input.len);
+    defer allocator.free(slash_buf);
+    for (raw_input, 0..) |ch_b, idx| {
+        slash_buf[idx] = if (ch_b == '\\') '/' else ch_b;
+    }
+
+    var view: []const u8 = slash_buf;
+    var win_drive_letter: u8 = 0;
+    var has_win_drive_slash = false;
+    var is_posix_abs = false;
+    var unc_root: []const u8 = "";
+
+    if (!is_unc_authority and view.len >= 3 and view[0] == '/' and
+        std.ascii.isAlphabetic(view[1]) and view[2] == ':')
+    {
+        win_drive_letter = std.ascii.toLower(view[1]);
+        view = view[3..];
+        has_win_drive_slash = view.len == 0 or view[0] == '/';
+    } else if (!is_unc_authority and view.len >= 2 and
+        std.ascii.isAlphabetic(view[0]) and view[1] == ':')
+    {
+        win_drive_letter = std.ascii.toLower(view[0]);
+        view = view[2..];
+        has_win_drive_slash = view.len > 0 and view[0] == '/';
+    } else if (is_unc_authority or (view.len > 2 and view[0] == '/' and view[1] == '/' and view[2] != '/')) {
+        const after_unc = view[2..];
+        if (std.mem.indexOfScalar(u8, after_unc, '/')) |server_sl| {
+            const after_server = after_unc[server_sl + 1 ..];
+            if (after_server.len > 0) {
+                if (std.mem.indexOfScalar(u8, after_server, '/')) |share_sl| {
+                    const root_end = 2 + server_sl + 1 + share_sl;
+                    unc_root = view[0..root_end];
+                    view = view[root_end..];
+                } else {
+                    unc_root = view;
+                    view = "";
+                }
+            } else {
+                unc_root = view[0 .. 2 + server_sl];
+                view = "";
+            }
+        } else {
+            unc_root = view;
+            view = "";
+        }
+    } else if (view[0] == '/') {
+        is_posix_abs = true;
+    }
+
+    const is_rooted = (win_drive_letter != 0) or (unc_root.len > 0) or is_posix_abs;
+    var seg_stack: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer seg_stack.deinit(allocator);
+
+    var seg_it = std.mem.splitScalar(u8, view, '/');
+    while (seg_it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (seg_stack.items.len > 0 and
+                !std.mem.eql(u8, seg_stack.items[seg_stack.items.len - 1], ".."))
+            {
+                _ = seg_stack.pop();
+            } else if (!is_rooted) {
+                try seg_stack.append(allocator, "..");
+            }
+            continue;
+        }
+        try seg_stack.append(allocator, seg);
+    }
+
+    var out_buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out_buf.deinit(allocator);
+
+    if (win_drive_letter != 0) {
+        try out_buf.append(allocator, win_drive_letter);
+        try out_buf.append(allocator, ':');
+        if (seg_stack.items.len == 0) {
+            if (has_win_drive_slash) try out_buf.append(allocator, '/');
+            return out_buf.toOwnedSlice(allocator);
+        }
+        try out_buf.append(allocator, '/');
+    } else if (unc_root.len > 0) {
+        try out_buf.appendSlice(allocator, unc_root);
+        if (seg_stack.items.len == 0) return out_buf.toOwnedSlice(allocator);
+        try out_buf.append(allocator, '/');
+    } else if (is_posix_abs) {
+        try out_buf.append(allocator, '/');
+        if (seg_stack.items.len == 0) return out_buf.toOwnedSlice(allocator);
+    } else if (seg_stack.items.len == 0) {
+        return allocator.dupe(u8, ".");
+    }
+
+    for (seg_stack.items, 0..) |seg, idx| {
+        if (idx > 0) try out_buf.append(allocator, '/');
+        try out_buf.appendSlice(allocator, seg);
+    }
+    return out_buf.toOwnedSlice(allocator);
+}
+
 /// Extracts `params.textDocument.uri` and validates `1 <= uri.len <= MAX_LSP_URI_BYTES`, or emits `-32602`.
 fn extractValidatedRequestUri(
     session: *LspSession,
@@ -3736,7 +4224,14 @@ fn mountWorkspaceCoreStdlibLazy(
             defer session.allocator.free(exe_dir);
             const rel_parents = [_][]const u8{ "..", "../..", "../../.." };
             for (rel_parents) |rel_up| {
-                const cand_prefix = try std.fmt.allocPrint(session.allocator, "{s}/{s}/", .{ exe_dir, rel_up });
+                const raw_dir = try std.fmt.allocPrint(session.allocator, "{s}/{s}", .{ exe_dir, rel_up });
+                defer session.allocator.free(raw_dir);
+                const norm_dir = try normalizeLexicalPosixPathAlloc(session.allocator, raw_dir, false);
+                defer session.allocator.free(norm_dir);
+                const cand_prefix = if (norm_dir.len == 0 or std.mem.endsWith(u8, norm_dir, "/"))
+                    try session.allocator.dupe(u8, norm_dir)
+                else
+                    try std.fmt.allocPrint(session.allocator, "{s}/", .{norm_dir});
                 const cand_core = try std.fmt.allocPrint(session.allocator, "{s}core/lib.cx", .{cand_prefix});
                 if (session.vfs.resolveOrCreatePath(session.io, cand_core, .std_core)) |fid| {
                     prefix_opt = cand_prefix;
@@ -4290,8 +4785,10 @@ fn handleInitializeRequest(
     try body_writer.writeAll(",\"documentFormattingProvider\":true,\"documentRangeFormattingProvider\":true");
     try body_writer.writeAll(",\"renameProvider\":{\"prepareProvider\":true}");
     try body_writer.writeAll(
-        ",\"workspace\":{\"fileOperations\":{\"willRename\":{\"filters\":[{\"scheme\":\"file\"," ++
-            "\"pattern\":{\"glob\":\"**/*.cx\",\"matches\":\"file\"}}]}}}}",
+        ",\"workspace\":{\"fileOperations\":{\"willRename\":{\"filters\":[" ++
+            "{\"scheme\":\"file\",\"pattern\":{\"glob\":\"**/*.cx\",\"matches\":\"file\"}}," ++
+            "{\"scheme\":\"file\",\"pattern\":{\"glob\":\"**/*\",\"matches\":\"folder\"}}" ++
+            "]}}}}",
     );
     try body_writer.writeAll(",\"serverInfo\":{\"name\":\"corex-lsp\",\"version\":\"0.1.0\"}}}");
     try flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
@@ -5252,6 +5749,213 @@ fn writeSingleLspDiagnosticJson(
     try writer.writeByte('}');
 }
 
+/// Compares `LspRange` items strictly by `(start.line ASC, start.character ASC)`.
+fn isLspRangeBefore(_: void, lhs_rng: LspRange, rhs_rng: LspRange) bool {
+    if (lhs_rng.start.line != rhs_rng.start.line) return lhs_rng.start.line < rhs_rng.start.line;
+    return lhs_rng.start.character < rhs_rng.start.character;
+}
+
+/// Appends `tok_range` to `out_ranges` when single-line, non-empty, and not yet present in `seen_keys`.
+fn appendUniqueSingleLineRange(
+    arena_alloc: std.mem.Allocator,
+    seen_keys: *std.AutoHashMapUnmanaged(u64, void),
+    out_ranges: *std.ArrayListUnmanaged(LspRange),
+    tok_range: LspRange,
+) !void {
+    if (tok_range.start.line != tok_range.end.line or tok_range.end.character <= tok_range.start.character) {
+        return;
+    }
+    const dedup_key: u64 = (@as(u64, tok_range.start.line) << 32) | @as(u64, tok_range.start.character);
+    const gop = try seen_keys.getOrPut(arena_alloc, dedup_key);
+    if (!gop.found_existing) {
+        try out_ranges.append(arena_alloc, tok_range);
+    }
+}
+
+/// Emits `tok_idx` into `out_ranges` when `sym_idx` is a `0`-use local or parameter binding (`!= "self"`).
+fn tryAppendUnusedBinderToken(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    file_id: FileId,
+    parsed_art: *const query_db.ParsedCstArtifact,
+    sym_idx: SymbolIndex,
+    tok_idx: TokenIndex,
+    seen_keys: *std.AutoHashMapUnmanaged(u64, void),
+    out_ranges: *std.ArrayListUnmanaged(LspRange),
+) !void {
+    if (sym_idx.isNone() or sym_idx.asInt() >= session.db.symbol_table.countSymbols()) return;
+    if (tok_idx.isNone() or tok_idx.asInt() >= parsed_art.token_buffer.countTokens()) return;
+    const sym = session.db.symbol_table.getSymbol(sym_idx).*;
+    if (sym.kind != .local_let_sym and sym.kind != .local_var_sym and sym.kind != .param_sym) return;
+    if (sym.flags.is_used or sym.flags.is_builtin or sym.flags.is_prototype_only) return;
+    if (sym.name_text.len == 0 or std.mem.eql(u8, sym.name_text, "self")) return;
+
+    const tok_rec = parsed_art.token_buffer.getToken(tok_idx);
+    if (tok_rec.flags.is_synthesized or tok_rec.byte_len == 0) return;
+    if (!symbol_resolver.isIdentifierToken(tok_rec.kind)) return;
+
+    try appendUniqueSingleLineRange(
+        arena_alloc,
+        seen_keys,
+        out_ranges,
+        spanToLspRange(
+            session,
+            file_id,
+            Span.init(file_id, tok_rec.byte_offset, tok_rec.byte_offset +| tok_rec.byte_len),
+        ),
+    );
+}
+
+/// Collects deduplicated, top-to-bottom sorted single-line `LspRange` JSON objects for `0`-use bindings in `file_id`.
+fn collectUnusedBinderRangesJson(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    file_id: FileId,
+) ![]const u8 {
+    var out_writer_alloc = std.Io.Writer.Allocating.init(arena_alloc);
+    const writer = &out_writer_alloc.writer;
+    try writer.writeByte('[');
+
+    const src = getLiveDocumentSource(session, file_id) orelse {
+        try writer.writeByte(']');
+        return out_writer_alloc.written();
+    };
+
+    const entries_raw = blk_entries: {
+        const tree = session.db.extractItemTree(file_id) catch {
+            try writer.writeByte(']');
+            return out_writer_alloc.written();
+        };
+        break :blk_entries try arena_alloc.dupe(query_db.ItemTreeEntry, tree.entries);
+    };
+
+    var seen_keys: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    var collected_ranges: std.ArrayListUnmanaged(LspRange) = .empty;
+
+    // [1] Collect `0`-use Pass-2 body-local AST declarations (`.bind_pat`, `.bind_sub_pat`, `.walrus_expr`)
+    //     and CST-only binder tokens (`catch |err|`, `errdefer |err|`, `for item, idx`, closure `|p|`):
+    for (entries_raw) |entry| {
+        switch (entry.kind) {
+            .file_cfg_decl, .use_decl, .ffi_extern_block => continue,
+            else => {},
+        }
+        if (session.db.symbol_table.def_to_symbol.get(entry.def_id.asInt())) |owner_sym_idx| {
+            if (owner_sym_idx.asInt() < session.db.symbol_table.countSymbols() and
+                session.db.symbol_table.getSymbol(owner_sym_idx).flags.is_prototype_only)
+            {
+                continue;
+            }
+        }
+        const side_tables = (session.db.getDefSideTables(entry.def_id) catch null) orelse continue;
+        const parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse break;
+        const tok_count = parsed_art.token_buffer.countTokens();
+        const ast_limit = @min(side_tables.ast_end, @as(u32, @intCast(parsed_art.ast_arena.countNodes())));
+
+        var ast_raw = side_tables.ast_start;
+        while (ast_raw < ast_limit) : (ast_raw += 1) {
+            const ast_id = NodeIndex.fromInt(ast_raw);
+            const ast_tag = parsed_art.ast_arena.getNode(ast_id).tag;
+            if (ast_tag != .bind_pat and ast_tag != .bind_sub_pat and ast_tag != .walrus_expr) continue;
+            try tryAppendUnusedBinderToken(
+                session,
+                arena_alloc,
+                file_id,
+                parsed_art,
+                side_tables.getNodeSymbol(ast_id),
+                resolveAstNodeFocalToken(parsed_art, ast_id),
+                &seen_keys,
+                &collected_ranges,
+            );
+        }
+
+        for (side_tables.binder_tokens) |binder_tok| {
+            const resolved_tok = side_tables.resolveBinderToken(&parsed_art.ast_arena, tok_count, binder_tok) orelse continue;
+            try tryAppendUnusedBinderToken(
+                session,
+                arena_alloc,
+                file_id,
+                parsed_art,
+                binder_tok.sym_idx,
+                resolved_tok,
+                &seen_keys,
+                &collected_ranges,
+            );
+        }
+    }
+
+    // [2] Collect `0`-use Pass-1 function/method/test/bench parameters (`param_sym` in `fn_sym.target_scope`),
+    //     skipping bodyless prototypes (`trait` / `extern`) and multi-target `impl` clones used in any target:
+    if (session.db.getFileLiveSymbolBounds(file_id)) |bounds| {
+        var used_param_bytes: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var scan_raw = bounds.sym_start;
+        while (scan_raw < bounds.sym_end and scan_raw < session.db.symbol_table.countSymbols()) : (scan_raw += 1) {
+            const scan_sym = session.db.symbol_table.getSymbol(SymbolIndex.fromInt(scan_raw)).*;
+            if (scan_sym.kind == .param_sym and scan_sym.decl_span.file_id == file_id and scan_sym.flags.is_used) {
+                try used_param_bytes.put(arena_alloc, scan_sym.decl_span.start_byte, {});
+            }
+        }
+
+        var sym_raw = bounds.sym_start;
+        while (sym_raw < bounds.sym_end and sym_raw < session.db.symbol_table.countSymbols()) : (sym_raw += 1) {
+            const fn_sym_idx = SymbolIndex.fromInt(sym_raw);
+            if ((session.db.symbol_table.impl_member_target_ord.get(fn_sym_idx.asInt()) orelse 0) > 0) {
+                continue;
+            }
+            const fn_sym = session.db.symbol_table.getSymbol(fn_sym_idx).*;
+            if (fn_sym.kind != .fn_sym or fn_sym.decl_span.file_id != file_id or fn_sym.flags.is_imported) continue;
+            if (fn_sym.flags.is_prototype_only or fn_sym.flags.is_extern or fn_sym.target_scope.isNone()) continue;
+
+            for (session.db.symbol_table.getScopeMembers(fn_sym.target_scope)) |param_idx| {
+                const param_sym = session.db.symbol_table.getSymbol(param_idx).*;
+                if (param_sym.kind != .param_sym) continue;
+                if (param_sym.flags.is_used or param_sym.flags.is_builtin or param_sym.flags.is_prototype_only) continue;
+                if (used_param_bytes.contains(param_sym.decl_span.start_byte)) continue;
+                if (param_sym.name_text.len == 0 or std.mem.eql(u8, param_sym.name_text, "self")) continue;
+
+                var parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse break;
+                const live_span = (resolveLiveSymbolDeclSpanFast(
+                    session,
+                    param_idx,
+                    file_id,
+                    src,
+                    parsed_art,
+                ) catch null) orelse continue;
+                parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse break;
+                if (live_span.file_id != file_id) continue;
+
+                const decl_tok = findExactTokenAtByteOffset(&parsed_art.token_buffer, live_span.start_byte) orelse continue;
+                if (decl_tok.asInt() >= parsed_art.token_buffer.countTokens()) continue;
+                const decl_rec = parsed_art.token_buffer.getToken(decl_tok);
+                if (decl_rec.flags.is_synthesized or decl_rec.byte_len == 0) continue;
+                const decl_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, decl_tok);
+                if (!std.mem.eql(u8, param_sym.name_text, decl_lex)) continue;
+
+                try appendUniqueSingleLineRange(
+                    arena_alloc,
+                    &seen_keys,
+                    &collected_ranges,
+                    spanToLspRange(
+                        session,
+                        file_id,
+                        Span.init(file_id, decl_rec.byte_offset, decl_rec.byte_offset +| decl_rec.byte_len),
+                    ),
+                );
+            }
+        }
+    }
+
+    if (collected_ranges.items.len > 1) {
+        std.mem.sort(LspRange, collected_ranges.items, {}, isLspRangeBefore);
+    }
+    for (collected_ranges.items, 0..) |rng, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writeLspRangeJson(writer, rng);
+    }
+
+    try writer.writeByte(']');
+    return out_writer_alloc.written();
+}
+
 /// Pushes a `textDocument/publishDiagnostics` notification for `file_id` onto `out_writer`.
 fn publishDiagnosticsNotification(
     session: *LspSession,
@@ -5264,6 +5968,7 @@ fn publishDiagnosticsNotification(
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
+    const unused_json = try collectUnusedBinderRangesJson(session, arena_alloc, file_id);
     const uri_str = try resolveOutboundUri(session, arena_alloc, file_id);
 
     session.outbound_buf.clearRetainingCapacity();
@@ -5278,7 +5983,9 @@ fn publishDiagnosticsNotification(
         if (i > 0) try body_writer.writeByte(',');
         try writeSingleLspDiagnosticJson(session, arena_alloc, file_id, entry.diag, body_writer);
     }
-    try body_writer.writeAll("]}}");
+    try body_writer.writeAll("],\"unusedRanges\":");
+    try body_writer.writeAll(unused_json);
+    try body_writer.writeAll("}}");
     try flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
 }
 
@@ -5299,11 +6006,12 @@ fn handlePullDiagnosticRequest(
         const body_writer = &session.outbound_buf.writer;
         try body_writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
         try writeJsonRpcId(body_writer, rpc_id);
-        try body_writer.writeAll(",\"result\":{\"kind\":\"full\",\"items\":[]}}");
+        try body_writer.writeAll(",\"result\":{\"kind\":\"full\",\"items\":[],\"unusedRanges\":[]}}");
         return flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
     }
 
     const collected = try collectFileDiagnostics(session, arena_alloc, fid);
+    const unused_json = try collectUnusedBinderRangesJson(session, arena_alloc, fid);
     var items_alloc_writer = std.Io.Writer.Allocating.init(arena_alloc);
     const items_writer = &items_alloc_writer.writer;
     try items_writer.writeByte('[');
@@ -5314,7 +6022,11 @@ fn handlePullDiagnosticRequest(
     try items_writer.writeByte(']');
     const items_json = items_alloc_writer.written();
 
-    const digest = Fingerprint128.hashBytes(items_json);
+    var hash_payload = try arena_alloc.alloc(u8, items_json.len + 1 + unused_json.len);
+    @memcpy(hash_payload[0..items_json.len], items_json);
+    hash_payload[items_json.len] = '|';
+    @memcpy(hash_payload[items_json.len + 1 ..], unused_json);
+    const digest = Fingerprint128.hashBytes(hash_payload);
     var hex_result_id: [32]u8 = undefined;
     _ = std.fmt.bufPrint(&hex_result_id, "{x:0>16}{x:0>16}", .{ digest.high, digest.low }) catch unreachable;
 
@@ -5331,6 +6043,8 @@ fn handlePullDiagnosticRequest(
         try writeJsonString(body_writer, &hex_result_id);
         try body_writer.writeAll(",\"items\":");
         try body_writer.writeAll(items_json);
+        try body_writer.writeAll(",\"unusedRanges\":");
+        try body_writer.writeAll(unused_json);
         try body_writer.writeAll("}}");
     }
     try flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
@@ -5652,6 +6366,128 @@ fn isInterpHoleBefore(_: void, lhs_hole: type_system.InterpHoleSpec, rhs_hole: t
     return lhs_hole.rel_brace_close_byte > rhs_hole.rel_brace_close_byte;
 }
 
+/// Computes the byte length of a `\` escape sequence starting at `src[esc_start]` inside `[esc_start, limit)`.
+fn measureStringEscapeByteLen(src: []const u8, esc_start: usize, limit: usize) usize {
+    if (esc_start + 1 >= limit) return 1;
+    const next_ch = src[esc_start + 1];
+    if (next_ch == 'x') {
+        var hex_end = esc_start + 2;
+        var digits: usize = 0;
+        while (hex_end < limit and digits < 2 and std.ascii.isHex(src[hex_end])) : ({
+            hex_end += 1;
+            digits += 1;
+        }) {}
+        return hex_end - esc_start;
+    }
+    if (next_ch == 'u' and esc_start + 2 < limit and src[esc_start + 2] == '{') {
+        var brace_cur = esc_start + 3;
+        while (brace_cur < limit and src[brace_cur] != '}' and src[brace_cur] != '\n' and src[brace_cur] != '\r') : (brace_cur += 1) {}
+        if (brace_cur < limit and src[brace_cur] == '}') {
+            return (brace_cur + 1) - esc_start;
+        }
+        return brace_cur - esc_start;
+    }
+    if (next_ch == '\r' and esc_start + 2 < limit and src[esc_start + 2] == '\n') {
+        return 3;
+    }
+    const cp_bytes: usize = std.unicode.utf8ByteSequenceLength(next_ch) catch 1;
+    return @min(1 + cp_bytes, limit - esc_start);
+}
+
+/// Emits `SEM_TOK_STRING` spans across `[seg_start, seg_end)`, skipping `\` and `{{`/`}}` escapes so TextMate escape colors show.
+fn appendStringLiteralSemanticSpansSkippingEscapes(
+    arena_alloc: std.mem.Allocator,
+    src: []const u8,
+    line_idx: *const LineIndex,
+    encoding: PositionEncoding,
+    seg_start: u32,
+    seg_end: u32,
+    is_raw: bool,
+    is_fmt: bool,
+    range_filter: ?LspRange,
+    out_tokens: *std.ArrayListUnmanaged(RawSemanticToken),
+) !void {
+    if (seg_end <= seg_start or seg_start >= src.len) return;
+    if (is_raw) {
+        return appendSplitSemanticSpan(
+            arena_alloc,
+            src,
+            line_idx,
+            encoding,
+            seg_start,
+            seg_end,
+            SEM_TOK_STRING,
+            0,
+            range_filter,
+            out_tokens,
+        );
+    }
+
+    const clamped_end: usize = @min(@as(usize, seg_end), src.len);
+    var run_start: usize = seg_start;
+    var cursor: usize = seg_start;
+
+    while (cursor < clamped_end) {
+        const ch_val = src[cursor];
+        if (is_fmt and cursor + 1 < clamped_end and
+            ((ch_val == '{' and src[cursor + 1] == '{') or (ch_val == '}' and src[cursor + 1] == '}')))
+        {
+            if (run_start < cursor) {
+                try appendSplitSemanticSpan(
+                    arena_alloc,
+                    src,
+                    line_idx,
+                    encoding,
+                    @intCast(run_start),
+                    @intCast(cursor),
+                    SEM_TOK_STRING,
+                    0,
+                    range_filter,
+                    out_tokens,
+                );
+            }
+            cursor += 2;
+            run_start = cursor;
+            continue;
+        }
+        if (ch_val == '\\' and cursor + 1 < clamped_end) {
+            if (run_start < cursor) {
+                try appendSplitSemanticSpan(
+                    arena_alloc,
+                    src,
+                    line_idx,
+                    encoding,
+                    @intCast(run_start),
+                    @intCast(cursor),
+                    SEM_TOK_STRING,
+                    0,
+                    range_filter,
+                    out_tokens,
+                );
+            }
+            cursor += measureStringEscapeByteLen(src, cursor, clamped_end);
+            run_start = cursor;
+            continue;
+        }
+        cursor += 1;
+    }
+
+    if (run_start < clamped_end) {
+        try appendSplitSemanticSpan(
+            arena_alloc,
+            src,
+            line_idx,
+            encoding,
+            @intCast(run_start),
+            @intCast(clamped_end),
+            SEM_TOK_STRING,
+            0,
+            range_filter,
+            out_tokens,
+        );
+    }
+}
+
 /// Recursively emits non-overlapping semantic spans across `[seg_start, seg_end)` of an `f"…"` literal and its nested holes.
 fn appendFmtSegmentSemanticSpans(
     session: *LspSession,
@@ -5671,18 +6507,7 @@ fn appendFmtSegmentSemanticSpans(
     if (@as(usize, body_start) + 1 < src.len and src[body_start] == 'f' and
         (src[body_start + 1] == '"' or src[body_start + 1] == '#'))
     {
-        try appendSplitSemanticSpan(
-            arena_alloc,
-            src,
-            line_idx,
-            session.position_encoding,
-            body_start,
-            body_start + 1,
-            SEM_TOK_OPERATOR,
-            0,
-            range_filter,
-            out_tokens,
-        );
+        // Leave leading `f` un-overridden so TextMate `storage.type.string.corex` styles prefixes distinctly from operators:
         body_start += 1;
     }
     if (body_start >= seg_end) return;
@@ -5691,15 +6516,15 @@ fn appendFmtSegmentSemanticSpans(
         if (sorted_holes.len == 0 and depth == 0 and std.mem.indexOfScalar(u8, body_slice, '\n') == null) {
             return;
         }
-        try appendSplitSemanticSpan(
+        try appendStringLiteralSemanticSpansSkippingEscapes(
             arena_alloc,
             src,
             line_idx,
             session.position_encoding,
             body_start,
             seg_end,
-            SEM_TOK_STRING,
-            0,
+            false,
+            true,
             range_filter,
             out_tokens,
         );
@@ -5717,17 +6542,17 @@ fn appendFmtSegmentSemanticSpans(
         const close_abs = raw_close;
         const close_inclusive = @min(close_abs +| 1, seg_end);
 
-        // [1] Emit preceding string literal text segment `[str_seg_start .. open_abs]`:
+        // [1] Emit preceding string literal text segment `[str_seg_start .. open_abs]` skipping escapes:
         if (str_seg_start < open_abs) {
-            try appendSplitSemanticSpan(
+            try appendStringLiteralSemanticSpansSkippingEscapes(
                 arena_alloc,
                 src,
                 line_idx,
                 session.position_encoding,
                 str_seg_start,
                 open_abs,
-                SEM_TOK_STRING,
-                0,
+                false,
+                true,
                 range_filter,
                 out_tokens,
             );
@@ -5904,17 +6729,17 @@ fn appendFmtSegmentSemanticSpans(
         str_seg_start = close_inclusive;
     }
 
-    // [5] Emit trailing string literal text segment `[str_seg_start .. seg_end]`:
+    // [5] Emit trailing string literal text segment `[str_seg_start .. seg_end]` skipping escapes:
     if (str_seg_start < seg_end) {
-        try appendSplitSemanticSpan(
+        try appendStringLiteralSemanticSpansSkippingEscapes(
             arena_alloc,
             src,
             line_idx,
             session.position_encoding,
             str_seg_start,
             seg_end,
-            SEM_TOK_STRING,
-            0,
+            false,
+            true,
             range_filter,
             out_tokens,
         );
@@ -6871,6 +7696,7 @@ fn computeSemanticTokensData(
             std.mem.indexOfScalar(u8, lexeme, '\n') != null)
         {
             is_prev_at = false;
+            const is_raw_str = std.mem.startsWith(u8, lexeme, "br") or std.mem.startsWith(u8, lexeme, "r");
             const prefix_len: u32 = if (std.mem.startsWith(u8, lexeme, "br") and
                 lexeme.len > 2 and (lexeme[2] == '"' or lexeme[2] == '#'))
                 2
@@ -6879,29 +7705,16 @@ fn computeSemanticTokensData(
                 1
             else
                 0;
-            if (prefix_len > 0) {
-                try appendSplitSemanticSpan(
-                    arena_alloc,
-                    src,
-                    line_idx,
-                    session.position_encoding,
-                    tok_start,
-                    tok_start + prefix_len,
-                    SEM_TOK_OPERATOR,
-                    0,
-                    range_opt,
-                    &raw_tokens,
-                );
-            }
-            try appendSplitSemanticSpan(
+            // Leave leading `b`/`r`/`br` prefix un-overridden for TextMate `storage.type.string.corex`, and skip escapes:
+            try appendStringLiteralSemanticSpansSkippingEscapes(
                 arena_alloc,
                 src,
                 line_idx,
                 session.position_encoding,
                 tok_start + prefix_len,
                 tok_end,
-                SEM_TOK_STRING,
-                0,
+                is_raw_str,
+                false,
                 range_opt,
                 &raw_tokens,
             );
@@ -7040,10 +7853,15 @@ fn computeSemanticTokensData(
             continue;
         }
 
-        const prev_tok_kind: ?TokenKind = if (tok_i > 0)
-            parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_i - 1))).kind
+        const prev_tok_rec: ?syntax_arenas.TokenRecord = if (tok_i > 0)
+            parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_i - 1)))
         else
             null;
+        const prev_tok_kind: ?TokenKind = if (prev_tok_rec) |pr| pr.kind else null;
+        const is_byte_adjacent_after_caret = if (prev_tok_rec) |pr|
+            pr.kind == .caret and tok_rec.byte_offset == pr.byte_offset +| pr.byte_len
+        else
+            false;
         const is_contextual_or_qual_variant = tok_rec.kind == .type_ident and prev_tok_kind == .dot and
             (tok_i == 1 or
                 parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_i - 2))).kind != .ident);
@@ -7064,7 +7882,7 @@ fn computeSemanticTokensData(
                 .tok_type = SEM_TOK_VARIABLE,
                 .mod_bits = SEM_MOD_READONLY | SEM_MOD_STATIC | tok_extra_mods[tok_i],
             },
-            .ident => if (prev_tok_kind == .caret)
+            .ident => if (is_byte_adjacent_after_caret)
                 .{
                     .tok_type = SEM_TOK_MACRO,
                     .mod_bits = SEM_MOD_READONLY | tok_extra_mods[tok_i],
@@ -7083,11 +7901,17 @@ fn computeSemanticTokensData(
                 .{ .tok_type = SEM_TOK_NAMESPACE, .mod_bits = SEM_MOD_DEFAULT_LIB }
             else
                 .{ .tok_type = SEM_TOK_VARIABLE, .mod_bits = tok_extra_mods[tok_i] },
-            .caret => if (tok_i + 1 < tok_count and
-                isUserIdentifierToken(parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_i + 1))).kind))
-                .{ .tok_type = SEM_TOK_OPERATOR, .mod_bits = 0 }
-            else
-                null,
+            .caret => blk_caret: {
+                if (tok_i + 1 < tok_count) {
+                    const next_rec = parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_i + 1)));
+                    if (isUserIdentifierToken(next_rec.kind) and
+                        next_rec.byte_offset == tok_rec.byte_offset +| tok_rec.byte_len)
+                    {
+                        break :blk_caret .{ .tok_type = SEM_TOK_OPERATOR, .mod_bits = 0 };
+                    }
+                }
+                break :blk_caret null;
+            },
             .kw_self_val => .{ .tok_type = SEM_TOK_PARAMETER, .mod_bits = SEM_MOD_DEFAULT_LIB | tok_extra_mods[tok_i] },
             .kw_self_type => .{ .tok_type = SEM_TOK_TYPE, .mod_bits = 0 },
             .kw_own => .{ .tok_type = SEM_TOK_MODIFIER, .mod_bits = SEM_MOD_CONSUMED_MOVE },
@@ -8114,6 +8938,27 @@ fn resolveControlLabelAtCursor(
                 cur = sub_end;
                 continue;
             }
+            if (sub_rec.kind == .for_stmt or sub_rec.kind == .while_stmt or
+                sub_rec.kind == .loop_expr or sub_rec.kind == .match_expr)
+            {
+                const inner_hdr = extractControlHeaderLabelIdentTok(
+                    &parsed_art.token_buffer,
+                    &parsed_art.cst_arena,
+                    cur,
+                    sub_end,
+                );
+                if (!inner_hdr.label_ident_tok.isNone() and
+                    std.mem.eql(
+                        u8,
+                        symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, inner_hdr.label_ident_tok),
+                        label_name,
+                    ))
+                {
+                    // Skip shadowed inner control construct redeclaring the same `^label`:
+                    cur = sub_end;
+                    continue;
+                }
+            }
             if (sub_rec.subtree_size <= 1 and !sub_rec.token.isNone() and sub_rec.token != matched_decl_tok and
                 sub_rec.token.asInt() < tok_total)
             {
@@ -8123,6 +8968,7 @@ fn resolveControlLabelAtCursor(
                     const prev_one = parsed_art.token_buffer.getToken(TokenIndex.fromInt(leaf_tok.asInt() - 1));
                     const prev_two = parsed_art.token_buffer.getToken(TokenIndex.fromInt(leaf_tok.asInt() - 2));
                     if (prev_one.kind == .caret and
+                        leaf_rec.byte_offset == prev_one.byte_offset +| prev_one.byte_len and
                         (prev_two.kind == .kw_break or prev_two.kind == .kw_continue) and
                         std.mem.eql(u8, symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, leaf_tok), label_name))
                     {
@@ -8228,6 +9074,306 @@ fn formatEnclosingMultiTargetImplSelf(
     return if (emitted_count >= 2) set_buf.written() else null;
 }
 
+/// Formats the canonical `/` module specifier up to `seg_idx` (plus ` as <alias>` when `include_alias` is `true`).
+fn formatHeaderUsePrefixSpec(
+    session: *const LspSession,
+    arena_alloc: std.mem.Allocator,
+    caller_fid: FileId,
+    src: []const u8,
+    token_buffer: *const TokenBuffer,
+    hdr_view: *const symbol_resolver.HeaderUseSpecView,
+    seg_idx: usize,
+    include_alias: bool,
+) ![]const u8 {
+    if (hdr_view.kind == .inline_package_string and !hdr_view.string_spec_token.isNone()) {
+        const raw_lit = symbol_resolver.extractTokenSlice(src, token_buffer, hdr_view.string_spec_token);
+        if (include_alias and !hdr_view.mod_alias_token.isNone()) {
+            const alias_lex = symbol_resolver.extractTokenSlice(src, token_buffer, hdr_view.mod_alias_token);
+            return try std.fmt.allocPrint(arena_alloc, "{s} as {s}", .{ raw_lit, alias_lex });
+        }
+        return raw_lit;
+    }
+
+    const seg_tokens = hdr_view.asSegmentTokens();
+    if (seg_tokens.len == 0) return "";
+    const end_seg = @min(seg_idx, seg_tokens.len - 1);
+
+    var spec_buf = std.Io.Writer.Allocating.init(arena_alloc);
+    switch (hdr_view.kind) {
+        .relative_current => try spec_buf.writer.writeAll("./"),
+        .relative_parent => {
+            var hop: u8 = 0;
+            while (hop < hdr_view.up_hops) : (hop += 1) {
+                try spec_buf.writer.writeAll("../");
+            }
+        },
+        .rooted_path, .inline_package_string => {},
+    }
+
+    const caller_pkg = session.db.symbol_table.getFilePackageId(caller_fid);
+    for (seg_tokens[0 .. end_seg + 1], 0..) |seg_tok, idx| {
+        if (idx > 0) try spec_buf.writer.writeByte('/');
+        var seg_lex = symbol_resolver.extractTokenSlice(src, token_buffer, seg_tok);
+        // Canonicalize non-canonical `<own_pkg_snake>` root intra-package prefix to `"pkg"`:
+        if (idx == 0 and hdr_view.kind == .rooted_path and caller_pkg != .std_core) {
+            if (session.db.package_names.get(caller_pkg)) |own_sym| {
+                const own_name = session.db.interner.get(own_sym);
+                if (own_name.len > 0 and std.mem.eql(u8, seg_lex, own_name)) {
+                    seg_lex = "pkg";
+                }
+            }
+        }
+        try spec_buf.writer.writeAll(seg_lex);
+    }
+
+    if (include_alias and !hdr_view.mod_alias_token.isNone()) {
+        const alias_lex = symbol_resolver.extractTokenSlice(src, token_buffer, hdr_view.mod_alias_token);
+        if (alias_lex.len > 0) {
+            try spec_buf.writer.print(" as {s}", .{alias_lex});
+        }
+    }
+    return spec_buf.written();
+}
+
+/// Resolves an existing mounted or on-disk `.cx` module file at `cand_path` without creating phantom missing entries.
+fn tryResolveExistingModuleFile(
+    session: *LspSession,
+    cand_path: []const u8,
+    pkg_id: PackageId,
+    is_core_kernel: bool,
+) ?FileId {
+    if (cand_path.len == 0) return null;
+    if (lookupMountedFileId(session, cand_path)) |mounted_fid| {
+        return mounted_fid;
+    }
+    const disk_fid = session.vfs.resolveOrCreatePath(session.io, cand_path, pkg_id) catch return null;
+    _ = session.vfs.getLineIndex(disk_fid) catch {};
+    if (!session.db.source_inputs.contains(disk_fid.asInt())) {
+        const src_slice = getLiveDocumentSource(session, disk_fid) orelse return null;
+        const dur: Durability = if (pkg_id == .std_core and !session.options.is_internal_core) .high else .medium;
+        _ = session.db.setInput(disk_fid, src_slice, dur) catch {};
+        session.db.setFilePackageId(disk_fid, pkg_id) catch {};
+        session.db.setFilePath(disk_fid, cand_path) catch {};
+        if (is_core_kernel) {
+            session.db.symbol_table.markCoreKernelFile(disk_fid) catch {};
+        }
+        session.recordMountedFile(disk_fid) catch {};
+    }
+    return disk_fid;
+}
+
+/// Looks up a mounted `.std_core` `FileId` whose normalized path ends with `rel_suffix` (e.g., `"stdlib/cx/crypto.cx"`).
+fn findMountedStdCoreFileBySuffix(session: *const LspSession, rel_suffix: []const u8) ?FileId {
+    for (session.mounted_files.items) |cand_fid| {
+        if (session.db.symbol_table.getFilePackageId(cand_fid) != .std_core) continue;
+        const cand_path = session.db.file_paths.get(cand_fid.asInt()) orelse session.vfs.getFilePath(cand_fid);
+        if (std.mem.eql(u8, cand_path, rel_suffix)) return cand_fid;
+        if (cand_path.len > rel_suffix.len and
+            std.mem.endsWith(u8, cand_path, rel_suffix) and
+            cand_path[cand_path.len - rel_suffix.len - 1] == '/')
+        {
+            return cand_fid;
+        }
+    }
+    return null;
+}
+
+/// Resolves the target or intermediate prefix `.cx` module `FileId` for segment `seg_idx` of `hdr_view` (`DR-30`).
+fn resolveHeaderUseSegmentFileId(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    caller_fid: FileId,
+    src: []const u8,
+    token_buffer: *const TokenBuffer,
+    hdr_view: *const symbol_resolver.HeaderUseSpecView,
+    seg_idx: usize,
+) !?FileId {
+    const leaf_fid_opt = session.db.symbol_table.lookupUseItemTargetFile(caller_fid, hdr_view.use_item_cst);
+    const seg_tokens = hdr_view.asSegmentTokens();
+    if (seg_tokens.len == 0) return leaf_fid_opt;
+    if (seg_idx + 1 >= seg_tokens.len and leaf_fid_opt != null) {
+        return leaf_fid_opt;
+    }
+    const end_seg = @min(seg_idx, seg_tokens.len - 1);
+
+    const caller_pkg = session.db.symbol_table.getFilePackageId(caller_fid);
+    const caller_is_core = session.db.symbol_table.isCoreKernelFile(caller_fid);
+    const caller_path = session.db.file_paths.get(caller_fid.asInt()) orelse session.vfs.getFilePath(caller_fid);
+
+    switch (hdr_view.kind) {
+        .relative_current, .relative_parent => {
+            var base_dir: []const u8 = if (std.mem.lastIndexOfScalar(u8, caller_path, '/')) |sl| caller_path[0..sl] else "";
+            if (hdr_view.kind == .relative_parent) {
+                var hops: u8 = hdr_view.up_hops;
+                while (hops > 0) : (hops -= 1) {
+                    if (std.mem.lastIndexOfScalar(u8, base_dir, '/')) |p_sl| {
+                        base_dir = base_dir[0..p_sl];
+                    } else {
+                        base_dir = "";
+                    }
+                }
+            }
+            var joined = std.Io.Writer.Allocating.init(arena_alloc);
+            if (base_dir.len > 0) try joined.writer.writeAll(base_dir);
+            for (seg_tokens[0 .. end_seg + 1], 0..) |seg_tok, idx| {
+                if (base_dir.len > 0 or idx > 0) try joined.writer.writeByte('/');
+                try joined.writer.writeAll(symbol_resolver.extractTokenSlice(src, token_buffer, seg_tok));
+            }
+            try joined.writer.writeAll(".cx");
+            if (tryResolveExistingModuleFile(session, joined.written(), caller_pkg, caller_is_core)) |prefix_fid| {
+                return prefix_fid;
+            }
+        },
+        .rooted_path => {
+            const head_lex = symbol_resolver.extractTokenSlice(src, token_buffer, seg_tokens[0]);
+            if (std.mem.eql(u8, head_lex, "cx") or std.mem.eql(u8, head_lex, "core")) {
+                const is_core_req = std.mem.eql(u8, head_lex, "core");
+                if (!is_core_req or session.db.isCoreAllowedForFile(caller_fid)) {
+                    var std_prefix: []const u8 = session.stdlib_repo_prefix orelse "";
+                    if (std_prefix.len == 0) {
+                        if (leaf_fid_opt) |lf| {
+                            const lf_path = session.db.file_paths.get(lf.asInt()) orelse session.vfs.getFilePath(lf);
+                            if (std.mem.indexOf(u8, lf_path, "stdlib/cx/")) |p| {
+                                std_prefix = lf_path[0..p];
+                            } else if (std.mem.indexOf(u8, lf_path, "core/")) |p| {
+                                std_prefix = lf_path[0..p];
+                            }
+                        }
+                    }
+
+                    if (end_seg == 0) {
+                        if (!is_core_req) {
+                            if (!session.db.cx_stdlib_root_fid.isNone()) return session.db.cx_stdlib_root_fid;
+                            if (findMountedStdCoreFileBySuffix(session, "stdlib/cx/lib.cx")) |fid| return fid;
+                            if (std_prefix.len > 0) {
+                                const cand = try std.fmt.allocPrint(arena_alloc, "{s}stdlib/cx/lib.cx", .{std_prefix});
+                                if (tryResolveExistingModuleFile(session, cand, .std_core, false)) |fid| return fid;
+                            }
+                            if (session.db.interner.lookup("cx")) |cx_sym| {
+                                if (session.db.root_module_files.get(cx_sym.asInt())) |rfid| return rfid;
+                            }
+                        } else {
+                            if (findMountedStdCoreFileBySuffix(session, "core/lib.cx")) |fid| return fid;
+                            if (std_prefix.len > 0) {
+                                const cand = try std.fmt.allocPrint(arena_alloc, "{s}core/lib.cx", .{std_prefix});
+                                if (tryResolveExistingModuleFile(session, cand, .std_core, true)) |fid| return fid;
+                            }
+                            if (session.db.interner.lookup("core")) |core_sym| {
+                                if (session.db.root_module_files.get(core_sym.asInt())) |rfid| return rfid;
+                            }
+                        }
+                    } else {
+                        var sub_buf = std.Io.Writer.Allocating.init(arena_alloc);
+                        for (seg_tokens[1 .. end_seg + 1], 0..) |seg_tok, idx| {
+                            if (idx > 0) try sub_buf.writer.writeByte('/');
+                            try sub_buf.writer.writeAll(symbol_resolver.extractTokenSlice(src, token_buffer, seg_tok));
+                        }
+                        const sub_rel = sub_buf.written();
+                        if (!is_core_req) {
+                            const std_rel = try std.fmt.allocPrint(arena_alloc, "stdlib/cx/{s}.cx", .{sub_rel});
+                            if (findMountedStdCoreFileBySuffix(session, std_rel)) |fid| return fid;
+                            const std_cand = try std.fmt.allocPrint(arena_alloc, "{s}{s}", .{ std_prefix, std_rel });
+                            if (tryResolveExistingModuleFile(session, std_cand, .std_core, false)) |fid| return fid;
+
+                            const first_sub = symbol_resolver.extractTokenSlice(src, token_buffer, seg_tokens[1]);
+                            if (symbol_resolver.CX_KERNEL_OVERLAY_SEGMENTS.has(first_sub)) {
+                                const core_rel = try std.fmt.allocPrint(arena_alloc, "core/{s}.cx", .{sub_rel});
+                                if (findMountedStdCoreFileBySuffix(session, core_rel)) |fid| return fid;
+                                const core_cand = try std.fmt.allocPrint(arena_alloc, "{s}{s}", .{ std_prefix, core_rel });
+                                if (tryResolveExistingModuleFile(session, core_cand, .std_core, true)) |fid| return fid;
+                            }
+                        } else {
+                            const core_rel = try std.fmt.allocPrint(arena_alloc, "core/{s}.cx", .{sub_rel});
+                            if (findMountedStdCoreFileBySuffix(session, core_rel)) |fid| return fid;
+                            const core_cand = try std.fmt.allocPrint(arena_alloc, "{s}{s}", .{ std_prefix, core_rel });
+                            if (tryResolveExistingModuleFile(session, core_cand, .std_core, true)) |fid| return fid;
+                        }
+                        if (session.db.interner.lookup(head_lex)) |root_sym| {
+                            if (session.db.root_module_files.get(root_sym.asInt())) |root_fid| {
+                                var cur_fid = root_fid;
+                                var walked_all = true;
+                                for (seg_tokens[1 .. end_seg + 1]) |seg_tok| {
+                                    const seg_lex = symbol_resolver.extractTokenSlice(src, token_buffer, seg_tok);
+                                    const seg_sym = session.db.interner.lookup(seg_lex) orelse {
+                                        walked_all = false;
+                                        break;
+                                    };
+                                    const ext_key: u64 = (@as(u64, cur_fid.asInt()) << 32) | @as(u64, seg_sym.asInt());
+                                    if (session.db.external_mod_files.get(ext_key)) |child_fid| {
+                                        cur_fid = child_fid;
+                                    } else {
+                                        walked_all = false;
+                                        break;
+                                    }
+                                }
+                                if (walked_all and !cur_fid.isNone()) return cur_fid;
+                            }
+                        }
+                    }
+                }
+            } else {
+                const is_own_pkg = std.mem.eql(u8, head_lex, "pkg") or blk_own: {
+                    if (session.db.package_names.get(caller_pkg)) |own_s| {
+                        break :blk_own std.mem.eql(u8, head_lex, session.db.interner.get(own_s));
+                    }
+                    break :blk_own false;
+                };
+                if (is_own_pkg) {
+                    const src_root = inferSourceRootForPath(session, caller_fid, caller_path);
+                    if (end_seg == 0) {
+                        if (session.db.package_root_files.get(caller_pkg)) |root_fid| {
+                            if (!root_fid.isNone()) return root_fid;
+                        }
+                        if (src_root.len > 0) {
+                            const lib_cand = try std.fmt.allocPrint(arena_alloc, "{s}/lib.cx", .{src_root});
+                            if (tryResolveExistingModuleFile(session, lib_cand, caller_pkg, caller_is_core)) |fid| return fid;
+                            const main_cand = try std.fmt.allocPrint(arena_alloc, "{s}/main.cx", .{src_root});
+                            if (tryResolveExistingModuleFile(session, main_cand, caller_pkg, caller_is_core)) |fid| return fid;
+                        }
+                    } else if (src_root.len > 0) {
+                        var joined = std.Io.Writer.Allocating.init(arena_alloc);
+                        try joined.writer.writeAll(src_root);
+                        for (seg_tokens[1 .. end_seg + 1]) |seg_tok| {
+                            try joined.writer.writeByte('/');
+                            try joined.writer.writeAll(symbol_resolver.extractTokenSlice(src, token_buffer, seg_tok));
+                        }
+                        try joined.writer.writeAll(".cx");
+                        if (tryResolveExistingModuleFile(session, joined.written(), caller_pkg, caller_is_core)) |fid| return fid;
+                    }
+                } else {
+                    // External dependency package `<dep>[/<sub_prefix>]`:
+                    var dep_root_fid: FileId = .none;
+                    if (session.db.interner.lookup(head_lex)) |alias_sym| {
+                        if (session.db.package_dep_files.get(.{ .caller_pkg = caller_pkg, .alias_sym = alias_sym })) |dfid| {
+                            dep_root_fid = dfid;
+                        } else if (session.db.root_module_files.get(alias_sym.asInt())) |rfid| {
+                            dep_root_fid = rfid;
+                        }
+                    }
+                    if (!dep_root_fid.isNone()) {
+                        if (end_seg == 0) return dep_root_fid;
+                        const dep_pkg = session.db.symbol_table.getFilePackageId(dep_root_fid);
+                        const dep_root_path = session.db.file_paths.get(dep_root_fid.asInt()) orelse session.vfs.getFilePath(dep_root_fid);
+                        const dep_src_root = inferSourceRootForPath(session, dep_root_fid, dep_root_path);
+                        if (dep_src_root.len > 0) {
+                            var joined = std.Io.Writer.Allocating.init(arena_alloc);
+                            try joined.writer.writeAll(dep_src_root);
+                            for (seg_tokens[1 .. end_seg + 1]) |seg_tok| {
+                                try joined.writer.writeByte('/');
+                                try joined.writer.writeAll(symbol_resolver.extractTokenSlice(src, token_buffer, seg_tok));
+                            }
+                            try joined.writer.writeAll(".cx");
+                            if (tryResolveExistingModuleFile(session, joined.written(), dep_pkg, false)) |fid| return fid;
+                        }
+                    }
+                }
+            }
+        },
+        .inline_package_string => {},
+    }
+    return leaf_fid_opt;
+}
+
 /// Resolves the semantic symbol and type at `(file_id, pos)` across AST side tables, `use` trees, and declarations.
 fn resolveCursorTarget(
     session: *LspSession,
@@ -8294,10 +9440,30 @@ fn resolveCursorTarget(
                     &parsed_art.cst_arena,
                     entry.cst_node,
                 )) |hdr_view| {
-                    for (hdr_view.asSegmentTokens()) |seg_tok| {
+                    const seg_tokens = hdr_view.asSegmentTokens();
+                    for (seg_tokens, 0..) |seg_tok, seg_i| {
                         if (seg_tok == tok_idx) {
-                            if (session.db.symbol_table.lookupUseItemTargetFile(file_id, hdr_view.use_item_cst)) |mounted_fid| {
-                                result.external_mod_file_id = mounted_fid;
+                            const turn_alloc = session.turn_arena.asAllocator();
+                            result.external_mod_spec_text = try formatHeaderUsePrefixSpec(
+                                session,
+                                turn_alloc,
+                                file_id,
+                                src,
+                                &parsed_art.token_buffer,
+                                &hdr_view,
+                                seg_i,
+                                false,
+                            );
+                            if (try resolveHeaderUseSegmentFileId(
+                                session,
+                                turn_alloc,
+                                file_id,
+                                src,
+                                &parsed_art.token_buffer,
+                                &hdr_view,
+                                seg_i,
+                            )) |prefix_fid| {
+                                result.external_mod_file_id = prefix_fid;
                                 return result;
                             }
                             break;
@@ -8305,6 +9471,17 @@ fn resolveCursorTarget(
                     }
                     if (hdr_view.mod_alias_token == tok_idx) {
                         if (session.db.symbol_table.lookupUseItemTargetFile(file_id, hdr_view.use_item_cst)) |mounted_fid| {
+                            const turn_alloc = session.turn_arena.asAllocator();
+                            result.external_mod_spec_text = try formatHeaderUsePrefixSpec(
+                                session,
+                                turn_alloc,
+                                file_id,
+                                src,
+                                &parsed_art.token_buffer,
+                                &hdr_view,
+                                if (seg_tokens.len > 0) seg_tokens.len - 1 else 0,
+                                true,
+                            );
                             result.external_mod_file_id = mounted_fid;
                             return result;
                         }
@@ -8659,7 +9836,475 @@ fn resolveCursorTarget(
 
 // ----------- Hover (Signature + DR-17 4.4 + Trivia) -----------
 
-/// Joins extracted doc-comment lines into a single `\n`-separated Markdown slice inside `arena_alloc`.
+/// Appends `raw_text` to `out_buf` escaping `<`, `>`, and `&` so HTML-enabled Markdown hovers never misparse operators.
+fn appendHtmlEscapedMathSlice(
+    arena_alloc: std.mem.Allocator,
+    out_buf: *std.ArrayListUnmanaged(u8),
+    raw_text: []const u8,
+) !void {
+    for (raw_text) |ch_val| {
+        switch (ch_val) {
+            '<' => try out_buf.appendSlice(arena_alloc, "&lt;"),
+            '>' => try out_buf.appendSlice(arena_alloc, "&gt;"),
+            '&' => try out_buf.appendSlice(arena_alloc, "&amp;"),
+            else => try out_buf.append(arena_alloc, ch_val),
+        }
+    }
+}
+
+/// Extracts a `{…}`-delimited argument starting at `math_src[open_brace_idx]`, returning `(body_slice, after_close_idx)`.
+fn extractBracedLatexGroup(math_src: []const u8, open_brace_idx: usize) ?struct { body: []const u8, next_idx: usize } {
+    if (open_brace_idx >= math_src.len or math_src[open_brace_idx] != '{') return null;
+    var depth: u32 = 1;
+    var cursor = open_brace_idx + 1;
+    while (cursor < math_src.len) : (cursor += 1) {
+        if (math_src[cursor] == '\\' and cursor + 1 < math_src.len) {
+            cursor += 1;
+            continue;
+        }
+        if (math_src[cursor] == '{') {
+            depth += 1;
+        } else if (math_src[cursor] == '}') {
+            depth -= 1;
+            if (depth == 0) {
+                return .{
+                    .body = math_src[open_brace_idx + 1 .. cursor],
+                    .next_idx = cursor + 1,
+                };
+            }
+        }
+    }
+    return null;
+}
+
+/// Returns `true` when `atom_slice` is a single alphanumeric or Greek/symbol token requiring no parentheses in `a/b` or `√x`.
+fn isAtomicLatexOperand(atom_slice: []const u8) bool {
+    const trimmed = std.mem.trim(u8, atom_slice, " \t\r\n");
+    if (trimmed.len == 0) return true;
+    for (trimmed) |ch_val| {
+        if (!std.ascii.isAlphanumeric(ch_val)) return false;
+    }
+    return true;
+}
+
+/// Formats a LaTeX math body (`$…$` or `$$…$$`) into safe Unicode + inline HTML (`<i>`, `<sup>`, `<sub>`, `<b>`, `<code>`).
+fn appendFormattedLatexMath(
+    arena_alloc: std.mem.Allocator,
+    out_buf: *std.ArrayListUnmanaged(u8),
+    math_src: []const u8,
+    depth: u8,
+) anyerror!void {
+    if (depth >= 12) {
+        return appendHtmlEscapedMathSlice(arena_alloc, out_buf, math_src);
+    }
+    var cursor: usize = 0;
+    while (cursor < math_src.len) {
+        const ch_val = math_src[cursor];
+        if (ch_val == ' ' or ch_val == '\t' or ch_val == '\r' or ch_val == '\n') {
+            while (cursor < math_src.len and
+                (math_src[cursor] == ' ' or math_src[cursor] == '\t' or math_src[cursor] == '\r' or math_src[cursor] == '\n')) : (cursor += 1)
+            {}
+            if (out_buf.items.len > 0 and out_buf.items[out_buf.items.len - 1] != ' ' and cursor < math_src.len) {
+                try out_buf.append(arena_alloc, ' ');
+            }
+            continue;
+        }
+
+        if (ch_val == '\\') {
+            if (cursor + 1 >= math_src.len) {
+                cursor += 1;
+                continue;
+            }
+            const next_ch = math_src[cursor + 1];
+            if (!std.ascii.isAlphabetic(next_ch)) {
+                switch (next_ch) {
+                    ',', ';', ':', ' ' => try out_buf.append(arena_alloc, ' '),
+                    '!' => {},
+                    '{', '}', '_', '%', '$', '#', '&' => try appendHtmlEscapedMathSlice(
+                        arena_alloc,
+                        out_buf,
+                        math_src[cursor + 1 .. cursor + 2],
+                    ),
+                    '|' => try out_buf.appendSlice(arena_alloc, "‖"),
+                    '\\' => try out_buf.appendSlice(arena_alloc, "<br>"),
+                    else => try appendHtmlEscapedMathSlice(arena_alloc, out_buf, math_src[cursor + 1 .. cursor + 2]),
+                }
+                cursor += 2;
+                continue;
+            }
+
+            var cmd_end = cursor + 2;
+            while (cmd_end < math_src.len and std.ascii.isAlphabetic(math_src[cmd_end])) : (cmd_end += 1) {}
+            const cmd_name = math_src[cursor + 1 .. cmd_end];
+            cursor = cmd_end;
+
+            // Skip TeX modifier wrappers `\left` / `\right` / `\big`..`\Bigg` so delimiters render directly:
+            if (std.mem.eql(u8, cmd_name, "left") or std.mem.eql(u8, cmd_name, "right") or
+                std.mem.eql(u8, cmd_name, "big") or std.mem.eql(u8, cmd_name, "Big") or
+                std.mem.eql(u8, cmd_name, "bigg") or std.mem.eql(u8, cmd_name, "Bigg"))
+            {
+                while (cursor < math_src.len and (math_src[cursor] == ' ' or math_src[cursor] == '\t')) : (cursor += 1) {}
+                if (cursor < math_src.len and math_src[cursor] == '.') {
+                    cursor += 1;
+                }
+                continue;
+            }
+
+            // Braced font and structural commands (`\text`, `\mathrm`, `\mathbf`, `\mathtt`, `\mathbb`, `\sqrt`, `\frac`):
+            var arg_probe = cursor;
+            while (arg_probe < math_src.len and (math_src[arg_probe] == ' ' or math_src[arg_probe] == '\t')) : (arg_probe += 1) {}
+
+            if (std.mem.eql(u8, cmd_name, "text") or std.mem.eql(u8, cmd_name, "mathrm") or
+                std.mem.eql(u8, cmd_name, "operatorname"))
+            {
+                if (extractBracedLatexGroup(math_src, arg_probe)) |grp| {
+                    try appendHtmlEscapedMathSlice(arena_alloc, out_buf, grp.body);
+                    cursor = grp.next_idx;
+                    continue;
+                }
+            } else if (std.mem.eql(u8, cmd_name, "mathbf") or std.mem.eql(u8, cmd_name, "boldsymbol")) {
+                if (extractBracedLatexGroup(math_src, arg_probe)) |grp| {
+                    try out_buf.appendSlice(arena_alloc, "<b>");
+                    try appendHtmlEscapedMathSlice(arena_alloc, out_buf, grp.body);
+                    try out_buf.appendSlice(arena_alloc, "</b>");
+                    cursor = grp.next_idx;
+                    continue;
+                }
+            } else if (std.mem.eql(u8, cmd_name, "mathtt") or std.mem.eql(u8, cmd_name, "texttt")) {
+                if (extractBracedLatexGroup(math_src, arg_probe)) |grp| {
+                    try out_buf.appendSlice(arena_alloc, "<code>");
+                    try appendHtmlEscapedMathSlice(arena_alloc, out_buf, grp.body);
+                    try out_buf.appendSlice(arena_alloc, "</code>");
+                    cursor = grp.next_idx;
+                    continue;
+                }
+            } else if (std.mem.eql(u8, cmd_name, "mathit")) {
+                if (extractBracedLatexGroup(math_src, arg_probe)) |grp| {
+                    try out_buf.appendSlice(arena_alloc, "<i>");
+                    try appendHtmlEscapedMathSlice(arena_alloc, out_buf, grp.body);
+                    try out_buf.appendSlice(arena_alloc, "</i>");
+                    cursor = grp.next_idx;
+                    continue;
+                }
+            } else if (std.mem.eql(u8, cmd_name, "mathbb")) {
+                if (extractBracedLatexGroup(math_src, arg_probe)) |grp| {
+                    const bb_key = std.mem.trim(u8, grp.body, " \t");
+                    if (LATEX_BLACKBOARD_MAP.get(bb_key)) |bb_glyph| {
+                        try out_buf.appendSlice(arena_alloc, bb_glyph);
+                    } else {
+                        try out_buf.appendSlice(arena_alloc, "<b>");
+                        try appendHtmlEscapedMathSlice(arena_alloc, out_buf, bb_key);
+                        try out_buf.appendSlice(arena_alloc, "</b>");
+                    }
+                    cursor = grp.next_idx;
+                    continue;
+                }
+            } else if (std.mem.eql(u8, cmd_name, "sqrt")) {
+                if (extractBracedLatexGroup(math_src, arg_probe)) |grp| {
+                    try out_buf.appendSlice(arena_alloc, "√");
+                    const is_atomic = isAtomicLatexOperand(grp.body);
+                    if (!is_atomic) try out_buf.append(arena_alloc, '(');
+                    try appendFormattedLatexMath(arena_alloc, out_buf, grp.body, depth + 1);
+                    if (!is_atomic) try out_buf.append(arena_alloc, ')');
+                    cursor = grp.next_idx;
+                    continue;
+                }
+            } else if (std.mem.eql(u8, cmd_name, "frac") or std.mem.eql(u8, cmd_name, "dfrac") or
+                std.mem.eql(u8, cmd_name, "tfrac"))
+            {
+                if (extractBracedLatexGroup(math_src, arg_probe)) |num_grp| {
+                    var den_probe = num_grp.next_idx;
+                    while (den_probe < math_src.len and (math_src[den_probe] == ' ' or math_src[den_probe] == '\t')) : (den_probe += 1) {}
+                    if (extractBracedLatexGroup(math_src, den_probe)) |den_grp| {
+                        const is_num_atomic = isAtomicLatexOperand(num_grp.body);
+                        const is_den_atomic = isAtomicLatexOperand(den_grp.body);
+                        if (!is_num_atomic) try out_buf.append(arena_alloc, '(');
+                        try appendFormattedLatexMath(arena_alloc, out_buf, num_grp.body, depth + 1);
+                        if (!is_num_atomic) try out_buf.append(arena_alloc, ')');
+                        try out_buf.append(arena_alloc, '/');
+                        if (!is_den_atomic) try out_buf.append(arena_alloc, '(');
+                        try appendFormattedLatexMath(arena_alloc, out_buf, den_grp.body, depth + 1);
+                        if (!is_den_atomic) try out_buf.append(arena_alloc, ')');
+                        cursor = den_grp.next_idx;
+                        continue;
+                    }
+                }
+            }
+
+            if (LATEX_MATH_SYMBOL_MAP.get(cmd_name)) |sym_utf8| {
+                try out_buf.appendSlice(arena_alloc, sym_utf8);
+            } else if (LATEX_UPRIGHT_FN_SET.has(cmd_name)) {
+                if (std.mem.eql(u8, cmd_name, "bmod")) {
+                    if (out_buf.items.len > 0 and out_buf.items[out_buf.items.len - 1] != ' ') {
+                        try out_buf.append(arena_alloc, ' ');
+                    }
+                    try out_buf.appendSlice(arena_alloc, "mod");
+                } else {
+                    try out_buf.appendSlice(arena_alloc, cmd_name);
+                }
+            } else {
+                try appendHtmlEscapedMathSlice(arena_alloc, out_buf, cmd_name);
+            }
+
+            // Consume command-terminating whitespace, preserving a single `' '` when followed by an operand token:
+            var had_space = false;
+            while (cursor < math_src.len and (math_src[cursor] == ' ' or math_src[cursor] == '\t')) : (cursor += 1) {
+                had_space = true;
+            }
+            if (had_space and cursor < math_src.len) {
+                const trail_ch = math_src[cursor];
+                const is_close_punct = switch (trail_ch) {
+                    ')', ']', '}', ',', '.', ';', ':', '!', '?', '^', '_' => true,
+                    else => false,
+                };
+                if (!is_close_punct and (out_buf.items.len == 0 or out_buf.items[out_buf.items.len - 1] != ' ')) {
+                    try out_buf.append(arena_alloc, ' ');
+                }
+            }
+            continue;
+        }
+
+        // Superscript `^{…}` / `^x` and subscript `_{…}` / `_x`:
+        if (ch_val == '^' or ch_val == '_') {
+            const open_tag: []const u8 = if (ch_val == '^') "<sup>" else "<sub>";
+            const close_tag: []const u8 = if (ch_val == '^') "</sup>" else "</sub>";
+            cursor += 1;
+            if (cursor >= math_src.len) {
+                try out_buf.append(arena_alloc, ch_val);
+                break;
+            }
+            if (extractBracedLatexGroup(math_src, cursor)) |script_grp| {
+                try out_buf.appendSlice(arena_alloc, open_tag);
+                try appendFormattedLatexMath(arena_alloc, out_buf, script_grp.body, depth + 1);
+                try out_buf.appendSlice(arena_alloc, close_tag);
+                cursor = script_grp.next_idx;
+                continue;
+            }
+            if (math_src[cursor] == '\\' and cursor + 1 < math_src.len) {
+                var sub_end = cursor + 2;
+                if (std.ascii.isAlphabetic(math_src[cursor + 1])) {
+                    while (sub_end < math_src.len and std.ascii.isAlphabetic(math_src[sub_end])) : (sub_end += 1) {}
+                }
+                try out_buf.appendSlice(arena_alloc, open_tag);
+                try appendFormattedLatexMath(arena_alloc, out_buf, math_src[cursor..sub_end], depth + 1);
+                try out_buf.appendSlice(arena_alloc, close_tag);
+                cursor = sub_end;
+                continue;
+            }
+            const cp_len: usize = std.unicode.utf8ByteSequenceLength(math_src[cursor]) catch 1;
+            const atom_end = @min(cursor + cp_len, math_src.len);
+            try out_buf.appendSlice(arena_alloc, open_tag);
+            try appendFormattedLatexMath(arena_alloc, out_buf, math_src[cursor..atom_end], depth + 1);
+            try out_buf.appendSlice(arena_alloc, close_tag);
+            cursor = atom_end;
+            continue;
+        }
+
+        // Bare `{…}` grouping inside math:
+        if (ch_val == '{') {
+            if (extractBracedLatexGroup(math_src, cursor)) |grp| {
+                try appendFormattedLatexMath(arena_alloc, out_buf, grp.body, depth + 1);
+                cursor = grp.next_idx;
+                continue;
+            }
+        }
+
+        // Italicize ASCII math variable runs (`O`, `N`, `x`, …):
+        if (std.ascii.isAlphabetic(ch_val)) {
+            const var_start = cursor;
+            while (cursor < math_src.len and std.ascii.isAlphabetic(math_src[cursor])) : (cursor += 1) {}
+            try out_buf.appendSlice(arena_alloc, "<i>");
+            try out_buf.appendSlice(arena_alloc, math_src[var_start..cursor]);
+            try out_buf.appendSlice(arena_alloc, "</i>");
+            continue;
+        }
+
+        if (ch_val == '-') {
+            try out_buf.appendSlice(arena_alloc, "−");
+            cursor += 1;
+            continue;
+        }
+
+        try appendHtmlEscapedMathSlice(arena_alloc, out_buf, math_src[cursor .. cursor + 1]);
+        cursor += 1;
+    }
+}
+
+/// Converts inline `$…$` and display `$$…$$` LaTeX math outside fenced and inline Markdown code spans for LSP hover/docs.
+fn renderMarkdownMathForLsp(arena_alloc: std.mem.Allocator, raw_md: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, raw_md, '$') == null) return raw_md;
+
+    var out_buf: std.ArrayListUnmanaged(u8) = .empty;
+    try out_buf.ensureTotalCapacity(arena_alloc, raw_md.len + 32);
+
+    var cursor: usize = 0;
+    var is_at_line_start = true;
+
+    while (cursor < raw_md.len) {
+        // [1] Fenced code blocks (` ``` ` or `~~~` with up to 3 leading spaces):
+        if (is_at_line_start) {
+            var indent_end = cursor;
+            var spaces: usize = 0;
+            while (indent_end < raw_md.len and raw_md[indent_end] == ' ' and spaces < 3) : ({
+                indent_end += 1;
+                spaces += 1;
+            }) {}
+            if (indent_end + 3 <= raw_md.len and
+                (raw_md[indent_end] == '`' or raw_md[indent_end] == '~') and
+                raw_md[indent_end + 1] == raw_md[indent_end] and
+                raw_md[indent_end + 2] == raw_md[indent_end])
+            {
+                const fence_char = raw_md[indent_end];
+                var fence_len: usize = 3;
+                while (indent_end + fence_len < raw_md.len and raw_md[indent_end + fence_len] == fence_char) : (fence_len += 1) {}
+                var line_end = indent_end + fence_len;
+                while (line_end < raw_md.len and raw_md[line_end] != '\n') : (line_end += 1) {}
+                var scan_cur = if (line_end < raw_md.len) line_end + 1 else raw_md.len;
+
+                while (scan_cur < raw_md.len) {
+                    var cl_indent = scan_cur;
+                    var cl_spaces: usize = 0;
+                    while (cl_indent < raw_md.len and raw_md[cl_indent] == ' ' and cl_spaces < 3) : ({
+                        cl_indent += 1;
+                        cl_spaces += 1;
+                    }) {}
+                    var cl_ticks: usize = 0;
+                    while (cl_indent + cl_ticks < raw_md.len and raw_md[cl_indent + cl_ticks] == fence_char) : (cl_ticks += 1) {}
+                    var cl_end = cl_indent + cl_ticks;
+                    var is_clean_close = cl_ticks >= fence_len;
+                    while (cl_end < raw_md.len and raw_md[cl_end] != '\n') : (cl_end += 1) {
+                        if (raw_md[cl_end] != ' ' and raw_md[cl_end] != '\t' and raw_md[cl_end] != '\r') {
+                            is_clean_close = false;
+                        }
+                    }
+                    scan_cur = if (cl_end < raw_md.len) cl_end + 1 else raw_md.len;
+                    if (is_clean_close) break;
+                }
+                try out_buf.appendSlice(arena_alloc, raw_md[cursor..scan_cur]);
+                cursor = scan_cur;
+                is_at_line_start = true;
+                continue;
+            }
+        }
+
+        const ch_val = raw_md[cursor];
+        if (ch_val == '\n') {
+            try out_buf.append(arena_alloc, '\n');
+            cursor += 1;
+            is_at_line_start = true;
+            continue;
+        }
+        is_at_line_start = false;
+
+        // [2] Escaped `\$` or `\`+backtick:
+        if (ch_val == '\\' and cursor + 1 < raw_md.len and (raw_md[cursor + 1] == '$' or raw_md[cursor + 1] == '`')) {
+            try out_buf.appendSlice(arena_alloc, raw_md[cursor .. cursor + 2]);
+            cursor += 2;
+            continue;
+        }
+
+        // [3] Inline backtick code spans (`` `…` ``, ``` ``…`` ```):
+        if (ch_val == '`') {
+            var tick_len: usize = 1;
+            while (cursor + tick_len < raw_md.len and raw_md[cursor + tick_len] == '`') : (tick_len += 1) {}
+            var close_scan = cursor + tick_len;
+            var matched_end: ?usize = null;
+            while (close_scan < raw_md.len) {
+                if (raw_md[close_scan] == '`') {
+                    var run_len: usize = 1;
+                    while (close_scan + run_len < raw_md.len and raw_md[close_scan + run_len] == '`') : (run_len += 1) {}
+                    if (run_len == tick_len) {
+                        matched_end = close_scan + run_len;
+                        break;
+                    }
+                    close_scan += run_len;
+                } else {
+                    close_scan += 1;
+                }
+            }
+            const copy_end = matched_end orelse (cursor + tick_len);
+            try out_buf.appendSlice(arena_alloc, raw_md[cursor..copy_end]);
+            is_at_line_start = copy_end > 0 and raw_md[copy_end - 1] == '\n';
+            cursor = copy_end;
+            continue;
+        }
+
+        // [4] Display math `$$…$$`:
+        if (ch_val == '$' and cursor + 1 < raw_md.len and raw_md[cursor + 1] == '$') {
+            var close_pos = cursor + 2;
+            var found_close: ?usize = null;
+            while (close_pos + 1 < raw_md.len) : (close_pos += 1) {
+                if (raw_md[close_pos] == '\\') {
+                    close_pos += 1;
+                    continue;
+                }
+                if (raw_md[close_pos] == '$' and raw_md[close_pos + 1] == '$') {
+                    found_close = close_pos;
+                    break;
+                }
+            }
+            if (found_close) |end_dollars| {
+                const trimmed_body = std.mem.trim(u8, raw_md[cursor + 2 .. end_dollars], " \t\r\n");
+                if (trimmed_body.len > 0) {
+                    const is_block_line = (cursor == 0 or raw_md[cursor - 1] == '\n');
+                    if (!is_block_line) try out_buf.appendSlice(arena_alloc, "\n\n");
+                    try appendFormattedLatexMath(arena_alloc, &out_buf, trimmed_body, 0);
+                    if (end_dollars + 2 < raw_md.len and raw_md[end_dollars + 2] != '\n') {
+                        try out_buf.appendSlice(arena_alloc, "\n\n");
+                    }
+                    cursor = end_dollars + 2;
+                    continue;
+                }
+            }
+            try out_buf.appendSlice(arena_alloc, "$$");
+            cursor += 2;
+            continue;
+        }
+
+        // [5] Single-line inline math `$…$` (Pandoc/KaTeX non-whitespace & currency boundary guards):
+        if (ch_val == '$') {
+            const has_valid_open_prev = cursor == 0 or !std.ascii.isAlphanumeric(raw_md[cursor - 1]);
+            const has_valid_open_next = cursor + 1 < raw_md.len and
+                raw_md[cursor + 1] != ' ' and
+                raw_md[cursor + 1] != '\t' and
+                raw_md[cursor + 1] != '\r' and
+                raw_md[cursor + 1] != '\n' and
+                raw_md[cursor + 1] != '$';
+            if (has_valid_open_prev and has_valid_open_next) {
+                var close_pos = cursor + 1;
+                var found_inline_close: ?usize = null;
+                while (close_pos < raw_md.len and raw_md[close_pos] != '\n' and raw_md[close_pos] != '\r') : (close_pos += 1) {
+                    if (raw_md[close_pos] == '\\') {
+                        close_pos += 1;
+                        continue;
+                    }
+                    if (raw_md[close_pos] == '`') break;
+                    if (raw_md[close_pos] == '$') {
+                        const prev_non_space = raw_md[close_pos - 1] != ' ' and raw_md[close_pos - 1] != '\t';
+                        const next_non_currency = close_pos + 1 >= raw_md.len or
+                            (raw_md[close_pos + 1] != '$' and !std.ascii.isDigit(raw_md[close_pos + 1]));
+                        if (prev_non_space and next_non_currency) {
+                            found_inline_close = close_pos;
+                        }
+                        break;
+                    }
+                }
+                if (found_inline_close) |end_dollar| {
+                    try appendFormattedLatexMath(arena_alloc, &out_buf, raw_md[cursor + 1 .. end_dollar], 0);
+                    cursor = end_dollar + 1;
+                    continue;
+                }
+            }
+        }
+
+        try out_buf.append(arena_alloc, ch_val);
+        cursor += 1;
+    }
+
+    return out_buf.items;
+}
+
+/// Joins extracted doc-comment lines into a single `\n`-separated Markdown slice inside `arena_alloc` with `$…$` math rendered.
 fn joinDocLines(arena_alloc: std.mem.Allocator, lines: []const []const u8) ![]const u8 {
     if (lines.len == 0) return "";
     var joined: std.ArrayListUnmanaged(u8) = .empty;
@@ -8667,7 +10312,7 @@ fn joinDocLines(arena_alloc: std.mem.Allocator, lines: []const []const u8) ![]co
         if (i > 0) try joined.append(arena_alloc, '\n');
         try joined.appendSlice(arena_alloc, line_str);
     }
-    return joined.items;
+    return renderMarkdownMathForLsp(arena_alloc, joined.items);
 }
 
 /// Advances `start_offset` past an optional UTF-8 BOM (`0xEF 0xBB 0xBF`), `#!` shebang, and `---` script frontmatter.
@@ -10145,12 +11790,15 @@ fn handleHoverRequest(
     if (target.symbol_index.isNone() and !target.external_mod_file_id.isNone()) {
         if (getLiveDocumentSource(session, fid)) |live_src| {
             if (session.db.parsed_artifacts.getPtr(fid.asInt())) |parsed_art| {
-                const seg_lex = symbol_resolver.extractTokenSlice(live_src, &parsed_art.token_buffer, target.token_index);
+                const spec_label = if (target.external_mod_spec_text.len > 0)
+                    target.external_mod_spec_text
+                else
+                    symbol_resolver.extractTokenSlice(live_src, &parsed_art.token_buffer, target.token_index);
                 const mod_doc = try extractFileModuleDocComments(session, arena_alloc, target.external_mod_file_id);
                 const mod_md = if (mod_doc.len > 0)
-                    try std.fmt.allocPrint(arena_alloc, "```corex\nmod {s}\n```\n\n{s}", .{ seg_lex, mod_doc })
+                    try std.fmt.allocPrint(arena_alloc, "```corex\nuse {s}\n```\n\n{s}", .{ spec_label, mod_doc })
                 else
-                    try std.fmt.allocPrint(arena_alloc, "```corex\nmod {s}\n```", .{seg_lex});
+                    try std.fmt.allocPrint(arena_alloc, "```corex\nuse {s}\n```", .{spec_label});
                 return writeMarkdownHoverFrame(session, fid, target.token_span, mod_md, out_writer, rpc_id);
             }
         }
@@ -10502,7 +12150,7 @@ fn handleHoverRequest(
                 }
             },
             .module_sym => {
-                try mw.print("mod {s}", .{sym.name_text});
+                try mw.print("use {s}", .{sym.name_text});
             },
             .type_param_sym => {
                 try writeFormattedTypeParamHover(session, sym, mw);
@@ -13443,7 +15091,83 @@ fn inferSourceRootForPath(session: *const LspSession, file_id: FileId, file_path
     return "";
 }
 
-/// Computes the canonical `DR-30` intra-package `/` module specifier from `caller_path` to `target_path` (avoiding `W0216`).
+/// Returns the POSIX directory prefix of `rel_path` (or `""` when `rel_path` has no `'/'`).
+fn dirnamePosixRel(rel_path: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, rel_path, '/')) |slash_pos| {
+        return rel_path[0..slash_pos];
+    }
+    return "";
+}
+
+/// Returns `true` when `segment` matches `DR-30` `ADR-30A` strict `snake_case` (`^[a-z][a-z0-9_]*$`).
+fn isValidStrictSnakeModuleSegment(segment: []const u8) bool {
+    if (segment.len == 0) return false;
+    if (!(segment[0] >= 'a' and segment[0] <= 'z')) return false;
+    for (segment[1..]) |ch_b| {
+        const is_ok = (ch_b >= 'a' and ch_b <= 'z') or (ch_b >= '0' and ch_b <= '9') or ch_b == '_';
+        if (!is_ok) return false;
+    }
+    return true;
+}
+
+/// Validates that every `/` segment of an intra-package logical module stem matches `^[a-z][a-z0-9_]*$` and bans `mod`/`index`.
+fn isValidIntraPkgModuleStem(mod_stem: []const u8) bool {
+    if (mod_stem.len == 0) return true;
+    var seg_it = std.mem.splitScalar(u8, mod_stem, '/');
+    var last_seg: []const u8 = "";
+    while (seg_it.next()) |seg| {
+        if (!isValidStrictSnakeModuleSegment(seg)) return false;
+        last_seg = seg;
+    }
+    return !std.mem.eql(u8, last_seg, "mod") and !std.mem.eql(u8, last_seg, "index");
+}
+
+/// Extracts the package-relative POSIX path (`"lib.cx"`, `"mir/sast/pass2.cx"`) of `file_path` under `src_root`.
+fn extractSourceRootRelPath(src_root: []const u8, file_path: []const u8) ?[]const u8 {
+    if (src_root.len == 0) return file_path;
+    if (!vfs_sourcemap.isPathWithinRoot(src_root, file_path)) return null;
+    if (file_path.len > src_root.len and file_path[src_root.len] == '/') {
+        return file_path[src_root.len + 1 ..];
+    }
+    if (std.mem.endsWith(u8, src_root, "/") and file_path.len > src_root.len) {
+        return file_path[src_root.len..];
+    }
+    return null;
+}
+
+/// Computes the `DR-30` logical module stem (`""` for `lib.cx`/`main.cx`, else `"a/b"`) of `file_path` under `src_root`.
+fn computeIntraPkgModStem(src_root: []const u8, file_path: []const u8) ?[]const u8 {
+    if (!std.mem.endsWith(u8, file_path, ".cx")) return null;
+    const rel_path = extractSourceRootRelPath(src_root, file_path) orelse return null;
+    if (std.mem.eql(u8, rel_path, "lib.cx") or std.mem.eql(u8, rel_path, "main.cx")) return "";
+    return rel_path[0 .. rel_path.len - 3];
+}
+
+/// Evaluates `DR-30` `ADR-30D` `**/internal/**` jailing across every `"internal"` segment of `target_stem`.
+fn canCallerAccessIntraPkgTargetStem(caller_stem: []const u8, target_stem: []const u8) bool {
+    if (symbol_resolver.findInternalJailOwnerPrefix(target_stem)) |owner_prefix| {
+        if (!symbol_resolver.isModuleStemPrefix(owner_prefix, caller_stem)) return false;
+    }
+    var deepest_owner: ?[]const u8 = null;
+    if (std.mem.eql(u8, target_stem, "internal") or std.mem.startsWith(u8, target_stem, "internal/")) {
+        deepest_owner = "";
+    }
+    var scan_off: usize = 0;
+    while (scan_off < target_stem.len) {
+        const rel_hit = std.mem.indexOfPos(u8, target_stem, scan_off, "/internal") orelse break;
+        const after_pos = rel_hit + "/internal".len;
+        if (after_pos == target_stem.len or target_stem[after_pos] == '/') {
+            deepest_owner = target_stem[0..rel_hit];
+        }
+        scan_off = rel_hit + 1;
+    }
+    if (deepest_owner) |deep_pref| {
+        if (!symbol_resolver.isModuleStemPrefix(deep_pref, caller_stem)) return false;
+    }
+    return true;
+}
+
+/// Computes the canonical `DR-30` intra-package `/` module specifier from `caller_path` to `target_path` (100% `W0216`-clean).
 fn computeCanonicalIntraPkgModuleSpec(
     session: *const LspSession,
     arena_alloc: std.mem.Allocator,
@@ -13451,7 +15175,7 @@ fn computeCanonicalIntraPkgModuleSpec(
     caller_path: []const u8,
     target_path: []const u8,
 ) !?[]const u8 {
-    if (!std.mem.endsWith(u8, target_path, ".cx")) return null;
+    if (!std.mem.endsWith(u8, caller_path, ".cx") or !std.mem.endsWith(u8, target_path, ".cx")) return null;
     const target_base = std.fs.path.basename(target_path);
     if (std.mem.eql(u8, target_base, "mod.cx") or std.mem.eql(u8, target_base, "index.cx") or
         std.mem.eql(u8, target_base, "main.cx"))
@@ -13460,60 +15184,101 @@ fn computeCanonicalIntraPkgModuleSpec(
     }
 
     const src_root = inferSourceRootForPath(session, caller_fid, caller_path);
-    if (src_root.len > 0 and !vfs_sourcemap.isPathWithinRoot(src_root, target_path)) return null;
+    const caller_mod_rel = extractSourceRootRelPath(src_root, caller_path) orelse return null;
+    const target_mod_rel = extractSourceRootRelPath(src_root, target_path) orelse return null;
 
-    const caller_dir: []const u8 = if (std.mem.lastIndexOfScalar(u8, caller_path, '/')) |sl| caller_path[0..sl] else "";
-    const target_no_ext = target_path[0 .. target_path.len - 3];
+    const root_pkg_prefix: []const u8 = if (session.db.symbol_table.isCoreKernelFile(caller_fid))
+        "core"
+    else if (session.db.symbol_table.getFilePackageId(caller_fid) == .std_core)
+        "cx"
+    else
+        "pkg";
 
-    // Root `lib.cx` imports via own package snake name (or `pkg`):
-    if (std.mem.eql(u8, target_base, "lib.cx")) {
-        const pkg_id = session.db.symbol_table.getFilePackageId(caller_fid);
-        if (session.db.package_names.get(pkg_id)) |snake_sym| {
-            const snake_str = session.db.interner.get(snake_sym);
-            if (snake_str.len > 0) return snake_str;
-        }
-        return "pkg";
+    if (std.mem.eql(u8, target_mod_rel, "lib.cx")) {
+        return root_pkg_prefix;
     }
 
-    // Same directory or child subtree (`./…`):
-    if (caller_dir.len > 0 and std.mem.startsWith(u8, target_no_ext, caller_dir) and
-        target_no_ext.len > caller_dir.len and target_no_ext[caller_dir.len] == '/')
+    const target_mod_stem = target_mod_rel[0 .. target_mod_rel.len - 3];
+    if (!isValidIntraPkgModuleStem(target_mod_stem)) return null;
+
+    const caller_mod_stem: []const u8 = if (std.mem.eql(u8, caller_mod_rel, "lib.cx") or
+        std.mem.eql(u8, caller_mod_rel, "main.cx"))
+        ""
+    else
+        caller_mod_rel[0 .. caller_mod_rel.len - 3];
+    if (!canCallerAccessIntraPkgTargetStem(caller_mod_stem, target_mod_stem)) return null;
+
+    const caller_dir = dirnamePosixRel(caller_mod_rel);
+    const target_dir = dirnamePosixRel(target_mod_rel);
+    const leaf_stem = if (std.mem.lastIndexOfScalar(u8, target_mod_stem, '/')) |sl_pos|
+        target_mod_stem[sl_pos + 1 ..]
+    else
+        target_mod_stem;
+
+    // [1] Same directory -> `./<leaf_stem>`:
+    if (std.mem.eql(u8, caller_dir, target_dir)) {
+        return try std.fmt.allocPrint(arena_alloc, "./{s}", .{leaf_stem});
+    }
+
+    // [2] Child subdirectory of `caller_dir` -> `./<rel_from_caller_dir>`:
+    if (caller_dir.len == 0) {
+        return try std.fmt.allocPrint(arena_alloc, "./{s}", .{target_mod_stem});
+    }
+    if (std.mem.startsWith(u8, target_dir, caller_dir) and
+        target_dir.len > caller_dir.len and
+        target_dir[caller_dir.len] == '/')
     {
-        return try std.fmt.allocPrint(arena_alloc, ".{s}", .{target_no_ext[caller_dir.len..]});
-    }
-    if (caller_dir.len == 0 and std.mem.indexOfScalar(u8, target_no_ext, '/') == null) {
-        return try std.fmt.allocPrint(arena_alloc, "./{s}", .{target_no_ext});
+        return try std.fmt.allocPrint(arena_alloc, "./{s}", .{target_mod_stem[caller_dir.len + 1 ..]});
     }
 
-    // 1-hop parent directory (`../…`):
-    if (std.mem.lastIndexOfScalar(u8, caller_dir, '/')) |parent_sl| {
-        const parent_dir = caller_dir[0..parent_sl];
-        if ((parent_dir.len == 0 or src_root.len == 0 or vfs_sourcemap.isPathWithinRoot(src_root, parent_dir)) and
-            std.mem.startsWith(u8, target_no_ext, parent_dir) and
-            target_no_ext.len > parent_dir.len and target_no_ext[parent_dir.len] == '/')
-        {
-            const rel_after = target_no_ext[parent_dir.len + 1 ..];
-            if (std.mem.indexOfScalar(u8, rel_after, '/') == null) {
-                return try std.fmt.allocPrint(arena_alloc, "../{s}", .{rel_after});
-            }
+    // [3] Compute common directory ancestor and minimal `1..=2`-hop `../<rel>` within the same top-level `src/<subsys>/`:
+    var caller_parts: [32][]const u8 = undefined;
+    var caller_depth: usize = 0;
+    var c_it = std.mem.splitScalar(u8, caller_dir, '/');
+    while (c_it.next()) |seg| {
+        if (seg.len == 0) continue;
+        if (caller_depth >= caller_parts.len) return null;
+        caller_parts[caller_depth] = seg;
+        caller_depth += 1;
+    }
+
+    var target_parts: [32][]const u8 = undefined;
+    var target_depth: usize = 0;
+    if (target_dir.len > 0) {
+        var t_it = std.mem.splitScalar(u8, target_dir, '/');
+        while (t_it.next()) |seg| {
+            if (seg.len == 0) continue;
+            if (target_depth >= target_parts.len) return null;
+            target_parts[target_depth] = seg;
+            target_depth += 1;
         }
     }
 
-    // Multi-hop cross-branch inside `src_root` -> `<own_pkg>/<rel_path>` (`W0216` prefers rooted package path over `../../`):
-    if (src_root.len > 0 and std.mem.startsWith(u8, target_no_ext, src_root) and
-        target_no_ext.len > src_root.len and target_no_ext[src_root.len] == '/')
+    var common_len: usize = 0;
+    while (common_len < caller_depth and common_len < target_depth and
+        std.mem.eql(u8, caller_parts[common_len], target_parts[common_len]))
     {
-        const rel_from_root = target_no_ext[src_root.len + 1 ..];
-        const pkg_id = session.db.symbol_table.getFilePackageId(caller_fid);
-        var pkg_root_name: []const u8 = "pkg";
-        if (session.db.package_names.get(pkg_id)) |snake_sym| {
-            const snake_str = session.db.interner.get(snake_sym);
-            if (snake_str.len > 0) pkg_root_name = snake_str;
+        common_len += 1;
+    }
+    const min_up_hops = caller_depth - common_len;
+    const is_cross_top_subsystem = caller_depth > 0 and target_depth > 0 and common_len == 0;
+
+    if (!is_cross_top_subsystem and min_up_hops <= 2) {
+        var rel_buf = std.Io.Writer.Allocating.init(arena_alloc);
+        var hop_i: usize = 0;
+        while (hop_i < min_up_hops) : (hop_i += 1) {
+            try rel_buf.writer.writeAll("../");
         }
-        return try std.fmt.allocPrint(arena_alloc, "{s}/{s}", .{ pkg_root_name, rel_from_root });
+        var desc_idx = common_len;
+        while (desc_idx < target_depth) : (desc_idx += 1) {
+            try rel_buf.writer.writeAll(target_parts[desc_idx]);
+            try rel_buf.writer.writeByte('/');
+        }
+        try rel_buf.writer.writeAll(leaf_stem);
+        return rel_buf.written();
     }
 
-    return null;
+    return try std.fmt.allocPrint(arena_alloc, "{s}/{s}", .{ root_pkg_prefix, target_mod_stem });
 }
 
 /// Computes the canonical `/` module specifier from `caller_fid` to `target_fid` (`null` when unimportable).
@@ -13616,7 +15381,121 @@ fn classifyUseModuleSpecTier(session: *const LspSession, caller_fid: FileId, mod
     return 2;
 }
 
-/// Synthesizes a 4-tier header `use <canon_mod_path>.<sym_name>;\n` `CompletionAdditionalEdit` for `caller_fid` (`DR-30`).
+/// ASCII lexicographical comparator sorting `DR-30` `{…}` symbol-tree items (`[A-Z]` before `[a-z]`).
+fn isUseSymbolItemAsciiBefore(_: void, lhs: []const u8, rhs: []const u8) bool {
+    return std.mem.order(u8, lhs, rhs) == .lt;
+}
+
+/// Attempts to merge `sym_name` alphabetically into an existing `use <canon_mod_path>[ as <alias>].<SymbolTree>;` item.
+fn tryBuildMergedSymbolTreeEdit(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    caller_fid: FileId,
+    src: []const u8,
+    parsed_art: *const query_db.ParsedCstArtifact,
+    hdr_view: *const symbol_resolver.HeaderUseSpecView,
+    sym_name: []const u8,
+) !?CompletionAdditionalEdit {
+    if (hdr_view.symbol_tree_cst.isNone()) return null;
+    const tree_cst = hdr_view.symbol_tree_cst;
+    if (tree_cst.asInt() >= parsed_art.cst_arena.countNodes()) return null;
+
+    // Bail out safely if the existing `.SymbolTree` CST subtree contains syntax recovery nodes:
+    {
+        const t_start: usize = tree_cst.asInt();
+        const t_rec = parsed_art.cst_arena.getNode(tree_cst);
+        const t_end = @min(t_start + @max(@as(usize, t_rec.subtree_size), 1), parsed_art.cst_arena.countNodes());
+        var cur = t_start;
+        while (cur < t_end) : (cur += 1) {
+            const sub = parsed_art.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+            if (sub.flags.has_error or sub.flags.is_missing_or_injected or sub.kind == .invalid_parse_subtree) return null;
+        }
+    }
+
+    const tree_sp = computeCstSubtreeByteSpan(
+        caller_fid,
+        &parsed_art.token_buffer,
+        &parsed_art.cst_arena,
+        tree_cst,
+    ) orelse return null;
+    if (tree_sp.start_byte >= tree_sp.end_byte or tree_sp.end_byte > src.len) return null;
+
+    var edit_start_byte: u32 = tree_sp.start_byte;
+    const edit_end_byte: u32 = tree_sp.end_byte;
+    while (edit_start_byte < edit_end_byte and
+        (src[edit_start_byte] == ' ' or src[edit_start_byte] == '\t' or
+            src[edit_start_byte] == '\r' or src[edit_start_byte] == '\n'))
+    {
+        edit_start_byte += 1;
+    }
+    if (edit_start_byte < edit_end_byte and src[edit_start_byte] == '.') {
+        edit_start_byte += 1;
+        while (edit_start_byte < edit_end_byte and
+            (src[edit_start_byte] == ' ' or src[edit_start_byte] == '\t' or
+                src[edit_start_byte] == '\r' or src[edit_start_byte] == '\n'))
+        {
+            edit_start_byte += 1;
+        }
+    }
+    if (edit_start_byte >= edit_end_byte) return null;
+
+    const edit_span = Span.init(caller_fid, edit_start_byte, edit_end_byte);
+    const raw_tree = std.mem.trim(u8, src[edit_start_byte..edit_end_byte], " \t\r\n");
+    if (raw_tree.len == 0 or std.mem.indexOf(u8, raw_tree, "//") != null) return null;
+
+    var items_list: std.ArrayListUnmanaged([]const u8) = .empty;
+    if (raw_tree.len >= 2 and raw_tree[0] == '{' and raw_tree[raw_tree.len - 1] == '}') {
+        const inner = raw_tree[1 .. raw_tree.len - 1];
+        var nested_braces: u32 = 0;
+        var seg_start: usize = 0;
+        for (inner, 0..) |ch_b, idx| {
+            if (ch_b == '{') {
+                nested_braces += 1;
+            } else if (ch_b == '}') {
+                if (nested_braces == 0) return null;
+                nested_braces -= 1;
+            } else if (ch_b == ',' and nested_braces == 0) {
+                const item_trimmed = std.mem.trim(u8, inner[seg_start..idx], " \t\r\n");
+                if (item_trimmed.len > 0) {
+                    try items_list.append(arena_alloc, item_trimmed);
+                }
+                seg_start = idx + 1;
+            }
+        }
+        if (nested_braces != 0) return null;
+        const tail_trimmed = std.mem.trim(u8, inner[seg_start..], " \t\r\n");
+        if (tail_trimmed.len > 0) {
+            try items_list.append(arena_alloc, tail_trimmed);
+        }
+    } else {
+        try items_list.append(arena_alloc, raw_tree);
+    }
+
+    for (items_list.items) |existing_item| {
+        if (std.mem.eql(u8, existing_item, sym_name)) {
+            const noop_pos = byteOffsetToLspPosition(session, caller_fid, edit_end_byte);
+            return .{ .range = .{ .start = noop_pos, .end = noop_pos }, .new_text = "" };
+        }
+    }
+
+    try items_list.append(arena_alloc, sym_name);
+    std.mem.sort([]const u8, items_list.items, {}, isUseSymbolItemAsciiBefore);
+
+    var merged_buf = std.Io.Writer.Allocating.init(arena_alloc);
+    try merged_buf.writer.writeByte('{');
+    for (items_list.items, 0..) |item_str, idx| {
+        if (idx > 0) try merged_buf.writer.writeAll(", ");
+        try merged_buf.writer.writeAll(item_str);
+    }
+    try merged_buf.writer.writeByte('}');
+
+    return .{
+        .range = spanToLspRange(session, caller_fid, edit_span),
+        .new_text = merged_buf.written(),
+    };
+}
+
+/// Synthesizes or merges a 4-tier header `use <canon_mod_path>.<sym_name>;` `CompletionAdditionalEdit` (`DR-30`).
 fn buildAutoImportAdditionalEdit(
     session: *LspSession,
     arena_alloc: std.mem.Allocator,
@@ -13654,7 +15533,21 @@ fn buildAutoImportAdditionalEdit(
         saw_any_header_use = true;
         const spec_start = @min(@as(usize, hdr_view.spec_span.start_byte), src.len);
         const spec_end = @min(@max(@as(usize, hdr_view.spec_span.end_byte), spec_start), src.len);
-        const entry_tier = classifyUseModuleSpecTier(session, caller_fid, src[spec_start..spec_end]);
+        const written_spec = std.mem.trim(u8, src[spec_start..spec_end], " \t\r\n");
+        if (!hdr_view.is_legacy_use_tree and std.mem.eql(u8, written_spec, canon_mod_path)) {
+            if (try tryBuildMergedSymbolTreeEdit(
+                session,
+                arena_alloc,
+                caller_fid,
+                src,
+                parsed_art,
+                &hdr_view,
+                sym_name,
+            )) |merged_edit| {
+                return merged_edit;
+            }
+        }
+        const entry_tier = classifyUseModuleSpecTier(session, caller_fid, written_spec);
 
         var line_end_u: usize = @min(@as(usize, use_sp.end_byte), src.len);
         while (line_end_u < src.len and src[line_end_u] != '\n') : (line_end_u += 1) {}
@@ -13742,6 +15635,55 @@ fn buildAutoImportAdditionalEdit(
     return .{ .range = .{ .start = ins_pos, .end = ins_pos }, .new_text = new_text };
 }
 
+/// Fetches or builds the cached `ImportMapExportSummary` slice for `cand_fid`, keyed by `(signatures_fingerprint, module_scope)`.
+fn getOrPopulateFileImportExports(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    cand_fid: FileId,
+) ![]const ImportMapExportSummary {
+    const sig_art = session.db.resolveSignatures(cand_fid) catch return &.{};
+    const cand_mod_scope = session.db.symbol_table.file_module_scopes.get(cand_fid.asInt()) orelse return &.{};
+
+    if (session.import_map_cache.getMatchingExports(cand_fid, sig_art.signatures_fingerprint, cand_mod_scope)) |cached| {
+        return cached;
+    }
+
+    var summaries: std.ArrayListUnmanaged(ImportMapExportSummary) = .empty;
+    for (session.db.symbol_table.getScopeMembers(cand_mod_scope)) |mem_idx| {
+        const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
+        if (mem_sym.flags.is_builtin or mem_sym.visibility == .private or
+            mem_sym.name_text.len == 0 or std.mem.startsWith(u8, mem_sym.name_text, "_"))
+        {
+            continue;
+        }
+        const canon_idx = session.db.symbol_table.unwrapAliasSymbolIdx(mem_idx);
+        if (canon_idx.isNone() or canon_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
+        const canon_sym = session.db.symbol_table.getSymbol(canon_idx).*;
+        if (canon_sym.kind == .module_sym) continue;
+        if (!std.mem.eql(u8, mem_sym.name_text, canon_sym.name_text)) continue;
+
+        try summaries.append(arena_alloc, .{
+            .mem_idx = mem_idx,
+            .canon_idx = canon_idx,
+            .name_sym = mem_sym.name,
+            .namespace = canon_sym.namespace,
+            .is_reexport = (mem_sym.flags.is_imported or mem_sym.kind == .use_alias_sym),
+        });
+    }
+
+    try session.import_map_cache.putCloned(
+        cand_fid,
+        sig_art.signatures_fingerprint,
+        cand_mod_scope,
+        summaries.items,
+    );
+    return session.import_map_cache.getMatchingExports(
+        cand_fid,
+        sig_art.signatures_fingerprint,
+        cand_mod_scope,
+    ) orelse summaries.items;
+}
+
 /// Populates unimported visible symbols across workspace/stdlib/dependency modules with `additionalTextEdits` (`DR-30` `ImportMap`).
 fn populateAutoImportCompletions(
     session: *LspSession,
@@ -13773,40 +15715,29 @@ fn populateAutoImportCompletions(
 
         const cand_pkg = session.db.symbol_table.getFilePackageId(cand_fid);
         const mod_spec = (try computeCanonicalModuleSpecForFile(session, arena_alloc, caller_fid, cand_fid)) orelse continue;
-
-        _ = session.db.resolveSignatures(cand_fid) catch continue;
-        const cand_mod_scope = session.db.symbol_table.file_module_scopes.get(cand_fid.asInt()) orelse continue;
+        const exports = try getOrPopulateFileImportExports(session, arena_alloc, cand_fid);
+        if (exports.len == 0) continue;
 
         var slash_count: u16 = 0;
         for (mod_spec) |ch_b| {
             if (ch_b == '/') slash_count += 1;
         }
 
-        for (session.db.symbol_table.getScopeMembers(cand_mod_scope)) |mem_idx| {
-            const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
-            if (mem_sym.flags.is_builtin or mem_sym.name_text.len == 0 or std.mem.startsWith(u8, mem_sym.name_text, "_")) {
-                continue;
-            }
-            if (prefix.len > 0 and !std.ascii.startsWithIgnoreCase(mem_sym.name_text, prefix)) continue;
-            if (seen_labels.contains(mem_sym.name_text)) continue;
-
+        for (exports) |item| {
+            if (is_types_only and item.namespace != .type_ns) continue;
             // Intra-package: route ONLY directly to the defining `.cx` file (never private barrel hops -> `W0217`!):
-            if (cand_pkg == caller_pkg and (mem_sym.flags.is_imported or mem_sym.kind == .use_alias_sym)) continue;
-            if (!session.db.symbol_table.canAccessSymbolFromFile(caller_fid, mem_idx)) continue;
+            if (cand_pkg == caller_pkg and item.is_reexport) continue;
 
-            const canon_idx = session.db.symbol_table.unwrapAliasSymbolIdx(mem_idx);
-            if (canon_idx.isNone() or canon_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
-            const canon_sym = session.db.symbol_table.getSymbol(canon_idx).*;
-            if (canon_sym.kind == .module_sym) continue;
-            if (is_types_only and canon_sym.namespace != .type_ns) continue;
-            // Ensure exported facade symbol name matches canonical symbol name:
-            if (!std.mem.eql(u8, mem_sym.name_text, canon_sym.name_text)) continue;
+            const export_name = session.db.interner.get(item.name_sym);
+            if (prefix.len > 0 and !std.ascii.startsWithIgnoreCase(export_name, prefix)) continue;
+            if (seen_labels.contains(export_name)) continue;
+            if (!session.db.symbol_table.canAccessSymbolFromFile(caller_fid, item.mem_idx)) continue;
 
-            const gop = try best_by_canon_sym.getOrPut(arena_alloc, canon_idx.asInt());
+            const gop = try best_by_canon_sym.getOrPut(arena_alloc, item.canon_idx.asInt());
             if (!gop.found_existing) {
-                try ordered_canon_syms.append(arena_alloc, canon_idx.asInt());
+                try ordered_canon_syms.append(arena_alloc, item.canon_idx.asInt());
                 gop.value_ptr.* = .{
-                    .sym_idx = canon_idx,
+                    .sym_idx = item.canon_idx,
                     .mod_spec = mod_spec,
                     .slash_count = slash_count,
                 };
@@ -13815,7 +15746,7 @@ fn populateAutoImportCompletions(
             {
                 // Cross-package shortest public facade wins (`cx/serde` beats `cx/serde/json`):
                 gop.value_ptr.* = .{
-                    .sym_idx = canon_idx,
+                    .sym_idx = item.canon_idx,
                     .mod_spec = mod_spec,
                     .slash_count = slash_count,
                 };
@@ -14187,21 +16118,22 @@ fn isTypeAnnotationColonContext(
     // `fn …(): ` or `|…|: ` or `||: ` callable return type slot:
     if (prev_rec.kind == .rparen or prev_rec.kind == .pipe or prev_rec.kind == .pipepipe) return true;
 
-    // `let x: `, `var y: `, `const C: `, `enum E: `, `bit_field B: `, `param: `, or `struct S { field: `:
+    // `let x: `, `var y: `, `const C: `, `type T: `, `enum E: `, `bit_field B: `, `param: `, or `struct S { field: `:
     // Exclude struct literal `Foo { field: val }` and named call argument `foo(arg: val)`:
-    if (!isUserIdentifierToken(prev_rec.kind)) return false;
+    if (!isUserIdentifierToken(prev_rec.kind) and prev_rec.kind != .underscore) return false;
     if (prev_idx > 0) {
         const before_tok = TokenIndex.fromInt(@intCast(prev_idx - 1));
         const before_ident_kind = token_buffer.getToken(before_tok).kind;
         switch (before_ident_kind) {
-            .kw_let, .kw_var, .kw_const, .kw_enum, .kw_bit_field => return true,
+            .kw_let, .kw_var, .kw_const, .kw_type, .kw_enum, .kw_bit_field => return true,
             .ident => if (std.mem.eql(u8, symbol_resolver.extractTokenSlice(src, token_buffer, before_tok), "static")) return true,
             else => {},
         }
     }
 
-    // Walk backward up to 64 tokens to check the innermost unmatched `(`, `|`, or `{`:
+    // Walk backward up to 64 tokens to check the innermost unmatched `(`, `[`, `|`, or `{`:
     var paren_depth: i32 = 0;
+    var bracket_depth: i32 = 0;
     var brace_depth: i32 = 0;
     var pipe_seen = false;
     var back_i: usize = prev_idx;
@@ -14214,8 +16146,8 @@ fn isTypeAnnotationColonContext(
             .lparen => {
                 if (paren_depth > 0) {
                     paren_depth -= 1;
-                } else {
-                    // `fn foo(param: ` or `fn(x: ` vs `call(label: `:
+                } else if (bracket_depth == 0 and brace_depth == 0) {
+                    // `fn foo(param: `, `test "…"(x: `, `bench "…"(b: `, or `fn(x: ` vs `call(label: `:
                     var fn_scan = back_i;
                     var brack_d: i32 = 0;
                     while (fn_scan > 0) {
@@ -14232,11 +16164,12 @@ fn isTypeAnnotationColonContext(
                         }
                         if (fk == .kw_fn or fk == .kw_subscript) return true;
                         if (fk == .string_lit and fn_scan > 0) {
-                            const bench_tok = TokenIndex.fromInt(@intCast(fn_scan - 1));
-                            if (token_buffer.getToken(bench_tok).kind == .ident and
-                                std.mem.eql(u8, symbol_resolver.extractTokenSlice(src, token_buffer, bench_tok), "bench"))
-                            {
-                                return true;
+                            const intro_tok = TokenIndex.fromInt(@intCast(fn_scan - 1));
+                            if (token_buffer.getToken(intro_tok).kind == .ident) {
+                                const intro_lex = symbol_resolver.extractTokenSlice(src, token_buffer, intro_tok);
+                                if (std.mem.eql(u8, intro_lex, "bench") or std.mem.eql(u8, intro_lex, "test")) {
+                                    return true;
+                                }
                             }
                         }
                         if (isUserIdentifierToken(fk)) {
@@ -14248,8 +16181,35 @@ fn isTypeAnnotationColonContext(
                     return false;
                 }
             },
+            .rbracket => bracket_depth += 1,
+            .lbracket => {
+                if (bracket_depth > 0) {
+                    bracket_depth -= 1;
+                } else if (paren_depth == 0 and brace_depth == 0) {
+                    // Generic bound colon inside `[…]`; `fn sort[T: `, `struct Map[K: Equatable, V: `, `impl[T: `:
+                    if (back_i == 0) return false;
+                    const pre_tok = TokenIndex.fromInt(@intCast(back_i - 1));
+                    const pre_kind = token_buffer.getToken(pre_tok).kind;
+                    if (pre_kind == .kw_impl or pre_kind == .kw_subscript) return true;
+                    if (isUserIdentifierToken(pre_kind) and back_i >= 2) {
+                        const kw_before = token_buffer.getToken(TokenIndex.fromInt(@intCast(back_i - 2))).kind;
+                        return switch (kw_before) {
+                            .kw_fn,
+                            .kw_struct,
+                            .kw_enum,
+                            .kw_union,
+                            .kw_bit_field,
+                            .kw_trait,
+                            .kw_type,
+                            => true,
+                            else => false,
+                        };
+                    }
+                    return false;
+                }
+            },
             .pipe => {
-                if (paren_depth == 0 and brace_depth == 0) {
+                if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
                     pipe_seen = true;
                     break;
                 }
@@ -14258,7 +16218,7 @@ fn isTypeAnnotationColonContext(
             .lbrace => {
                 if (brace_depth > 0) {
                     brace_depth -= 1;
-                } else {
+                } else if (paren_depth == 0 and bracket_depth == 0) {
                     // `struct Foo { field: ` or `union U { field: ` vs `Foo { field: expr }`:
                     var st_scan = back_i;
                     while (st_scan > 0) {
@@ -14270,11 +16230,111 @@ fn isTypeAnnotationColonContext(
                     return false;
                 }
             },
-            .semi => if (paren_depth == 0 and brace_depth == 0) break,
+            .semi => if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) break,
             else => {},
         }
     }
     return pipe_seen;
+}
+
+/// Skips multi-token `DR-29`/`DR-31` type prefixes (`&mut`, `&out`, `*mut`, `own`, `@soa`, `&@soa`, `&mut @soa`, `[`) backward to `:`.
+fn rewindTypePrefixToColonOffset(src: []const u8, trigger_pos: usize) ?u32 {
+    var scan: usize = @min(trigger_pos, src.len);
+    var layer: usize = 0;
+    while (layer < 6) : (layer += 1) {
+        while (scan > 0 and (src[scan - 1] == ' ' or src[scan - 1] == '\t')) : (scan -= 1) {}
+        if (scan == 0) return null;
+
+        if (src[scan - 1] == '[') {
+            scan -= 1;
+            continue;
+        }
+        if (scan >= 4 and std.mem.eql(u8, src[scan - 4 .. scan], "@soa")) {
+            scan -= 4;
+            continue;
+        }
+        if (scan >= 3) {
+            const tail3 = src[scan - 3 .. scan];
+            const is_mod_kw = std.mem.eql(u8, tail3, "mut") or
+                std.mem.eql(u8, tail3, "out") or
+                std.mem.eql(u8, tail3, "own");
+            const at_word_start = (scan == 3) or
+                (!std.ascii.isAlphanumeric(src[scan - 4]) and src[scan - 4] != '_');
+            if (is_mod_kw and at_word_start) {
+                scan -= 3;
+                continue;
+            }
+        }
+        if ((src[scan - 1] == '&' and (scan < 2 or src[scan - 2] != '&')) or
+            src[scan - 1] == '*' or src[scan - 1] == '~')
+        {
+            scan -= 1;
+            continue;
+        }
+        break;
+    }
+    while (scan > 0 and (src[scan - 1] == ' ' or src[scan - 1] == '\t')) : (scan -= 1) {}
+    if (scan > 0 and src[scan - 1] == ':') {
+        return @intCast(scan - 1);
+    }
+    return null;
+}
+
+/// Returns `true` in $O(\log T)$ time when `cursor_byte` lies inside a `//`, `/|`, or `/#` line comment trivia span.
+fn isCursorInsideCommentTrivia(
+    src: []const u8,
+    token_buffer: *const TokenBuffer,
+    cursor_byte: u32,
+) bool {
+    const trivia_items = token_buffer.trivia.items;
+    if (trivia_items.len == 0 or src.len == 0) return false;
+
+    var lo: usize = 0;
+    var hi: usize = trivia_items.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const mid_end = @as(usize, trivia_items[mid].byte_offset) + @as(usize, trivia_items[mid].byte_len);
+        if (mid_end < cursor_byte) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo >= trivia_items.len) return false;
+
+    const piece = trivia_items[lo];
+    const p_start: usize = piece.byte_offset;
+    const p_end: usize = @min(@as(usize, piece.byte_offset) + @as(usize, piece.byte_len), src.len);
+    if (p_start >= p_end or cursor_byte <= p_start or cursor_byte > p_end) return false;
+
+    if ((piece.flags & syntax_arenas.TRIVIA_FLAG_COALESCED) == 0) {
+        return switch (piece.kind) {
+            .line_comment, .doc_comment, .module_doc_comment => true,
+            else => false,
+        };
+    }
+
+    var scan: usize = p_start;
+    while (scan < p_end) {
+        if (src[scan] == '#' and scan == 0 and scan + 1 < p_end and src[scan + 1] == '!') {
+            const sh_start = scan;
+            while (scan < p_end and src[scan] != '\n' and src[scan] != '\r') : (scan += 1) {}
+            if (cursor_byte > sh_start and cursor_byte <= scan) return true;
+            continue;
+        }
+        if (src[scan] == '/' and scan + 1 < p_end) {
+            const next_ch = src[scan + 1];
+            if (next_ch == '/' or next_ch == '|' or next_ch == '#') {
+                const cmt_start = scan;
+                scan += 2;
+                while (scan < p_end and src[scan] != '\n' and src[scan] != '\r') : (scan += 1) {}
+                if (cursor_byte > cmt_start and cursor_byte <= scan) return true;
+                continue;
+            }
+        }
+        scan += 1;
+    }
+    return false;
 }
 
 /// Handles `textDocument/completion`: `.`, `@`, `:` (`TypeHole`), `/` (`use` module path), `^` (`^label`), and `ImportMap` (`<= 256`).
@@ -14304,6 +16364,11 @@ fn handleCompletionRequest(
     var parsed_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse
         return writeNullResultFrame(session, out_writer, rpc_id);
 
+    // Suppress all code completion modes when `cursor_byte` lies inside a `//`, `/|`, or `/#` comment:
+    if (isCursorInsideCommentTrivia(src, &parsed_art.token_buffer, cursor_byte)) {
+        return writeEmptyCompletionListFrame(session, out_writer, rpc_id);
+    }
+
     const caller_pkg_id = session.db.symbol_table.getFilePackageId(fid);
     const mod_scope = session.db.symbol_table.file_module_scopes.get(fid.asInt()) orelse
         session.db.symbol_table.prelude_scope;
@@ -14327,14 +16392,13 @@ fn handleCompletionRequest(
     const dot_byte_offset: u32 = if (is_after_dot) @intCast(trigger_pos - 1) else 0;
     const is_after_caret = (ident_start > 0 and src[ident_start - 1] == '^');
     const caret_byte_offset: u32 = if (is_after_caret) @intCast(ident_start - 1) else 0;
-    var colon_scan_pos: usize = trigger_pos;
-    if (colon_scan_pos > 0 and (src[colon_scan_pos - 1] == '&' or src[colon_scan_pos - 1] == '*')) {
-        colon_scan_pos -= 1;
-        while (colon_scan_pos > 0 and (src[colon_scan_pos - 1] == ' ' or src[colon_scan_pos - 1] == '\t')) : (colon_scan_pos -= 1) {}
-    }
+    const type_colon_off_opt: ?u32 = if (!is_after_at and !is_after_dot and !is_after_caret)
+        rewindTypePrefixToColonOffset(src, trigger_pos)
+    else
+        null;
     const is_after_type_colon = (!is_after_at and !is_after_dot and !is_after_caret and
-        colon_scan_pos > 0 and src[colon_scan_pos - 1] == ':' and
-        isTypeAnnotationColonContext(src, &parsed_art.token_buffer, @intCast(colon_scan_pos - 1)));
+        type_colon_off_opt != null and
+        isTypeAnnotationColonContext(src, &parsed_art.token_buffer, type_colon_off_opt.?));
     const use_slash_prefix_opt = extractUseModuleSlashCompletionPrefix(src, ident_start);
 
     var items: std.ArrayListUnmanaged(CompletionCandidate) = .empty;
@@ -15649,6 +17713,183 @@ fn writeEmptyArrayResultFrame(session: *LspSession, out_writer: *std.Io.Writer, 
     try flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
 }
 
+/// Ranked auto-import `CodeAction` candidate synthesized for an `E0403` unresolved identifier diagnostic.
+const E0403AutoImportMatch = struct {
+    /// Canonical `/` module specifier providing the exported symbol.
+    mod_spec: []const u8,
+    /// Number of `/` segment separators in `mod_spec` (shorter public facades win).
+    slash_count: u16,
+    /// `DR-30` 4-tier `use` header sort tier (`1..4`).
+    tier: u8,
+};
+
+/// Orders `E0403AutoImportMatch` candidates deterministically by 4-tier `use` tier and `mod_spec`.
+fn isE0403AutoImportBefore(_: void, lhs: E0403AutoImportMatch, rhs: E0403AutoImportMatch) bool {
+    if (lhs.tier != rhs.tier) return lhs.tier < rhs.tier;
+    return std.mem.order(u8, lhs.mod_spec, rhs.mod_spec) == .lt;
+}
+
+/// Appends `"Import \`<Sym>\` from \`<mod>\`"` Quick Fix `CodeAction`s for an `E0403` unresolved identifier (`DR-30`).
+fn appendE0403AutoImportCodeActions(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    fid: FileId,
+    diag_rec: Diagnostic,
+    body_writer: *std.Io.Writer,
+    action_count: *usize,
+) !void {
+    if (action_count.* >= MAX_CODE_ACTIONS) return;
+    const d_span = diag_rec.primary_span;
+    if (!d_span.file_id.isNone() and d_span.file_id != fid) return;
+
+    const live_src = getLiveDocumentSource(session, fid) orelse return;
+    if (d_span.start_byte >= d_span.end_byte or d_span.end_byte > live_src.len) return;
+    const target_uri = resolveOutboundUri(session, arena_alloc, fid) catch return;
+    if (target_uri.len == 0) return;
+
+    const ident_lex = live_src[d_span.start_byte..d_span.end_byte];
+    if (ident_lex.len == 0 or std.mem.eql(u8, ident_lex, "_")) return;
+    if (!std.ascii.isAlphabetic(ident_lex[0]) and ident_lex[0] != '_') return;
+    for (ident_lex[1..]) |ch_b| {
+        if (!std.ascii.isAlphanumeric(ch_b) and ch_b != '_') return;
+    }
+
+    const query_sym = session.db.interner.lookup(ident_lex) orelse return;
+
+    _ = session.db.parseCst(fid) catch return;
+    _ = session.db.resolveSignatures(fid) catch return;
+    const entries = try arena_alloc.dupe(
+        query_db.ItemTreeEntry,
+        (session.db.extractItemTree(fid) catch return).entries,
+    );
+    const parsed_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse return;
+
+    // Exclude qualified `.member`, `@attr`, `use a/b`, and `^label` diagnostics where a header `use` cannot resolve `ident_lex`:
+    if (findExactTokenAtByteOffset(&parsed_art.token_buffer, d_span.start_byte)) |tok_idx| {
+        if (!isUserIdentifierToken(parsed_art.token_buffer.getToken(tok_idx).kind)) return;
+        if (tok_idx.asInt() > 0) {
+            const prev_kind = parsed_art.token_buffer.getToken(TokenIndex.fromInt(tok_idx.asInt() - 1)).kind;
+            if (prev_kind == .dot or prev_kind == .at or prev_kind == .slash or prev_kind == .caret) return;
+        }
+    }
+    for (entries) |entry| {
+        if (entry.kind != .use_decl) continue;
+        if (computeCstSubtreeByteSpan(fid, &parsed_art.token_buffer, &parsed_art.cst_arena, entry.cst_node)) |usp| {
+            if (d_span.start_byte >= usp.start_byte and d_span.end_byte <= usp.end_byte) return;
+        }
+    }
+
+    // Skip if `ident_lex` is already visibly bound in `fid`'s module/prelude scope chain:
+    const caller_pkg = session.db.symbol_table.getFilePackageId(fid);
+    if (session.db.symbol_table.file_module_scopes.get(fid.asInt())) |mod_scope| {
+        var cur_scope = mod_scope;
+        var hops: usize = 0;
+        while (!cur_scope.isNone() and cur_scope.asInt() < session.db.symbol_table.scope_arena.countScopes() and
+            hops < 32) : (hops += 1)
+        {
+            for (session.db.symbol_table.getScopeMembers(cur_scope)) |mem_idx| {
+                const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
+                if (mem_sym.name != query_sym) continue;
+                const def_scope = session.db.symbol_table.scope_arena.getScope(mem_sym.scope_id);
+                if (mem_sym.flags.is_builtin or mem_sym.visibility.isVisibleFrom(
+                    def_scope.enclosing_module,
+                    def_scope.pkg_id,
+                    mod_scope,
+                    caller_pkg,
+                    &session.db.symbol_table.scope_arena,
+                )) {
+                    return;
+                }
+            }
+            cur_scope = session.db.symbol_table.scope_arena.getScope(cur_scope).parent;
+        }
+    }
+
+    var best_by_canon_sym: std.AutoHashMapUnmanaged(u32, E0403AutoImportMatch) = .empty;
+    for (session.mounted_files.items) |cand_fid| {
+        if (cand_fid == fid or cand_fid.isNone()) continue;
+        try session.db.unwindIfCanceled();
+        if (!session.db.symbol_table.canImportModule(fid, cand_fid)) continue;
+
+        const cand_pkg = session.db.symbol_table.getFilePackageId(cand_fid);
+        const mod_spec = (try computeCanonicalModuleSpecForFile(session, arena_alloc, fid, cand_fid)) orelse continue;
+        const exports = try getOrPopulateFileImportExports(session, arena_alloc, cand_fid);
+        if (exports.len == 0) continue;
+
+        var slash_count: u16 = 0;
+        for (mod_spec) |ch_b| {
+            if (ch_b == '/') slash_count += 1;
+        }
+        const tier = classifyUseModuleSpecTier(session, fid, mod_spec);
+
+        for (exports) |item| {
+            if (item.name_sym != query_sym) continue;
+            if (cand_pkg == caller_pkg and item.is_reexport) continue;
+            if (!session.db.symbol_table.canAccessSymbolFromFile(fid, item.mem_idx)) continue;
+
+            const gop = try best_by_canon_sym.getOrPut(arena_alloc, item.canon_idx.asInt());
+            if (!gop.found_existing or
+                slash_count < gop.value_ptr.slash_count or
+                (slash_count == gop.value_ptr.slash_count and mod_spec.len < gop.value_ptr.mod_spec.len))
+            {
+                gop.value_ptr.* = .{
+                    .mod_spec = mod_spec,
+                    .slash_count = slash_count,
+                    .tier = tier,
+                };
+            }
+        }
+    }
+
+    if (best_by_canon_sym.count() == 0) return;
+
+    var matches: std.ArrayListUnmanaged(E0403AutoImportMatch) = .empty;
+    var match_it = best_by_canon_sym.valueIterator();
+    while (match_it.next()) |m_ptr| {
+        try matches.append(arena_alloc, m_ptr.*);
+    }
+    std.mem.sort(E0403AutoImportMatch, matches.items, {}, isE0403AutoImportBefore);
+
+    const max_per_diag = @min(matches.items.len, 8);
+    const is_unique_preferred = (matches.items.len == 1 and diag_rec.suggestions.len == 0);
+    for (matches.items[0..max_per_diag]) |match_item| {
+        if (action_count.* >= MAX_CODE_ACTIONS) break;
+        const add_edit = try buildAutoImportAdditionalEdit(
+            session,
+            arena_alloc,
+            fid,
+            live_src,
+            entries,
+            parsed_art,
+            match_item.mod_spec,
+            ident_lex,
+        );
+        if (add_edit.new_text.len == 0) continue;
+
+        const title = try std.fmt.allocPrint(
+            arena_alloc,
+            "Import `{s}` from `{s}`",
+            .{ ident_lex, match_item.mod_spec },
+        );
+        if (action_count.* > 0) try body_writer.writeByte(',');
+        try body_writer.writeAll("{\"title\":");
+        try writeJsonString(body_writer, title);
+        try body_writer.print(
+            ",\"kind\":\"quickfix\",\"isPreferred\":{s},\"diagnostics\":[",
+            .{if (is_unique_preferred) "true" else "false"},
+        );
+        try writeSingleLspDiagnosticJson(session, arena_alloc, fid, diag_rec, body_writer);
+        try body_writer.writeAll("],\"edit\":{\"changes\":{");
+        try writeJsonString(body_writer, target_uri);
+        try body_writer.writeAll(":[{\"range\":");
+        try writeLspRangeJson(body_writer, add_edit.range);
+        try body_writer.writeAll(",\"newText\":");
+        try writeJsonString(body_writer, add_edit.new_text);
+        try body_writer.writeAll("}]}}}");
+        action_count.* += 1;
+    }
+}
+
 /// Handles `textDocument/codeAction`: converts overlapping `SuggestedFix` entries into `"quickfix"` `CodeAction`s (`<= 64`).
 fn handleCodeActionRequest(
     session: *LspSession,
@@ -15769,6 +18010,18 @@ fn handleCodeActionRequest(
             }
             try body_writer.writeAll("}}}");
             action_count += 1;
+        }
+
+        // Auto-import Quick Fix (`DR-30` `ImportMap`) for unresolved identifier `E0403`:
+        if (entry.diag.code == .e0403_unresolved_symbol and action_count < MAX_CODE_ACTIONS) {
+            try appendE0403AutoImportCodeActions(
+                session,
+                arena_alloc,
+                fid,
+                entry.diag,
+                body_writer,
+                &action_count,
+            );
         }
 
         // Secondary Quick Fix (`isPreferred: false`): suppress lint rule with line-scoped `// corex check: expect(…)`:
@@ -17285,7 +19538,68 @@ fn resolveHeaderUseIntraPkgTargetPath(
     }
 }
 
-/// Handles `workspace/willRenameFiles`: updates `/` module specifiers across workspace `.cx` files on file rename/move (`DR-30` `ADR-30D`).
+/// Folder-move `(old_dir, new_dir)` prefix pair recorded during `workspace/willRenameFiles`.
+const RenamedDirPrefix = struct {
+    /// Normalized `/` path of the directory prior to renaming.
+    old_dir: []const u8,
+    /// Normalized `/` path of the directory after renaming.
+    new_dir: []const u8,
+};
+
+/// Remaps `file_path` through `renamed_path_map` or any enclosing `renamed_dirs` directory move (`null` if unmoved).
+fn lookupRemappedFileOrDirChild(
+    arena_alloc: std.mem.Allocator,
+    renamed_path_map: *const std.StringHashMapUnmanaged([]const u8),
+    renamed_dirs: []const RenamedDirPrefix,
+    file_path: []const u8,
+) !?[]const u8 {
+    if (renamed_path_map.get(file_path)) |direct_new| return direct_new;
+    for (renamed_dirs) |dir_pair| {
+        if (vfs_sourcemap.isPathWithinRoot(dir_pair.old_dir, file_path) and
+            file_path.len > dir_pair.old_dir.len and
+            file_path[dir_pair.old_dir.len] == '/')
+        {
+            return try std.fmt.allocPrint(arena_alloc, "{s}{s}", .{ dir_pair.new_dir, file_path[dir_pair.old_dir.len..] });
+        }
+    }
+    return null;
+}
+
+/// Evaluates whether a relative `./` or `../` `HeaderUseSpecView` from `new_caller_path` still resolves to `new_target_path`.
+fn doesRelativeUseSpecStillResolveToTarget(
+    arena_alloc: std.mem.Allocator,
+    new_caller_path: []const u8,
+    new_target_path: []const u8,
+    caller_src: []const u8,
+    token_buffer: *const TokenBuffer,
+    hdr_view: *const symbol_resolver.HeaderUseSpecView,
+) !bool {
+    if (hdr_view.kind != .relative_current and hdr_view.kind != .relative_parent) return false;
+    const seg_tokens = hdr_view.asSegmentTokens();
+    if (seg_tokens.len == 0) return false;
+
+    var base_dir: []const u8 = if (std.mem.lastIndexOfScalar(u8, new_caller_path, '/')) |sl| new_caller_path[0..sl] else "";
+    if (hdr_view.kind == .relative_parent) {
+        var hops: u8 = hdr_view.up_hops;
+        while (hops > 0) : (hops -= 1) {
+            if (std.mem.lastIndexOfScalar(u8, base_dir, '/')) |p_sl| {
+                base_dir = base_dir[0..p_sl];
+            } else {
+                return false;
+            }
+        }
+    }
+    var joined = std.Io.Writer.Allocating.init(arena_alloc);
+    if (base_dir.len > 0) try joined.writer.writeAll(base_dir);
+    for (seg_tokens, 0..) |seg_tok, idx| {
+        if (base_dir.len > 0 or idx > 0) try joined.writer.writeByte('/');
+        try joined.writer.writeAll(symbol_resolver.extractTokenSlice(caller_src, token_buffer, seg_tok));
+    }
+    try joined.writer.writeAll(".cx");
+    return std.mem.eql(u8, joined.written(), new_target_path);
+}
+
+/// Handles `workspace/willRenameFiles`: updates `/` module specifiers across workspace `.cx` files on file/folder moves (`DR-30`).
 fn handleWillRenameFilesRequest(
     session: *LspSession,
     arena_alloc: std.mem.Allocator,
@@ -17304,6 +19618,7 @@ fn handleWillRenameFilesRequest(
     }
 
     var renamed_path_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var renamed_dirs: std.ArrayListUnmanaged(RenamedDirPrefix) = .empty;
     const rename_limit = @min(files_val.array_val.len, 256);
     for (files_val.array_val[0..rename_limit]) |file_item| {
         const old_uri = file_item.getStringField("oldUri") orelse continue;
@@ -17315,12 +19630,29 @@ fn handleWillRenameFilesRequest(
         }
         const old_norm = decodeFileUriToNormalizedPath(arena_alloc, old_uri) catch continue;
         const new_norm = decodeFileUriToNormalizedPath(arena_alloc, new_uri) catch continue;
-        if (!std.mem.endsWith(u8, old_norm, ".cx") or !std.mem.endsWith(u8, new_norm, ".cx")) continue;
         if (std.mem.eql(u8, old_norm, new_norm)) continue;
-        try renamed_path_map.put(arena_alloc, old_norm, new_norm);
+
+        const old_is_cx = std.mem.endsWith(u8, old_norm, ".cx");
+        const new_is_cx = std.mem.endsWith(u8, new_norm, ".cx");
+        if (old_is_cx and new_is_cx) {
+            try renamed_path_map.put(arena_alloc, old_norm, new_norm);
+        } else if (!old_is_cx and !new_is_cx) {
+            try renamed_dirs.append(arena_alloc, .{ .old_dir = old_norm, .new_dir = new_norm });
+            for (session.mounted_files.items) |mounted_fid| {
+                const m_path = session.db.file_paths.get(mounted_fid.asInt()) orelse session.vfs.getFilePath(mounted_fid);
+                if (!std.mem.endsWith(u8, m_path, ".cx")) continue;
+                if (vfs_sourcemap.isPathWithinRoot(old_norm, m_path) and
+                    m_path.len > old_norm.len and
+                    m_path[old_norm.len] == '/')
+                {
+                    const remapped = try std.fmt.allocPrint(arena_alloc, "{s}{s}", .{ new_norm, m_path[old_norm.len..] });
+                    try renamed_path_map.put(arena_alloc, m_path, remapped);
+                }
+            }
+        }
     }
 
-    if (renamed_path_map.count() == 0) {
+    if (renamed_path_map.count() == 0 and renamed_dirs.items.len == 0) {
         session.outbound_buf.clearRetainingCapacity();
         const body_writer = &session.outbound_buf.writer;
         try body_writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
@@ -17337,12 +19669,25 @@ fn handleWillRenameFilesRequest(
         if (!std.mem.endsWith(u8, caller_path, ".cx")) continue;
         const caller_src = getLiveDocumentSource(session, caller_fid) orelse continue;
 
-        const effective_caller_path = renamed_path_map.get(caller_path) orelse caller_path;
-        const old_caller_dir = std.fs.path.dirname(caller_path) orelse "";
-        const new_caller_dir = std.fs.path.dirname(effective_caller_path) orelse "";
+        const moved_caller_opt = try lookupRemappedFileOrDirChild(
+            arena_alloc,
+            &renamed_path_map,
+            renamed_dirs.items,
+            caller_path,
+        );
+        const effective_caller_path = moved_caller_opt orelse caller_path;
+        const old_caller_dir = dirnamePosixRel(caller_path);
+        const new_caller_dir = dirnamePosixRel(effective_caller_path);
         const did_caller_dir_change = !std.mem.eql(u8, old_caller_dir, new_caller_dir);
 
         if (!did_caller_dir_change and std.mem.indexOf(u8, caller_src, "use ") == null) continue;
+
+        const src_root = inferSourceRootForPath(session, caller_fid, caller_path);
+        if (computeIntraPkgModStem(src_root, effective_caller_path)) |new_caller_stem| {
+            if (!isValidIntraPkgModuleStem(new_caller_stem)) continue;
+        } else {
+            continue;
+        }
 
         _ = session.db.parseCst(caller_fid) catch continue;
         _ = session.db.resolveSignatures(caller_fid) catch {};
@@ -17370,11 +19715,39 @@ fn handleWillRenameFilesRequest(
                 &hdr_view,
             )) orelse continue;
 
-            const moved_target_opt = renamed_path_map.get(old_target_path);
+            const moved_target_opt = try lookupRemappedFileOrDirChild(
+                arena_alloc,
+                &renamed_path_map,
+                renamed_dirs.items,
+                old_target_path,
+            );
             const is_rel_spec = (hdr_view.kind == .relative_current or hdr_view.kind == .relative_parent);
             if (moved_target_opt == null and !(did_caller_dir_change and is_rel_spec)) continue;
 
             const effective_target_path = moved_target_opt orelse old_target_path;
+
+            // Leave internal `./` / `../` imports inside a moved folder untouched when relative relationship and leaf hold:
+            if (moved_caller_opt != null and moved_target_opt != null and is_rel_spec) {
+                if (try doesRelativeUseSpecStillResolveToTarget(
+                    arena_alloc,
+                    effective_caller_path,
+                    effective_target_path,
+                    caller_src,
+                    &parsed_art.token_buffer,
+                    &hdr_view,
+                )) {
+                    const old_base = std.fs.path.basename(old_target_path);
+                    const new_base = std.fs.path.basename(effective_target_path);
+                    if (std.mem.eql(u8, old_base, new_base)) continue;
+                }
+            }
+
+            // Enforce `**/internal/**` jailing (`E0025`) and strict `snake_case` segment validity on `effective_target_path`:
+            const new_caller_stem = computeIntraPkgModStem(src_root, effective_caller_path) orelse continue;
+            const new_target_stem = computeIntraPkgModStem(src_root, effective_target_path) orelse continue;
+            if (!isValidIntraPkgModuleStem(new_target_stem)) continue;
+            if (!canCallerAccessIntraPkgTargetStem(new_caller_stem, new_target_stem)) continue;
+
             const new_spec = (try computeCanonicalIntraPkgModuleSpec(
                 session,
                 arena_alloc,
@@ -17385,13 +19758,39 @@ fn handleWillRenameFilesRequest(
 
             const sp_start = @min(@as(usize, hdr_view.spec_span.start_byte), caller_src.len);
             const sp_end = @min(@max(@as(usize, hdr_view.spec_span.end_byte), sp_start), caller_src.len);
-            if (std.mem.eql(u8, caller_src[sp_start..sp_end], new_spec)) continue;
+            var replacement_spec: []const u8 = new_spec;
+            if (hdr_view.mod_alias_token.isNone() and hdr_view.symbol_tree_cst.isNone()) {
+                const seg_tokens = hdr_view.asSegmentTokens();
+                if (seg_tokens.len > 0) {
+                    const old_leaf_tok = seg_tokens[seg_tokens.len - 1];
+                    const old_leaf_kind = parsed_art.token_buffer.getToken(old_leaf_tok).kind;
+                    const old_leaf_name = symbol_resolver.extractTokenSlice(
+                        caller_src,
+                        &parsed_art.token_buffer,
+                        old_leaf_tok,
+                    );
+                    const new_leaf_name = if (std.mem.lastIndexOfScalar(u8, new_spec, '/')) |sl|
+                        new_spec[sl + 1 ..]
+                    else
+                        new_spec;
+                    if (old_leaf_kind == .ident and old_leaf_name.len > 0 and
+                        !std.mem.eql(u8, old_leaf_name, new_leaf_name))
+                    {
+                        replacement_spec = try std.fmt.allocPrint(
+                            arena_alloc,
+                            "{s} as {s}",
+                            .{ new_spec, old_leaf_name },
+                        );
+                    }
+                }
+            }
+            if (std.mem.eql(u8, caller_src[sp_start..sp_end], replacement_spec)) continue;
 
             try planned_edits.append(arena_alloc, .{
                 .file_id = caller_fid,
                 .start_byte = hdr_view.spec_span.start_byte,
                 .end_byte = hdr_view.spec_span.end_byte,
-                .replacement = new_spec,
+                .replacement = replacement_spec,
             });
         }
     }
@@ -17938,15 +20337,12 @@ pub fn decodeFileUriToNormalizedPath(allocator: std.mem.Allocator, raw_uri: []co
             {
                 path_part = after_scheme;
             } else {
-                // Preserve UNC authority (`file://server/share/` -> `//server/share`):
+                // Preserve UNC authority (`file://server/share/` -> `//server/share`) while collapsing `.` / `..`:
                 var unc_buf: std.ArrayListUnmanaged(u8) = .empty;
-                errdefer unc_buf.deinit(allocator);
+                defer unc_buf.deinit(allocator);
                 try unc_buf.appendSlice(allocator, "//");
                 try appendPercentDecodedNormalized(&unc_buf, allocator, after_scheme);
-                while (unc_buf.items.len > 2 and unc_buf.items[unc_buf.items.len - 1] == '/') {
-                    unc_buf.items.len -= 1;
-                }
-                return unc_buf.toOwnedSlice(allocator);
+                return normalizeLexicalPosixPathAlloc(allocator, unc_buf.items, true);
             }
         } else {
             path_part = after_scheme;
@@ -17954,29 +20350,9 @@ pub fn decodeFileUriToNormalizedPath(allocator: std.mem.Allocator, raw_uri: []co
     }
 
     var decoded: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer decoded.deinit(allocator);
+    defer decoded.deinit(allocator);
     try appendPercentDecodedNormalized(&decoded, allocator, path_part);
-
-    var slice = decoded.items;
-    // Strip leading `/` before Windows drive letters (`/D:/foo` or `/d%3A/foo` -> `d:/foo`):
-    if (slice.len >= 3 and slice[0] == '/' and std.ascii.isAlphabetic(slice[1]) and slice[2] == ':') {
-        const lower_drive = std.ascii.toLower(slice[1]);
-        std.mem.copyForwards(u8, slice[0 .. slice.len - 1], slice[1..]);
-        slice[0] = lower_drive;
-        decoded.items.len -= 1;
-        slice = decoded.items;
-    } else if (slice.len >= 2 and std.ascii.isAlphabetic(slice[0]) and slice[1] == ':') {
-        slice[0] = std.ascii.toLower(slice[0]);
-    }
-
-    // Trim redundant trailing `/` except on filesystem roots (`"/"`, `"d:/"`, or UNC `"//"`):
-    const min_keep_len: usize = if (std.mem.startsWith(u8, slice, "//")) 2 else 1;
-    while (slice.len > min_keep_len and slice[slice.len - 1] == '/') {
-        if (slice.len == 3 and std.ascii.isAlphabetic(slice[0]) and slice[1] == ':') break;
-        decoded.items.len -= 1;
-        slice = decoded.items;
-    }
-    return decoded.toOwnedSlice(allocator);
+    return normalizeLexicalPosixPathAlloc(allocator, decoded.items, false);
 }
 
 /// Encodes a normalized VFS path (`d:/foo/bar.cx`, `/home/u/a.cx`, `/cx/pkg@1.0.0/src/lib.cx`) into a `file://` URI.
@@ -18059,7 +20435,7 @@ pub fn isCursorInsideFmtStringHole(fmt_lexeme: []const u8, rel_cursor: usize) bo
     return isCursorInsideFmtStringHoleDepth(fmt_lexeme, rel_cursor, 0);
 }
 
-// ---------------------------------------- MAIN -----------------------------------------
+// ---------------------------------------- TESTS ----------------------------------------
 
 test "test_lsp_framing_json_security_caps_surrogates_uri_codec_and_lifecycle" {
     const allocator = std.testing.allocator;
@@ -18067,9 +20443,9 @@ test "test_lsp_framing_json_security_caps_surrogates_uri_codec_and_lifecycle" {
 
     // [1] Cross-platform Windows, POSIX, and `.cxtree` URI decoding:
     {
-        const win_upper = try decodeFileUriToNormalizedPath(allocator, "file:///D:/GitHub/corex/src/main.cx");
+        const win_upper = try decodeFileUriToNormalizedPath(allocator, "file:///C:/workspace/project/src/main.cx");
         defer allocator.free(win_upper);
-        try std.testing.expectEqualStrings("d:/GitHub/corex/src/main.cx", win_upper);
+        try std.testing.expectEqualStrings("c:/workspace/project/src/main.cx", win_upper);
 
         const win_pct = try decodeFileUriToNormalizedPath(allocator, "file:///d%3A/my%20proj/lib.cx");
         defer allocator.free(win_pct);
@@ -19547,9 +21923,12 @@ test "test_lsp_module_hover_file_docstring_and_coalesced_trivia_isolation" {
     defer allocator.free(frames);
     try std.testing.expectEqual(@as(usize, 5), frames.len);
 
-    // [0], [2], [3] `mod async` hovers all show `core/async.cx`'s multiline `//!` header, never `Poll`'s `///` or 1-liner:
+    // [0], [2], [3] `use …` / module hovers all show `core/async.cx`'s multiline `/#` header, never `Poll`'s `/|` or 1-liner:
+    try std.testing.expect(std.mem.indexOf(u8, frames[0], "use ./async") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[2], "use cx/async") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[3], "use async") != null);
     for ([_]usize{ 0, 2, 3 }) |frame_idx| {
-        try std.testing.expect(std.mem.indexOf(u8, frames[frame_idx], "mod async") != null);
+        try std.testing.expect(std.mem.indexOf(u8, frames[frame_idx], "mod ") == null);
         try std.testing.expect(
             std.mem.indexOf(u8, frames[frame_idx], "Structured Cooperative Async Concurrency (`core.async`)") != null,
         );
@@ -19558,8 +21937,9 @@ test "test_lsp_module_hover_file_docstring_and_coalesced_trivia_isolation" {
         try std.testing.expect(std.mem.indexOf(u8, frames[frame_idx], "Cooperative step outcome") == null);
     }
 
-    // [1] `mod bare` hover shows `mod bare` with NO docstring (neither `root.cx` 1-liner nor `BareItem`'s `///`):
-    try std.testing.expect(std.mem.indexOf(u8, frames[1], "mod bare") != null);
+    // [1] `use ./bare` hover shows `use ./bare` with NO docstring (neither `lib.cx` 1-liner nor `BareItem`'s `/|`):
+    try std.testing.expect(std.mem.indexOf(u8, frames[1], "use ./bare") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[1], "mod ") == null);
     try std.testing.expect(std.mem.indexOf(u8, frames[1], "---") == null);
     try std.testing.expect(std.mem.indexOf(u8, frames[1], "First item doc") == null);
     try std.testing.expect(std.mem.indexOf(u8, frames[1], "One-liner summary") == null);

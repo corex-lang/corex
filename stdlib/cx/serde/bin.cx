@@ -422,7 +422,13 @@ fn bin_ser_enum_newtype_end(ctx: *mut opaque, /): unit!SerdeError {
 }
 
 /| Pushes depth and writes enum struct variant `ordinal` as LEB128.
-fn bin_ser_enum_struct_begin(ctx: *mut opaque, ordinal: u32, name: str, len: usize?, /): unit!SerdeError {
+fn bin_ser_enum_struct_begin(
+    ctx: *mut opaque,
+    ordinal: u32,
+    name: str,
+    len: usize?,
+    /,
+): unit!SerdeError {
     _ = len;
     bin_ser_enum_newtype_begin(ctx, ordinal, name)
 }

@@ -15072,6 +15072,7 @@ fn collectCollapseStructPatWildcardFieldsTier3Fixes(
         const FieldPatEntry = struct {
             span: CstTokenSpan,
             field_name: []const u8,
+            field_cst: CstNodeIndex,
             is_wildcard: bool,
         };
         var fields: std.ArrayListUnmanaged(FieldPatEntry) = .empty;
@@ -15083,6 +15084,20 @@ fn collectCollapseStructPatWildcardFieldsTier3Fixes(
             const crec = cst_arena.getNode(cid);
             if (crec.kind == .field_pat) {
                 if (extractCstTokenSpan(cst_arena, tok_buf, cid)) |f_sp| {
+                    var field_has_dotdot = false;
+                    var tok_scan = f_sp.first_tok.asInt();
+                    while (tok_scan <= f_sp.last_tok.asInt()) : (tok_scan += 1) {
+                        const scan_rec = tok_buf.getToken(TokenIndex.fromInt(tok_scan));
+                        if (!scan_rec.flags.is_synthesized and scan_rec.kind == .dotdot) {
+                            field_has_dotdot = true;
+                            break;
+                        }
+                    }
+                    if (field_has_dotdot) {
+                        has_dotdot = true;
+                        child_c += @max(@as(usize, crec.subtree_size), 1);
+                        continue;
+                    }
                     const is_wild = f_sp.first_tok.asInt() + 2 == f_sp.last_tok.asInt() and
                         tok_buf.getToken(f_sp.first_tok).kind == .ident and
                         tok_buf.getToken(TokenIndex.fromInt(f_sp.first_tok.asInt() + 1)).kind == .colon and
@@ -15090,6 +15105,7 @@ fn collectCollapseStructPatWildcardFieldsTier3Fixes(
                     try fields.append(allocator, .{
                         .span = f_sp,
                         .field_name = symbol_resolver.extractTokenSlice(source, tok_buf, f_sp.first_tok),
+                        .field_cst = cid,
                         .is_wildcard = is_wild,
                     });
                 }
@@ -15106,40 +15122,117 @@ fn collectCollapseStructPatWildcardFieldsTier3Fixes(
         }
         if (has_dotdot or lbrace_tok.isNone() or rbrace_tok.isNone() or fields.items.len < 2) continue;
 
-        // Verify optional resolved nominal struct `TypeId` has zero `@linear` obligation on the wildcard fields:
-        var struct_scope_opt: ?symbol_resolver.ScopeId = null;
-        const mapped_ast = cst_to_ast[cst_i];
-        if (!mapped_ast.isNone() and mapped_ast.asInt() < ast_count) {
-            const pat_ty = db.type_pool.unwrapUnderlyingType(
-                unwrapAutoDerefType(&db.type_pool, try lookupSemanticNodeType(db, file_id, item_tree, mapped_ast)),
-            );
-            if (!pat_ty.isError() and db.type_pool.getTag(pat_ty) == .struct_ty) {
-                const sym_raw = db.type_pool.getNode(pat_ty).lhs;
-                if (sym_raw < db.symbol_table.countSymbols()) {
-                    const s_sym = db.symbol_table.getSymbol(SymbolIndex.fromInt(sym_raw));
-                    if (!s_sym.target_scope.isNone()) struct_scope_opt = s_sym.target_scope;
-                }
-            }
-        }
-
         var wild_count: usize = 0;
-        var has_linear_wild = false;
         for (fields.items) |fe| {
-            if (!fe.is_wildcard) continue;
-            wild_count += 1;
-            if (struct_scope_opt) |s_scope| {
-                for (db.symbol_table.getScopeMembers(s_scope)) |m_idx| {
-                    const m_sym = db.symbol_table.getSymbol(m_idx);
-                    if (m_sym.kind == .field_sym and std.mem.eql(u8, m_sym.name_text, fe.field_name)) {
-                        if (type_system.classifyOwnershipTier(&db.type_pool, &db.symbol_table, m_sym.type_id) == .linear_tier) {
-                            has_linear_wild = true;
-                        }
-                        break;
+            if (fe.is_wildcard) wild_count += 1;
+        }
+        if (wild_count < 2) continue;
+
+        // Collect all resolved concrete `TypeId`s for `mapped_ast` (including multi-target `impl` targets)
+        // and verify `.struct_ty` (`node.rhs` = `SymbolIndex`) + `NominalTypeSubst` have zero `@linear` wildcards:
+        const mapped_ast = cst_to_ast[cst_i];
+        if (mapped_ast.isNone() or mapped_ast.asInt() >= ast_count) continue;
+
+        var candidate_pat_types: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer candidate_pat_types.deinit(allocator);
+
+        if (db.getFileSideTables(file_id)) |file_st| {
+            const file_ty = file_st.getNodeType(mapped_ast);
+            if (!file_ty.isError()) try candidate_pat_types.append(allocator, file_ty);
+        }
+        for (item_tree.entries) |entry| {
+            if (!hasBodySideTablesItemKind(entry.kind)) continue;
+            if (try getCachedOrComputeDefSideTables(db, entry.def_id)) |def_st| {
+                if (mapped_ast.asInt() >= def_st.ast_start and mapped_ast.asInt() < def_st.ast_end) {
+                    const def_ty = def_st.getNodeType(mapped_ast);
+                    if (!def_ty.isError()) try candidate_pat_types.append(allocator, def_ty);
+                }
+                var ord_it = def_st.impl_target_tables.valueIterator();
+                while (ord_it.next()) |ord_st_ptr| {
+                    const ord_st = ord_st_ptr.*;
+                    if (mapped_ast.asInt() >= ord_st.ast_start and mapped_ast.asInt() < ord_st.ast_end) {
+                        const ord_ty = ord_st.getNodeType(mapped_ast);
+                        if (!ord_ty.isError()) try candidate_pat_types.append(allocator, ord_ty);
                     }
                 }
             }
         }
-        if (wild_count < 2 or has_linear_wild) continue;
+        if (candidate_pat_types.items.len == 0) continue;
+
+        var is_ineligible = false;
+        for (candidate_pat_types.items) |raw_pat_ty| {
+            var pat_ty = db.type_pool.unwrapUnderlyingType(raw_pat_ty);
+            var deref_depth: u8 = 0;
+            while (!pat_ty.isNone() and !pat_ty.isError() and deref_depth < 16) : (deref_depth += 1) {
+                const deref_node = db.type_pool.getNode(pat_ty);
+                if (deref_node.tag == .ref_ty or deref_node.tag == .mut_ref_ty) {
+                    pat_ty = db.type_pool.unwrapUnderlyingType(TypeId.fromInt(deref_node.lhs));
+                } else {
+                    break;
+                }
+            }
+            if (pat_ty.isError() or db.type_pool.getTag(pat_ty) != .struct_ty) {
+                is_ineligible = true;
+                break;
+            }
+            const sym_raw = db.type_pool.getNode(pat_ty).rhs;
+            if (sym_raw == 0 or sym_raw >= db.symbol_table.countSymbols()) {
+                is_ineligible = true;
+                break;
+            }
+            const struct_sym = db.symbol_table.getSymbol(SymbolIndex.fromInt(sym_raw));
+            if (struct_sym.target_scope.isNone()) {
+                is_ineligible = true;
+                break;
+            }
+            const nom_subst = type_system.NominalTypeSubst.init(&db.type_pool, &db.symbol_table, pat_ty);
+
+            for (fields.items) |fe| {
+                if (!fe.is_wildcard) continue;
+                var found_field = false;
+                for (db.symbol_table.getScopeMembers(struct_sym.target_scope)) |m_idx| {
+                    const m_sym = db.symbol_table.getSymbol(m_idx);
+                    if (m_sym.kind == .field_sym and std.mem.eql(u8, m_sym.name_text, fe.field_name)) {
+                        found_field = true;
+                        if (type_system.classifyOwnershipTierWithSubst(
+                            &db.type_pool,
+                            &db.symbol_table,
+                            m_sym.type_id,
+                            &nom_subst,
+                        ) == .linear_tier) {
+                            is_ineligible = true;
+                        }
+                        break;
+                    }
+                }
+                if (!found_field) {
+                    is_ineligible = true;
+                }
+                if (!is_ineligible) {
+                    const field_rec = cst_arena.getNode(fe.field_cst);
+                    const field_end = @min(
+                        fe.field_cst.asInt() + @max(@as(usize, field_rec.subtree_size), 1),
+                        cst_count,
+                    );
+                    var sub_c: usize = fe.field_cst.asInt();
+                    while (sub_c < field_end) : (sub_c += 1) {
+                        const sub_ast = cst_to_ast[sub_c];
+                        if (!sub_ast.isNone() and sub_ast != mapped_ast and sub_ast.asInt() < ast_count) {
+                            const wild_ty = try lookupSemanticNodeType(db, file_id, item_tree, sub_ast);
+                            if (!wild_ty.isError() and
+                                type_system.classifyOwnershipTier(&db.type_pool, &db.symbol_table, wild_ty) == .linear_tier)
+                            {
+                                is_ineligible = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (is_ineligible) break;
+            }
+            if (is_ineligible) break;
+        }
+        if (is_ineligible) continue;
 
         var repl_buf: std.ArrayList(u8) = .empty;
         defer repl_buf.deinit(allocator);
@@ -17377,6 +17470,14 @@ fn mountOfflineManifestDepsInDb(
     ) catch return;
     defer bundle.deinit();
 
+    if (std.Io.Dir.cwd().readFileAlloc(io, toml_path, allocator, .limited(pkg_manifest.MAX_TOML_BYTES))) |root_toml_bytes| {
+        defer allocator.free(root_toml_bytes);
+        if (try fmt_engine.extractManifestOwnPkgSnakeAlloc(allocator, root_toml_bytes)) |root_pkg_snake| {
+            defer allocator.free(root_pkg_snake);
+            try db.setPackageOwnName(.root, root_pkg_snake);
+        }
+    } else |_| {}
+
     const ws_dir = std.fs.path.dirname(toml_path) orelse ".";
     const lock_path = try std.fs.path.join(allocator, &.{ ws_dir, "corex.lock" });
     defer allocator.free(lock_path);
@@ -17415,6 +17516,17 @@ fn mountOfflineManifestDepsInDb(
         &local_sink,
     ) catch return) orelse return;
     defer resolved.deinit(allocator);
+
+    for (resolved.packages) |pkg_node| {
+        if (pkg_node.canonical_name.len > 0) {
+            const norm_pkg = try allocator.alloc(u8, pkg_node.canonical_name.len);
+            defer allocator.free(norm_pkg);
+            for (pkg_node.canonical_name, 0..) |ch_byte, ch_i| {
+                norm_pkg[ch_i] = if (ch_byte == '-') '_' else std.ascii.toLower(ch_byte);
+            }
+            try db.setPackageOwnName(pkg_node.pkg_id, norm_pkg);
+        }
+    }
 
     if (resolved.packages.len <= 1) return;
 
@@ -17915,9 +18027,38 @@ pub fn upgradeWorkspaceFilesInDb(
         } else try allocator.dupe(u8, st.working_masked_cx);
         errdefer allocator.free(candidate_full);
 
-        // Run `fmt_engine.formatSource` on modified `.cx` buffers (skipped during partial `--rule` surgical runs):
+        // Run `fmt_engine.formatSourceWithOptions` on modified `.cx` buffers (skipped during partial `--rule` surgical runs):
         if (st.edits_applied > 0 and is_running_full_fmt) {
-            var fmt_res = try fmt_engine.formatSource(allocator, candidate_full, fid);
+            var owned_pkg_name: ?[]u8 = null;
+            defer if (owned_pkg_name) |pkg_buf| allocator.free(pkg_buf);
+
+            const file_pkg_id = db.symbol_table.getFilePackageId(fid);
+            if (db.package_names.get(file_pkg_id)) |pkg_sid| {
+                if (!pkg_sid.isNone()) {
+                    const raw_pkg = db.interner.get(pkg_sid);
+                    if (raw_pkg.len > 0) {
+                        const norm_buf = try allocator.alloc(u8, raw_pkg.len);
+                        for (raw_pkg, 0..) |ch_byte, ch_i| {
+                            norm_buf[ch_i] = if (ch_byte == '-') '_' else std.ascii.toLower(ch_byte);
+                        }
+                        owned_pkg_name = norm_buf;
+                    }
+                }
+            }
+            if (owned_pkg_name == null) {
+                if (options.io) |io_val| {
+                    if (db.file_paths.get(fid.asInt())) |file_path| {
+                        owned_pkg_name = try fmt_engine.discoverNearestOwnPkgSnakeAlloc(allocator, io_val, file_path);
+                    }
+                }
+            }
+
+            var fmt_res = try fmt_engine.formatSourceWithOptions(
+                allocator,
+                candidate_full,
+                fid,
+                .{ .own_pkg_name = owned_pkg_name },
+            );
             if (!fmt_res.has_syntax_errors) {
                 allocator.free(candidate_full);
                 candidate_full = fmt_res.formatted_text;

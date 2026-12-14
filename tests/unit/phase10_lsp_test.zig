@@ -4759,11 +4759,13 @@ test "test_lsp_iss007_to_iss009_module_namespaces_literal_prefixes_and_lint_slug
     }
     try std.testing.expectEqual((@as(u32, 1) << expected_tokens.len) - 1, matched_mask);
 
-    // [5] Hover on `str` / `async` in `use` resolves modules; hover on lint selectors uses theme CSS variable:
+    // [5] Hover on `str` / `async` in `use` resolves modules with `use …` headers; lint selectors use theme CSS variable:
     const str_hover = findFrameByIdFragment(out_2.frames, "\"id\":4").?;
-    try std.testing.expect(std.mem.indexOf(u8, str_hover, "mod str") != null);
+    try std.testing.expect(std.mem.indexOf(u8, str_hover, "use ./str") != null);
+    try std.testing.expect(std.mem.indexOf(u8, str_hover, "mod ") == null);
     const async_hover = findFrameByIdFragment(out_2.frames, "\"id\":5").?;
-    try std.testing.expect(std.mem.indexOf(u8, async_hover, "mod async") != null);
+    try std.testing.expect(std.mem.indexOf(u8, async_hover, "use ./async") != null);
+    try std.testing.expect(std.mem.indexOf(u8, async_hover, "mod ") == null);
 
     const slug_hover = findFrameByIdFragment(out_2.frames, "\"id\":6").?;
     try std.testing.expect(std.mem.indexOf(u8, slug_hover, "`W0406`") != null);
@@ -5563,9 +5565,10 @@ test "test_lsp_post_impl_test_body_hover_tokens_test_keyword_and_cfg_predicate_h
     defer out.deinit(allocator);
     try std.testing.expectEqual(@as(u8, 0), out.exit_code);
 
-    // [1] `@cfg(target.os …)` hover cards resolve `mod target` and `target.os: str` with active values:
+    // [1] `@cfg(target.os …)` hover cards resolve `@cfg(target.<key>)` and `target.os: str` with active values:
     const h_target = findFrameByIdFragment(out.frames, "\"id\":2").?;
-    try std.testing.expect(std.mem.indexOf(u8, h_target, "mod target") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_target, "@cfg(target.<key>)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_target, "mod ") == null);
     try std.testing.expect(std.mem.indexOf(u8, h_target, "**active:**") != null);
 
     const h_os = findFrameByIdFragment(out.frames, "\"id\":3").?;
@@ -6709,4 +6712,1079 @@ test "test_lsp_phase11_std03_modules_hover_def_refs_rename_and_incremental_didch
         std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":84").?, "\"placeholder\":\"clamp_port\"") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":85").?, "\"items\":[]") != null);
+}
+
+test "test_lsp_phase114a_hover_no_mod_intermediate_use_segments_xor_vs_caret_and_shadowed_label_rename" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // [1] Lexical `.` / `..` collapse and Windows drive normalization in `decodeFileUriToNormalizedPath`:
+    {
+        const collapsed_win = try lsp_server.decodeFileUriToNormalizedPath(
+            allocator,
+            "file:///C:/workspace/project/build/stage0/bin/../../../stdlib/cx/./col.cx",
+        );
+        defer allocator.free(collapsed_win);
+        try std.testing.expectEqualStrings("c:/workspace/project/stdlib/cx/col.cx", collapsed_win);
+
+        const collapsed_unc = try lsp_server.decodeFileUriToNormalizedPath(
+            allocator,
+            "file://server/share/sub/../pkg/./lib.cx",
+        );
+        defer allocator.free(collapsed_unc);
+        try std.testing.expectEqualStrings("//server/share/pkg/lib.cx", collapsed_unc);
+
+        const collapsed_cxtree = try lsp_server.decodeFileUriToNormalizedPath(
+            allocator,
+            "file:///cx/http@1.2.0/src/sub/../lib.cx",
+        );
+        defer allocator.free(collapsed_cxtree);
+        try std.testing.expectEqualStrings("/cx/http@1.2.0/src/lib.cx", collapsed_cxtree);
+    }
+
+    const PosUtil = struct {
+        /// Zero-based `(line, character)` coordinate pair for UTF-8 LSP test queries.
+        const Coord = struct {
+            /// Zero-based line index.
+            line: u32,
+            /// Zero-based UTF-8 byte column offset.
+            character: u32,
+        };
+
+        /// Converts `target_byte` in `text` to a zero-based `Coord`.
+        fn byteToCoord(text: []const u8, target_byte: usize) Coord {
+            var line_num: u32 = 0;
+            var col_num: u32 = 0;
+            var idx: usize = 0;
+            while (idx < target_byte and idx < text.len) : (idx += 1) {
+                if (text[idx] == '\n') {
+                    line_num += 1;
+                    col_num = 0;
+                } else if (text[idx] != '\r') {
+                    col_num += 1;
+                }
+            }
+            return .{ .line = line_num, .character = col_num };
+        }
+
+        /// Locates `needle` + `inner_off` inside `haystack` as a zero-based `Coord`.
+        fn findCoord(haystack: []const u8, needle: []const u8, inner_off: usize) Coord {
+            const hit = std.mem.indexOf(u8, haystack, needle).?;
+            return byteToCoord(haystack, hit + inner_off);
+        }
+
+        /// Counts non-overlapping occurrences of `needle` inside `haystack`.
+        fn countSubstr(haystack: []const u8, needle: []const u8) usize {
+            var total: usize = 0;
+            var pos: usize = 0;
+            while (std.mem.indexOfPos(u8, haystack, pos, needle)) |hit| {
+                total += 1;
+                pos = hit + needle.len;
+            }
+            return total;
+        }
+    };
+
+    const ws_dir = try createTempWorkspaceDir(allocator, io, "phase114a_nav_tokens");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        allocator.free(ws_dir);
+    }
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "corex.toml",
+        "[package]\nname = \"phase114a-nav\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    );
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "src/lib.cx",
+        "/# Root Library Facade\n/#\n/# Exposes `probe` and `sub`.\n\npub use ./probe;\npub use ./sub;\n",
+    );
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "src/sub.cx",
+        "/# Intermediate Submodule Facade\n/#\n/# Owns intermediate `pkg/sub` documentation.\n\npub use ./sub/leaf;\n",
+    );
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "src/sub/leaf.cx",
+        "/# Leaf Module\n/#\n/# Defines `leaf_magic`.\n\n/| Returns constant 9.\npub fn leaf_magic(): u32 => 9_u32;\n",
+    );
+
+    const inactive_xor_cx =
+        "/# Inactive OS File Exercising Binary XOR vs Caret Label Tokens\n" ++
+        "@cfg(target.os == \"nonexistent_os\");\n\n" ++
+        "pub fn xor_and_label(lhs: u32, /): u32 {\n" ++
+        "    let x = lhs ^ unresolved_rhs;\n" ++
+        "    ^find for item in [1_u32, 2_u32] {\n" ++
+        "        if item == x { break ^find item; }\n" ++
+        "    } orelse 0_u32\n" ++
+        "}\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/inactive_xor.cx", inactive_xor_cx);
+
+    const probe_cx =
+        "/# Phase 11.4a Hover, Intermediate Segment, and Shadowed Label Fixture\n\n" ++
+        "use cx/crypto/blake3;\n" ++
+        "use pkg/sub/leaf.leaf_magic;\n\n" ++
+        "// ------------------------------------- PUBLIC API --------------------------------------\n\n" ++
+        "/| Runs digest, `@cfg` check, XOR, and shadowed `^outer` loop probe.\n" ++
+        "@cfg(cfg.debug)\n" ++
+        "pub fn run_probe(data: &[u8], xs: &[u32], ys: &[u32], /): u32 {\n" ++
+        "    let digest_first = blake3.hash(data)[0] as u32;\n" ++
+        "    var acc: u32 = digest_first ^ leaf_magic();\n" ++
+        "    ^outer for x_val in xs {\n" ++
+        "        ^outer for y_val in ys {\n" ++
+        "            if y_val == 0_u32 {\n" ++
+        "                break ^outer;\n" ++
+        "            }\n" ++
+        "            acc +%= y_val;\n" ++
+        "        }\n" ++
+        "        if x_val == 99_u32 {\n" ++
+        "            continue ^outer;\n" ++
+        "        }\n" ++
+        "        if x_val == 77_u32 {\n" ++
+        "            break ^outer;\n" ++
+        "        }\n" ++
+        "    }\n" ++
+        "    acc\n" ++
+        "}\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/probe.cx", probe_cx);
+
+    const ws_uri = try resolvePathToFileUri(allocator, io, ws_dir);
+    defer allocator.free(ws_uri);
+    const probe_path = try std.fmt.allocPrint(allocator, "{s}/src/probe.cx", .{ws_dir});
+    defer allocator.free(probe_path);
+    const probe_uri = try resolvePathToFileUri(allocator, io, probe_path);
+    defer allocator.free(probe_uri);
+    const inactive_path = try std.fmt.allocPrint(allocator, "{s}/src/inactive_xor.cx", .{ws_dir});
+    defer allocator.free(inactive_path);
+    const inactive_uri = try resolvePathToFileUri(allocator, io, inactive_path);
+    defer allocator.free(inactive_uri);
+    const sub_path = try std.fmt.allocPrint(allocator, "{s}/src/sub.cx", .{ws_dir});
+    defer allocator.free(sub_path);
+    const sub_uri = try resolvePathToFileUri(allocator, io, sub_path);
+    defer allocator.free(sub_uri);
+    const leaf_path = try std.fmt.allocPrint(allocator, "{s}/src/sub/leaf.cx", .{ws_dir});
+    defer allocator.free(leaf_path);
+    const leaf_uri = try resolvePathToFileUri(allocator, io, leaf_path);
+    defer allocator.free(leaf_uri);
+
+    const cx_lib_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/lib.cx");
+    defer allocator.free(cx_lib_uri);
+    const cx_crypto_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/crypto.cx");
+    defer allocator.free(cx_crypto_uri);
+    const cx_blake3_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/crypto/blake3.cx");
+    defer allocator.free(cx_blake3_uri);
+
+    var session = try lsp_server.LspSession.init(allocator, io, null, null, .{});
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    var inbound: std.ArrayListUnmanaged(u8) = .empty;
+    defer inbound.deinit(allocator);
+    {
+        const init_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{" ++
+                "\"rootUri\":\"{s}\",\"capabilities\":{{\"general\":{{\"positionEncodings\":[\"utf-8\"]}}," ++
+                "\"textDocument\":{{\"diagnostic\":{{}}}}}}}}}}",
+            .{ws_uri},
+        );
+        defer allocator.free(init_req);
+        try appendLspFrame(allocator, &inbound, init_req);
+    }
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try appendDidOpenFrame(allocator, &inbound, probe_uri, 1, probe_cx);
+    try appendDidOpenFrame(allocator, &inbound, inactive_uri, 1, inactive_xor_cx);
+
+    const cx_seg_pos = PosUtil.findCoord(probe_cx, "use cx/crypto/blake3;", "use ".len + 1);
+    const crypto_seg_pos = PosUtil.findCoord(probe_cx, "use cx/crypto/blake3;", "use cx/".len + 2);
+    const blake3_seg_pos = PosUtil.findCoord(probe_cx, "use cx/crypto/blake3;", "use cx/crypto/".len + 2);
+    const sub_seg_pos = PosUtil.findCoord(probe_cx, "use pkg/sub/leaf.leaf_magic;", "use pkg/".len + 1);
+    const leaf_seg_pos = PosUtil.findCoord(probe_cx, "use pkg/sub/leaf.leaf_magic;", "use pkg/sub/".len + 1);
+    const cfg_ns_pos = PosUtil.findCoord(probe_cx, "@cfg(cfg.debug)", "@cfg(".len + 1);
+    const blake3_expr_pos = PosUtil.findCoord(probe_cx, "blake3.hash(data)", 2);
+    const outer_decl_pos = PosUtil.findCoord(probe_cx, "^outer for x_val", 2);
+    const inner_decl_pos = PosUtil.findCoord(probe_cx, "^outer for y_val", 2);
+
+    const req_list = [_][]const u8{
+        // Hovers (`id: 10..16`):
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ probe_uri, cx_seg_pos.line, cx_seg_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ probe_uri, crypto_seg_pos.line, crypto_seg_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ probe_uri, blake3_seg_pos.line, blake3_seg_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ probe_uri, sub_seg_pos.line, sub_seg_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ probe_uri, cfg_ns_pos.line, cfg_ns_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ probe_uri, blake3_expr_pos.line, blake3_expr_pos.character },
+        ),
+        // Definitions on intermediate & leaf `/` segments (`id: 20..24`):
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"textDocument/definition\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ probe_uri, cx_seg_pos.line, cx_seg_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"textDocument/definition\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ probe_uri, crypto_seg_pos.line, crypto_seg_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"textDocument/definition\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ probe_uri, blake3_seg_pos.line, blake3_seg_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"textDocument/definition\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ probe_uri, sub_seg_pos.line, sub_seg_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"textDocument/definition\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ probe_uri, leaf_seg_pos.line, leaf_seg_pos.character },
+        ),
+        // Semantic tokens on `inactive_xor.cx` (`id: 30`):
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"textDocument/semanticTokens/full\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{inactive_uri},
+        ),
+        // Shadowed `^outer` rename isolation (`id: 40` outer rename, `id: 41` inner rename):
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"textDocument/rename\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}," ++
+                "\"newName\":\"top_loop\"}}}}",
+            .{ probe_uri, outer_decl_pos.line, outer_decl_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"textDocument/rename\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}," ++
+                "\"newName\":\"inner_loop\"}}}}",
+            .{ probe_uri, inner_decl_pos.line, inner_decl_pos.character },
+        ),
+    };
+    defer for (req_list) |owned_req| allocator.free(owned_req);
+    for (req_list) |req_str| try appendLspFrame(allocator, &inbound, req_str);
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var out = try executeSessionTranscript(allocator, &session, inbound.items);
+    defer out.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), out.exit_code);
+    for (out.frames) |frame| {
+        try std.testing.expect(std.mem.indexOf(u8, frame, "-32603") == null);
+    }
+
+    // [2] Verify hover cards contain `use …` / `@cfg(…)`, prefix `/#` docstrings, and ZERO retired `mod ` headers:
+    const h_cx = findFrameByIdFragment(out.frames, "\"id\":10").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_cx, "use cx\\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_cx, "mod ") == null);
+
+    const h_crypto = findFrameByIdFragment(out.frames, "\"id\":11").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_crypto, "use cx/crypto\\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_crypto, "mod ") == null);
+
+    const h_blake3 = findFrameByIdFragment(out.frames, "\"id\":12").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_blake3, "use cx/crypto/blake3\\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_blake3, "mod ") == null);
+
+    const h_sub = findFrameByIdFragment(out.frames, "\"id\":13").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_sub, "use pkg/sub\\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_sub, "Owns intermediate `pkg/sub` documentation.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_sub, "Defines `leaf_magic`.") == null);
+    try std.testing.expect(std.mem.indexOf(u8, h_sub, "mod ") == null);
+
+    const h_cfg = findFrameByIdFragment(out.frames, "\"id\":14").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_cfg, "@cfg(cfg.<key>)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_cfg, "mod ") == null);
+
+    const h_b3_expr = findFrameByIdFragment(out.frames, "\"id\":15").?;
+    try std.testing.expect(std.mem.indexOf(u8, h_b3_expr, "use blake3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_b3_expr, "mod ") == null);
+
+    // [3] Verify intermediate `/` segment `definition` jumps to each prefix `.cx` module file:
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out.frames, "\"id\":20").?, cx_lib_uri) != null);
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out.frames, "\"id\":21").?, cx_crypto_uri) != null);
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out.frames, "\"id\":22").?, cx_blake3_uri) != null);
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out.frames, "\"id\":23").?, sub_uri) != null);
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out.frames, "\"id\":24").?, leaf_uri) != null);
+
+    // [4] Verify binary XOR `lhs ^ unresolved_rhs` NEVER emits `SEM_TOK_MACRO` (`12`), while `^find` DOES emit `18` + `12`:
+    const sem_xor = try extractJsonU32Array(
+        allocator,
+        findFrameByIdFragment(out.frames, "\"id\":30").?,
+        "\"data\":[",
+    );
+    defer allocator.free(sem_xor);
+    const xor_rhs_coord = PosUtil.findCoord(inactive_xor_cx, "unresolved_rhs", 0);
+    const caret_lbl_coord = PosUtil.findCoord(inactive_xor_cx, "^find for", 0);
+    var saw_rhs_non_macro = false;
+    var saw_caret_op = false;
+    var saw_find_macro = false;
+    {
+        var cur_ln: u32 = 0;
+        var cur_col: u32 = 0;
+        var ti: usize = 0;
+        while (ti + 5 <= sem_xor.len) : (ti += 5) {
+            if (sem_xor[ti] > 0) {
+                cur_ln += sem_xor[ti];
+                cur_col = sem_xor[ti + 1];
+            } else {
+                cur_col += sem_xor[ti + 1];
+            }
+            const t_type = sem_xor[ti + 3];
+            if (cur_ln == xor_rhs_coord.line) {
+                try std.testing.expect(t_type != 12);  // Zero `SEM_TOK_MACRO` anywhere on the XOR line.
+                if (cur_col == xor_rhs_coord.character) {
+                    try std.testing.expectEqual(@as(u32, 7), t_type);  // `SEM_TOK_VARIABLE`
+                    saw_rhs_non_macro = true;
+                }
+            }
+            if (cur_ln == caret_lbl_coord.line and cur_col == caret_lbl_coord.character) {
+                try std.testing.expectEqual(@as(u32, 18), t_type);  // `SEM_TOK_OPERATOR` on byte-adjacent `^`.
+                saw_caret_op = true;
+            }
+            if (cur_ln == caret_lbl_coord.line and cur_col == caret_lbl_coord.character + 1) {
+                try std.testing.expectEqual(@as(u32, 12), t_type);  // `SEM_TOK_MACRO` on `find`.
+                saw_find_macro = true;
+            }
+        }
+    }
+    try std.testing.expect(saw_rhs_non_macro);
+    try std.testing.expect(saw_caret_op);
+    try std.testing.expect(saw_find_macro);
+
+    // [5] Verify shadowed `^outer` rename isolation (outer has 3 spans; inner has 2 spans):
+    const ren_outer = findFrameByIdFragment(out.frames, "\"id\":40").?;
+    try std.testing.expectEqual(@as(usize, 3), PosUtil.countSubstr(ren_outer, "\"newText\":\"top_loop\""));
+    const ren_inner = findFrameByIdFragment(out.frames, "\"id\":41").?;
+    try std.testing.expectEqual(@as(usize, 2), PosUtil.countSubstr(ren_inner, "\"newText\":\"inner_loop\""));
+}
+
+test "test_lsp_phase114a_typehole_comments_merged_imports_e0403_code_action_will_rename_and_didchange" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const PosUtil = struct {
+        /// Zero-based `(line, character)` coordinate pair for UTF-8 LSP test queries.
+        const Coord = struct {
+            /// Zero-based line index.
+            line: u32,
+            /// Zero-based UTF-8 byte column offset.
+            character: u32,
+        };
+
+        /// Converts `target_byte` in `text` to a zero-based `Coord`.
+        fn byteToCoord(text: []const u8, target_byte: usize) Coord {
+            var line_num: u32 = 0;
+            var col_num: u32 = 0;
+            var idx: usize = 0;
+            while (idx < target_byte and idx < text.len) : (idx += 1) {
+                if (text[idx] == '\n') {
+                    line_num += 1;
+                    col_num = 0;
+                } else if (text[idx] != '\r') {
+                    col_num += 1;
+                }
+            }
+            return .{ .line = line_num, .character = col_num };
+        }
+
+        /// Locates the byte offset immediately after `needle` inside `haystack` as a zero-based `Coord`.
+        fn findAfter(haystack: []const u8, needle: []const u8) Coord {
+            const hit = std.mem.indexOf(u8, haystack, needle).?;
+            return byteToCoord(haystack, hit + needle.len);
+        }
+    };
+
+    const ws_dir = try createTempWorkspaceDir(allocator, io, "phase114a_refactor_didchange");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        allocator.free(ws_dir);
+    }
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "corex.toml",
+        "[package]\nname = \"demo-pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    );
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "src/lib.cx",
+        "/# Demo Package Root\n\n" ++
+            "pub use ./alpha;\npub use ./consumer;\npub use ./http/facade;\n" ++
+            "pub use ./mir/ir;\npub use ./mir/sast/pass1;\npub use ./mir/sast/pass2;\n" ++
+            "pub use ./syntax/lexer;\npub use ./syntax/parser;\n",
+    );
+    const alpha_cx_v1 =
+        "/# Alpha Export Module\n\n" ++
+        "/| Exported alpha item.\n" ++
+        "@derive(Copy)\n" ++
+        "pub struct AlphaItem { pub tag: u32 }\n\n" ++
+        "/| Exported beta item.\n" ++
+        "@derive(Copy)\n" ++
+        "pub struct BetaItem { pub code: u32 }\n\n" ++
+        "/| Exported helper function for `E0403` auto-import Quick Fix.\n" ++
+        "pub fn zebra_helper(): u32 => 42_u32;\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/alpha.cx", alpha_cx_v1);
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "src/mir/ir.cx",
+        "/# MIR Instruction Definitions\n\n/| Single instruction.\n@derive(Copy)\npub struct Inst { pub op: u32 }\n",
+    );
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "src/mir/sast/pass1.cx",
+        "/# SAST Pass 1\n\n/| Loan record.\n@derive(Copy)\npub struct Loan { pub id: u32 }\n",
+    );
+    const pass2_cx =
+        "/# SAST Pass 2\n\n" ++
+        "use ../ir.Inst;\n" ++
+        "use ./pass1.Loan;\n\n" ++
+        "/| Verifies loan and instruction.\n" ++
+        "pub fn verify_pass2(inst: Inst, loan: Loan, /): u32 => inst.op +| loan.id;\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/mir/sast/pass2.cx", pass2_cx);
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "src/syntax/lexer.cx",
+        "/# Lexer Module\n\n/| Returns token seed.\npub fn next_seed(): u32 => 5_u32;\n",
+    );
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "src/http/codec.cx",
+        "/# HTTP Wire Codec\n\n/| Encodes frame tag.\npub fn encode_tag(): u32 => 11_u32;\n",
+    );
+    const facade_cx =
+        "/# HTTP Public Facade\n\n" ++
+        "pub use ./codec.encode_tag;\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/http/facade.cx", facade_cx);
+
+    const parser_cx =
+        "/# Syntax Parser Module\n\n" ++
+        "use pkg/http/codec.encode_tag;\n" ++
+        "use pkg/mir/sast/pass2.verify_pass2;\n" ++
+        "use ./lexer;\n\n" ++
+        "/| Runs parser driver.\n" ++
+        "pub fn run_parser(): u32 => lexer.next_seed() +| encode_tag();\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/syntax/parser.cx", parser_cx);
+
+    const consumer_cx_v1 =
+        "/# Consumer Fixture for Completions, Merged Imports, and `didChange`\n\n" ++
+        "use cx/fs as fs.File;\n\n" ++
+        "use ./alpha.BetaItem;\n\n" ++
+        "// Line comment with triggers : / @ . ^ Alpha\n" ++
+        "/| Evaluates `:=` pattern sub-binding and `^find` search loop.\n" ++
+        "pub fn eval_consumer(items: &[u32], opt: u32?, _alias_f: &fs.File?, _sym_f: &File?, /): u32 {\n" ++
+        "    let base_b = BetaItem { code: 3_u32 };\n" ++
+        "    let found = ^find for entry in items {\n" ++
+        "        if entry > base_b.code {\n" ++
+        "            break ^find entry;\n" ++
+        "        }\n" ++
+        "    } orelse 0_u32;\n" ++
+        "    match opt {\n" ++
+        "        whole := .Some(val) where val > 0_u32 => if whole is .Some(inner) => inner +| found else found,\n" ++
+        "        _ => found,\n" ++
+        "    }\n" ++
+        "}\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/consumer.cx", consumer_cx_v1);
+
+    const ws_uri = try resolvePathToFileUri(allocator, io, ws_dir);
+    defer allocator.free(ws_uri);
+    const alpha_path = try std.fmt.allocPrint(allocator, "{s}/src/alpha.cx", .{ws_dir});
+    defer allocator.free(alpha_path);
+    const alpha_uri = try resolvePathToFileUri(allocator, io, alpha_path);
+    defer allocator.free(alpha_uri);
+    const consumer_path = try std.fmt.allocPrint(allocator, "{s}/src/consumer.cx", .{ws_dir});
+    defer allocator.free(consumer_path);
+    const consumer_uri = try resolvePathToFileUri(allocator, io, consumer_path);
+    defer allocator.free(consumer_uri);
+    const pass2_path = try std.fmt.allocPrint(allocator, "{s}/src/mir/sast/pass2.cx", .{ws_dir});
+    defer allocator.free(pass2_path);
+    const pass2_uri = try resolvePathToFileUri(allocator, io, pass2_path);
+    defer allocator.free(pass2_uri);
+    const parser_path = try std.fmt.allocPrint(allocator, "{s}/src/syntax/parser.cx", .{ws_dir});
+    defer allocator.free(parser_path);
+    const parser_uri = try resolvePathToFileUri(allocator, io, parser_path);
+    defer allocator.free(parser_uri);
+    const facade_path = try std.fmt.allocPrint(allocator, "{s}/src/http/facade.cx", .{ws_dir});
+    defer allocator.free(facade_path);
+    const facade_uri = try resolvePathToFileUri(allocator, io, facade_path);
+    defer allocator.free(facade_uri);
+
+    var session = try lsp_server.LspSession.init(allocator, io, null, null, .{});
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    // [1] Initialize (`willRename` advertises both `file` & `folder`), `didOpen`, and verify clean baseline diagnostics:
+    var turn_1: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn_1.deinit(allocator);
+    {
+        const init_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{" ++
+                "\"rootUri\":\"{s}\",\"capabilities\":{{\"general\":{{\"positionEncodings\":[\"utf-8\"]}}," ++
+                "\"textDocument\":{{\"diagnostic\":{{}}}}}}}}}}",
+            .{ws_uri},
+        );
+        defer allocator.free(init_req);
+        try appendLspFrame(allocator, &turn_1, init_req);
+    }
+    try appendLspFrame(allocator, &turn_1, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try appendDidOpenFrame(allocator, &turn_1, alpha_uri, 1, alpha_cx_v1);
+    try appendDidOpenFrame(allocator, &turn_1, consumer_uri, 1, consumer_cx_v1);
+    try appendDidOpenFrame(allocator, &turn_1, pass2_uri, 1, pass2_cx);
+    try appendDidOpenFrame(allocator, &turn_1, parser_uri, 1, parser_cx);
+    try appendDidOpenFrame(allocator, &turn_1, facade_uri, 1, facade_cx);
+    {
+        const diag_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{consumer_uri},
+        );
+        defer allocator.free(diag_req);
+        try appendLspFrame(allocator, &turn_1, diag_req);
+    }
+
+    var out_1 = try executeSessionTranscript(allocator, &session, turn_1.items);
+    defer out_1.deinit(allocator);
+    const init_frame = findFrameByIdFragment(out_1.frames, "\"id\":1").?;
+    try std.testing.expect(std.mem.indexOf(u8, init_frame, "\"matches\":\"file\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, init_frame, "\"matches\":\"folder\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_1.frames, "\"id\":2").?, "\"items\":[]") != null);
+
+    // [2] Verify `:` `TypeHole` completions (`[T: `, `struct Box[K: Equatable, V: `, `test "…"(x: `, `: &mut `,
+    // `: own `, `: &mut @soa [`), comment trivia suppression (`//`, `/|`, `/#`), merged `ImportMap` edits, and `E0403` `codeAction`:
+    const comp_scratch_cx =
+        "/# Module doc comment completion probe /# use cx/\n" ++
+        "/| Item doc comment completion probe : @attr\n" ++
+        "use cx/fs as fs.File;\n\n" ++
+        "use ./alpha.BetaItem;\n\n" ++
+        "// Line comment completion probe : Alpha\n" ++
+        "fn probe_zebra() {\n" ++
+        "    let z_val = zebra_helper();\n" ++
+        "}\n" ++
+        "struct Pair[K: Equatable, V: ] { pub val: u32 }\n" ++
+        "fn sort_items[T: ](buf: &mut , owned: own , soa_v: &mut @soa [) {\n" ++
+        "    let a = Alpha\n" ++
+        "    let d = DirEnt\n" ++
+        "}\n" ++
+        "test \"param prop\"(seed: ) {}\n";
+
+    var turn_2: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn_2.deinit(allocator);
+    {
+        var full_change = std.Io.Writer.Allocating.init(allocator);
+        defer full_change.deinit();
+        try full_change.writer.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":");
+        try writeEscapedJsonString(&full_change.writer, consumer_uri);
+        try full_change.writer.writeAll(",\"version\":2},\"contentChanges\":[{\"text\":");
+        try writeEscapedJsonString(&full_change.writer, comp_scratch_cx);
+        try full_change.writer.writeAll("}]}}");
+        try appendLspFrame(allocator, &turn_2, full_change.written());
+    }
+
+    const pos_mod_doc = PosUtil.findAfter(comp_scratch_cx, "/# Module doc comment completion probe /# use cx/");
+    const pos_item_doc = PosUtil.findAfter(comp_scratch_cx, "/| Item doc comment completion probe : @attr");
+    const pos_line_cmt = PosUtil.findAfter(comp_scratch_cx, "// Line comment completion probe : Alpha");
+    const pos_struct_bound = PosUtil.findAfter(comp_scratch_cx, "struct Pair[K: Equatable, V: ");
+    const pos_fn_bound = PosUtil.findAfter(comp_scratch_cx, "fn sort_items[T: ");
+    const pos_amp_mut = PosUtil.findAfter(comp_scratch_cx, "(buf: &mut ");
+    const pos_own_ty = PosUtil.findAfter(comp_scratch_cx, "owned: own ");
+    const pos_soa_ty = PosUtil.findAfter(comp_scratch_cx, "soa_v: &mut @soa [");
+    const pos_test_param = PosUtil.findAfter(comp_scratch_cx, "test \"param prop\"(seed: ");
+    const pos_alpha_imp = PosUtil.findAfter(comp_scratch_cx, "let a = Alpha");
+    const pos_dirent_imp = PosUtil.findAfter(comp_scratch_cx, "let d = DirEnt");
+    const pos_zebra_start = PosUtil.findAfter(comp_scratch_cx, "let z_val = ");
+    const pos_zebra_end = PosUtil.findAfter(comp_scratch_cx, "let z_val = zebra_helper");
+
+    const comp_coords = [_]PosUtil.Coord{
+        pos_mod_doc,  // `id 10` -> empty (`/#`).
+        pos_item_doc,  // `id 11` -> empty (`/|`).
+        pos_line_cmt,  // `id 12` -> empty (`//`).
+        pos_struct_bound,  // `id 13` -> `TypeHole` (`Equatable`, `BetaItem`, no `zebra_helper`).
+        pos_fn_bound,  // `id 14` -> `TypeHole`.
+        pos_amp_mut,  // `id 15` -> `TypeHole` (`: &mut `).
+        pos_own_ty,  // `id 16` -> `TypeHole` (`: own `).
+        pos_soa_ty,  // `id 17` -> `TypeHole` (`: &mut @soa [`).
+        pos_test_param,  // `id 18` -> `TypeHole` (`test "…"(seed: `).
+        pos_alpha_imp,  // `id 19` -> merged `{AlphaItem, BetaItem}`.
+        pos_dirent_imp,  // `id 20` -> merged `{DirEntry, File}` preserving `as fs`.
+    };
+    for (comp_coords, 0..) |coord, idx| {
+        const req_str = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/completion\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ 10 + idx, consumer_uri, coord.line, coord.character },
+        );
+        defer allocator.free(req_str);
+        try appendLspFrame(allocator, &turn_2, req_str);
+    }
+    {
+        const ca_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"textDocument/codeAction\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}}," ++
+                "\"end\":{{\"line\":{d},\"character\":{d}}}}},\"context\":{{\"diagnostics\":[]}}}}}}",
+            .{ consumer_uri, pos_zebra_start.line, pos_zebra_start.character, pos_zebra_end.line, pos_zebra_end.character },
+        );
+        defer allocator.free(ca_req);
+        try appendLspFrame(allocator, &turn_2, ca_req);
+    }
+
+    var out_2 = try executeSessionTranscript(allocator, &session, turn_2.items);
+    defer out_2.deinit(allocator);
+    for (out_2.frames) |frame| {
+        try std.testing.expect(std.mem.indexOf(u8, frame, "-32603") == null);
+    }
+
+    // Comment trivia completions (`id 10..12`) are completely suppressed:
+    for ([_][]const u8{ "\"id\":10", "\"id\":11", "\"id\":12" }) |cmt_id| {
+        try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_2.frames, cmt_id).?, "\"items\":[]") != null);
+    }
+    // All 6 `:` `TypeHole` contexts (`id 13..18`) offer types (`BetaItem`, `u32`) and exclude value functions (`zebra_helper`):
+    for ([_][]const u8{ "\"id\":13", "\"id\":14", "\"id\":15", "\"id\":16", "\"id\":17", "\"id\":18" }) |th_id| {
+        const th_frame = findFrameByIdFragment(out_2.frames, th_id).?;
+        try std.testing.expect(std.mem.indexOf(u8, th_frame, "\"label\":\"BetaItem\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, th_frame, "\"label\":\"u32\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, th_frame, "\"label\":\"zebra_helper\"") == null);
+    }
+    // `ImportMap` completion merges `AlphaItem` into `{AlphaItem, BetaItem}` and `DirEntry` into `{DirEntry, File}`:
+    const alpha_comp = findFrameByIdFragment(out_2.frames, "\"id\":19").?;
+    try std.testing.expect(std.mem.indexOf(u8, alpha_comp, "\"newText\":\"{AlphaItem, BetaItem}\"") != null);
+    const dirent_comp = findFrameByIdFragment(out_2.frames, "\"id\":20").?;
+    try std.testing.expect(std.mem.indexOf(u8, dirent_comp, "\"newText\":\"{DirEntry, File}\"") != null);
+
+    // `E0403` `codeAction` offers `"Import \`zebra_helper\` from \`./alpha\`"` merging into `{BetaItem, zebra_helper}`:
+    const ca_frame = findFrameByIdFragment(out_2.frames, "\"id\":25").?;
+    try std.testing.expect(std.mem.indexOf(u8, ca_frame, "Import `zebra_helper` from `./alpha`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ca_frame, "\"newText\":\"{BetaItem, zebra_helper}\"") != null);
+
+    // [3] Verify `workspace/willRenameFiles` folder move, sibling-descent `../`, `**/internal/**` jailing, & bare `as old`:
+    const old_sast_dir_uri = try std.fmt.allocPrint(allocator, "{s}/src/mir/sast", .{ws_uri});
+    defer allocator.free(old_sast_dir_uri);
+    const new_sast_dir_uri = try std.fmt.allocPrint(allocator, "{s}/src/mir/borrow_check", .{ws_uri});
+    defer allocator.free(new_sast_dir_uri);
+
+    const old_ir_uri = try std.fmt.allocPrint(allocator, "{s}/src/mir/ir.cx", .{ws_uri});
+    defer allocator.free(old_ir_uri);
+    const new_ir_uri = try std.fmt.allocPrint(allocator, "{s}/src/mir/opt/inline.cx", .{ws_uri});
+    defer allocator.free(new_ir_uri);
+
+    const old_codec_uri = try std.fmt.allocPrint(allocator, "{s}/src/http/codec.cx", .{ws_uri});
+    defer allocator.free(old_codec_uri);
+    const jailed_codec_uri = try std.fmt.allocPrint(allocator, "{s}/src/http/internal/codec.cx", .{ws_uri});
+    defer allocator.free(jailed_codec_uri);
+
+    const old_lexer_uri = try std.fmt.allocPrint(allocator, "{s}/src/syntax/lexer.cx", .{ws_uri});
+    defer allocator.free(old_lexer_uri);
+    const new_lexer_uri = try std.fmt.allocPrint(allocator, "{s}/src/syntax/scanner.cx", .{ws_uri});
+    defer allocator.free(new_lexer_uri);
+
+    var turn_3: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn_3.deinit(allocator);
+    // Restore clean `consumer_cx_v1` at `version: 3` prior to `willRenameFiles` and ranged `didChange` sweeps:
+    {
+        var restore_v3 = std.Io.Writer.Allocating.init(allocator);
+        defer restore_v3.deinit();
+        try restore_v3.writer.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":");
+        try writeEscapedJsonString(&restore_v3.writer, consumer_uri);
+        try restore_v3.writer.writeAll(",\"version\":3},\"contentChanges\":[{\"text\":");
+        try writeEscapedJsonString(&restore_v3.writer, consumer_cx_v1);
+        try restore_v3.writer.writeAll("}]}}");
+        try appendLspFrame(allocator, &turn_3, restore_v3.written());
+    }
+
+    const will_rename_reqs = [_][]const u8{
+        // `id 30`; Folder move `src/mir/sast` -> `src/mir/borrow_check`:
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"workspace/willRenameFiles\",\"params\":{{" ++
+                "\"files\":[{{\"oldUri\":\"{s}\",\"newUri\":\"{s}\"}}]}}}}",
+            .{ old_sast_dir_uri, new_sast_dir_uri },
+        ),
+        // `id 31`; Sibling-descent move `src/mir/ir.cx` -> `src/mir/opt/inline.cx` (`../opt/inline` in `pass2.cx`):
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"workspace/willRenameFiles\",\"params\":{{" ++
+                "\"files\":[{{\"oldUri\":\"{s}\",\"newUri\":\"{s}\"}}]}}}}",
+            .{ old_ir_uri, new_ir_uri },
+        ),
+        // `id 32`; Move `src/http/codec.cx` into jail `src/http/internal/codec.cx`:
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"workspace/willRenameFiles\",\"params\":{{" ++
+                "\"files\":[{{\"oldUri\":\"{s}\",\"newUri\":\"{s}\"}}]}}}}",
+            .{ old_codec_uri, jailed_codec_uri },
+        ),
+        // `id 33`; Rename `src/syntax/lexer.cx` -> `src/syntax/scanner.cx` (bare `use ./lexer;` -> `./scanner as lexer`):
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"workspace/willRenameFiles\",\"params\":{{" ++
+                "\"files\":[{{\"oldUri\":\"{s}\",\"newUri\":\"{s}\"}}]}}}}",
+            .{ old_lexer_uri, new_lexer_uri },
+        ),
+    };
+    defer for (will_rename_reqs) |owned_wr| allocator.free(owned_wr);
+    for (will_rename_reqs) |wr_str| try appendLspFrame(allocator, &turn_3, wr_str);
+
+    var out_3 = try executeSessionTranscript(allocator, &session, turn_3.items);
+    defer out_3.deinit(allocator);
+
+    // Folder move (`id 30`); `pass2.cx` untouched, `parser.cx` rewritten to `"pkg/mir/borrow_check/pass2"` (NEVER `demo_pkg/`):
+    const wr_folder = findFrameByIdFragment(out_3.frames, "\"id\":30").?;
+    try std.testing.expect(std.mem.indexOf(u8, wr_folder, pass2_uri) == null);
+    try std.testing.expect(std.mem.indexOf(u8, wr_folder, "\"newText\":\"pkg/mir/borrow_check/pass2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wr_folder, "demo_pkg/") == null);
+
+    // Sibling-descent move (`id 31`); `pass2.cx` rewritten to `W0216`-clean `"../opt/inline"`:
+    const wr_sib = findFrameByIdFragment(out_3.frames, "\"id\":31").?;
+    try std.testing.expect(std.mem.indexOf(u8, wr_sib, "\"newText\":\"../opt/inline\"") != null);
+
+    // `**/internal/**` jailing (`id 32`); `http/facade.cx` rewritten to `"./internal/codec"`, outside `syntax/parser.cx` skipped:
+    const wr_jail = findFrameByIdFragment(out_3.frames, "\"id\":32").?;
+    try std.testing.expect(std.mem.indexOf(u8, wr_jail, facade_uri) != null);
+    try std.testing.expect(std.mem.indexOf(u8, wr_jail, "\"newText\":\"./internal/codec\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wr_jail, parser_uri) == null);
+
+    // Bare module rename (`id 33`); `parser.cx`'s `use ./lexer;` rewritten to `"./scanner as lexer"`:
+    const wr_bare = findFrameByIdFragment(out_3.frames, "\"id\":33").?;
+    try std.testing.expect(std.mem.indexOf(u8, wr_bare, parser_uri) != null);
+    try std.testing.expect(std.mem.indexOf(u8, wr_bare, "\"newText\":\"./scanner as lexer\"") != null);
+
+    // [4] Multi-step ranged `textDocument/didChange` break-and-restore across `/` `use` headers, `^label` loops, & `:=` patterns:
+    const use_needle = "alpha";
+    const use_off = std.mem.indexOf(u8, consumer_cx_v1, "use ./alpha.BetaItem;").? + "use ./".len;
+    const use_start = PosUtil.byteToCoord(consumer_cx_v1, use_off);
+    const use_end = PosUtil.byteToCoord(consumer_cx_v1, use_off + use_needle.len);
+
+    const lbl_needle = "^find";
+    const lbl_off = std.mem.indexOf(u8, consumer_cx_v1, "break ^find entry;").? + "break ".len;
+    const lbl_start = PosUtil.byteToCoord(consumer_cx_v1, lbl_off);
+    const lbl_end = PosUtil.byteToCoord(consumer_cx_v1, lbl_off + lbl_needle.len);
+
+    const pat_needle = ".Some(val) where val > 0_u32";
+    const pat_off = std.mem.indexOf(u8, consumer_cx_v1, pat_needle).?;
+    const pat_start = PosUtil.byteToCoord(consumer_cx_v1, pat_off);
+    const pat_end = PosUtil.byteToCoord(consumer_cx_v1, pat_off + pat_needle.len);
+
+    const hover_probe_pos = PosUtil.findAfter(consumer_cx_v1, "let base_b = Beta");
+
+    var turn_4: std.ArrayListUnmanaged(u8) = .empty;
+    defer turn_4.deinit(allocator);
+    const didchange_frames = [_][]const u8{
+        // Baseline `semanticTokens/full` (`id 40`):
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"textDocument/semanticTokens/full\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{consumer_uri},
+        ),
+        // Step A (`v4` break `/` `use` header -> `use ./;`, query diag+sem+hover, `v5` restore -> `0` diags):
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\",\"version\":4}},\"contentChanges\":[{{\"range\":{{" ++
+                "\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}},\"text\":\"\"}}]}}}}",
+            .{ consumer_uri, use_start.line, use_start.character, use_end.line, use_end.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{consumer_uri},
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"textDocument/semanticTokens/full\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{consumer_uri},
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\",\"version\":5}},\"contentChanges\":[{{\"range\":{{" ++
+                "\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}},\"text\":\"{s}\"}}]}}}}",
+            .{ consumer_uri, use_start.line, use_start.character, use_start.line, use_start.character, use_needle },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{consumer_uri},
+        ),
+        // Step B (`v6` break `^label` target -> `break ^missing entry;`, query diag+hover+sem, `v7` restore -> `0` diags):
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\",\"version\":6}},\"contentChanges\":[{{\"range\":{{" ++
+                "\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}},\"text\":\"^missing\"}}]}}}}",
+            .{ consumer_uri, lbl_start.line, lbl_start.character, lbl_end.line, lbl_end.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{consumer_uri},
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ consumer_uri, hover_probe_pos.line, hover_probe_pos.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\",\"version\":7}},\"contentChanges\":[{{\"range\":{{" ++
+                "\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}},\"text\":\"{s}\"}}]}}}}",
+            .{ consumer_uri, lbl_start.line, lbl_start.character, lbl_start.line, lbl_start.character + "^missing".len, lbl_needle },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":46,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{consumer_uri},
+        ),
+        // Step C (`v8` break `:=` pattern sub-binding -> `whole := =>`, query diag+sem+hover, `v9` restore -> `0` diags):
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\",\"version\":8}},\"contentChanges\":[{{\"range\":{{" ++
+                "\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}},\"text\":\"\"}}]}}}}",
+            .{ consumer_uri, pat_start.line, pat_start.character, pat_end.line, pat_end.character },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":47,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{consumer_uri},
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":48,\"method\":\"textDocument/semanticTokens/full\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{consumer_uri},
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\",\"version\":9}},\"contentChanges\":[{{\"range\":{{" ++
+                "\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}},\"text\":\"{s}\"}}]}}}}",
+            .{ consumer_uri, pat_start.line, pat_start.character, pat_start.line, pat_start.character, pat_needle },
+        ),
+        try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":49,\"method\":\"textDocument/diagnostic\"," ++
+                "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+            .{consumer_uri},
+        ),
+    };
+    defer for (didchange_frames) |owned_dc| allocator.free(owned_dc);
+    for (didchange_frames) |dc_str| try appendLspFrame(allocator, &turn_4, dc_str);
+    try appendLspFrame(allocator, &turn_4, "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &turn_4, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var out_4 = try executeSessionTranscript(allocator, &session, turn_4.items);
+    defer out_4.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), out_4.exit_code);
+    for (out_4.frames) |frame| {
+        try std.testing.expect(std.mem.indexOf(u8, frame, "-32603") == null);
+    }
+
+    // Verify broken states emit diagnostics and restored states return cleanly to `0` diagnostics:
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":41").?, "\"items\":[{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":43").?, "\"items\":[]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":44").?, "\"items\":[{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":45").?, "pub struct BetaItem") != null);
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":46").?, "\"items\":[]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":47").?, "\"items\":[{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":49").?, "\"items\":[]") != null);
+}
+
+test "test_lsp_hover_latex_math_fmt_string_escapes_and_unused_binder_spans" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const uri = "file:///C%3A/virt/hover_math_unused.cx";
+    const src =
+        "/| Lookup table indexed in $O(1)$ and sorted in $O(N \\log N)$ for $0 \\le x_i < 2^{64} - 1$.\n" ++
+        "/| Preserves `$HOME/.cache` and $100 and $200 prices.\n" ++
+        "/| $$E = mc^2$$\n" ++
+        "pub fn probe(_unused_param: i32, active_val: i32): i32 {\n" ++
+        "    let _old_a0: i32 = active_val + 1;\n" ++
+        "    let _unused_local: i32 = _old_a0 * 2;\n" ++
+        "    _ = f\"failed\\n{{tag}}={_old_a0}\";\n" ++
+        "    _old_a0\n" ++
+        "}\n" ++
+        "/| Prototype trait verifying bodyless trait parameters are never marked unused.\n" ++
+        "pub trait SampleProto {\n" ++
+        "    /| Prototype operation.\n" ++
+        "    fn proto_op(_proto_arg: i32): i32;\n" ++
+        "}\n";
+
+    var inbound: std.ArrayListUnmanaged(u8) = .empty;
+    defer inbound.deinit(allocator);
+
+    try appendLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{" ++
+            "\"general\":{\"positionEncodings\":[\"utf-8\"]},\"textDocument\":{\"diagnostic\":{}}}}}",
+    );
+    try appendDidOpenFrame(allocator, &inbound, uri, 1, src);
+
+    // `#2` Hover on `probe` (`line 3, character 8`):
+    try appendLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{" ++
+            "\"textDocument\":{\"uri\":\"file:///C%3A/virt/hover_math_unused.cx\"},\"position\":{\"line\":3,\"character\":8}}}",
+    );
+    // `#3` `semanticTokens/full`:
+    try appendLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/semanticTokens/full\"," ++
+            "\"params\":{\"textDocument\":{\"uri\":\"file:///C%3A/virt/hover_math_unused.cx\"}}}",
+    );
+    // `#4` Pull `textDocument/diagnostic`:
+    try appendLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/diagnostic\"," ++
+            "\"params\":{\"textDocument\":{\"uri\":\"file:///C%3A/virt/hover_math_unused.cx\"}}}",
+    );
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var outcome = try executeLspTranscript(allocator, io, inbound.items, null, .{});
+    defer outcome.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), outcome.exit_code);
+
+    // [1] Verify LaTeX math formatting and code/currency immunity in hover response:
+    const hover_frame = findFrameByIdFragment(outcome.frames, "\"id\":2").?;
+    try std.testing.expect(std.mem.indexOf(u8, hover_frame, "<i>O</i>(1)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hover_frame, "<i>O</i>(<i>N</i> log <i>N</i>)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hover_frame, "0 ≤ <i>x</i><sub><i>i</i></sub> &lt; 2<sup>64</sup> − 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hover_frame, "`$HOME/.cache`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hover_frame, "$100 and $200") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hover_frame, "<i>E</i> = <i>mc</i><sup>2</sup>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hover_frame, "$O(1)$") == null);
+
+    // [2] Verify `_ = f"failed\n{{tag}}={_old_a0}";` on line 6:
+    //     - `f` at col 8 has NO `SEM_TOK_OPERATOR` (`18`) override,
+    //     - `"failed` is `[9..16)` (`len = 7`), `\n{{` at `[16..20)` is skipped (`\n` `[16..18)`, `{{` `[18..20)`),
+    //       `tag` is `[20..23)` (`len = 3`), `}}` at `[23..25)` is skipped, `=` is `[25..26)` (`len = 1`)!
+    const sem_tokens = try extractJsonU32Array(
+        allocator,
+        findFrameByIdFragment(outcome.frames, "\"id\":3").?,
+        "\"data\":[",
+    );
+    defer allocator.free(sem_tokens);
+
+    var cur_line: u32 = 0;
+    var cur_col: u32 = 0;
+    var saw_prefix_f_token = false;
+    var saw_split_before_escape = false;
+    var saw_split_between_escapes = false;
+    var saw_escape_overpainted = false;
+    var idx: usize = 0;
+    while (idx + 4 < sem_tokens.len) : (idx += 5) {
+        const d_line = sem_tokens[idx];
+        const d_col = sem_tokens[idx + 1];
+        const tok_len = sem_tokens[idx + 2];
+        const tok_type = sem_tokens[idx + 3];
+        if (d_line > 0) {
+            cur_line += d_line;
+            cur_col = d_col;
+        } else {
+            cur_col += d_col;
+        }
+        if (cur_line == 6) {
+            if (cur_col == 8) saw_prefix_f_token = true;
+            if (cur_col == 9 and tok_len == 7 and tok_type == 16) saw_split_before_escape = true;
+            if (cur_col == 20 and tok_len == 3 and tok_type == 16) saw_split_between_escapes = true;
+            // Escape bytes `[16..20)` (`\n{{`) and `[23..25)` (`}}`) must not be covered by `SEM_TOK_STRING` (`16`):
+            if (tok_type == 16 and ((cur_col < 20 and cur_col + tok_len > 16) or (cur_col < 25 and cur_col + tok_len > 23))) {
+                saw_escape_overpainted = true;
+            }
+        }
+    }
+    try std.testing.expect(!saw_prefix_f_token);
+    try std.testing.expect(saw_split_before_escape);
+    try std.testing.expect(saw_split_between_escapes);
+    try std.testing.expect(!saw_escape_overpainted);
+
+    // [3] Verify `"unusedRanges"` includes `_unused_param` (`line 3, col 13..26`) and `_unused_local` (`line 5, col 8..21`),
+    //     while omitting used `_old_a0` (`line 4`) and prototype `_proto_arg` (`line 12`), with `0` diagnostics (`"items":[]`):
+    const diag_frame = findFrameByIdFragment(outcome.frames, "\"id\":4").?;
+    try std.testing.expect(std.mem.indexOf(u8, diag_frame, "\"items\":[]") != null);
+    const unused_needle = "\"unusedRanges\":";
+    const unused_off = std.mem.indexOf(u8, diag_frame, unused_needle).?;
+    try std.testing.expectEqualStrings(
+        "\"unusedRanges\":[{\"start\":{\"line\":3,\"character\":13},\"end\":{\"line\":3,\"character\":26}}," ++
+            "{\"start\":{\"line\":5,\"character\":8},\"end\":{\"line\":5,\"character\":21}}]}",
+        diag_frame[unused_off .. diag_frame.len - 1],
+    );
 }

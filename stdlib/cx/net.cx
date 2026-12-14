@@ -4049,7 +4049,11 @@ async fn query_dns_single(
 }
 
 /| Interleaves `ResolvedAddrs` IPv6-first then IPv4 alternating families per RFC 8305 §4 (`H-05`).
-fn interleave_happy_eyeballs(resolved: &ResolvedAddrs, out_ordered: &mut [SocketAddr; 16], /): usize {
+fn interleave_happy_eyeballs(
+    resolved: &ResolvedAddrs,
+    out_ordered: &mut [SocketAddr; 16],
+    /,
+): usize {
     let src_slice: &[SocketAddr] = resolved.as_slice();
     var v6_idx: usize = 0;
     var v4_idx: usize = 0;
@@ -4520,7 +4524,12 @@ fn parse_x509_spki(
 }
 
 /| Parses X.509v3 `[3] EXPLICIT Extensions` into `out_cert` fields, rejecting duplicates and unknown critical OIDs.
-fn parse_x509_extensions(cert_der: &[u8], exts_seq_tlv: DerTlv, out_cert: &mut ParsedCert, /): unit!TlsError {
+fn parse_x509_extensions(
+    cert_der: &[u8],
+    exts_seq_tlv: DerTlv,
+    out_cert: &mut ParsedCert,
+    /,
+): unit!TlsError {
     if exts_seq_tlv.val_len == 0_usize {
         return .Err(.CertSignatureInvalid);
     }

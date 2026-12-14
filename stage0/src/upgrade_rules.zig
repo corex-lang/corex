@@ -1,7 +1,7 @@
 //! Zero-Legacy Automated Source Upgrade Rule Catalog (`DR-14`, `DR-21`–`DR-24`, `DR-26`, & `DR-29`–`DR-32`)
 //!
 //! Defines the strongly typed rule identifiers, four-tier rewrite engine classifications, and static
-//! metadata catalog (`UPGRADE_RULE_CATALOG`) governing `corex upgrade` (`UR-21-00`–`UR-26-03`).
+//! metadata catalog (`UPGRADE_RULE_CATALOG`) governing `corex upgrade` across all `UpgradeRuleId` rules.
 //!
 //! Enforces CoreX's Zero-Legacy Firewall (`AGENTS.md` §2): retired surface syntax and stdlib APIs are
 //! migrated exclusively through deterministic workspace-layout, token, lossless CST, and `TypeId`-aware
@@ -219,7 +219,7 @@ pub const UpgradeRuleId = enum(u8) {
 pub const UpgradeRuleDescriptor = struct {
     /// Strongly typed contiguous `UpgradeRuleId` tag.
     id: UpgradeRuleId,
-    /// Canonical external rule code (e.g., `"UR-21-00"` through `"UR-26-03"`).
+    /// Canonical external rule code (e.g., `"UR-21-00"`, `"UR-30-01"`, `"UR-32-05"`).
     rule_code: []const u8,
     /// Specification wave (`UpgradeWave`) that defined this migration rule.
     wave: UpgradeWave,

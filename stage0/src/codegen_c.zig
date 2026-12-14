@@ -382,6 +382,8 @@ const C99_RUNTIME_PREAMBLE: []const u8 =
     \\#if defined(_WIN32)
     \\#include <io.h>
     \\#include <fcntl.h>
+    \\extern int SetConsoleOutputCP(unsigned int wCodePageID);
+    \\extern int SetConsoleCP(unsigned int wCodePageID);
     \\#else
     \\#include <unistd.h>
     \\#endif
@@ -439,6 +441,8 @@ const C99_RUNTIME_PREAMBLE: []const u8 =
     \\#if defined(_WIN32)
     \\    (void)_setmode(1, _O_BINARY);
     \\    (void)_setmode(2, _O_BINARY);
+    \\    (void)SetConsoleOutputCP(65001u);
+    \\    (void)SetConsoleCP(65001u);
     \\#endif
     \\}
     \\

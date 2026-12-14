@@ -4592,7 +4592,7 @@ test "BufReader peek, consume, SIMD/SWAR read_until, and CRLF next_line" {
     assert(line2 == .Some("beta"));
 
     // `"gamma-tail"` is 10 bytes > 8-byte buffer → `read_until` returns `StreamTooLong`,
-    // whereas `read_until_into` streams across multiple refills cleanly!
+    // whereas `read_until_into` streams across multiple refills cleanly:
     if br.read_until(b'\n') is .Err(err) {
         assert(err.kind() == .StreamTooLong);
     } else {

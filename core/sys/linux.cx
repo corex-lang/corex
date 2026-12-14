@@ -1037,11 +1037,21 @@ pub extern "C" fn linux_posix_write(file_desc: i32, buf_ptr: *u8, byte_len: usiz
 
 /| POSIX `pread(file_desc, buf_ptr, byte_len, file_offset)` C-ABI prototype.
 @link(name: "pread")
-pub extern "C" fn linux_pread(file_desc: i32, buf_ptr: *mut u8, byte_len: usize, file_offset: i64): isize;
+pub extern "C" fn linux_pread(
+    file_desc: i32,
+    buf_ptr: *mut u8,
+    byte_len: usize,
+    file_offset: i64,
+): isize;
 
 /| POSIX `pwrite(file_desc, buf_ptr, byte_len, file_offset)` C-ABI prototype.
 @link(name: "pwrite")
-pub extern "C" fn linux_pwrite(file_desc: i32, buf_ptr: *u8, byte_len: usize, file_offset: i64): isize;
+pub extern "C" fn linux_pwrite(
+    file_desc: i32,
+    buf_ptr: *u8,
+    byte_len: usize,
+    file_offset: i64,
+): isize;
 
 /| POSIX scatter `readv(file_desc, iov_ptr, iov_cnt)` C-ABI prototype.
 @link(name: "readv")
@@ -1108,7 +1118,12 @@ pub extern "C" fn linux_symlinkat(target_ptr: *u8, new_dir_fd: i32, link_path_pt
 
 /| POSIX `readlinkat(dir_fd, path_ptr, buf_out, buf_cap)` prototype.
 @link(name: "readlinkat")
-pub extern "C" fn linux_readlinkat(dir_fd: i32, path_ptr: *u8, buf_out: *mut u8, buf_cap: usize): isize;
+pub extern "C" fn linux_readlinkat(
+    dir_fd: i32,
+    path_ptr: *u8,
+    buf_out: *mut u8,
+    buf_cap: usize,
+): isize;
 
 /| POSIX `realpath(path_ptr, resolved_buf_out)` canonical path prototype (`resolved_buf_out` >= `4096B`).
 @link(name: "realpath")

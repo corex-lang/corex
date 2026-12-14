@@ -1854,7 +1854,13 @@ fn json_ser_enum_newtype_end(ctx: *mut opaque, /): unit!SerdeError {
 }
 
 /| Opens externally tagged struct enum variant `{"Variant": {`.
-fn json_ser_enum_struct_begin(ctx: *mut opaque, ordinal: u32, name: str, len: usize?, /): unit!SerdeError {
+fn json_ser_enum_struct_begin(
+    ctx: *mut opaque,
+    ordinal: u32,
+    name: str,
+    len: usize?,
+    /,
+): unit!SerdeError {
     json_ser_enum_newtype_begin(ctx, ordinal, name)?;
     json_ser_map_begin(ctx, len)
 }
@@ -2406,6 +2412,34 @@ fn make_json_de_vtable(): DeserializerVTable {
     }
 }
 
+/| Serializes `val` (`&T`) into a `Vec[u8]` buffer (shared helper for `to_slice`, `to_str`, `to_string`, `to_string_pretty`).
+@std_cap_boundary(clears: [unsafe_op])
+fn serialize_json_to_vec[T: Serialize](val: &T, pretty: bool, /): Vec[u8]!SerdeError {
+    var vec_buf = Vec[u8].with_capacity(128_usize);
+    let vec_wt = WriterVTable {
+        write: json_vec_writer_cb,
+        write_vectored: .None,
+        flush: .None,
+    };
+    var writer = unsafe {
+        Writer.from_raw((&raw mut vec_buf) as *mut opaque, &raw vec_wt)
+    };
+    var state = JsonSerializerState {
+        writer_ptr: &raw mut writer,
+        scratch: [0_u8; 512],
+        is_pretty: pretty,
+        ..
+    };
+    let local_vtable: SerializerVTable = make_json_ser_vtable();
+    var ser = Serializer {
+        ctx: (&raw mut state) as *mut opaque,
+        vtable: &raw local_vtable,
+    };
+    serialize_value[T](val, &mut ser)?;
+    json_ser_flush_scratch(&mut state)?;
+    .Ok(own vec_buf)
+}
+
 // ------------------------------------- PUBLIC API --------------------------------------
 impl TapeWord {
     /| Packs `(tag << 56) | (payload & ((1 << 56) - 1))` into an 8-byte `TapeWord`.
@@ -2923,7 +2957,13 @@ pub fn from_str[T: Deserialize](
 }
 
 /| Streams `val` (`&T`) as RFC 8259 JSON directly into `out` (`&mut Writer`).
-pub fn to_writer[T: Serialize](out: &mut Writer, val: &T, /, *, pretty: bool = false): unit!IoError {
+pub fn to_writer[T: Serialize](
+    out: &mut Writer,
+    val: &T,
+    /,
+    *,
+    pretty: bool = false,
+): unit!IoError {
     var state = JsonSerializerState {
         writer_ptr: &raw mut out.*,
         scratch: [0_u8; 512],
@@ -2948,34 +2988,6 @@ pub fn to_writer[T: Serialize](out: &mut Writer, val: &T, /, *, pretty: bool = f
         return .Err(IoError.from_kind(.Other, op: .Write));
     };
     .Ok(())
-}
-
-/| Serializes `val` (`&T`) into a `Vec[u8]` buffer (shared helper for `to_slice`, `to_str`, `to_string`, `to_string_pretty`).
-@std_cap_boundary(clears: [unsafe_op])
-fn serialize_json_to_vec[T: Serialize](val: &T, pretty: bool, /): Vec[u8]!SerdeError {
-    var vec_buf = Vec[u8].with_capacity(128_usize);
-    let vec_wt = WriterVTable {
-        write: json_vec_writer_cb,
-        write_vectored: .None,
-        flush: .None,
-    };
-    var writer = unsafe {
-        Writer.from_raw((&raw mut vec_buf) as *mut opaque, &raw vec_wt)
-    };
-    var state = JsonSerializerState {
-        writer_ptr: &raw mut writer,
-        scratch: [0_u8; 512],
-        is_pretty: pretty,
-        ..
-    };
-    let local_vtable: SerializerVTable = make_json_ser_vtable();
-    var ser = Serializer {
-        ctx: (&raw mut state) as *mut opaque,
-        vtable: &raw local_vtable,
-    };
-    serialize_value[T](val, &mut ser)?;
-    json_ser_flush_scratch(&mut state)?;
-    .Ok(own vec_buf)
 }
 
 /| Serializes `val` (`&T`) as compact JSON bytes inside `arena`.

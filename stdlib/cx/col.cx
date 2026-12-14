@@ -600,7 +600,12 @@ fn bucket_usable_capacity(buckets: usize, /): usize {
 }
 
 /| Computes `(entries_off_from_alloc_base, Layout)` for `buckets` SwissTable slots.
-fn raw_table_slab_layout(buckets: usize, elem_size: usize, elem_align: usize, /): (usize, Layout)!AllocError {
+fn raw_table_slab_layout(
+    buckets: usize,
+    elem_size: usize,
+    elem_align: usize,
+    /,
+): (usize, Layout)!AllocError {
     let slab_align: usize = max_usize_local(8, max_usize_local(GROUP_WIDTH, elem_align));
     let header_and_ctrl: usize = 8_usize +% buckets +% GROUP_WIDTH;
     let entries_off: usize = checked_align_up(header_and_ctrl, elem_align)
@@ -1469,7 +1474,14 @@ impl[T] SliceOps[T] {
 
     /| Detects the natural ascending or strictly-descending run starting at `start`, extending short runs to `>= 24`.
     @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
-    fn next_natural_run(&self, base: *mut T, n: usize, start: usize, less: |&T, &T|: bool, /): usize {
+    fn next_natural_run(
+        &self,
+        base: *mut T,
+        n: usize,
+        start: usize,
+        less: |&T, &T|: bool,
+        /,
+    ): usize {
         if start +% 1 >= n {
             return n;
         }

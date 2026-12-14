@@ -1135,7 +1135,14 @@ fn dangling_u8_ptr(): *mut u8 {
 @cfg(target.ptr_width == 64)
 impl PtrWidthOps64 {
     /| Packs `(ptr, alloc, len, flagged_cap)` into the 24-byte 64-bit `HeapRepr64` overlay.
-    fn pack_heap(self, ptr: *mut u8, alloc: AllocatorHandle, len: u32, flagged_cap: u32, /): HeapRepr {
+    fn pack_heap(
+        self,
+        ptr: *mut u8,
+        alloc: AllocatorHandle,
+        len: u32,
+        flagged_cap: u32,
+        /,
+    ): HeapRepr {
         _ = self;
         HeapRepr64 {
             ptr,
@@ -1149,7 +1156,14 @@ impl PtrWidthOps64 {
 @cfg(target.ptr_width == 32)
 impl PtrWidthOps32 {
     /| Packs `(ptr, alloc, len, flagged_cap)` into the 24-byte `wasm32` `HeapRepr32` overlay (`_pad0 = 0, _pad1 = 0`).
-    fn pack_heap(self, ptr: *mut u8, alloc: AllocatorHandle, len: u32, flagged_cap: u32, /): HeapRepr {
+    fn pack_heap(
+        self,
+        ptr: *mut u8,
+        alloc: AllocatorHandle,
+        len: u32,
+        flagged_cap: u32,
+        /,
+    ): HeapRepr {
         _ = self;
         HeapRepr32 {
             ptr,
@@ -4697,7 +4711,12 @@ pub fn char_width(ch: char, /): i8 {
 
 /| Parses `text` in base `radix` (`2..=36`, keyword-only) into integer `T` without overflow traps.
 @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
-pub fn parse_int[T: Integer](text: str, /, *, radix: u8 is 2..=36 = DEFAULT_RADIX): T!ParseIntError {
+pub fn parse_int[T: Integer](
+    text: str,
+    /,
+    *,
+    radix: u8 is 2..=36 = DEFAULT_RADIX,
+): T!ParseIntError {
     let bytes: &[u8] = text.as_bytes();
     let total: usize = bytes.len();
     if total == 0 {

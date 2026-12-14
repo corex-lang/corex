@@ -448,7 +448,13 @@ fn jac256_double(pt: &JacPoint256, neg_inv: u64, /): JacPoint256 {
 }
 
 /| Complete constant-time Jacobian point addition handling `O + Q`, `P + O`, `P + P`, and `P + (-P)`.
-fn jac256_add_ct(pt_p: &JacPoint256, pt_q: &JacPoint256, neg_inv: u64, mont_one: &U256, /): JacPoint256 {
+fn jac256_add_ct(
+    pt_p: &JacPoint256,
+    pt_q: &JacPoint256,
+    neg_inv: u64,
+    mont_one: &U256,
+    /,
+): JacPoint256 {
     let dbl_p: JacPoint256 = jac256_double(pt_p, neg_inv);
     let z1z1: U256 = u256_mont_mul(&pt_p.z, &pt_p.z, &P256_MOD, neg_inv);
     let z2z2: U256 = u256_mont_mul(&pt_q.z, &pt_q.z, &P256_MOD, neg_inv);

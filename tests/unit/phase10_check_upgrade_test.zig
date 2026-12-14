@@ -2082,3 +2082,205 @@ test "test_cli_dr25_disable_only_unsafe_fixes_manifest_lint_fmt_and_stray_dotfil
     try std.testing.expectEqual(@as(u8, 1), stray_res.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, stray_res.stderr, "E0017") != null);
 }
+
+test "test_phase114a_ir_bug05_struct_pat_wildcards_linear_safety_multi_impl_and_own_pkg_tier" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ws_dir = try createScratchDir(allocator, io, "ir_bug05_114a");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        allocator.free(ws_dir);
+    }
+
+    var env_map = std.process.Environ.Map.init(allocator);
+    defer env_map.deinit();
+
+    // [1] `W0202` + `UR-26-03` collapse `>= 2` non-`@linear` `field: _` wildcards to `..`,
+    // while NEVER collapsing `@linear` or generic-instantiated `@linear` wildcard fields:
+    const linear_and_copy_src =
+        "@derive(Copy)\n" ++
+        "pub struct CopyQuad {\n" ++
+        "    pub host: u32,\n" ++
+        "    pub port: u16,\n" ++
+        "    pub retries: u8,\n" ++
+        "    pub flags: u8,\n" ++
+        "}\n\n" ++
+        "@linear\n" ++
+        "pub struct LinearPermit {\n" ++
+        "    pub raw: u32,\n" ++
+        "}\n\n" ++
+        "pub fn consume_permit(own permit: LinearPermit) {\n" ++
+        "    let LinearPermit { raw } = own permit;\n" ++
+        "    _ = raw;\n" ++
+        "}\n\n" ++
+        "@linear\n" ++
+        "pub struct LinearPair {\n" ++
+        "    pub tag: u32,\n" ++
+        "    pub first: LinearPermit,\n" ++
+        "    pub second: LinearPermit,\n" ++
+        "}\n\n" ++
+        "@linear\n" ++
+        "pub struct GenericVault[T] {\n" ++
+        "    pub label: u32,\n" ++
+        "    pub primary: T,\n" ++
+        "    pub backup: T,\n" ++
+        "}\n\n" ++
+        "pub fn extract_host(quad: CopyQuad): u32 {\n" ++
+        "    match quad {\n" ++
+        "        CopyQuad { host, port: _, retries: _, flags: _ } => host,\n" ++
+        "    }\n" ++
+        "}\n";
+    const check_path = try writeScratchFile(allocator, io, ws_dir, "wildcard_audit.cx", linear_and_copy_src);
+    defer allocator.free(check_path);
+
+    var warn_cap = try runCliCaptured(
+        allocator,
+        io,
+        &env_map,
+        &.{ "--color=never", "check", "--only=W0202", "--deny-warnings", check_path },
+    );
+    defer warn_cap.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 1), warn_cap.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, warn_cap.stderr, "W0202") != null);
+
+    var fix_cap = try runCliCaptured(
+        allocator,
+        io,
+        &env_map,
+        &.{ "--color=never", "check", "--fix", check_path },
+    );
+    defer fix_cap.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), fix_cap.exit_code);
+
+    const fixed_copy_text = try readDiskFileAlloc(allocator, io, check_path);
+    defer allocator.free(fixed_copy_text);
+    try std.testing.expect(std.mem.indexOf(u8, fixed_copy_text, "CopyQuad { host, .. } => host,") != null);
+
+    // Verify `UR-26-03` preserves `@linear` and generic-instantiated `@linear` wildcard fields untouched:
+    const linear_upg_src =
+        "@linear\n" ++
+        "pub struct LinearToken {\n" ++
+        "    pub id: u32,\n" ++
+        "}\n\n" ++
+        "@linear\n" ++
+        "pub struct DirectLinearBundle {\n" ++
+        "    pub header: u32,\n" ++
+        "    pub left_tok: LinearToken,\n" ++
+        "    pub right_tok: LinearToken,\n" ++
+        "}\n\n" ++
+        "@linear\n" ++
+        "pub struct GenericLinearBundle[Item] {\n" ++
+        "    pub header: u32,\n" ++
+        "    pub first_item: Item,\n" ++
+        "    pub second_item: Item,\n" ++
+        "}\n\n" ++
+        "pub fn probe_direct(own bundle: DirectLinearBundle): u32 {\n" ++
+        "    let DirectLinearBundle { header, left_tok: _, right_tok: _ } = own bundle;\n" ++
+        "    return header;\n" ++
+        "}\n\n" ++
+        "pub fn probe_generic(own bundle: GenericLinearBundle[LinearToken]): u32 {\n" ++
+        "    let GenericLinearBundle { header, first_item: _, second_item: _ } = own bundle;\n" ++
+        "    return header;\n" ++
+        "}\n";
+    var upg_res = try corex.upgrade_engine.upgradeSource(
+        allocator,
+        linear_upg_src,
+        corex.FileId.fromInt(1),
+        .{
+            .rule_mask = corex.upgrade_engine.toRuleBit(.ur_26_03_cfg_inequality_and_linear_rest),
+            .has_explicit_rule_filter = true,
+        },
+    );
+    defer upg_res.deinit(allocator);
+    try std.testing.expect(!upg_res.is_changed);
+    try std.testing.expect(std.mem.indexOf(u8, upg_res.upgraded_source, "left_tok: _, right_tok: _") != null);
+    try std.testing.expect(std.mem.indexOf(u8, upg_res.upgraded_source, "first_item: _, second_item: _") != null);
+
+    // [2] Multi-target `impl` method body linting aligns `max_target_ord` with `checker.node_types`:
+    const multi_impl_src =
+        "@derive(Copy)\n" ++
+        "pub struct FirstTag {\n" ++
+        "    pub code: u32,\n" ++
+        "}\n\n" ++
+        "@derive(Copy)\n" ++
+        "pub struct SecondTag {\n" ++
+        "    pub code: u32,\n" ++
+        "}\n\n" ++
+        "pub trait CloneSelf {\n" ++
+        "    fn duplicate_tag(&self): Self;\n" ++
+        "}\n\n" ++
+        "impl CloneSelf for FirstTag | SecondTag {\n" ++
+        "    pub fn duplicate_tag(&self): Self {\n" ++
+        "        return self.*;\n" ++
+        "    }\n" ++
+        "}\n";
+    const multi_impl_path = try writeScratchFile(allocator, io, ws_dir, "multi_impl_lint.cx", multi_impl_src);
+    defer allocator.free(multi_impl_path);
+
+    var multi_warn = try runCliCaptured(
+        allocator,
+        io,
+        &env_map,
+        &.{ "--color=never", "check", "--only=W0209", "--deny-warnings", multi_impl_path },
+    );
+    defer multi_warn.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 1), multi_warn.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, multi_warn.stderr, "W0209") != null);
+
+    var multi_fix = try runCliCaptured(
+        allocator,
+        io,
+        &env_map,
+        &.{ "--color=never", "check", "--fix", multi_impl_path },
+    );
+    defer multi_fix.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), multi_fix.exit_code);
+
+    // [3] `check --fix` and `upgrade` propagate `corex.toml` `[package].name` so `<own_pkg>/…` sorts into Tier 3:
+    const own_pkg_dir = try std.fmt.allocPrint(allocator, "{s}/own_pkg_ws", .{ws_dir});
+    defer allocator.free(own_pkg_dir);
+    try std.Io.Dir.cwd().createDirPath(io, own_pkg_dir);
+    const own_toml_path = try writeScratchFile(
+        allocator,
+        io,
+        own_pkg_dir,
+        "corex.toml",
+        "[package]\nname = \"alpha-engine\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    );
+    defer allocator.free(own_toml_path);
+    try writeScratchFileDiscard(
+        allocator,
+        io,
+        own_pkg_dir,
+        "src/sub/helper.cx",
+        "pub const HELPER_TAG: u32 = 7;\n",
+    );
+    const own_lib_path = try writeScratchFile(
+        allocator,
+        io,
+        own_pkg_dir,
+        "src/lib.cx",
+        "use ./sub/helper.HELPER_TAG;\n" ++
+            "use alpha_engine/sub/helper;\n\n" ++
+            "pub fn read_tag(): u32 {\n" ++
+            "    return (HELPER_TAG + helper.HELPER_TAG);\n" ++
+            "}\n",
+    );
+    defer allocator.free(own_lib_path);
+
+    var own_fix = try runCliCaptured(
+        allocator,
+        io,
+        &env_map,
+        &.{ "--color=never", "check", "--fix", "--disable=W0216,W0402", "--manifest-path", own_toml_path },
+    );
+    defer own_fix.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), own_fix.exit_code);
+
+    const own_lib_after = try readDiskFileAlloc(allocator, io, own_lib_path);
+    defer allocator.free(own_lib_after);
+    const tier3_pos = std.mem.indexOf(u8, own_lib_after, "use alpha_engine/sub/helper;") orelse return error.TestUnexpectedResult;
+    const tier4_pos = std.mem.indexOf(u8, own_lib_after, "use ./sub/helper.HELPER_TAG;") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(tier3_pos < tier4_pos);
+}

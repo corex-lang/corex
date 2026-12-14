@@ -2491,7 +2491,12 @@ fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /): isize!FsError {
 
 /| Creates a subdirectory strictly beneath `dir_fd` on Windows.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissions, /): unit!FsError {
+fn os_create_dir_beneath(
+    dir_bits: isize,
+    rel_bytes: &[u8],
+    perms: FilePermissions,
+    /,
+): unit!FsError {
     _ = perms;
     let created_h: *mut opaque = win_nt_open_beneath(
         dir_bits as *mut opaque,
@@ -5187,7 +5192,12 @@ fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /): isize!FsError {
 
 /| Creates a directory strictly beneath `dir_fd` on Linux.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissions, /): unit!FsError {
+fn os_create_dir_beneath(
+    dir_bits: isize,
+    rel_bytes: &[u8],
+    perms: FilePermissions,
+    /,
+): unit!FsError {
     let dir_fd = dir_bits as i32;
     var (parent_fd, owns_parent, leaf_cstr) = linux_open_parent_beneath(dir_fd, rel_bytes, .Mkdir)?;
     let rc: i32 = unsafe {
@@ -7033,7 +7043,12 @@ fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /): isize!FsError {
 
 /| Creates a directory strictly beneath `dir_fd` on macOS.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissions, /): unit!FsError {
+fn os_create_dir_beneath(
+    dir_bits: isize,
+    rel_bytes: &[u8],
+    perms: FilePermissions,
+    /,
+): unit!FsError {
     let dir_fd = dir_bits as i32;
     var (parent_fd, owns_parent, leaf_cstr) = darwin_open_parent_beneath(dir_fd, rel_bytes, .Mkdir)?;
     let rc: i32 = unsafe {
@@ -8879,7 +8894,12 @@ fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /): isize!FsError {
 
 /| Creates a directory strictly beneath `dir_fd` on WASI.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissions, /): unit!FsError {
+fn os_create_dir_beneath(
+    dir_bits: isize,
+    rel_bytes: &[u8],
+    perms: FilePermissions,
+    /,
+): unit!FsError {
     let dir_fd = dir_bits as i32;
     _ = perms;
     validate_beneath_lexical(rel_bytes, .Mkdir)?;
@@ -9784,7 +9804,12 @@ fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /): isize!FsError {
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissions, /): unit!FsError {
+fn os_create_dir_beneath(
+    dir_bits: isize,
+    rel_bytes: &[u8],
+    perms: FilePermissions,
+    /,
+): unit!FsError {
     _ = dir_bits;
     _ = rel_bytes;
     _ = perms;
@@ -12632,7 +12657,7 @@ test "Host filesystem end-to-end: atomic replace over open reader, Dir beneath c
     };
     assert(text_alpha.as_str() == "corex-FS-alpha");
 
-    // [2] `UnlinkAndReplace` atomic publish WHILE an existing `File` handle holds `alpha.txt` open!
+    // [2] `UnlinkAndReplace` atomic publish WHILE an existing `File` handle holds `alpha.txt` open:
     var open_reader: File = File.open(alpha_path.as_path()) catch |oe| {
         panic(f"File.open failed: {oe}");
     };

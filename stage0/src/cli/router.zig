@@ -9061,6 +9061,16 @@ pub fn runCli(
                     }
                 }
 
+                var own_pkg_by_dir: std.StringHashMapUnmanaged(?[]u8) = .empty;
+                defer {
+                    var pkg_iter = own_pkg_by_dir.iterator();
+                    while (pkg_iter.next()) |entry| {
+                        allocator.free(entry.key_ptr.*);
+                        if (entry.value_ptr.*) |pkg_str| allocator.free(pkg_str);
+                    }
+                    own_pkg_by_dir.deinit(allocator);
+                }
+
                 var has_unformatted_or_error = false;
                 var rel_scratch: [1024]u8 = undefined;
                 for (expanded_fmt_paths.items, expanded_from_dir_flags.items) |file_arg, is_dir_walk_file| {
@@ -9101,11 +9111,26 @@ pub fn runCli(
                     const file_id = try source_map.setOverlay(file_arg, raw_source, .root);
                     _ = try source_map.getLineIndex(file_id);
 
+                    const dir_key = std.fs.path.dirname(file_arg) orelse ".";
+                    const own_pkg_opt: ?[]const u8 = if (own_pkg_by_dir.get(dir_key)) |cached_pkg|
+                        cached_pkg
+                    else blk_discover: {
+                        const discovered = try fmt_engine.discoverNearestOwnPkgSnakeAlloc(allocator, io, file_arg);
+                        errdefer if (discovered) |pkg_buf| allocator.free(pkg_buf);
+                        const owned_dir_key = try allocator.dupe(u8, dir_key);
+                        errdefer allocator.free(owned_dir_key);
+                        try own_pkg_by_dir.put(allocator, owned_dir_key, discovered);
+                        break :blk_discover discovered;
+                    };
+
                     var fmt_res = try fmt_engine.formatSourceWithOptions(
                         allocator,
                         raw_source,
                         file_id,
-                        .{ .is_fix_mode = exec_info.is_fix_mode },
+                        .{
+                            .is_fix_mode = exec_info.is_fix_mode,
+                            .own_pkg_name = own_pkg_opt,
+                        },
                     );
                     defer fmt_res.deinit(allocator);
 

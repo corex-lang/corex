@@ -5148,6 +5148,274 @@ fn lintMultilineOrPatGuardW0221(
     );
 }
 
+/// Entry describing a single `.field_pat` inside a `.struct_pat` inspected by `lintStructPatWildcardFieldsW0202`.
+const StructPatFieldLintEntry = struct {
+    /// Field identifier slice in `checker.source`.
+    field_name: []const u8,
+    /// Full source span of the `.field_pat` node.
+    field_span: Span,
+    /// CST node index of the `.field_pat` node.
+    field_cst: CstNodeIndex,
+    /// `true` when written explicitly as `field: _`.
+    is_wildcard: bool,
+};
+
+/// Verifies that `raw_pat_ty` resolves to a concrete `.struct_ty` whose wildcarded fields in `fields` are all non-`@linear`.
+fn isStructPatTypeSafeForWildcardCollapse(
+    checker: *const TypeChecker,
+    raw_pat_ty: TypeId,
+    fields: []const StructPatFieldLintEntry,
+) bool {
+    var pat_ty = checker.pool.unwrapUnderlyingType(raw_pat_ty);
+    var deref_depth: u8 = 0;
+    while (!pat_ty.isNone() and !pat_ty.isError() and deref_depth < 16) : (deref_depth += 1) {
+        const deref_node = checker.pool.getNode(pat_ty);
+        if (deref_node.tag == .ref_ty or deref_node.tag == .mut_ref_ty) {
+            pat_ty = checker.pool.unwrapUnderlyingType(TypeId.fromInt(deref_node.lhs));
+        } else {
+            break;
+        }
+    }
+    if (pat_ty.isError() or checker.pool.getTag(pat_ty) != .struct_ty) return false;
+
+    const sym_raw = checker.pool.getNode(pat_ty).rhs;
+    if (sym_raw == 0 or sym_raw >= checker.sym_table.countSymbols()) return false;
+    const struct_sym = checker.sym_table.getSymbol(SymbolIndex.fromInt(sym_raw));
+    if (struct_sym.target_scope.isNone()) return false;
+
+    const nom_subst = type_system.NominalTypeSubst.init(checker.pool, checker.sym_table, pat_ty);
+    for (fields) |field_entry| {
+        if (!field_entry.is_wildcard) continue;
+        var found_field = false;
+        for (checker.sym_table.getScopeMembers(struct_sym.target_scope)) |member_idx| {
+            const member_sym = checker.sym_table.getSymbol(member_idx);
+            if (member_sym.kind == .field_sym and std.mem.eql(u8, member_sym.name_text, field_entry.field_name)) {
+                found_field = true;
+                if (type_system.classifyOwnershipTierWithSubst(
+                    checker.pool,
+                    checker.sym_table,
+                    member_sym.type_id,
+                    &nom_subst,
+                ) == .linear_tier) {
+                    return false;
+                }
+                break;
+            }
+        }
+        if (!found_field) return false;
+    }
+    return true;
+}
+
+/// Emits `W0202` (`non-idiomatic-syntax`, `Auto`) when a `.struct_pat` has `>= 2` non-`@linear` `field: _` wildcards (`ADR-26A.5`).
+fn lintStructPatWildcardFieldsW0202(
+    checker: *TypeChecker,
+    pat_cst: CstNodeIndex,
+    sink_opt: ?*DiagnosticSink,
+) !void {
+    if (pat_cst.isNone() or pat_cst.asInt() >= checker.cst_arena.countNodes()) return;
+    if (hasSyntaxErrorInSubtree(checker.cst_arena, checker.token_buffer, pat_cst)) return;
+    if (pat_cst.asInt() >= checker.cst_to_ast.len) return;
+    const pat_ast = checker.cst_to_ast[pat_cst.asInt()];
+    if (pat_ast.isNone() or pat_ast.asInt() >= checker.ast_arena.countNodes()) return;
+
+    const cst_count = checker.cst_arena.countNodes();
+    const pat_rec = checker.cst_arena.getNode(pat_cst);
+    const sub_end = @min(pat_cst.asInt() + @max(@as(usize, pat_rec.subtree_size), 1), cst_count);
+
+    var lbrace_tok: TokenIndex = .none;
+    var rbrace_tok: TokenIndex = .none;
+    var has_dotdot = false;
+
+    var fields: std.ArrayListUnmanaged(StructPatFieldLintEntry) = .empty;
+    defer fields.deinit(checker.allocator);
+
+    var child_cursor: usize = pat_cst.asInt() + 1;
+    while (child_cursor < sub_end) {
+        const child_id = CstNodeIndex.fromInt(@intCast(child_cursor));
+        const child_rec = checker.cst_arena.getNode(child_id);
+        if (child_rec.kind == .field_pat) {
+            const field_end = @min(
+                child_id.asInt() + @max(@as(usize, child_rec.subtree_size), 1),
+                cst_count,
+            );
+            var first_tok: TokenIndex = .none;
+            var last_tok: TokenIndex = .none;
+            var field_has_dotdot = false;
+            var leaf_cursor: usize = child_id.asInt();
+            while (leaf_cursor < field_end) : (leaf_cursor += 1) {
+                const leaf = checker.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(leaf_cursor)));
+                if (leaf.subtree_size <= 1 and !leaf.flags.is_missing_or_injected and
+                    !leaf.token.isNone() and leaf.token.asInt() < checker.token_buffer.countTokens())
+                {
+                    const tok_rec = checker.token_buffer.getToken(leaf.token);
+                    if (tok_rec.flags.is_synthesized) continue;
+                    if (first_tok.isNone()) first_tok = leaf.token;
+                    last_tok = leaf.token;
+                    if (tok_rec.kind == .dotdot) field_has_dotdot = true;
+                }
+            }
+            if (field_has_dotdot) {
+                has_dotdot = true;
+                child_cursor += @max(@as(usize, child_rec.subtree_size), 1);
+                continue;
+            }
+            if (!first_tok.isNone() and !last_tok.isNone()) {
+                const field_span = getCstSubtreeSpan(
+                    checker.file_id,
+                    checker.cst_arena,
+                    checker.token_buffer,
+                    child_id,
+                ) orelse {
+                    child_cursor += @max(@as(usize, child_rec.subtree_size), 1);
+                    continue;
+                };
+                const is_wild = first_tok.asInt() + 2 == last_tok.asInt() and
+                    checker.token_buffer.getToken(first_tok).kind == .ident and
+                    checker.token_buffer.getToken(TokenIndex.fromInt(first_tok.asInt() + 1)).kind == .colon and
+                    checker.token_buffer.getToken(last_tok).kind == .underscore;
+                try fields.append(checker.allocator, .{
+                    .field_name = symbol_resolver.extractTokenSlice(checker.source, checker.token_buffer, first_tok),
+                    .field_span = field_span,
+                    .field_cst = child_id,
+                    .is_wildcard = is_wild,
+                });
+            }
+            child_cursor += @max(@as(usize, child_rec.subtree_size), 1);
+            continue;
+        }
+        if (child_rec.subtree_size <= 1 and !child_rec.flags.is_missing_or_injected and
+            !child_rec.token.isNone() and child_rec.token.asInt() < checker.token_buffer.countTokens())
+        {
+            const tok_rec = checker.token_buffer.getToken(child_rec.token);
+            if (!tok_rec.flags.is_synthesized) {
+                if ((child_rec.kind == .struct_pat_start or tok_rec.kind == .lbrace) and lbrace_tok.isNone()) {
+                    lbrace_tok = child_rec.token;
+                } else if (tok_rec.kind == .rbrace) {
+                    rbrace_tok = child_rec.token;
+                } else if (tok_rec.kind == .dotdot) {
+                    has_dotdot = true;
+                }
+            }
+        }
+        child_cursor += @max(@as(usize, child_rec.subtree_size), 1);
+    }
+
+    if (has_dotdot or lbrace_tok.isNone() or rbrace_tok.isNone() or fields.items.len < 2) return;
+
+    var wildcard_count: usize = 0;
+    for (fields.items) |field_entry| {
+        if (field_entry.is_wildcard) wildcard_count += 1;
+    }
+    if (wildcard_count < 2) return;
+
+    const primary_ty = getRecordedNodeType(checker, pat_ast);
+    if (!isStructPatTypeSafeForWildcardCollapse(checker, primary_ty, fields.items)) return;
+
+    // Also verify all concrete wildcard child AST nodes and multi-target `impl` target side-tables:
+    for (fields.items) |field_entry| {
+        if (!field_entry.is_wildcard) continue;
+        const field_rec = checker.cst_arena.getNode(field_entry.field_cst);
+        const field_end = @min(
+            field_entry.field_cst.asInt() + @max(@as(usize, field_rec.subtree_size), 1),
+            checker.cst_to_ast.len,
+        );
+        var sub_idx: usize = field_entry.field_cst.asInt();
+        while (sub_idx < field_end) : (sub_idx += 1) {
+            const sub_ast = checker.cst_to_ast[sub_idx];
+            if (!sub_ast.isNone() and sub_ast != pat_ast) {
+                const wild_ty = getRecordedNodeType(checker, sub_ast);
+                if (!wild_ty.isError() and
+                    type_system.classifyOwnershipTier(checker.pool, checker.sym_table, wild_ty) == .linear_tier)
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    if (checker.impl_target_side_tables.count() > 0) {
+        var ord_it = checker.impl_target_side_tables.valueIterator();
+        while (ord_it.next()) |ord_st_ptr| {
+            const ord_st = ord_st_ptr.*;
+            if (pat_ast.asInt() >= ord_st.ast_start and pat_ast.asInt() < ord_st.ast_end) {
+                const ord_ty = ord_st.getNodeType(pat_ast);
+                if (!ord_ty.isError() and !isStructPatTypeSafeForWildcardCollapse(checker, ord_ty, fields.items)) {
+                    return;
+                }
+            }
+        }
+    }
+
+    const pat_span = getCstSubtreeSpan(checker.file_id, checker.cst_arena, checker.token_buffer, pat_cst) orelse return;
+    const lb_span = checker.token_buffer.getTokenSpan(checker.file_id, lbrace_tok);
+    const rb_span = checker.token_buffer.getTokenSpan(checker.file_id, rbrace_tok);
+    if (rb_span.end_byte <= lb_span.start_byte or rb_span.end_byte > checker.source.len) return;
+
+    if (hasCommentsInByteRange(checker.source, checker.token_buffer, lb_span.start_byte, rb_span.end_byte)) {
+        try emitIdiomWarning(
+            sink_opt,
+            pat_span,
+            "struct pattern lists 2+ explicit `field: _` wildcards for non-`@linear` fields; collapse them to `..` (`ADR-26A.5`)",
+            "collapse redundant non-`@linear` `field: _` wildcards to `..`",
+            "replace explicit `field: _` wildcards with `..`",
+            &.{},
+        );
+        return;
+    }
+
+    var repl_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer repl_buf.deinit(checker.allocator);
+    try repl_buf.appendSlice(checker.allocator, "{ ");
+    var kept_count: usize = 0;
+    for (fields.items) |field_entry| {
+        if (field_entry.is_wildcard) continue;
+        if (kept_count > 0) try repl_buf.appendSlice(checker.allocator, ", ");
+        try repl_buf.appendSlice(
+            checker.allocator,
+            std.mem.trim(u8, checker.source[field_entry.field_span.start_byte..field_entry.field_span.end_byte], " \t\r\n"),
+        );
+        kept_count += 1;
+    }
+    if (kept_count > 0) try repl_buf.appendSlice(checker.allocator, ", ");
+    try repl_buf.appendSlice(checker.allocator, ".. }");
+
+    try emitIdiomWarning(
+        sink_opt,
+        pat_span,
+        "struct pattern lists 2+ explicit `field: _` wildcards for non-`@linear` fields; collapse them to `..` (`ADR-26A.5`)",
+        "collapse redundant non-`@linear` `field: _` wildcards to `..`",
+        "replace explicit `field: _` wildcards with `..`",
+        &.{.{
+            .file_id = checker.file_id,
+            .start_byte = lb_span.start_byte,
+            .end_byte = rb_span.end_byte,
+            .replacement_id = try checker.interner.intern(repl_buf.items),
+        }},
+    );
+}
+
+/// Scans `.param_list` subtrees inside `fn_sig_cst` for `.struct_pat` parameter patterns (`W0202`).
+fn lintParamListStructPatsW0202(
+    checker: *TypeChecker,
+    fn_sig_cst: CstNodeIndex,
+    sink_opt: ?*DiagnosticSink,
+) !void {
+    if (fn_sig_cst.isNone() or fn_sig_cst.asInt() >= checker.cst_arena.countNodes()) return;
+    const sig_rec = checker.cst_arena.getNode(fn_sig_cst);
+    const sig_end = @min(
+        fn_sig_cst.asInt() + @max(@as(usize, sig_rec.subtree_size), 1),
+        checker.cst_arena.countNodes(),
+    );
+    var cursor: usize = fn_sig_cst.asInt() + 1;
+    while (cursor < sig_end) : (cursor += 1) {
+        const sub_cst = CstNodeIndex.fromInt(@intCast(cursor));
+        if (checker.cst_arena.getNode(sub_cst).kind == .struct_pat) {
+            try lintStructPatWildcardFieldsW0202(checker, sub_cst, sink_opt);
+        }
+    }
+}
+
 /// Returns the POSIX directory prefix of `mod_rel` (or `""` when `mod_rel` has no `/`).
 fn dirnameRelPosix(mod_rel: []const u8) []const u8 {
     if (std.mem.lastIndexOfScalar(u8, mod_rel, '/')) |slash_pos| {
@@ -6195,11 +6463,13 @@ fn walkAndLintCstSubtree(
         try lintCanonicalGenericTypeCst(checker, cst_idx, parent_cst, grandparent_cst, sink_opt);
     }
 
-    // [2b] `W0220` exclusive `char` / `byte` range pattern (`'a'..'z'`, `b'0'..b'9'`) & `W0221` multiline `A | B where`:
+    // [2b] `W0220` exclusive `char` / `byte` range pattern, `W0221` multiline `A | B where`, & `W0202` struct wildcards:
     if (node.kind == .range_pat) {
         try lintExclusiveCharRangePatW0220(checker, cst_idx, sink_opt);
     } else if (node.kind == .match_arm) {
         try lintMultilineOrPatGuardW0221(checker, cst_idx, sink_opt);
+    } else if (!is_signature_mode and node.kind == .struct_pat) {
+        try lintStructPatWildcardFieldsW0202(checker, cst_idx, sink_opt);
     }
 
     // [3] `W0407`: `not (a == b)` / `not (a != b)` and scalar `bool` literal equality/inequality (`x == true`, etc.):
@@ -6419,6 +6689,7 @@ fn lintSingleItemBodyAst(
     const ast_node = checker.ast_arena.getNode(item_ast_id);
     var callable_ret_ty: TypeId = .err_ty;
     var callable_root_block: NodeIndex = .none;
+    var all_sibling_targets_return_unit = true;
 
     if (ast_node.tag == .fn_decl and !sym_idx.isNone() and sym_idx.asInt() < checker.sym_table.countSymbols()) {
         try lintGetterPrefixNoiseW0206(checker, sym_idx, item_ast_id, sink_opt);
@@ -6426,6 +6697,37 @@ fn lintSingleItemBodyAst(
         if (!fn_sym.flags.is_extern and !fn_sym.flags.is_prototype_only) {
             if (checker.pool.getFnSignatureView(fn_sym.type_id)) |sig_view| {
                 callable_ret_ty = sig_view.ret_ty;
+            }
+            if ((checker.sym_table.impl_member_target_ord.get(sym_idx.asInt()) orelse 0) > 0 and
+                !fn_sym.owner_def_id.isNone())
+            {
+                var all_targets_non_unit = !callable_ret_ty.isError() and
+                    checker.pool.unwrapUnderlyingType(callable_ret_ty) != .unit_ty;
+                if (callable_ret_ty.isError() or checker.pool.unwrapUnderlyingType(callable_ret_ty) != .unit_ty) {
+                    all_sibling_targets_return_unit = false;
+                }
+                for (checker.sym_table.getOwnerDefMembers(fn_sym.owner_def_id)) |sib_idx| {
+                    if (checker.isSymbolCfgDisabled(sib_idx)) continue;
+                    const sib_sym = checker.sym_table.getSymbol(sib_idx).*;
+                    if (sib_sym.owner_def_id != fn_sym.owner_def_id or sib_sym.kind != .fn_sym) continue;
+                    if (sib_sym.ast_node != item_ast_id) continue;
+                    if (checker.pool.getFnSignatureView(sib_sym.type_id)) |sib_sig| {
+                        if (sib_sig.ret_ty.isError()) {
+                            all_sibling_targets_return_unit = false;
+                            all_targets_non_unit = false;
+                        } else if (checker.pool.unwrapUnderlyingType(sib_sig.ret_ty) == .unit_ty) {
+                            all_targets_non_unit = false;
+                        } else {
+                            all_sibling_targets_return_unit = false;
+                        }
+                    } else {
+                        all_sibling_targets_return_unit = false;
+                        all_targets_non_unit = false;
+                    }
+                }
+                if (!all_sibling_targets_return_unit and !all_targets_non_unit) {
+                    callable_ret_ty = .err_ty;
+                }
             }
             if (ast_node.rhs.tag == .node) {
                 const body_id = NodeIndex.fromInt(ast_node.rhs.payload);
@@ -6476,7 +6778,10 @@ fn lintSingleItemBodyAst(
         const child_node = checker.cst_arena.getNode(child_cst);
         switch (ast_node.tag) {
             .fn_decl => {
-                if (child_node.kind == .fn_expr_body) {
+                if (child_node.kind == .fn_sig) {
+                    try lintParamListStructPatsW0202(checker, child_cst, sink_opt);
+                }
+                if (child_node.kind == .fn_expr_body and all_sibling_targets_return_unit) {
                     try lintUnitExprBodyFnW0211(checker, child_cst, callable_ret_ty, sink_opt);
                 }
                 if (child_node.kind == .block or child_node.kind == .fn_expr_body) {
@@ -7662,7 +7967,20 @@ pub fn lintDefBodyW0202(
             if (!sym_rec.target_scope.isNone() and
                 checker.sym_table.scope_arena.getScope(sym_rec.target_scope).file_id == checker.file_id)
             {
-                for (checker.sym_table.getOwnerDefMembers(def_id)) |cand_sym_idx| {
+                const mod_members = checker.sym_table.getOwnerDefMembers(def_id);
+                var max_mod_ord: u16 = 0;
+                for (mod_members) |mod_cand_idx| {
+                    if (checker.isSymbolCfgDisabled(mod_cand_idx)) continue;
+                    const mod_cand = checker.sym_table.getSymbol(mod_cand_idx).*;
+                    if (mod_cand.owner_def_id != def_id or mod_cand.is_derived) continue;
+                    if (mod_cand.kind != .fn_sym and mod_cand.kind != .const_sym) continue;
+                    const cand_ord = checker.sym_table.impl_member_target_ord.get(mod_cand_idx.asInt()) orelse 0;
+                    if (cand_ord > max_mod_ord) max_mod_ord = cand_ord;
+                }
+                for (mod_members) |cand_sym_idx| {
+                    if ((checker.sym_table.impl_member_target_ord.get(cand_sym_idx.asInt()) orelse 0) != max_mod_ord) {
+                        continue;
+                    }
                     const cand_sym = checker.sym_table.getSymbol(cand_sym_idx).*;
                     if (cand_sym.owner_def_id != def_id or cand_sym.is_derived) continue;
                     if (cand_sym.kind != .fn_sym and cand_sym.kind != .const_sym) continue;
@@ -7684,9 +8002,20 @@ pub fn lintDefBodyW0202(
     const top_tag = checker.ast_arena.getNode(item_ast_node).tag;
     if (top_tag == .impl_decl) {
         const impl_members = checker.ast_arena.getImplDeclView(item_ast_node, checker.node_extra_end).members;
+        const owner_members = checker.sym_table.getOwnerDefMembers(def_id);
+        var max_target_ord: u16 = 0;
+        for (owner_members) |cand_idx| {
+            if (checker.isSymbolCfgDisabled(cand_idx)) continue;
+            const cand_rec = checker.sym_table.getSymbol(cand_idx).*;
+            if (cand_rec.owner_def_id != def_id) continue;
+            if (cand_rec.kind != .fn_sym and cand_rec.kind != .const_sym) continue;
+            const cand_ord: u16 = checker.sym_table.impl_member_target_ord.get(cand_idx.asInt()) orelse 0;
+            if (cand_ord > max_target_ord) max_target_ord = cand_ord;
+        }
+
         var mem_cursor: usize = 0;
-        for (checker.sym_table.getOwnerDefMembers(def_id)) |cand_sym_idx| {
-            if ((checker.sym_table.impl_member_target_ord.get(cand_sym_idx.asInt()) orelse 0) != 0) continue;
+        for (owner_members) |cand_sym_idx| {
+            if ((checker.sym_table.impl_member_target_ord.get(cand_sym_idx.asInt()) orelse 0) != max_target_ord) continue;
             const cand_sym = checker.sym_table.getSymbol(cand_sym_idx).*;
             if (cand_sym.owner_def_id != def_id) continue;
             if (cand_sym.kind != .fn_sym and cand_sym.kind != .const_sym) continue;
@@ -7884,15 +8213,48 @@ pub fn applyCheckFixesOnDb(
         };
     }
 
-    // [3] Canonicalize each modified file with `fmt_engine.formatSource`:
+    // [3] Canonicalize each modified file with `fmt_engine.formatSourceWithOptions`:
     _ = try runFullCheckAcrossSnapshots(db, snapshots.items, false);
     for (snapshots.items) |snap| {
         if (!snap.is_modified) continue;
+        var owned_pkg_name: ?[]u8 = null;
+        defer if (owned_pkg_name) |pkg_buf| allocator.free(pkg_buf);
+
+        const snap_pkg_id = db.symbol_table.getFilePackageId(snap.file_id);
+        if (db.package_names.get(snap_pkg_id)) |pkg_sid| {
+            if (!pkg_sid.isNone()) {
+                const raw_pkg = db.interner.get(pkg_sid);
+                if (raw_pkg.len > 0) {
+                    const norm_buf = try allocator.alloc(u8, raw_pkg.len);
+                    for (raw_pkg, 0..) |ch_byte, ch_i| {
+                        norm_buf[ch_i] = if (ch_byte == '-') '_' else std.ascii.toLower(ch_byte);
+                    }
+                    owned_pkg_name = norm_buf;
+                }
+            }
+        }
+        if (owned_pkg_name == null) {
+            if (options.io) |io_val| {
+                if (snap.file_path.len > 0) {
+                    owned_pkg_name = try fmt_engine.discoverNearestOwnPkgSnakeAlloc(
+                        allocator,
+                        io_val,
+                        snap.file_path,
+                    );
+                }
+            }
+        }
+
         const current_src = try db.getSourceText(snap.file_id);
         if (snap.disk_script_prefix) |raw_prefix| {
             if (raw_prefix.len > 0 and current_src.len >= raw_prefix.len) {
                 const body_slice = current_src[raw_prefix.len..];
-                var fmt_res = try fmt_engine.formatSource(allocator, body_slice, snap.file_id);
+                var fmt_res = try fmt_engine.formatSourceWithOptions(
+                    allocator,
+                    body_slice,
+                    snap.file_id,
+                    .{ .own_pkg_name = owned_pkg_name },
+                );
                 defer fmt_res.deinit(allocator);
                 if (!fmt_res.has_syntax_errors) {
                     const is_needing_hdr_nl = raw_prefix[raw_prefix.len - 1] != '\n';
@@ -7932,7 +8294,12 @@ pub fn applyCheckFixesOnDb(
                 continue;
             }
         }
-        var fmt_res = try fmt_engine.formatSource(allocator, current_src, snap.file_id);
+        var fmt_res = try fmt_engine.formatSourceWithOptions(
+            allocator,
+            current_src,
+            snap.file_id,
+            .{ .own_pkg_name = owned_pkg_name },
+        );
         defer fmt_res.deinit(allocator);
         if (!fmt_res.has_syntax_errors and fmt_res.is_changed) {
             try updateFileOverlayAndDb(db, options, snap, fmt_res.formatted_text);

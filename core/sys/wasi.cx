@@ -425,7 +425,10 @@ pub extern "C" fn wasi_args_get(argv_ptrs_out: *mut *mut u8, argv_buf_out: *mut 
 
 /| WASI Preview 1 `environ_sizes_get(env_count_out, env_buf_size_out)` import prototype.
 @link(name: "environ_sizes_get")
-pub extern "C" fn wasi_environ_sizes_get(env_count_out: *mut usize, env_buf_size_out: *mut usize): u16;
+pub extern "C" fn wasi_environ_sizes_get(
+    env_count_out: *mut usize,
+    env_buf_size_out: *mut usize,
+): u16;
 
 /| WASI Preview 1 `environ_get(environ_ptrs_out, environ_buf_out)` import prototype.
 @link(name: "environ_get")

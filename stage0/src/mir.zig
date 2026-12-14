@@ -2646,12 +2646,16 @@ const LoopTargets = struct {
     outer_borrow_depth: usize,
 };
 
-/// Active labeled `fsm: match` transition target for `continue :fsm next_state;` (`SE-23`).
+/// Active labeled `^fsm match` transition and exit targets for `continue ^fsm` / `break ^fsm` (`SE-23`, `ADR-32A`).
 const FsmMatchTargets = struct {
     /// Unflagged FSM identifier (`fsm_meta.fsm_id & ~LABELED_MATCH_CONTINUE_FLAG`) matched by `findFsmTargets`.
     fsm_id: u32,
-    /// Unsealed dispatch header block re-entered on every `continue :fsm` transition.
+    /// Unsealed dispatch header block re-entered on every `continue ^fsm` transition.
     dispatch_bb: MirBlockId,
+    /// Unsealed exit/join block targeted by `break ^fsm [val]`.
+    exit_bb: MirBlockId,
+    /// SSA variable (`res_var.asInt()` or `NONE_U32`) receiving `break ^fsm val`.
+    break_var_id: u32,
     /// Mutable scrutinee `PlaceId` overwritten with `next_state` prior to jumping to `dispatch_bb`.
     scrut_place: PlaceId,
     /// Static `TypeId` of `scrut_place`.
@@ -2828,6 +2832,8 @@ const MirLowerer = struct {
     loop_stack: std.ArrayListUnmanaged(LoopTargets) = .empty,
     /// Active labeled `fsm: match` targets stack for `continue :fsm next_state;` (`SE-23`).
     fsm_stack: std.ArrayListUnmanaged(FsmMatchTargets) = .empty,
+    /// Active specialized discriminant/scalar branch assumptions along the Maranget decision tree.
+    active_match_specs: std.ArrayListUnmanaged(ActiveMatchSpec) = .empty,
     /// Per-arm pattern storage capture list active while compiling a labeled `fsm: match` leaf (`SE-23`).
     active_fsm_arm_storage: ?*std.ArrayListUnmanaged(LocalId) = null,
     /// Most recent LHS `PlaceId` written by `hir_assign` / `hir_bitfield_rmw` for `SE-15` group tracking.
@@ -2862,6 +2868,7 @@ const MirLowerer = struct {
         self.storage_locals.deinit(self.allocator);
         self.loop_stack.deinit(self.allocator);
         self.fsm_stack.deinit(self.allocator);
+        self.active_match_specs.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -3451,7 +3458,10 @@ const MirLowerer = struct {
         }
         const proj_start: u24 = @intCast(self.body.projections.items.len);
         if (projs.len > 0) {
-            try self.body.projections.appendSlice(self.body.allocator, projs);
+            // Copy `projs` onto the stack before `appendSlice` in case `projs` aliases `self.body.projections.items`:
+            var local_projs: [MAX_PLACE_PROJ_DEPTH]MirProjection = undefined;
+            @memcpy(local_projs[0..projs.len], projs);
+            try self.body.projections.appendSlice(self.body.allocator, local_projs[0..projs.len]);
         }
         const place_idx: u32 = @intCast(self.body.places.items.len);
         try self.body.places.append(self.body.allocator, .{
@@ -6491,6 +6501,7 @@ const MirLowerer = struct {
                         try self.active_expr_borrows.append(self.allocator, borrow_tok);
                         return self.ssa.emitInst(self.cur_bb, .{
                             .op = .place_addr,
+                            .flags = .{ .is_synthetic = node.flags.is_synthetic },
                             .type_id = node.type_id,
                             .operands = .{ .lhs = target_place.asInt(), .rhs = @intFromBool(is_mut) },
                         }, tok);
@@ -6504,6 +6515,7 @@ const MirLowerer = struct {
                             try self.lowerPlace(sub_hir);
                         return self.ssa.emitInst(self.cur_bb, .{
                             .op = .place_addr,
+                            .flags = .{ .is_synthetic = node.flags.is_synthetic },
                             .type_id = node.type_id,
                             .operands = .{ .lhs = target_place.asInt(), .rhs = if (is_mut_raw) 3 else 2 },
                         }, tok);
@@ -6518,7 +6530,7 @@ const MirLowerer = struct {
                         const mir_uop: UnaryOpKind = if (is_float) .fneg else .sneg_checked;
                         return self.ssa.emitInst(self.cur_bb, .{
                             .op = .unary_op,
-                            .flags = .{ .has_trap_risk = !is_float },
+                            .flags = .{ .has_trap_risk = !is_float, .is_synthetic = node.flags.is_synthetic },
                             .aux_u16 = @backingInt(mir_uop),
                             .type_id = node.type_id,
                             .operands = .{ .lhs = sub_val.asInt(), .rhs = 0 },
@@ -6528,6 +6540,7 @@ const MirLowerer = struct {
                         const sub_val = try self.lowerRValue(sub_hir);
                         return self.ssa.emitInst(self.cur_bb, .{
                             .op = .unary_op,
+                            .flags = .{ .is_synthetic = node.flags.is_synthetic },
                             .aux_u16 = @backingInt(UnaryOpKind.bool_not),
                             .type_id = node.type_id,
                             .operands = .{ .lhs = sub_val.asInt(), .rhs = 0 },
@@ -6537,6 +6550,7 @@ const MirLowerer = struct {
                         const sub_val = try self.lowerRValue(sub_hir);
                         return self.ssa.emitInst(self.cur_bb, .{
                             .op = .unary_op,
+                            .flags = .{ .is_synthetic = node.flags.is_synthetic },
                             .aux_u16 = @backingInt(UnaryOpKind.bit_not),
                             .type_id = node.type_id,
                             .operands = .{ .lhs = sub_val.asInt(), .rhs = 0 },
@@ -6984,8 +6998,9 @@ const MirLowerer = struct {
                         if (!lid.isNone() and self.body.locals.items[lid.asInt()].flags().is_address_taken) {
                             const place = try self.makePlace(lid, &.{});
                             const loaded_val = try self.loadPlaceValue(place, inner_node.type_id, tok, false);
+                            const is_mut_borrow_carrier = self.isDirectMutSliceRef(inner_node.type_id);
                             try pending_call_borrows.append(self.allocator, .{
-                                .op = .ghost_access_let,
+                                .op = if (is_mut_borrow_carrier) .ghost_access_inout else .ghost_access_let,
                                 .place_id = place,
                             });
                             try arg_words.append(self.allocator, loaded_val.asInt());
@@ -8454,7 +8469,7 @@ const MirLowerer = struct {
             .op = .ghost_storage_move,
             .flags = .{ .has_side_effects = true, .is_synthetic = true },
             .type_id = .unit_ty,
-            .operands = .{ .lhs = scrut_place.asInt(), .rhs = 0 },
+            .operands = .{ .lhs = scrut_place.asInt(), .rhs = 1 },
         }, tok);
     }
 
@@ -9554,9 +9569,9 @@ const MirLowerer = struct {
         return self.emitUnitVal(tok);
     }
 
-    /// Looks up the active `LoopTargets` matching `target_loop_id` (or innermost loop when `0`/`NONE_U32`).
+    /// Looks up the active `LoopTargets` matching `target_loop_id` (returning `null` on sentinel `NONE_U32`).
     fn findLoopTargets(self: *const MirLowerer, target_loop_id: u32) ?LoopTargets {
-        if (self.loop_stack.items.len == 0) return null;
+        if (self.loop_stack.items.len == 0 or target_loop_id == NONE_U32) return null;
         var idx = self.loop_stack.items.len;
         while (idx > 0) {
             idx -= 1;
@@ -9567,7 +9582,7 @@ const MirLowerer = struct {
         return self.loop_stack.items[self.loop_stack.items.len - 1];
     }
 
-    /// Lowers `hir_break`: evaluates optional break value, closes loop borrows & `defer`s, jumps to `exit_bb`.
+    /// Lowers `hir_break`: evaluates optional break value, closes loop/FSM borrows & `defer`s, jumps to `exit_bb`.
     fn lowerBreakNode(self: *MirLowerer, break_hir: HirIndex) anyerror!MirValueId {
         const node = self.hir_store.getNode(break_hir);
         const tok = node.origin_token;
@@ -9578,6 +9593,21 @@ const MirLowerer = struct {
             try self.lowerRValue(val_hir)
         else
             MirValueId.none;
+
+        if ((target_loop_id & hir.LABELED_MATCH_CONTINUE_FLAG) != 0) {
+            const target_fsm_id = target_loop_id & ~hir.LABELED_MATCH_CONTINUE_FLAG;
+            if (!self.cur_bb.isNone() and !self.ssa.isBlockTerminated(self.cur_bb)) {
+                if (self.findFsmTargets(target_fsm_id)) |fsm_targets| {
+                    if (fsm_targets.break_var_id != NONE_U32 and !break_val.isNone()) {
+                        try self.ssa.writeVariable(fsm_targets.break_var_id, self.cur_bb, break_val);
+                    }
+                    try self.emitBorrowEndsAboveDepth(fsm_targets.outer_borrow_depth, tok);
+                    try self.emitInlineNormalCleanupsAbove(fsm_targets.outer_scope_depth, tok);
+                    try self.emitBr(fsm_targets.exit_bb, &.{});
+                }
+            }
+            return self.ssa.emitDefaultScalarInBlock(.fromInt(0), node.type_id);
+        }
 
         if (!self.cur_bb.isNone() and !self.ssa.isBlockTerminated(self.cur_bb)) {
             if (self.findLoopTargets(target_loop_id)) |targets| {
@@ -9592,7 +9622,7 @@ const MirLowerer = struct {
         return self.ssa.emitDefaultScalarInBlock(.fromInt(0), node.type_id);
     }
 
-    /// Looks up the active `FsmMatchTargets` matching `target_fsm_id` (`SE-23`).
+    /// Looks up the active `FsmMatchTargets` matching `target_fsm_id` (`SE-23`, `ADR-32A`).
     fn findFsmTargets(self: *const MirLowerer, target_fsm_id: u32) ?FsmMatchTargets {
         if (self.fsm_stack.items.len == 0) return null;
         var idx = self.fsm_stack.items.len;
@@ -9602,7 +9632,7 @@ const MirLowerer = struct {
                 return self.fsm_stack.items[idx];
             }
         }
-        return self.fsm_stack.items[self.fsm_stack.items.len - 1];
+        return null;
     }
 
     /// Lowers `hir_continue`: closes loop-body borrows & `defer`s, jumps to unsealed `header_bb` or FSM `dispatch_bb`.
@@ -9840,6 +9870,16 @@ const MirLowerer = struct {
         subslice_hi_from_end: u32 = 0,
     };
 
+    /// Active specialized discriminant/scalar assumption along the current Maranget decision-tree branch.
+    const ActiveMatchSpec = struct {
+        /// Specialized scrutinee or sub-place `PlaceId`.
+        place_id: PlaceId,
+        /// Discriminant or scalar assumption category.
+        kind: enum(u8) { variant_tag, bool_val, int_val, slice_len },
+        /// Specialized concrete branch value.
+        val: i128,
+    };
+
     /// Single row inside the Maranget pattern matrix (`DR-13` §4.1).
     const MatrixRow = struct {
         /// Per-column `HirPat` index (`NONE_U32` denotes an irrefutable wildcard `_`).
@@ -9848,6 +9888,8 @@ const MirLowerer = struct {
         bindings: []PatBinding,
         /// Target arm index (`0 .. arms.len - 1`) sharing `arm_blocks[arm_idx]`.
         arm_idx: u32,
+        /// Top-level non-`or_pat` pattern index from `appendExpandedOrRows` (`NONE_U32` when unset).
+        root_pat_idx: u32 = NONE_U32,
     };
 
     /// Arm-scoped `ref` / `ref mut` borrow specification opened on entry to `arm_blocks[arm_idx]`.
@@ -9909,6 +9951,7 @@ const MirLowerer = struct {
         bindings: []const PatBinding,
     ) !void {
         for (bindings) |binding| {
+            var is_subslice_mut = false;
             const is_subslice_ref = blk_sub: {
                 if (!binding.is_subslice) break :blk_sub false;
                 const lid = self.mapHirLocal(binding.hir_local_id);
@@ -9916,9 +9959,12 @@ const MirLowerer = struct {
                 const rest_ty = self.pool.unwrapUnderlyingType(self.body.locals.items[lid.asInt()].type_id);
                 if (rest_ty.isError()) break :blk_sub false;
                 const rest_tag = self.pool.getNode(rest_ty).tag;
-                break :blk_sub rest_tag == .ref_ty or rest_tag == .mut_ref_ty;
+                if (rest_tag == .mut_ref_ty) is_subslice_mut = true;
+                break :blk_sub rest_tag == .ref_ty or rest_tag == .mut_ref_ty or
+                    rest_tag == .slice_ty or rest_tag == .soa_slice_ty or rest_ty == .str_ty;
             };
             if (!binding.is_ref and !is_subslice_ref) continue;
+            const eff_is_mut = binding.is_mut or is_subslice_mut;
 
             // Strip `.index` projections so `arm_blocks[arm_idx]` never references block-local index SSA values:
             var borrow_place = binding.place_id;
@@ -9939,7 +9985,7 @@ const MirLowerer = struct {
                     if (existing.place_id != borrow_place) {
                         existing.place_id = ctx.scrut_place;
                     }
-                    existing.is_mut = existing.is_mut or binding.is_mut;
+                    existing.is_mut = existing.is_mut or eff_is_mut;
                     has_merged = true;
                     break;
                 }
@@ -9948,7 +9994,7 @@ const MirLowerer = struct {
                 try ctx.arm_ref_specs[arm_idx].append(ctx.m_alloc, .{
                     .hir_local_id = binding.hir_local_id,
                     .place_id = borrow_place,
-                    .is_mut = binding.is_mut,
+                    .is_mut = eff_is_mut,
                 });
             }
         }
@@ -10046,6 +10092,16 @@ const MirLowerer = struct {
             for (0..arms.len) |arm_i| asl[arm_i] = .empty;
             arm_storage_locals = asl;
         }
+        const has_val = node.type_id != .unit_ty and node.type_id != .never_ty;
+        const res_var = if (has_val)
+            try self.allocTempLocal(node.type_id, tok, false, false)
+        else
+            LocalId.none;
+        const fsm_early_join_bb: MirBlockId = if (fsm_meta_opt != null)
+            try self.ssa.createBlock(false, false)
+        else
+            .none;
+
         if (fsm_meta_opt) |fsm_meta| {
             fsm_dispatch_bb = try self.ssa.createBlock(false, false);
             try self.emitBr(fsm_dispatch_bb, &.{});
@@ -10053,6 +10109,8 @@ const MirLowerer = struct {
             try self.fsm_stack.append(self.allocator, .{
                 .fsm_id = fsm_meta.fsm_id & ~hir.LABELED_MATCH_CONTINUE_FLAG,
                 .dispatch_bb = fsm_dispatch_bb,
+                .exit_bb = fsm_early_join_bb,
+                .break_var_id = if (has_val) res_var.asInt() else NONE_U32,
                 .scrut_place = scrut_place,
                 .scrut_ty = scrut_node.type_id,
                 .outer_scope_depth = outer_scope_depth,
@@ -10097,12 +10155,10 @@ const MirLowerer = struct {
         );
 
         // [4] Seal all `^arm_i` blocks, lower reachable arm bodies, and join at `join_bb`:
-        const has_val = node.type_id != .unit_ty and node.type_id != .never_ty;
-        const res_var = if (has_val)
-            try self.allocTempLocal(node.type_id, tok, false, false)
+        const join_bb: MirBlockId = if (!fsm_early_join_bb.isNone())
+            fsm_early_join_bb
         else
-            LocalId.none;
-        const join_bb = try self.ssa.createBlock(false, false);
+            try self.ssa.createBlock(false, false);
         var has_any_reaches_join = false;
         var has_any_arm_ref = false;
         var has_any_mut_arm_ref = false;
@@ -10139,6 +10195,19 @@ const MirLowerer = struct {
                     arm.origin_token,
                 );
                 try self.active_expr_borrows.append(self.allocator, ref_tok);
+            }
+            if (self.hasOverlappingMutArmRefPair(arm_ref_specs[arm_i].items)) {
+                const header_check_base = self.active_expr_borrows.items.len;
+                for (arm_ref_specs[arm_i].items) |spec| {
+                    const chk_tok = try self.emitGhostOpen(
+                        if (spec.is_mut) .ghost_access_inout else .ghost_access_let,
+                        spec.place_id,
+                        .scoped_projection,
+                        arm.origin_token,
+                    );
+                    try self.active_expr_borrows.append(self.allocator, chk_tok);
+                }
+                try self.popAndCloseBorrowsTo(header_check_base, arm.origin_token);
             }
             const arm_val = try self.lowerRValue(arm.body_hir);
             if (!self.cur_bb.isNone() and !self.ssa.isBlockTerminated(self.cur_bb)) {
@@ -10188,7 +10257,9 @@ const MirLowerer = struct {
 
         try self.ssa.sealBlock(join_bb);
         self.cur_bb = join_bb;
-        if (!has_any_reaches_join) {
+        const has_join_preds = has_any_reaches_join or
+            self.ssa.blocks_scratch.items[join_bb.asInt()].preds.items.len > 0;
+        if (!has_join_preds) {
             self.ssa.setTerminator(join_bb, .{ .kind = .unreachable_term });
             self.active_expr_borrows.items.len = scrut_borrow_base;
             return self.ssa.emitDefaultScalarInBlock(.fromInt(0), node.type_id);
@@ -10200,7 +10271,7 @@ const MirLowerer = struct {
             if (!is_closing_scrut_early) {
                 try self.popAndCloseBorrowsTo(scrut_borrow_base, tok);
             }
-        } else if (has_any_arm_ref) {
+        } else if (has_any_arm_ref and fsm_meta_opt == null) {
             const join_ref_tok = try self.emitGhostOpen(
                 if (has_any_mut_arm_ref) .ghost_access_inout else .ghost_access_let,
                 scrut_place,
@@ -10238,6 +10309,7 @@ const MirLowerer = struct {
             .pats = row_pats,
             .bindings = &.{},
             .arm_idx = arm_idx,
+            .root_pat_idx = pat_idx,
         });
     }
 
@@ -10334,32 +10406,411 @@ const MirLowerer = struct {
         }
     }
 
+    /// Returns `true` if `raw_ty` unwraps directly to `&mut [T]` or `&mut @soa [T]`.
+    fn isDirectMutSliceRef(self: *const MirLowerer, raw_ty: TypeId) bool {
+        if (raw_ty.isError() or raw_ty.isPrimitiveOrSentinel()) return false;
+        const unwrapped = self.pool.unwrapUnderlyingType(raw_ty);
+        if (unwrapped.isError() or unwrapped.isPrimitiveOrSentinel()) return false;
+        const node = self.pool.getNode(unwrapped);
+        if (node.tag != .mut_ref_ty) return false;
+        const pointee = self.pool.unwrapUnderlyingType(TypeId.fromInt(node.lhs));
+        if (pointee.isError() or pointee.isPrimitiveOrSentinel()) return false;
+        const p_tag = self.pool.getNode(pointee).tag;
+        return p_tag == .slice_ty or p_tag == .soa_slice_ty;
+    }
+
+    /// Returns `true` when `specs` contains at least two overlapping pattern borrows where at least one is `&mut`.
+    fn hasOverlappingMutArmRefPair(self: *const MirLowerer, specs: []const ArmRefSpec) bool {
+        if (specs.len < 2) return false;
+        for (specs, 0..) |lhs, idx_a| {
+            for (specs[idx_a + 1 ..]) |rhs| {
+                if ((lhs.is_mut or rhs.is_mut) and self.hasOverlappingPlaces(lhs.place_id, rhs.place_id)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Returns the constant integer literal value of `val_id` if `val_id` is a `.const_scalar` integer instruction.
+    fn extractConstIntVal(self: *const MirLowerer, val_id: MirValueId) ?i128 {
+        if (val_id.isNone() or val_id.asInt() >= self.body.insts.len) return null;
+        const inst = self.body.getInst(val_id);
+        if (inst.op != .const_scalar or inst.operands.lhs >= self.body.consts.items.len) return null;
+        const constant = self.body.consts.items[inst.operands.lhs];
+        return if (constant == .int_val) constant.int_val else null;
+    }
+
+    /// Returns `true` if `proj_a` and `proj_b` denote the same projection step (treating equal `.const_scalar` indices as equal).
+    fn areProjectionsEquivalent(self: *const MirLowerer, proj_a: MirProjection, proj_b: MirProjection) bool {
+        if (proj_a.kind != proj_b.kind) return false;
+        if (proj_a.payload == proj_b.payload) return true;
+        if (proj_a.kind == .index) {
+            const int_a = self.extractConstIntVal(MirValueId.fromInt(proj_a.payload)) orelse return false;
+            const int_b = self.extractConstIntVal(MirValueId.fromInt(proj_b.payload)) orelse return false;
+            return int_a == int_b;
+        }
+        return false;
+    }
+
+    /// Returns `true` if `prefix_place` is equal to or a projection prefix of `target_place`.
+    fn isPrefixOrEqualPlace(self: *const MirLowerer, prefix_place: PlaceId, target_place: PlaceId) bool {
+        if (prefix_place == target_place) return true;
+        if (prefix_place.asInt() >= self.body.places.items.len or
+            target_place.asInt() >= self.body.places.items.len)
+        {
+            return false;
+        }
+        const raw_pre = self.body.places.items[prefix_place.asInt()];
+        const raw_tgt = self.body.places.items[target_place.asInt()];
+        if (raw_pre.base != raw_tgt.base) return false;
+        const projs_pre = self.body.getPlaceProjections(prefix_place);
+        const projs_tgt = self.body.getPlaceProjections(target_place);
+        if (projs_pre.len > projs_tgt.len) return false;
+        for (0..projs_pre.len) |proj_i| {
+            if (!self.areProjectionsEquivalent(projs_pre[proj_i], projs_tgt[proj_i])) return false;
+        }
+        return true;
+    }
+
+    /// Returns `true` if `cur_place` is already moved as a whole into a by-value `PatBinding` or `moved_places`.
+    fn isPlaceCoveredByWholeMove(
+        self: *const MirLowerer,
+        cur_place: PlaceId,
+        bindings: []const PatBinding,
+        moved_places: []const PlaceId,
+    ) bool {
+        for (bindings) |binding| {
+            if (!binding.is_ref and !binding.is_subslice and
+                self.isPrefixOrEqualPlace(binding.place_id, cur_place))
+            {
+                return true;
+            }
+        }
+        for (moved_places) |moved_place| {
+            if (self.isPrefixOrEqualPlace(moved_place, cur_place)) return true;
+        }
+        return false;
+    }
+
+    /// Searches `col_places` and `bindings` for an existing `cur_place[elem_idx]` projection to reuse its `PlaceId`.
+    fn findExistingConstIndexPlace(
+        self: *const MirLowerer,
+        cur_place: PlaceId,
+        elem_idx: i128,
+        col_places: []const PlaceId,
+        bindings: []const PatBinding,
+    ) ?PlaceId {
+        if (cur_place.asInt() >= self.body.places.items.len) return null;
+        const base_projs = self.body.getPlaceProjections(cur_place);
+        const base_lid = self.body.places.items[cur_place.asInt()].base;
+        for (col_places) |cand_place| {
+            if (cand_place.asInt() >= self.body.places.items.len) continue;
+            if (self.body.places.items[cand_place.asInt()].base != base_lid) continue;
+            const cand_projs = self.body.getPlaceProjections(cand_place);
+            if (cand_projs.len < base_projs.len + 1) continue;
+            if (!self.isPrefixOrEqualPlace(cur_place, cand_place)) continue;
+            const idx_step = cand_projs[base_projs.len];
+            if (idx_step.kind == .index and
+                self.extractConstIntVal(MirValueId.fromInt(idx_step.payload)) == elem_idx)
+            {
+                if (cand_projs.len == base_projs.len + 1) return cand_place;
+            }
+        }
+        for (bindings) |binding| {
+            const cand_place = binding.place_id;
+            if (cand_place.asInt() >= self.body.places.items.len) continue;
+            if (self.body.places.items[cand_place.asInt()].base != base_lid) continue;
+            const cand_projs = self.body.getPlaceProjections(cand_place);
+            if (cand_projs.len < base_projs.len + 1) continue;
+            if (!self.isPrefixOrEqualPlace(cur_place, cand_place)) continue;
+            const idx_step = cand_projs[base_projs.len];
+            if (idx_step.kind == .index and
+                self.extractConstIntVal(MirValueId.fromInt(idx_step.payload)) == elem_idx)
+            {
+                if (cand_projs.len == base_projs.len + 1) return cand_place;
+            }
+        }
+        return null;
+    }
+
+    /// Checks whether `pat_idx` at `cur_place` is consistent with active Maranget branch specializations.
+    fn isOrPatConsistentWithActiveSpecs(
+        self: *MirLowerer,
+        cur_place: PlaceId,
+        cur_ty: TypeId,
+        pat_idx: u32,
+        depth: u8,
+    ) !bool {
+        if (depth >= 24 or pat_idx == NONE_U32 or pat_idx >= self.hir_store.patterns.items.len) return true;
+        const pat = self.hir_store.patterns.items[pat_idx];
+        const unwrapped = self.pool.unwrapUnderlyingType(cur_ty);
+        switch (pat.kind) {
+            .wildcard, .bind => return true,
+            .at_pat => |ap| return self.isOrPatConsistentWithActiveSpecs(cur_place, cur_ty, ap.sub_pat, depth + 1),
+            .or_pat => |op| {
+                if (try self.isOrPatConsistentWithActiveSpecs(cur_place, cur_ty, op.lhs_pat, depth + 1)) return true;
+                return self.isOrPatConsistentWithActiveSpecs(cur_place, cur_ty, op.rhs_pat, depth + 1);
+            },
+            .lit_bool => |target_bool| {
+                for (self.active_match_specs.items) |spec| {
+                    if (spec.kind == .bool_val and
+                        self.isPrefixOrEqualPlace(cur_place, spec.place_id) and
+                        self.isPrefixOrEqualPlace(spec.place_id, cur_place))
+                    {
+                        if (spec.val != @intFromBool(target_bool)) return false;
+                    }
+                }
+                return true;
+            },
+            .lit_int_range => |rng| {
+                const is_u128 = unwrapped == .u128_ty;
+                for (self.active_match_specs.items) |spec| {
+                    if (spec.kind == .int_val and
+                        self.isPrefixOrEqualPlace(cur_place, spec.place_id) and
+                        self.isPrefixOrEqualPlace(spec.place_id, cur_place))
+                    {
+                        if (isIntBoundLess(is_u128, rng.max_val, rng.min_val) or
+                            !isIntBoundLessOrEq(is_u128, rng.min_val, spec.val) or
+                            !isIntBoundLessOrEq(is_u128, spec.val, rng.max_val))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            },
+            .variant => |vp| {
+                for (self.active_match_specs.items) |spec| {
+                    if (spec.kind == .variant_tag and
+                        self.isPrefixOrEqualPlace(cur_place, spec.place_id) and
+                        self.isPrefixOrEqualPlace(spec.place_id, cur_place))
+                    {
+                        if (spec.val != @as(i128, vp.tag_ordinal)) return false;
+                    }
+                }
+                if (vp.sub_len == 1 and vp.sub_start < self.hir_store.extra_data.items.len) {
+                    const sub_ty = if (!vp.payload_ty.isError() and vp.payload_ty != .unit_ty)
+                        vp.payload_ty
+                    else
+                        self.resolveVariantPayloadType(unwrapped, vp.tag_ordinal);
+                    const down_projs = [2]MirProjection{
+                        .{ .kind = .downcast, .payload = vp.tag_ordinal },
+                        .{ .kind = .field, .payload = 0 },
+                    };
+                    if (self.isValidPlaceExtension(cur_place, &down_projs)) {
+                        const sub_place = try self.extendPlace(cur_place, &down_projs);
+                        return self.isOrPatConsistentWithActiveSpecs(
+                            sub_place,
+                            sub_ty,
+                            self.hir_store.extra_data.items[vp.sub_start],
+                            depth + 1,
+                        );
+                    }
+                } else if (vp.sub_len > 1 and vp.sub_start + vp.sub_len <= self.hir_store.extra_data.items.len) {
+                    const tup_ty = if (!vp.payload_ty.isError() and vp.payload_ty != .unit_ty)
+                        vp.payload_ty
+                    else
+                        self.resolveVariantPayloadType(unwrapped, vp.tag_ordinal);
+                    const down_projs = [2]MirProjection{
+                        .{ .kind = .downcast, .payload = vp.tag_ordinal },
+                        .{ .kind = .field, .payload = 0 },
+                    };
+                    if (self.isValidPlaceExtension(cur_place, &down_projs)) {
+                        const payload_place = try self.extendPlace(cur_place, &down_projs);
+                        for (0..vp.sub_len) |elem_k| {
+                            const elem_ty = self.resolveAggregateMemberType(tup_ty, @intCast(elem_k));
+                            const elem_proj = [1]MirProjection{.{ .kind = .field, .payload = @intCast(elem_k) }};
+                            if (!self.isValidPlaceExtension(payload_place, &elem_proj)) continue;
+                            const elem_place = try self.extendPlace(payload_place, &elem_proj);
+                            if (!try self.isOrPatConsistentWithActiveSpecs(
+                                elem_place,
+                                elem_ty,
+                                self.hir_store.extra_data.items[vp.sub_start + elem_k],
+                                depth + 1,
+                            )) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                return true;
+            },
+            .tuple => |tup| {
+                if (unwrapped.isError() or self.pool.getTag(unwrapped) != .tuple_ty) return true;
+                const elems = self.pool.getTupleElements(unwrapped);
+                for (0..@min(elems.len, tup.sub_len)) |elem_i| {
+                    if (tup.sub_start + elem_i >= self.hir_store.extra_data.items.len) break;
+                    const elem_ty = TypeId.fromInt(elems[elem_i]);
+                    const elem_proj = [1]MirProjection{.{ .kind = .field, .payload = @intCast(elem_i) }};
+                    if (!self.isValidPlaceExtension(cur_place, &elem_proj)) continue;
+                    const elem_place = try self.extendPlace(cur_place, &elem_proj);
+                    if (!try self.isOrPatConsistentWithActiveSpecs(
+                        elem_place,
+                        elem_ty,
+                        self.hir_store.extra_data.items[tup.sub_start + elem_i],
+                        depth + 1,
+                    )) {
+                        return false;
+                    }
+                }
+                return true;
+            },
+            .struct_pat => |sp| {
+                if (unwrapped.isError()) return true;
+                const ty_node = self.pool.getNode(unwrapped);
+                if (ty_node.tag != .struct_ty and ty_node.tag != .union_ty) return true;
+                const sym = self.sym_table.getSymbol(SymbolIndex.fromInt(ty_node.rhs)).*;
+                if (sym.target_scope.isNone()) return true;
+                const nom_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, unwrapped);
+                var field_ord: u32 = 0;
+                for (self.sym_table.getScopeMembers(sym.target_scope)) |mem_idx| {
+                    const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+                    if (mem_sym.kind != .field_sym) continue;
+                    defer field_ord += 1;
+                    for (0..sp.field_len) |field_i| {
+                        const pair_base = sp.field_start + @as(u32, @intCast(field_i * 2));
+                        if (pair_base + 1 < self.hir_store.extra_data.items.len and
+                            self.hir_store.extra_data.items[pair_base] == field_ord)
+                        {
+                            const field_ty = try nom_subst.applyMut(self.allocator, self.pool, mem_sym.type_id);
+                            const field_proj = [1]MirProjection{.{ .kind = .field, .payload = field_ord }};
+                            if (self.isValidPlaceExtension(cur_place, &field_proj)) {
+                                const field_place = try self.extendPlace(cur_place, &field_proj);
+                                if (!try self.isOrPatConsistentWithActiveSpecs(
+                                    field_place,
+                                    field_ty,
+                                    self.hir_store.extra_data.items[pair_base + 1],
+                                    depth + 1,
+                                )) {
+                                    return false;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                return true;
+            },
+            .slice_pat => |sp| {
+                const req_len: i128 = @as(i128, sp.prefix_len) + @as(i128, sp.suffix_len);
+                for (self.active_match_specs.items) |spec| {
+                    if (spec.kind == .slice_len and
+                        self.isPrefixOrEqualPlace(cur_place, spec.place_id) and
+                        self.isPrefixOrEqualPlace(spec.place_id, cur_place))
+                    {
+                        if (sp.has_rest) {
+                            if (spec.val < req_len) return false;
+                        } else if (spec.val != req_len) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            },
+            else => return true,
+        }
+    }
+
     /// Materializes `AutoDrop` cleanups for unbound (`..` / `_`) fields inside a `@linear` aggregate pattern (`ADR-26A.5`).
     fn emitUnboundLinearUnpackFieldDrops(
         self: *MirLowerer,
         cur_place: PlaceId,
         cur_ty: TypeId,
         pat_idx: u32,
+        col_places: []const PlaceId,
         bindings: []const PatBinding,
+        moved_places: *std.ArrayListUnmanaged(PlaceId),
         target_depth: u32,
         depth: u8,
         tok: TokenIndex,
     ) anyerror!void {
-        if (depth >= 32 or pat_idx == NONE_U32 or pat_idx >= self.hir_store.patterns.items.len) return;
+        if (depth >= 32 or cur_ty.isError() or cur_ty == .unit_ty) return;
+        const cur_tier = type_system.classifyOwnershipTier(self.pool, self.sym_table, cur_ty);
+        if (cur_tier == .copy_tier) return;
+        if (self.isPlaceCoveredByWholeMove(cur_place, bindings, moved_places.items)) return;
+
+        if (pat_idx == NONE_U32 or pat_idx >= self.hir_store.patterns.items.len) {
+            if (cur_tier == .auto_drop_tier) {
+                var has_overlap = false;
+                for (bindings) |binding| {
+                    if (self.hasOverlappingPlaces(cur_place, binding.place_id)) {
+                        has_overlap = true;
+                        break;
+                    }
+                }
+                if (!has_overlap) {
+                    for (moved_places.items) |prev_place| {
+                        if (self.hasOverlappingPlaces(cur_place, prev_place)) {
+                            has_overlap = true;
+                            break;
+                        }
+                    }
+                }
+                if (!has_overlap) {
+                    try moved_places.append(self.allocator, cur_place);
+                    try self.materializeWildcardMoveIntoScope(cur_place, cur_ty, target_depth, 0, tok);
+                }
+            }
+            return;
+        }
+
         const pat = self.hir_store.patterns.items[pat_idx];
         switch (pat.kind) {
+            .wildcard, .bind, .lit_bool, .lit_int_range, .lit_float, .lit_str => {
+                if (cur_tier == .auto_drop_tier) {
+                    var has_overlap = false;
+                    for (bindings) |binding| {
+                        if (self.hasOverlappingPlaces(cur_place, binding.place_id)) {
+                            has_overlap = true;
+                            break;
+                        }
+                    }
+                    if (!has_overlap) {
+                        for (moved_places.items) |prev_place| {
+                            if (self.hasOverlappingPlaces(cur_place, prev_place)) {
+                                has_overlap = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!has_overlap) {
+                        try moved_places.append(self.allocator, cur_place);
+                        try self.materializeWildcardMoveIntoScope(cur_place, cur_ty, target_depth, 0, tok);
+                    }
+                }
+            },
             .at_pat => |ap| {
                 if (!ap.is_ref) {
                     try self.emitUnboundLinearUnpackFieldDrops(
                         cur_place,
                         cur_ty,
                         ap.sub_pat,
+                        col_places,
                         bindings,
+                        moved_places,
                         target_depth,
                         depth + 1,
                         tok,
                     );
                 }
+            },
+            .or_pat => |op| {
+                const chosen_sub = if (try self.isOrPatConsistentWithActiveSpecs(cur_place, cur_ty, op.lhs_pat, 0))
+                    op.lhs_pat
+                else
+                    op.rhs_pat;
+                try self.emitUnboundLinearUnpackFieldDrops(
+                    cur_place,
+                    cur_ty,
+                    chosen_sub,
+                    col_places,
+                    bindings,
+                    moved_places,
+                    target_depth,
+                    depth + 1,
+                    tok,
+                );
             },
             .struct_pat => |sp| {
                 const unwrapped = self.pool.unwrapUnderlyingType(cur_ty);
@@ -10378,11 +10829,12 @@ const MirLowerer = struct {
 
                     const field_ty = try nom_subst.applyMut(self.allocator, self.pool, mem_sym.type_id);
                     if (field_ty.isError() or field_ty == .unit_ty) continue;
+                    if (type_system.classifyOwnershipTier(self.pool, self.sym_table, field_ty) == .copy_tier) continue;
                     const field_proj = [1]MirProjection{.{ .kind = .field, .payload = field_ord }};
                     if (!self.isValidPlaceExtension(cur_place, &field_proj)) continue;
                     const field_place = try self.extendPlace(cur_place, &field_proj);
 
-                    var matched_sub: ?u32 = null;
+                    var matched_sub: u32 = NONE_U32;
                     for (0..sp.field_len) |field_i| {
                         const pair_base = sp.field_start + @as(u32, @intCast(field_i * 2));
                         if (pair_base + 1 < self.hir_store.extra_data.items.len and
@@ -10393,35 +10845,17 @@ const MirLowerer = struct {
                         }
                     }
 
-                    if (matched_sub) |sub_idx| {
-                        if (sub_idx < self.hir_store.patterns.items.len and
-                            self.hir_store.patterns.items[sub_idx].kind != .wildcard)
-                        {
-                            if (type_system.classifyOwnershipTier(self.pool, self.sym_table, field_ty) == .linear_tier) {
-                                try self.emitUnboundLinearUnpackFieldDrops(
-                                    field_place,
-                                    field_ty,
-                                    sub_idx,
-                                    bindings,
-                                    target_depth,
-                                    depth + 1,
-                                    tok,
-                                );
-                            }
-                            continue;
-                        }
-                    }
-
-                    var is_bound = false;
-                    for (bindings) |binding| {
-                        if (self.hasOverlappingPlaces(field_place, binding.place_id)) {
-                            is_bound = true;
-                            break;
-                        }
-                    }
-                    if (!is_bound) {
-                        try self.materializeWildcardMoveIntoScope(field_place, field_ty, target_depth, 0, tok);
-                    }
+                    try self.emitUnboundLinearUnpackFieldDrops(
+                        field_place,
+                        field_ty,
+                        matched_sub,
+                        col_places,
+                        bindings,
+                        moved_places,
+                        target_depth,
+                        depth + 1,
+                        tok,
+                    );
                 }
             },
             .tuple => |tup| {
@@ -10429,8 +10863,9 @@ const MirLowerer = struct {
                 if (unwrapped.isError() or self.pool.getTag(unwrapped) != .tuple_ty) return;
                 const elems = self.pool.getTupleElements(unwrapped);
                 for (0..@min(elems.len, tup.sub_len)) |elem_i| {
+                    if (tup.sub_start + elem_i >= self.hir_store.extra_data.items.len) break;
                     const elem_ty = TypeId.fromInt(elems[elem_i]);
-                    if (type_system.classifyOwnershipTier(self.pool, self.sym_table, elem_ty) != .linear_tier) continue;
+                    if (type_system.classifyOwnershipTier(self.pool, self.sym_table, elem_ty) == .copy_tier) continue;
                     const elem_proj = [1]MirProjection{.{ .kind = .field, .payload = @intCast(elem_i) }};
                     if (!self.isValidPlaceExtension(cur_place, &elem_proj)) continue;
                     const elem_place = try self.extendPlace(cur_place, &elem_proj);
@@ -10439,7 +10874,70 @@ const MirLowerer = struct {
                         elem_place,
                         elem_ty,
                         sub_idx,
+                        col_places,
                         bindings,
+                        moved_places,
+                        target_depth,
+                        depth + 1,
+                        tok,
+                    );
+                }
+            },
+            .slice_pat => |sp| {
+                const unwrapped = self.pool.unwrapUnderlyingType(cur_ty);
+                if (unwrapped.isError()) return;
+                const ty_node = self.pool.getNode(unwrapped);
+                if (ty_node.tag != .array_ty and ty_node.tag != .soa_array_ty) return;
+                if ((ty_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) != 0) return;
+                const arr_len: usize = ty_node.rhs;
+                const req_len: usize = @as(usize, sp.prefix_len) + @as(usize, sp.suffix_len);
+                if (if (sp.has_rest) arr_len < req_len else arr_len != req_len) return;
+                const elem_ty = TypeId.fromInt(ty_node.lhs);
+                if (type_system.classifyOwnershipTier(self.pool, self.sym_table, elem_ty) == .copy_tier) return;
+
+                const suf_base = arr_len - sp.suffix_len;
+                const suf_extra_start = sp.prefix_start + sp.prefix_len;
+                for (0..arr_len) |elem_i| {
+                    const sub_pat_idx: u32 = if (elem_i < sp.prefix_len)
+                        (if (sp.prefix_start + elem_i < self.hir_store.extra_data.items.len)
+                            self.hir_store.extra_data.items[sp.prefix_start + elem_i]
+                        else
+                            NONE_U32)
+                    else if (elem_i >= suf_base)
+                        (if (suf_extra_start + (elem_i - suf_base) < self.hir_store.extra_data.items.len)
+                            self.hir_store.extra_data.items[suf_extra_start + (elem_i - suf_base)]
+                        else
+                            NONE_U32)
+                    else
+                        NONE_U32;
+
+                    const elem_place = if (self.findExistingConstIndexPlace(
+                        cur_place,
+                        @as(i128, elem_i),
+                        col_places,
+                        bindings,
+                    )) |existing_place|
+                        existing_place
+                    else blk_mk_idx: {
+                        const idx_c = try self.body.appendConst(.{ .int_val = @as(i128, elem_i) });
+                        const idx_val = try self.ssa.emitInst(self.cur_bb, .{
+                            .op = .const_scalar,
+                            .flags = .{ .is_synthetic = true },
+                            .type_id = .usize_ty,
+                            .operands = .{ .lhs = idx_c, .rhs = 0 },
+                        }, tok);
+                        const idx_proj = [1]MirProjection{.{ .kind = .index, .payload = idx_val.asInt() }};
+                        if (!self.isValidPlaceExtension(cur_place, &idx_proj)) continue;
+                        break :blk_mk_idx try self.extendPlace(cur_place, &idx_proj);
+                    };
+
+                    try self.emitUnboundLinearUnpackFieldDrops(
+                        elem_place,
+                        elem_ty,
+                        sub_pat_idx,
+                        col_places,
+                        bindings,
+                        moved_places,
                         target_depth,
                         depth + 1,
                         tok,
@@ -10447,28 +10945,64 @@ const MirLowerer = struct {
                 }
             },
             .variant => |vp| {
-                if (vp.sub_len == 1 and vp.sub_start < self.hir_store.extra_data.items.len and
-                    type_system.classifyOwnershipTier(self.pool, self.sym_table, vp.payload_ty) == .linear_tier)
-                {
+                const unwrapped = self.pool.unwrapUnderlyingType(cur_ty);
+                if (vp.sub_len == 1 and vp.sub_start < self.hir_store.extra_data.items.len) {
+                    const sub_ty = if (!vp.payload_ty.isError() and vp.payload_ty != .unit_ty)
+                        vp.payload_ty
+                    else
+                        self.resolveVariantPayloadType(unwrapped, vp.tag_ordinal);
+                    if (type_system.classifyOwnershipTier(self.pool, self.sym_table, sub_ty) != .copy_tier) {
+                        const down_projs = [2]MirProjection{
+                            .{ .kind = .downcast, .payload = vp.tag_ordinal },
+                            .{ .kind = .field, .payload = 0 },
+                        };
+                        if (self.isValidPlaceExtension(cur_place, &down_projs)) {
+                            const payload_place = try self.extendPlace(cur_place, &down_projs);
+                            try self.emitUnboundLinearUnpackFieldDrops(
+                                payload_place,
+                                sub_ty,
+                                self.hir_store.extra_data.items[vp.sub_start],
+                                col_places,
+                                bindings,
+                                moved_places,
+                                target_depth,
+                                depth + 1,
+                                tok,
+                            );
+                        }
+                    }
+                } else if (vp.sub_len > 1 and vp.sub_start + vp.sub_len <= self.hir_store.extra_data.items.len) {
+                    const tup_ty = if (!vp.payload_ty.isError() and vp.payload_ty != .unit_ty)
+                        vp.payload_ty
+                    else
+                        self.resolveVariantPayloadType(unwrapped, vp.tag_ordinal);
                     const down_projs = [2]MirProjection{
                         .{ .kind = .downcast, .payload = vp.tag_ordinal },
                         .{ .kind = .field, .payload = 0 },
                     };
                     if (self.isValidPlaceExtension(cur_place, &down_projs)) {
                         const payload_place = try self.extendPlace(cur_place, &down_projs);
-                        try self.emitUnboundLinearUnpackFieldDrops(
-                            payload_place,
-                            vp.payload_ty,
-                            self.hir_store.extra_data.items[vp.sub_start],
-                            bindings,
-                            target_depth,
-                            depth + 1,
-                            tok,
-                        );
+                        for (0..vp.sub_len) |elem_k| {
+                            const elem_ty = self.resolveAggregateMemberType(tup_ty, @intCast(elem_k));
+                            if (type_system.classifyOwnershipTier(self.pool, self.sym_table, elem_ty) == .copy_tier) continue;
+                            const elem_proj = [1]MirProjection{.{ .kind = .field, .payload = @intCast(elem_k) }};
+                            if (!self.isValidPlaceExtension(payload_place, &elem_proj)) continue;
+                            const elem_place = try self.extendPlace(payload_place, &elem_proj);
+                            try self.emitUnboundLinearUnpackFieldDrops(
+                                elem_place,
+                                elem_ty,
+                                self.hir_store.extra_data.items[vp.sub_start + elem_k],
+                                col_places,
+                                bindings,
+                                moved_places,
+                                target_depth,
+                                depth + 1,
+                                tok,
+                            );
+                        }
                     }
                 }
             },
-            else => {},
         }
     }
 
@@ -10478,13 +11012,15 @@ const MirLowerer = struct {
         scrut_place: PlaceId,
         scrut_ty: TypeId,
         pat_idx: u32,
+        col_places: []const PlaceId,
         bindings: []const PatBinding,
+        moved_places: *std.ArrayListUnmanaged(PlaceId),
         tok: TokenIndex,
     ) !void {
         if (scrut_place.asInt() >= self.body.places.items.len) return;
         if (self.isPlaceBehindSharedRef(scrut_place)) return;
         for (bindings) |binding| {
-            if (binding.is_ref) return;
+            if (binding.is_ref or binding.is_subslice) return;
         }
         if (scrut_ty.isError() or
             type_system.classifyOwnershipTier(self.pool, self.sym_table, scrut_ty) != .linear_tier)
@@ -10497,13 +11033,23 @@ const MirLowerer = struct {
             self.active_cond_scope_depth
         else
             self.scope_depth;
-        try self.emitUnboundLinearUnpackFieldDrops(scrut_place, scrut_ty, pat_idx, bindings, target_depth, 0, tok);
+        try self.emitUnboundLinearUnpackFieldDrops(
+            scrut_place,
+            scrut_ty,
+            pat_idx,
+            col_places,
+            bindings,
+            moved_places,
+            target_depth,
+            0,
+            tok,
+        );
 
         _ = try self.ssa.emitInst(self.cur_bb, .{
             .op = .ghost_storage_move,
             .flags = .{ .has_side_effects = true, .is_synthetic = true },
             .type_id = .unit_ty,
-            .operands = .{ .lhs = scrut_place.asInt(), .rhs = 0 },
+            .operands = .{ .lhs = scrut_place.asInt(), .rhs = 1 },
         }, tok);
     }
 
@@ -10564,17 +11110,23 @@ const MirLowerer = struct {
                 self.active_fsm_arm_storage = if (ctx.arm_storage_locals) |asl| &asl[matched_row.arm_idx] else null;
                 defer self.active_fsm_arm_storage = null;
                 try self.emitPatternBindings(matched_row.bindings, true, false, arm.origin_token);
+                var moved_places: std.ArrayListUnmanaged(PlaceId) = .empty;
+                defer moved_places.deinit(self.allocator);
                 try self.emitPartialVariantWildcardMoves(
                     col_places,
                     col_types,
                     matched_row.bindings,
+                    &moved_places,
                     arm.origin_token,
                 );
+                const eff_root_pat = if (matched_row.root_pat_idx != NONE_U32) matched_row.root_pat_idx else arm.pat_idx;
                 try self.emitLinearUnpackMoveIfApplicable(
                     ctx.scrut_place,
                     ctx.scrut_ty,
-                    arm.pat_idx,
+                    eff_root_pat,
+                    col_places,
                     matched_row.bindings,
+                    &moved_places,
                     arm.origin_token,
                 );
                 try self.recordArmRefBindings(ctx, matched_row.arm_idx, matched_row.bindings);
@@ -10741,17 +11293,26 @@ const MirLowerer = struct {
                     self.active_fsm_arm_storage = if (ctx.arm_storage_locals) |asl| &asl[matched_row.arm_idx] else null;
                     defer self.active_fsm_arm_storage = null;
                     try self.emitPatternBindings(matched_row.bindings, true, false, arm.origin_token);
+                    var moved_places: std.ArrayListUnmanaged(PlaceId) = .empty;
+                    defer moved_places.deinit(self.allocator);
                     try self.emitPartialVariantWildcardMoves(
                         col_places,
                         col_types,
                         matched_row.bindings,
+                        &moved_places,
                         arm.origin_token,
                     );
+                    const eff_root_pat = if (matched_row.root_pat_idx != NONE_U32)
+                        matched_row.root_pat_idx
+                    else
+                        arm.pat_idx;
                     try self.emitLinearUnpackMoveIfApplicable(
                         ctx.scrut_place,
                         ctx.scrut_ty,
-                        arm.pat_idx,
+                        eff_root_pat,
+                        col_places,
                         matched_row.bindings,
+                        &moved_places,
                         arm.origin_token,
                     );
                 }
@@ -10889,11 +11450,13 @@ const MirLowerer = struct {
                         .pats = lhs_pats,
                         .bindings = row.bindings,
                         .arm_idx = row.arm_idx,
+                        .root_pat_idx = row.root_pat_idx,
                     });
                     try expanded_rows.append(m_alloc, .{
                         .pats = rhs_pats,
                         .bindings = row.bindings,
                         .arm_idx = row.arm_idx,
+                        .root_pat_idx = row.root_pat_idx,
                     });
                 } else {
                     try expanded_rows.append(m_alloc, row);
@@ -11100,7 +11663,8 @@ const MirLowerer = struct {
         return best_col;
     }
 
-    /// Materializes deferred `PatBinding`s into SSA variables or address-taken local slots.
+    /// Materializes deferred `PatBinding`s into SSA variables or address-taken local slots
+    /// (emitting by-value loads before `&` / subslice borrows so scalar element copies never conflict with `..&mut`).
     fn emitPatternBindings(
         self: *MirLowerer,
         bindings: []const PatBinding,
@@ -11108,83 +11672,93 @@ const MirLowerer = struct {
         is_in_guard: bool,
         tok: TokenIndex,
     ) !void {
-        for (bindings) |binding| {
-            if (is_in_guard and !binding.is_ref and !binding.is_subslice and !binding.val_ty.isError() and
-                !self.pool.getFlags(binding.val_ty).is_copy)
-            {
-                continue;
-            }
-            const lid = self.mapHirLocal(binding.hir_local_id);
-            if (lid.isNone()) continue;
-            const decl_depth = self.resolveLocalDeclScopeDepth(binding.hir_local_id);
-            if (lid.asInt() < self.body.local_scope_depths.items.len) {
-                self.body.local_scope_depths.items[lid.asInt()] =
-                    @intCast(@min(@max(decl_depth, 1), std.math.maxInt(u16)));
-            }
-            const local_decl = self.body.locals.items[lid.asInt()];
+        for (0..3) |bind_phase| {
+            for (bindings) |binding| {
+                const binding_phase: usize = if (!binding.is_ref and !binding.is_subslice)
+                    0
+                else if (binding.is_ref)
+                    1
+                else
+                    2;
+                if (binding_phase != bind_phase) continue;
 
-            const bound_val = if (binding.is_subslice) blk_subslice: {
-                const peeled = try self.peelAutoDerefPlace(binding.place_id, binding.val_ty);
-                const unwrapped_seq = self.pool.unwrapUnderlyingType(peeled.pointee_ty);
-                const len_val = try self.emitPlaceSequenceLength(peeled.place_id, unwrapped_seq, tok);
-                const lo_c = try self.body.appendConst(.{ .int_val = @as(i128, binding.subslice_lo) });
-                const lo_val = try self.ssa.emitInst(self.cur_bb, .{
-                    .op = .const_scalar,
-                    .flags = .{ .is_synthetic = true },
-                    .type_id = .usize_ty,
-                    .operands = .{ .lhs = lo_c, .rhs = 0 },
-                }, tok);
-                const hi_val: MirValueId = if (binding.subslice_hi_from_end == 0)
-                    len_val
-                else blk_hi: {
-                    const tail_c = try self.body.appendConst(.{ .int_val = @as(i128, binding.subslice_hi_from_end) });
-                    const tail_val = try self.ssa.emitInst(self.cur_bb, .{
+                if (is_in_guard and !binding.is_ref and !binding.is_subslice and !binding.val_ty.isError() and
+                    !self.pool.getFlags(binding.val_ty).is_copy)
+                {
+                    continue;
+                }
+                const lid = self.mapHirLocal(binding.hir_local_id);
+                if (lid.isNone()) continue;
+                const decl_depth = self.resolveLocalDeclScopeDepth(binding.hir_local_id);
+                if (lid.asInt() < self.body.local_scope_depths.items.len) {
+                    self.body.local_scope_depths.items[lid.asInt()] =
+                        @intCast(@min(@max(decl_depth, 1), std.math.maxInt(u16)));
+                }
+                const local_decl = self.body.locals.items[lid.asInt()];
+
+                const bound_val = if (binding.is_subslice) blk_subslice: {
+                    const peeled = try self.peelAutoDerefPlace(binding.place_id, binding.val_ty);
+                    const unwrapped_seq = self.pool.unwrapUnderlyingType(peeled.pointee_ty);
+                    const len_val = try self.emitPlaceSequenceLength(peeled.place_id, unwrapped_seq, tok);
+                    const lo_c = try self.body.appendConst(.{ .int_val = @as(i128, binding.subslice_lo) });
+                    const lo_val = try self.ssa.emitInst(self.cur_bb, .{
                         .op = .const_scalar,
                         .flags = .{ .is_synthetic = true },
                         .type_id = .usize_ty,
-                        .operands = .{ .lhs = tail_c, .rhs = 0 },
+                        .operands = .{ .lhs = lo_c, .rhs = 0 },
                     }, tok);
-                    break :blk_hi try self.ssa.emitInst(self.cur_bb, .{
-                        .op = .bin_op,
-                        .flags = .{ .is_synthetic = true },
-                        .aux_u16 = @backingInt(BinOpKind.sub_wrap),
-                        .type_id = .usize_ty,
-                        .operands = .{ .lhs = len_val.asInt(), .rhs = tail_val.asInt() },
-                    }, tok);
-                };
-                break :blk_subslice try self.emitSubsliceFromPlace(
-                    peeled.place_id,
-                    unwrapped_seq,
-                    local_decl.type_id,
-                    lo_val,
-                    hi_val,
-                    false,
-                    tok,
-                );
-            } else if (binding.is_ref)
-                try self.ssa.emitInst(self.cur_bb, .{
-                    .op = .place_addr,
-                    .type_id = local_decl.type_id,
-                    .operands = .{
-                        .lhs = binding.place_id.asInt(),
-                        .rhs = @intFromBool(binding.is_mut and !is_in_guard),
-                    },
-                }, tok)
-            else
-                try self.loadPlaceValue(binding.place_id, binding.val_ty, tok, is_move_allowed);
+                    const hi_val: MirValueId = if (binding.subslice_hi_from_end == 0)
+                        len_val
+                    else blk_hi: {
+                        const tail_c = try self.body.appendConst(.{ .int_val = @as(i128, binding.subslice_hi_from_end) });
+                        const tail_val = try self.ssa.emitInst(self.cur_bb, .{
+                            .op = .const_scalar,
+                            .flags = .{ .is_synthetic = true },
+                            .type_id = .usize_ty,
+                            .operands = .{ .lhs = tail_c, .rhs = 0 },
+                        }, tok);
+                        break :blk_hi try self.ssa.emitInst(self.cur_bb, .{
+                            .op = .bin_op,
+                            .flags = .{ .is_synthetic = true },
+                            .aux_u16 = @backingInt(BinOpKind.sub_wrap),
+                            .type_id = .usize_ty,
+                            .operands = .{ .lhs = len_val.asInt(), .rhs = tail_val.asInt() },
+                        }, tok);
+                    };
+                    break :blk_subslice try self.emitSubsliceFromPlace(
+                        peeled.place_id,
+                        unwrapped_seq,
+                        local_decl.type_id,
+                        lo_val,
+                        hi_val,
+                        false,
+                        tok,
+                    );
+                } else if (binding.is_ref)
+                    try self.ssa.emitInst(self.cur_bb, .{
+                        .op = .place_addr,
+                        .type_id = local_decl.type_id,
+                        .operands = .{
+                            .lhs = binding.place_id.asInt(),
+                            .rhs = @intFromBool(binding.is_mut and !is_in_guard),
+                        },
+                    }, tok)
+                else
+                    try self.loadPlaceValue(binding.place_id, binding.val_ty, tok, is_move_allowed);
 
-            if (local_decl.flags().is_address_taken) {
-                const dst_place = try self.makePlace(lid, &.{});
-                try self.markStorageInitAtDepth(lid, decl_depth, tok);
-                try self.emitZeroPadIfRequired(dst_place, local_decl.type_id, tok);
-                _ = try self.ssa.emitInst(self.cur_bb, .{
-                    .op = .place_store,
-                    .flags = .{ .has_side_effects = true, .is_synthetic = true },
-                    .type_id = .unit_ty,
-                    .operands = .{ .lhs = dst_place.asInt(), .rhs = bound_val.asInt() },
-                }, tok);
-            } else {
-                try self.ssa.writeVariable(lid.asInt(), self.cur_bb, bound_val);
+                if (local_decl.flags().is_address_taken) {
+                    const dst_place = try self.makePlace(lid, &.{});
+                    try self.markStorageInitAtDepth(lid, decl_depth, tok);
+                    try self.emitZeroPadIfRequired(dst_place, local_decl.type_id, tok);
+                    _ = try self.ssa.emitInst(self.cur_bb, .{
+                        .op = .place_store,
+                        .flags = .{ .has_side_effects = true, .is_synthetic = true },
+                        .type_id = .unit_ty,
+                        .operands = .{ .lhs = dst_place.asInt(), .rhs = bound_val.asInt() },
+                    }, tok);
+                } else {
+                    try self.ssa.writeVariable(lid.asInt(), self.cur_bb, bound_val);
+                }
             }
         }
     }
@@ -11206,9 +11780,7 @@ const MirLowerer = struct {
         const projs_b = self.body.getPlaceProjections(place_b);
         const common_len = @min(projs_a.len, projs_b.len);
         for (0..common_len) |proj_i| {
-            if (projs_a[proj_i].kind != projs_b[proj_i].kind or
-                projs_a[proj_i].payload != projs_b[proj_i].payload)
-            {
+            if (!self.areProjectionsEquivalent(projs_a[proj_i], projs_b[proj_i])) {
                 return false;
             }
         }
@@ -11225,9 +11797,7 @@ const MirLowerer = struct {
         const common_len = @min(col_projs.len, mov_projs.len);
         var has_shared_downcast = false;
         for (0..common_len) |proj_i| {
-            if (col_projs[proj_i].kind != mov_projs[proj_i].kind or
-                col_projs[proj_i].payload != mov_projs[proj_i].payload)
-            {
+            if (!self.areProjectionsEquivalent(col_projs[proj_i], mov_projs[proj_i])) {
                 break;
             }
             if (col_projs[proj_i].kind == .downcast) {
@@ -11280,6 +11850,7 @@ const MirLowerer = struct {
         col_places: []const PlaceId,
         col_types: []const TypeId,
         bindings: []const PatBinding,
+        moved_places: *std.ArrayListUnmanaged(PlaceId),
         tok: TokenIndex,
     ) anyerror!void {
         if (col_places.len == 0 or bindings.len == 0) return;
@@ -11301,9 +11872,6 @@ const MirLowerer = struct {
             self.active_cond_scope_depth
         else
             self.scope_depth;
-
-        var moved_places: std.ArrayListUnmanaged(PlaceId) = .empty;
-        defer moved_places.deinit(self.allocator);
 
         for (col_places, 0..) |col_place, col_i| {
             const col_ty = col_types[col_i];
@@ -11485,6 +12053,7 @@ const MirLowerer = struct {
                         .pats = next_pats,
                         .bindings = row.bindings,
                         .arm_idx = row.arm_idx,
+                        .root_pat_idx = row.root_pat_idx,
                     });
                 } else {
                     const pat = self.hir_store.patterns.items[pat_idx];
@@ -11499,11 +12068,18 @@ const MirLowerer = struct {
                             .pats = next_pats,
                             .bindings = row.bindings,
                             .arm_idx = row.arm_idx,
+                            .root_pat_idx = row.root_pat_idx,
                         });
                     }
                 }
             }
 
+            try self.active_match_specs.append(self.allocator, .{
+                .place_id = pivot_place,
+                .kind = .variant_tag,
+                .val = @as(i128, tag_ord),
+            });
+            defer _ = self.active_match_specs.pop();
             try self.compileDecisionMatrix(
                 ctx,
                 next_places,
@@ -11533,6 +12109,7 @@ const MirLowerer = struct {
                     .pats = next_pats,
                     .bindings = row.bindings,
                     .arm_idx = row.arm_idx,
+                    .root_pat_idx = row.root_pat_idx,
                 });
             }
         }
@@ -11584,9 +12161,16 @@ const MirLowerer = struct {
                         .pats = next_pats,
                         .bindings = row.bindings,
                         .arm_idx = row.arm_idx,
+                        .root_pat_idx = row.root_pat_idx,
                     });
                 }
             }
+            try self.active_match_specs.append(self.allocator, .{
+                .place_id = pivot_place,
+                .kind = .bool_val,
+                .val = @intFromBool(target_bool),
+            });
+            defer _ = self.active_match_specs.pop();
             try self.compileDecisionMatrix(
                 ctx,
                 next_places,
@@ -11693,9 +12277,16 @@ const MirLowerer = struct {
                             .pats = next_pats,
                             .bindings = row.bindings,
                             .arm_idx = row.arm_idx,
+                            .root_pat_idx = row.root_pat_idx,
                         });
                     }
                 }
+                try self.active_match_specs.append(self.allocator, .{
+                    .place_id = pivot_place,
+                    .kind = .int_val,
+                    .val = cval,
+                });
+                defer _ = self.active_match_specs.pop();
                 try self.compileDecisionMatrix(
                     ctx,
                     next_places,
@@ -11856,6 +12447,7 @@ const MirLowerer = struct {
                         .pats = next_pats,
                         .bindings = row.bindings,
                         .arm_idx = row.arm_idx,
+                        .root_pat_idx = row.root_pat_idx,
                     });
                 }
             }
@@ -11878,6 +12470,7 @@ const MirLowerer = struct {
                     .pats = next_pats,
                     .bindings = row.bindings,
                     .arm_idx = row.arm_idx,
+                    .root_pat_idx = row.root_pat_idx,
                 });
             }
         }
@@ -11954,6 +12547,7 @@ const MirLowerer = struct {
                     .pats = next_pats,
                     .bindings = row.bindings,
                     .arm_idx = row.arm_idx,
+                    .root_pat_idx = row.root_pat_idx,
                 });
             }
         }
@@ -12096,6 +12690,7 @@ const MirLowerer = struct {
                         .pats = next_pats,
                         .bindings = row.bindings,
                         .arm_idx = row.arm_idx,
+                        .root_pat_idx = row.root_pat_idx,
                     });
                     continue;
                 }
@@ -12143,9 +12738,16 @@ const MirLowerer = struct {
                     .pats = next_pats,
                     .bindings = next_bindings,
                     .arm_idx = row.arm_idx,
+                    .root_pat_idx = row.root_pat_idx,
                 });
             }
 
+            try self.active_match_specs.append(self.allocator, .{
+                .place_id = pivot_place,
+                .kind = .slice_len,
+                .val = @as(i128, concrete_len),
+            });
+            defer _ = self.active_match_specs.pop();
             try self.compileDecisionMatrix(ctx, next_places, next_types, child_rows.items, tok);
         }
 
@@ -12213,6 +12815,7 @@ const MirLowerer = struct {
                     .pats = next_pats,
                     .bindings = row.bindings,
                     .arm_idx = row.arm_idx,
+                    .root_pat_idx = row.root_pat_idx,
                 });
                 continue;
             }
@@ -12259,6 +12862,7 @@ const MirLowerer = struct {
                 .pats = next_pats,
                 .bindings = next_bindings,
                 .arm_idx = row.arm_idx,
+                .root_pat_idx = row.root_pat_idx,
             });
         }
 

@@ -2198,6 +2198,28 @@ comptime {
     std.debug.assert(STD_CORE_CANONICAL_MODULES.len == 53);
 }
 
+/// `.std_core` trait method names excluded from eager broadcast trait-impl indexing (`O(1)` lookup).
+const DEFERRED_STD_TRAIT_METHOD_MAP = std.StaticStringMap(void).initComptime(.{
+    .{ "apply_cli_flag", {} },
+    .{ "arbitrary", {} },
+    .{ "deserialize", {} },
+    .{ "fill_bytes", {} },
+    .{ "flush", {} },
+    .{ "fmt", {} },
+    .{ "fmt_debug", {} },
+    .{ "hash", {} },
+    .{ "next_u64", {} },
+    .{ "parse_cli_flag", {} },
+    .{ "parse_cli_str", {} },
+    .{ "read", {} },
+    .{ "seed_from_u64", {} },
+    .{ "seek", {} },
+    .{ "serialize", {} },
+    .{ "shrink", {} },
+    .{ "source", {} },
+    .{ "write", {} },
+});
+
 /// Configuration for `CompilerDb.discoverAndMountReachableUseGraph` (`DR-30` `ADR-30A`–`ADR-30B`).
 pub const UseGraphMountOptions = struct {
     /// Optional Zig `Io` handle for host filesystem reads and `verifyExactDiskPathCase`.
@@ -2244,6 +2266,20 @@ inline fn getTokenLexeme(
 /// Returns `true` if `kind` is an identifier token (`.ident`, `.type_ident`, or `.const_ident`).
 inline fn isIdentifierTokenKind(kind: TokenKind) bool {
     return kind == .ident or kind == .type_ident or kind == .const_ident;
+}
+
+/// Normalizes `\` separators to `/` and lowercases any leading ASCII Windows drive prefix (`D:/` -> `d:/`).
+fn normalizeDbPathInPlace(path_buf: []u8) void {
+    for (path_buf) |*byte_ptr| {
+        if (byte_ptr.* == '\\') byte_ptr.* = '/';
+    }
+    if (path_buf.len >= 2 and std.ascii.isAlphabetic(path_buf[0]) and path_buf[1] == ':') {
+        path_buf[0] = std.ascii.toLower(path_buf[0]);
+    } else if (path_buf.len >= 6 and std.mem.startsWith(u8, path_buf, "//?/") and
+        std.ascii.isAlphabetic(path_buf[4]) and path_buf[5] == ':')
+    {
+        path_buf[4] = std.ascii.toLower(path_buf[4]);
+    }
 }
 
 /// Resolves a revision-invariant `SymbolId` identifying the nominal/module container owning `scope_id`.
@@ -6860,9 +6896,7 @@ pub const CompilerDb = struct {
     pub fn setPackageSourceRoot(self: *CompilerDb, pkg_id: PackageId, src_root: []const u8) !void {
         var norm_buf = try self.allocator.dupe(u8, src_root);
         errdefer self.allocator.free(norm_buf);
-        for (norm_buf) |*byte_ptr| {
-            if (byte_ptr.* == '\\') byte_ptr.* = '/';
-        }
+        normalizeDbPathInPlace(norm_buf);
         while (norm_buf.len > 1 and norm_buf[norm_buf.len - 1] == '/') {
             const trimmed = try self.allocator.dupe(u8, norm_buf[0 .. norm_buf.len - 1]);
             self.allocator.free(norm_buf);
@@ -8192,9 +8226,7 @@ pub const CompilerDb = struct {
     pub fn setFilePath(self: *CompilerDb, file_id: FileId, path: []const u8) !void {
         const cloned_path = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(cloned_path);
-        for (cloned_path) |*byte_ptr| {
-            if (byte_ptr.* == '\\') byte_ptr.* = '/';
-        }
+        normalizeDbPathInPlace(cloned_path);
         if (try self.file_paths.fetchPut(self.allocator, file_id.asInt(), cloned_path)) |prev_kv| {
             self.allocator.free(prev_kv.value);
         }
@@ -10794,25 +10826,7 @@ pub const CompilerDb = struct {
                 for (self.symbol_table.getScopeMembers(sym_rec.target_scope)) |m_idx| {
                     const m_sym = self.symbol_table.getSymbol(m_idx).*;
                     if (m_sym.kind == .fn_sym and !m_sym.name.isNone()) {
-                        if (std.mem.eql(u8, m_sym.name_text, "serialize") or
-                            std.mem.eql(u8, m_sym.name_text, "deserialize") or
-                            std.mem.eql(u8, m_sym.name_text, "arbitrary") or
-                            std.mem.eql(u8, m_sym.name_text, "shrink") or
-                            std.mem.eql(u8, m_sym.name_text, "parse_cli_str") or
-                            std.mem.eql(u8, m_sym.name_text, "apply_cli_flag") or
-                            std.mem.eql(u8, m_sym.name_text, "parse_cli_flag") or
-                            std.mem.eql(u8, m_sym.name_text, "read") or
-                            std.mem.eql(u8, m_sym.name_text, "write") or
-                            std.mem.eql(u8, m_sym.name_text, "flush") or
-                            std.mem.eql(u8, m_sym.name_text, "seek") or
-                            std.mem.eql(u8, m_sym.name_text, "next_u64") or
-                            std.mem.eql(u8, m_sym.name_text, "fill_bytes") or
-                            std.mem.eql(u8, m_sym.name_text, "seed_from_u64") or
-                            std.mem.eql(u8, m_sym.name_text, "source") or
-                            std.mem.eql(u8, m_sym.name_text, "fmt") or
-                            std.mem.eql(u8, m_sym.name_text, "fmt_debug") or
-                            std.mem.eql(u8, m_sym.name_text, "hash"))
-                        {
+                        if (DEFERRED_STD_TRAIT_METHOD_MAP.has(m_sym.name_text)) {
                             continue;
                         }
                         try trait_method_names.put(allocator, m_sym.name.asInt(), {});
@@ -15207,6 +15221,7 @@ pub const CompilerDb = struct {
                 checker.is_stdlib_file = is_stdlib;
                 checker.is_internal_core = is_core_allowed;
 
+                var extract_def = def_id;
                 if (def_sig.kind == .extern_static or def_sig.kind == .ffi_extern_block) {
                     // Prototype-only foreign static/block declarations carry no body block.
                 } else if (!def_sig.symbol_index.isNone() and
@@ -15315,6 +15330,7 @@ pub const CompilerDb = struct {
                             }
                         }
                         checker.checkDefBody(target_check_def) catch return error.OutOfMemory;
+                        extract_def = target_check_def;
                     } else {
                         checker.checkDefBody(def_id) catch return error.OutOfMemory;
                     }
@@ -15329,8 +15345,9 @@ pub const CompilerDb = struct {
                 body_err_count = body_sink.error_count;
                 body_warn_count = body_sink.warning_count;
 
-                var body_st = checker.extractBodySemanticSideTables(self.allocator, def_id) catch
+                var body_st = checker.extractBodySemanticSideTables(self.allocator, extract_def) catch
                     return error.OutOfMemory;
+                body_st.def_id = def_id;
                 errdefer body_st.deinit();
                 body_st.ast_fingerprint = parsed_ptr.ast_fingerprint;
 
@@ -15375,6 +15392,38 @@ pub const CompilerDb = struct {
                         if (body_st.attr_instances.len > 0) self.allocator.free(body_st.attr_instances);
                         body_st.attr_instances = merged_attrs.toOwnedSlice(self.allocator) catch
                             return error.OutOfMemory;
+                        if (body_st.impl_target_tables.count() > 0) {
+                            var sub_it = body_st.impl_target_tables.valueIterator();
+                            while (sub_it.next()) |ord_st_ptr| {
+                                var sub_attrs: std.ArrayListUnmanaged(type_system.AttrInstance) = .empty;
+                                errdefer {
+                                    for (sub_attrs.items) |attr_item| {
+                                        if (attr_item.fields.len > 0) self.allocator.free(attr_item.fields);
+                                    }
+                                    sub_attrs.deinit(self.allocator);
+                                }
+                                for (body_st.attr_instances) |src_attr| {
+                                    const duped = self.allocator.dupe(
+                                        type_system.AttrFieldInit,
+                                        src_attr.fields,
+                                    ) catch return error.OutOfMemory;
+                                    var cloned = src_attr;
+                                    cloned.fields = duped;
+                                    sub_attrs.append(self.allocator, cloned) catch {
+                                        if (duped.len > 0) self.allocator.free(duped);
+                                        return error.OutOfMemory;
+                                    };
+                                }
+                                for (ord_st_ptr.*.attr_instances) |old_sub_attr| {
+                                    if (old_sub_attr.fields.len > 0) self.allocator.free(old_sub_attr.fields);
+                                }
+                                if (ord_st_ptr.*.attr_instances.len > 0) {
+                                    self.allocator.free(ord_st_ptr.*.attr_instances);
+                                }
+                                ord_st_ptr.*.attr_instances = sub_attrs.toOwnedSlice(self.allocator) catch
+                                    return error.OutOfMemory;
+                            }
+                        }
                     }
                 }
 
@@ -19034,6 +19083,7 @@ pub const CompilerDb = struct {
 
         // Mark trait import if `sym_idx` is a method declared inside a `.trait_scope`:
         const srec = self.symbol_table.getSymbol(sym_idx).*;
+        if (srec.kind == .local_let_sym or srec.kind == .local_var_sym or srec.kind == .param_sym) return;
         if (!srec.scope_id.isNone() and srec.scope_id.asInt() < self.symbol_table.scope_arena.countScopes()) {
             const sc = self.symbol_table.scope_arena.getScope(srec.scope_id);
             if (sc.kind == .trait_scope and !sc.owner_def_id.isNone()) {

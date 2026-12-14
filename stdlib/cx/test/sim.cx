@@ -702,6 +702,82 @@ fn raw_bytes_view(ptr: *u8, len: usize, /): &[u8] {
     }
 }
 
+/| Executes a single `SimWorld` pass and returns `(final_digest, alloc_count, prefix_digests)` or `SimViolation`.
+@std_cap_boundary(clears: [unsafe_op])
+fn execute_single_sim_pass(
+    cfg: SimConfig,
+    fail_alloc_idx: u64,
+    reference_digests: &[u64],
+    body: ||,
+    /,
+): (u64, u64, Vec[u64])!SimViolation {
+    reset_and_release_tls_scratch_arenas();
+    var world = SimWorld.new(cfg, fail_alloc_idx: fail_alloc_idx);
+    if not reference_digests.is_empty() {
+        enter_alloc_exempt();
+        world.expected_digests.extend_from_slice(reference_digests);
+        exit_alloc_exempt();
+    }
+
+    let prev_world: *mut SimWorld = active_sim_world_ptr();
+    set_active_sim_world_ptr(&raw mut world);
+    configure_sim_fault_allocator(
+        fail_alloc_idx,
+        hook_ctx: (&raw mut world) as *mut opaque,
+        on_alloc_event: .Some(sim_alloc_event_cb),
+    );
+    let sim_rng_seed: u64 = if cfg.seed == 0_u64 => 0x9E37_79B9_7F4A_7C15_u64 else cfg.seed;
+    with context.rng_seed = sim_rng_seed {
+        with context.reactor = world.as_reactor() {
+            with context.reactor_ctx = world.as_reactor_ctx() {
+                body();
+            }
+        }
+    }
+
+    reset_and_release_tls_scratch_arenas();
+    let stats: AllocStats = snapshot_alloc_telemetry();
+    disable_alloc_telemetry();
+    set_active_sim_world_ptr(prev_world);
+
+    if world.has_digest_mismatch {
+        return .Err(
+            .NondeterminismDetected {
+                alloc_or_step_idx: world.mismatch_idx,
+                expected_digest: world.mismatch_expected,
+                actual_digest: world.mismatch_actual,
+            },
+        );
+    }
+    if world.step_budget_exceeded {
+        return .Err(.StepBudgetExceeded { max_steps: cfg.max_steps });
+    }
+    if world.blocked_tasks > 0_u32 and world.runnable.is_empty() and world.timers.is_empty() {
+        return .Err(
+            .Deadlock {
+                blocked_tasks: world.blocked_tasks,
+                virtual_ns: world.monotonic_ns,
+            },
+        );
+    }
+    let unclosed_fds: u32 = world.count_unclosed_fds();
+    if stats.live_system_blocks != 0_u64 or stats.live_arena_slabs != 0_u64 or unclosed_fds != 0_u32 {
+        return .Err(
+            .LinearOrMemoryLeak {
+                live_system_blocks: stats.live_system_blocks as usize,
+                live_arena_slabs: stats.live_arena_slabs as usize,
+                unclosed_fds,
+            },
+        );
+    }
+
+    enter_alloc_exempt();
+    var captured_prefixes = Vec[u64].with_capacity(world.prefix_digests.len());
+    captured_prefixes.extend_from_slice(world.prefix_digests.as_slice());
+    exit_alloc_exempt();
+    .Ok((world.exec_digest, stats.alloc_seq, own captured_prefixes))
+}
+
 // ------------------------------------- PUBLIC API --------------------------------------
 impl SimPrng {
     /| Expands `seed` via 4 `SplitMix64` rounds into a non-zero 256-bit `Xoshiro256**` generator.
@@ -769,7 +845,13 @@ impl SimPrng {
 
 impl SimWorld {
     /| Constructs an isolated `SimWorld` seeded from `cfg` with PCT priority-drop points initialized.
-    pub fn new(cfg: SimConfig, /, *, est_steps: u64 = 256, fail_alloc_idx: u64 = u64.MAX): SimWorld {
+    pub fn new(
+        cfg: SimConfig,
+        /,
+        *,
+        est_steps: u64 = 256,
+        fail_alloc_idx: u64 = u64.MAX,
+    ): SimWorld {
         enter_alloc_exempt();
         defer exit_alloc_exempt();
         var prng = SimPrng.from_seed(cfg.seed);
@@ -2202,82 +2284,6 @@ pub fn with_active_world[R](body: |&mut SimWorld|: R, /): R? {
         &mut world_ptr.*
     };
     .Some(body(world))
-}
-
-/| Executes a single `SimWorld` pass and returns `(final_digest, alloc_count, prefix_digests)` or `SimViolation`.
-@std_cap_boundary(clears: [unsafe_op])
-fn execute_single_sim_pass(
-    cfg: SimConfig,
-    fail_alloc_idx: u64,
-    reference_digests: &[u64],
-    body: ||,
-    /,
-): (u64, u64, Vec[u64])!SimViolation {
-    reset_and_release_tls_scratch_arenas();
-    var world = SimWorld.new(cfg, fail_alloc_idx: fail_alloc_idx);
-    if not reference_digests.is_empty() {
-        enter_alloc_exempt();
-        world.expected_digests.extend_from_slice(reference_digests);
-        exit_alloc_exempt();
-    }
-
-    let prev_world: *mut SimWorld = active_sim_world_ptr();
-    set_active_sim_world_ptr(&raw mut world);
-    configure_sim_fault_allocator(
-        fail_alloc_idx,
-        hook_ctx: (&raw mut world) as *mut opaque,
-        on_alloc_event: .Some(sim_alloc_event_cb),
-    );
-    let sim_rng_seed: u64 = if cfg.seed == 0_u64 => 0x9E37_79B9_7F4A_7C15_u64 else cfg.seed;
-    with context.rng_seed = sim_rng_seed {
-        with context.reactor = world.as_reactor() {
-            with context.reactor_ctx = world.as_reactor_ctx() {
-                body();
-            }
-        }
-    }
-
-    reset_and_release_tls_scratch_arenas();
-    let stats: AllocStats = snapshot_alloc_telemetry();
-    disable_alloc_telemetry();
-    set_active_sim_world_ptr(prev_world);
-
-    if world.has_digest_mismatch {
-        return .Err(
-            .NondeterminismDetected {
-                alloc_or_step_idx: world.mismatch_idx,
-                expected_digest: world.mismatch_expected,
-                actual_digest: world.mismatch_actual,
-            },
-        );
-    }
-    if world.step_budget_exceeded {
-        return .Err(.StepBudgetExceeded { max_steps: cfg.max_steps });
-    }
-    if world.blocked_tasks > 0_u32 and world.runnable.is_empty() and world.timers.is_empty() {
-        return .Err(
-            .Deadlock {
-                blocked_tasks: world.blocked_tasks,
-                virtual_ns: world.monotonic_ns,
-            },
-        );
-    }
-    let unclosed_fds: u32 = world.count_unclosed_fds();
-    if stats.live_system_blocks != 0_u64 or stats.live_arena_slabs != 0_u64 or unclosed_fds != 0_u32 {
-        return .Err(
-            .LinearOrMemoryLeak {
-                live_system_blocks: stats.live_system_blocks as usize,
-                live_arena_slabs: stats.live_arena_slabs as usize,
-                unclosed_fds,
-            },
-        );
-    }
-
-    enter_alloc_exempt();
-    var captured_prefixes = Vec[u64].with_capacity(world.prefix_digests.len());
-    captured_prefixes.extend_from_slice(world.prefix_digests.as_slice());
-    exit_alloc_exempt();
-    .Ok((world.exec_digest, stats.alloc_seq, own captured_prefixes))
 }
 
 /| Runs `body` inside `SimWorld` with determinism replay and `0..N_alloc` countdown OOM verification.

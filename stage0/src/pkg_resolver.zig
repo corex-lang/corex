@@ -765,7 +765,7 @@ fn isHexGitOid40(raw_str: []const u8) bool {
     return true;
 }
 
-/// Detects entry `.cx` relative paths (`src/root.cx`, `src/lib.cx`, `root.cx`, `src/main.cx`, `main.cx`) from `manifest` & `entries`.
+/// Detects entry `.cx` relative paths (`src/lib.cx`, `lib.cx`, `src/main.cx`, `main.cx`) from `manifest` & `entries`.
 fn detectEntryRelPathsFromList(
     allocator: std.mem.Allocator,
     arena: *BumpArena,
@@ -800,12 +800,8 @@ fn detectEntryRelPathsFromList(
         if (lib_rel == null) {
             if (path_set.contains("src/lib.cx")) {
                 lib_rel = "src/lib.cx";
-            } else if (path_set.contains("src/root.cx")) {
-                lib_rel = "src/root.cx";
             } else if (path_set.contains("lib.cx")) {
                 lib_rel = "lib.cx";
-            } else if (path_set.contains("root.cx")) {
-                lib_rel = "root.cx";
             }
         }
         if (bin_rel == null) {

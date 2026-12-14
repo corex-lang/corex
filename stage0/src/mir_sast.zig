@@ -5568,6 +5568,7 @@ fn buildMovePathTrie(
         var cur_id = MovePathId.fromInt(place_rec.base);
         var cur_ty = body.locals.items[place_rec.base].type_id;
         var is_partial = false;
+        var has_collapsed = false;
         var is_behind_shared = false;
         var is_deref_raw = false;
         var active_subst: type_system.NominalTypeSubst = .{};
@@ -5612,14 +5613,31 @@ fn buildMovePathTrie(
                 &active_soa_field,
             );
 
-            // Dynamic `.index` collapses into parent with `is_partial = true`:
-            if (proj.kind == .index) {
+            // Dynamic `.index` sets `is_partial = true` and steps into a wildcard `.index` (`ord = 0`) node
+            // on safe slices/arrays so disjoint `.struct_ty`/`.tuple_ty` fields (`slice[i].a` vs. `slice[j].b`) remain distinct:
+            if (has_collapsed) {
                 is_partial = true;
                 continue;
             }
-            if (is_partial) continue;
+            if (proj.kind == .index) {
+                is_partial = true;
+                if (!unwrapped_before.isError() and pool.getNode(unwrapped_before).tag == .raw_ptr_ty) {
+                    has_collapsed = true;
+                    continue;
+                }
+            } else if (is_partial) {
+                const can_split_indexed_field = proj.kind == .field and !has_downcast and !has_soa_elem and
+                    !unwrapped_before.isError() and pool.getNode(unwrapped_before).tag != .union_ty;
+                if (!can_split_indexed_field) {
+                    has_collapsed = true;
+                    continue;
+                }
+            }
 
-            const ord_u16: u16 = @intCast(@min(proj.payload, std.math.maxInt(u16)));
+            const ord_u16: u16 = if (proj.kind == .index)
+                0
+            else
+                @intCast(@min(proj.payload, std.math.maxInt(u16)));
             const kind_raw: u8 = @backingInt(proj.kind);
 
             var matched_child: MovePathId = .none;
@@ -5695,6 +5713,7 @@ fn buildMovePathTrie(
                         cur_id = matched_child;
                     } else {
                         is_partial = true;
+                        has_collapsed = true;
                     }
                 } else if (total_fields == 0 and node_list.items.len < MAX_MOVE_PATHS) {
                     const new_id = MovePathId.fromInt(@intCast(node_list.items.len));
@@ -5720,6 +5739,7 @@ fn buildMovePathTrie(
                     cur_id = new_id;
                 } else {
                     is_partial = true;
+                    has_collapsed = true;
                 }
             } else if (node_list.items.len < MAX_MOVE_PATHS) {
                 const new_id = MovePathId.fromInt(@intCast(node_list.items.len));
@@ -5745,6 +5765,7 @@ fn buildMovePathTrie(
                 cur_id = new_id;
             } else {
                 is_partial = true;
+                has_collapsed = true;
             }
         }
 
@@ -6469,6 +6490,60 @@ fn isPureBorrowedRefOrSliceType(pool: *const InternPool, sym_table: *const Symbo
     return has_borrowed_leaf;
 }
 
+/// Extracts the `&mut [T]` source `PlaceId` loaded by `subslice_make` / `slice_split_at` when reborrowing a mutable slice place.
+fn resolveSubsliceSourcePlace(pool: *const InternPool, body: *const MirBody, inst: MirInst) ?PlaceId {
+    if (inst.op != .intrinsic_op) return null;
+    const ikind: MirIntrinsicKind = @fromBackingInt(inst.aux_u16);
+    if (ikind != .subslice_make and ikind != .slice_split_at) return null;
+    if (inst.operands.rhs < 1 or inst.operands.lhs >= body.extra_args.items.len) return null;
+    const src_val = peelCopyValId(body, body.extra_args.items[inst.operands.lhs]);
+    if (src_val >= body.insts.len) return null;
+    const src_inst = body.getInst(MirValueId.fromInt(src_val));
+    if (src_inst.op != .place_load or src_inst.operands.lhs >= body.places.items.len) return null;
+    const src_pl = PlaceId.fromInt(src_inst.operands.lhs);
+    if (!isMutSubsliceResultType(pool, src_inst.type_id)) {
+        const pl_rec = body.places.items[src_pl.asInt()];
+        const projs = body.getPlaceProjections(src_pl);
+        const is_deref_mut_slice = projs.len > 0 and projs[0].kind == .deref and
+            pl_rec.base < body.locals.items.len and
+            isSafeMutSliceRefBase(pool, body.locals.items[pl_rec.base].type_id);
+        if (!is_deref_mut_slice) return null;
+    }
+    return src_pl;
+}
+
+/// Returns `true` when `raw_ty` is a bare raw pointer (`*T` / `*mut T`) or `Option`/`Result` wrapper over one without safe references.
+fn isBareOrWrappedRawPtrType(pool: *const InternPool, sym_table: *const SymbolTable, raw_ty: TypeId, depth: u8) bool {
+    if (raw_ty.isError() or depth > 8) return false;
+    const unwrapped = pool.unwrapUnderlyingType(raw_ty);
+    if (unwrapped.isPrimitiveOrSentinel()) return false;
+    const node = pool.getNode(unwrapped);
+    return switch (node.tag) {
+        .raw_ptr_ty => true,
+        .optional_ty => isBareOrWrappedRawPtrType(pool, sym_table, TypeId.fromInt(node.lhs), depth + 1),
+        .result_ty => isBareOrWrappedRawPtrType(pool, sym_table, TypeId.fromInt(node.lhs), depth + 1) and
+            !hasProvenanceCarrier(pool, sym_table, TypeId.fromInt(node.rhs)),
+        else => false,
+    };
+}
+
+/// Returns `true` if `raw_ty` unwraps to `&mut [T]` / `&mut T` or a tuple of `&mut [T]` (`slice_split_at`).
+fn isMutSubsliceResultType(pool: *const InternPool, raw_ty: TypeId) bool {
+    if (raw_ty.isError() or raw_ty.isPrimitiveOrSentinel()) return false;
+    const unwrapped = pool.unwrapUnderlyingType(raw_ty);
+    if (unwrapped.isError() or unwrapped.isPrimitiveOrSentinel()) return false;
+    const node = pool.getNode(unwrapped);
+    if (node.tag == .mut_ref_ty) return true;
+    if (node.tag == .tuple_ty) {
+        const elems = pool.getTupleElements(unwrapped);
+        if (elems.len > 0) {
+            const elem0 = pool.unwrapUnderlyingType(TypeId.fromInt(elems[0]));
+            return !elem0.isError() and !elem0.isPrimitiveOrSentinel() and pool.getNode(elem0).tag == .mut_ref_ty;
+        }
+    }
+    return false;
+}
+
 /// Bounded recursive helper verifying `raw_ty` is `Copy` with zero inline array/container storage.
 fn isPureBorrowedViewLeafOrWrapper(
     pool: *const InternPool,
@@ -6727,9 +6802,23 @@ fn computeBodyProvenanceAndNllHorizonExt(
 
     for (dom.rpo_blocks) |bb_idx| {
         const bb_id = MirBlockId.fromInt(bb_idx);
+        var active_match_guard_opens: u32 = 0;
         for (body.getBlockInsts(bb_id)) |inst_val| {
             const inst = body.getInst(inst_val);
             const tok = body.origin_tokens.items[inst_val.asInt()];
+            if (inst.op == .ghost_access_let and
+                inst.operands.rhs == @backingInt(mir.GhostBorrowKind.match_guard))
+            {
+                active_match_guard_opens += 1;
+            } else if (inst.op == .ghost_access_end and inst.operands.lhs < inst_count) {
+                const open_inst = body.getInst(MirValueId.fromInt(inst.operands.lhs));
+                if (open_inst.op == .ghost_access_let and
+                    open_inst.operands.rhs == @backingInt(mir.GhostBorrowKind.match_guard) and
+                    active_match_guard_opens > 0)
+                {
+                    active_match_guard_opens -= 1;
+                }
+            }
             if (((inst.op == .place_addr and inst.operands.rhs < 2) or inst.op == .soa_column_slice) and
                 inst.operands.lhs < trie.place_map.len)
             {
@@ -6761,6 +6850,38 @@ fn computeBodyProvenanceAndNllHorizonExt(
                     tok,
                 );
                 inst_minted_loan[inst_val.asInt()] = lid_idx;
+            } else if (resolveSubsliceSourcePlace(pool, body, inst)) |sub_src_pl| {
+                const src_val = peelCopyValId(body, body.extra_args.items[inst.operands.lhs]);
+                if (src_val < inst_count and
+                    inst_minted_loan[src_val] == mir.NONE_U32 and
+                    sub_src_pl.asInt() < trie.place_map.len)
+                {
+                    const lookup = trie.place_map[sub_src_pl.asInt()];
+                    var scratch_bits = detectContextScratchAccess(body, pool, sym_table, sub_src_pl);
+                    if (scratch_bits == 0 and param0_scratch_seed != 0 and last_arg_loc > 0 and
+                        body.places.items[sub_src_pl.asInt()].base == last_arg_loc and
+                        isArenaType(pool, sym_table, body.locals.items[last_arg_loc].type_id))
+                    {
+                        scratch_bits = param0_scratch_seed;
+                    }
+                    const projs = body.getPlaceProjections(sub_src_pl);
+                    const base_loc = body.places.items[sub_src_pl.asInt()].base;
+                    const is_pointee_reb = (projs.len > 0 and projs[0].kind == .deref) or
+                        (base_loc < local_count and
+                            isPureBorrowedRefOrSliceType(pool, sym_table, body.locals.items[base_loc].type_id));
+                    const is_mut_subslice = active_match_guard_opens == 0 and
+                        isMutSubsliceResultType(pool, inst.type_id);
+                    const lid_idx = try mintOrCoarsenLoan(
+                        &loan_list,
+                        arena_alloc,
+                        lookup,
+                        is_mut_subslice,
+                        is_pointee_reb,
+                        scratch_bits,
+                        tok,
+                    );
+                    inst_minted_loan[inst_val.asInt()] = lid_idx;
+                }
             }
         }
 
@@ -6776,7 +6897,8 @@ fn computeBodyProvenanceAndNllHorizonExt(
                 sym_to_slot,
                 config,
             );
-            const has_ret_prov = hasProvenanceCarrier(pool, sym_table, call_site.ret_ty);
+            const is_raw_ptr_only_ret = isBareOrWrappedRawPtrType(pool, sym_table, call_site.ret_ty, 0);
+            const has_ret_prov = !is_raw_ptr_only_ret and hasProvenanceCarrier(pool, sym_table, call_site.ret_ty);
             const can_ret_carry = has_ret_prov or isContextAllocCarrier(pool, sym_table, call_site.ret_ty);
             const is_arg0_arena = can_ret_carry and call_site.args_len >= 1 and
                 isArenaArgPlaceOrVal(
@@ -6819,7 +6941,9 @@ fn computeBodyProvenanceAndNllHorizonExt(
                         .inout_mode => ghost_inst.op == .ghost_access_inout and ghost_inst.operands.lhs == word,
                         .set_mode => ghost_inst.op == .ghost_access_set and ghost_inst.operands.lhs == word,
                         .let_mode => blk: {
-                            if (ghost_inst.op != .ghost_access_let) break :blk false;
+                            if (ghost_inst.op != .ghost_access_let and ghost_inst.op != .ghost_access_inout) {
+                                break :blk false;
+                            }
                             const peeled_w = peelCopyValId(body, word);
                             if (peeled_w >= inst_count) break :blk false;
                             const arg_inst = body.getInst(MirValueId.fromInt(peeled_w));
@@ -6853,7 +6977,8 @@ fn computeBodyProvenanceAndNllHorizonExt(
                     const ghost_projs = body.getPlaceProjections(ghost_pl_id);
                     const ghost_base = body.places.items[ghost_inst.operands.lhs].base;
                     const is_pointee_reb = (ghost_projs.len > 0 and ghost_projs[0].kind == .deref) or
-                        (ghost_inst.op == .ghost_access_let and ghost_projs.len == 0 and
+                        ((ghost_inst.op == .ghost_access_let or ghost_inst.op == .ghost_access_inout) and
+                            ghost_projs.len == 0 and
                             ghost_base < local_count and
                             isPureBorrowedRefOrSliceType(pool, sym_table, body.locals.items[ghost_base].type_id));
                     const lid_idx = try mintOrCoarsenLoan(
@@ -6895,7 +7020,8 @@ fn computeBodyProvenanceAndNllHorizonExt(
                     const fb_projs = body.getPlaceProjections(PlaceId.fromInt(ghost_inst.operands.lhs));
                     const fb_base = body.places.items[ghost_inst.operands.lhs].base;
                     const fb_pointee_reb = (fb_projs.len > 0 and fb_projs[0].kind == .deref) or
-                        (ghost_inst.op == .ghost_access_let and fb_projs.len == 0 and
+                        ((ghost_inst.op == .ghost_access_let or ghost_inst.op == .ghost_access_inout) and
+                            fb_projs.len == 0 and
                             fb_base < local_count and
                             isPureBorrowedRefOrSliceType(pool, sym_table, body.locals.items[fb_base].type_id));
                     const lid_idx = try mintOrCoarsenLoan(
@@ -7040,19 +7166,20 @@ fn computeBodyProvenanceAndNllHorizonExt(
                             if (uop == .ptr_cast or uop == .bitcast_op or uop == .ssa_variant_payload) {
                                 next_p = try ValueProvenance.merge(next_p, src_p, arena_alloc);
                                 const dst_unwrapped = pool.unwrapUnderlyingType(inst.type_id);
-                                if (!dst_unwrapped.isError() and pool.getNode(dst_unwrapped).tag == .raw_ptr_ty and
-                                    next_p.raw_ptr_state == .unknown_or_non_ptr)
-                                {
-                                    const src_ty = pool.unwrapUnderlyingType(
-                                        body.getInst(MirValueId.fromInt(inst.operands.lhs)).type_id,
-                                    );
-                                    if (!src_ty.isError() and
-                                        (pool.getNode(src_ty).tag == .ref_ty or pool.getNode(src_ty).tag == .mut_ref_ty))
-                                    {
-                                        next_p.raw_ptr_state = .valid_live;
-                                        next_p.raw_ptr_local = src_p.origin_local;
-                                    } else {
-                                        next_p.raw_ptr_state = .maybe_null;
+                                if (!dst_unwrapped.isError() and pool.getNode(dst_unwrapped).tag == .raw_ptr_ty) {
+                                    next_p.loan_mask = DenseBitSet.EMPTY;
+                                    if (next_p.raw_ptr_state == .unknown_or_non_ptr) {
+                                        const src_ty = pool.unwrapUnderlyingType(
+                                            body.getInst(MirValueId.fromInt(inst.operands.lhs)).type_id,
+                                        );
+                                        if (!src_ty.isError() and
+                                            (pool.getNode(src_ty).tag == .ref_ty or pool.getNode(src_ty).tag == .mut_ref_ty))
+                                        {
+                                            next_p.raw_ptr_state = .valid_live;
+                                            next_p.raw_ptr_local = src_p.origin_local;
+                                        } else {
+                                            next_p.raw_ptr_state = .maybe_null;
+                                        }
                                     }
                                 }
                             }
@@ -7284,6 +7411,10 @@ fn computeBodyProvenanceAndNllHorizonExt(
                                     next_p = try ValueProvenance.merge(next_p, val_prov[src_v], arena_alloc);
                                 }
                             }
+                            const minted = inst_minted_loan[val_idx];
+                            if (minted != mir.NONE_U32) {
+                                try setLoanBitAlloc(&next_p.loan_mask, minted, loan_count, arena_alloc);
+                            }
                         } else if (ikind == .soa_vec_new) {
                             if (inst.operands.rhs > 0 and inst.operands.lhs < body.extra_args.items.len) {
                                 const src_v = body.extra_args.items[inst.operands.lhs];
@@ -7387,7 +7518,8 @@ fn computeBodyProvenanceAndNllHorizonExt(
                         sym_to_slot,
                         config,
                     );
-                    const has_ret_prov = hasProvenanceCarrier(pool, sym_table, call_site.ret_ty);
+                    const is_raw_ptr_only_ret = isBareOrWrappedRawPtrType(pool, sym_table, call_site.ret_ty, 0);
+            const has_ret_prov = !is_raw_ptr_only_ret and hasProvenanceCarrier(pool, sym_table, call_site.ret_ty);
                     var ret_mask: u64 = if (callee_sum_opt) |csum|
                         csum.ret_provenance_mask
                     else if (has_ret_prov)
@@ -7558,6 +7690,9 @@ fn computeBodyProvenanceAndNllHorizonExt(
                         ret_p.raw_ptr_state = .maybe_null;
                     }
 
+                    if (isBareOrWrappedRawPtrType(pool, sym_table, call_site.ret_ty, 0)) {
+                        ret_p.loan_mask = DenseBitSet.EMPTY;
+                    }
                     if (!ValueProvenance.eql(ret_p, val_prov[ret_val_id.asInt()])) {
                         val_prov[ret_val_id.asInt()] = ret_p;
                         has_prov_changed = true;
@@ -8126,6 +8261,9 @@ fn computeBodyProvenanceAndNllHorizonExt(
                             recordLastUseTokens(loan_list.items, local_prov[addr_base].loan_mask, tok);
                         }
                     }
+                } else if (resolveSubsliceSourcePlace(pool, body, inst)) |sub_src_pl| {
+                    const scratch_m = detectContextScratchAccess(body, pool, sym_table, sub_src_pl);
+                    if (scratch_m != 0) cur_scratch &= ~scratch_m;
                 }
 
                 // Dereference read/write uses loans stored in the base reference local:
@@ -11151,6 +11289,33 @@ fn computeFfiEscapeArgDepth(
     return max_d;
 }
 
+/// Returns `true` when a subsequent instruction in `bb_id` (`start_pos..`) executes an exhaustive
+/// `@linear` pattern-unpack whole-container marker (`ghost_storage_move` with `operands.rhs == 1`)
+/// consuming an ancestor container of `m_idx`.
+fn hasSubsequentLinearUnpackWholeMove(
+    body: *const MirBody,
+    trie: *const MovePathTrie,
+    bb_id: MirBlockId,
+    start_pos: usize,
+    m_idx: usize,
+) bool {
+    if (m_idx >= trie.ancestors.len) return false;
+    const inst_slice = body.getBlockInsts(bb_id);
+    if (start_pos >= inst_slice.len) return false;
+    for (inst_slice[start_pos..]) |later_vid| {
+        const later_inst = body.getInst(later_vid);
+        if (later_inst.op != .ghost_storage_move or later_inst.operands.rhs != 1) continue;
+        if (later_inst.operands.lhs >= trie.place_map.len) continue;
+        const later_lookup = trie.place_map[later_inst.operands.lhs];
+        if (!later_lookup.is_partial and !later_lookup.is_behind_shared_ref and
+            trie.ancestors[m_idx].isSet(later_lookup.id.asInt()))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Applies the Pass 2 transfer function across a single basic block without emitting diagnostics.
 fn stepTypestateBlockSilent(
     body: *const MirBody,
@@ -11204,7 +11369,12 @@ fn stepTypestateBlockSilent(
             .ghost_storage_move => {
                 if (inst.operands.lhs < trie.place_map.len) {
                     const lookup = trie.place_map[inst.operands.lhs];
-                    if (!trie.nodes[lookup.id.asInt()].flags().is_copy) {
+                    const m_idx = lookup.id.asInt();
+                    const node_fl = trie.nodes[m_idx].flags();
+                    const is_linear_unpack_elem = lookup.is_partial and
+                        !node_fl.is_behind_shared_ref and !lookup.is_behind_shared_ref and
+                        hasSubsequentLinearUnpackWholeMove(body, trie, bb_id, pos + 1, m_idx);
+                    if (!node_fl.is_copy and !is_linear_unpack_elem) {
                         applyPathMoveOrFreeToState(trie, lookup, false, state);
                     }
                 }
@@ -11799,19 +11969,25 @@ fn computeBlockStepHorizons(
         const val_idx = inst_val.asInt();
         const inst = body.getInst(inst_val);
 
+        const minted_loan = if (val_idx < horizon.inst_minted_loan.len)
+            horizon.inst_minted_loan[val_idx]
+        else
+            mir.NONE_U32;
+        if (minted_loan < loan_count and !horizon.loans[minted_loan].is_overflow_wildcard) {
+            cur_loans.unset(minted_loan);
+        }
         if ((inst.op == .place_addr or inst.op == .soa_column_slice) and
             inst.operands.lhs < trie.place_map.len)
         {
-            const minted_loan = horizon.inst_minted_loan[val_idx];
-            if (minted_loan < loan_count and !horizon.loans[minted_loan].is_overflow_wildcard) {
-                cur_loans.unset(minted_loan);
-            }
             const scratch_m = detectContextScratchAccess(
                 body,
                 pool,
                 sym_table,
                 PlaceId.fromInt(inst.operands.lhs),
             );
+            if (scratch_m != 0) cur_scratch &= ~scratch_m;
+        } else if (resolveSubsliceSourcePlace(pool, body, inst)) |sub_src_pl| {
+            const scratch_m = detectContextScratchAccess(body, pool, sym_table, sub_src_pl);
             if (scratch_m != 0) cur_scratch &= ~scratch_m;
         }
 
@@ -11955,6 +12131,7 @@ fn findExclusivityConflict(
     is_delegating_scratch_to_d04: bool,
     is_new_nursery_borrow: bool,
     is_nursery_only: bool,
+    rhs_reborrow_loans: DenseBitSet,
 ) ?struct {
     open_tok: TokenIndex,
     last_use_tok: TokenIndex,
@@ -11974,6 +12151,7 @@ fn findExclusivityConflict(
             if (l_idx >= horizon.loans.len) continue;
             if (is_nursery_only and !horizon.nursery_loan_mask.isSet(l_idx)) continue;
             const loan = horizon.loans[l_idx];
+            if (loan.is_pointee_reborrow and !loan.is_overflow_wildcard and rhs_reborrow_loans.isSet(l_idx)) continue;
             if (is_delegating_scratch_to_d04 and loan.scratch_slot_mask != 0) continue;
             const is_nursery = is_new_nursery_borrow or horizon.nursery_loan_mask.isSet(l_idx);
             if (loan.is_overflow_wildcard) {
@@ -12946,6 +13124,18 @@ inline fn isSafeMutRefBase(pool: *const InternPool, raw_ty: TypeId) bool {
     return !unwrapped.isError() and pool.getNode(unwrapped).tag == .mut_ref_ty;
 }
 
+/// Returns `true` when `raw_ty` unwraps to a direct mutable slice reference (`&mut [T]` or `&mut @soa [T]`).
+inline fn isSafeMutSliceRefBase(pool: *const InternPool, raw_ty: TypeId) bool {
+    const unwrapped = pool.unwrapUnderlyingType(raw_ty);
+    if (unwrapped.isError() or unwrapped.isPrimitiveOrSentinel() or pool.getNode(unwrapped).tag != .mut_ref_ty) {
+        return false;
+    }
+    const pointee = pool.unwrapUnderlyingType(TypeId.fromInt(pool.getNode(unwrapped).lhs));
+    if (pointee.isError() or pointee.isPrimitiveOrSentinel()) return false;
+    const p_tag = pool.getNode(pointee).tag;
+    return p_tag == .slice_ty or p_tag == .soa_slice_ty;
+}
+
 /// Runs Pass 2 (`Typestate` + `Transitive NLL` + `@linear` + `unsafe` + `ScratchEffect` + `ElaborateDrops`).
 fn runPass2TypestateNllAndDrops(
     arena_alloc: std.mem.Allocator,
@@ -13677,7 +13867,16 @@ fn runPass2TypestateNllAndDrops(
                         }
 
                         // MVS Law of Exclusivity (`E0305`):
-                        const carrier_loans: DenseBitSet = if (has_leading_deref and base_loc < horizon.local_prov.len)
+                        const is_slice_ref_deref = has_leading_deref and !m_flags.is_deref_raw_ptr and
+                            base_loc < local_count and
+                            isSafeMutSliceRefBase(pool, body.locals.items[base_loc].type_id);
+                        const can_check_nursery_deref = has_leading_deref and is_safe_mut_deref and
+                            !horizon.nursery_loan_mask.isEmpty();
+                        const is_carrier_base = base_loc < horizon.local_prov.len and
+                            (has_leading_deref or
+                                (projs.len == 0 and base_loc < local_count and
+                                    isPureBorrowedRefOrSliceType(pool, sym_table, body.locals.items[base_loc].type_id)));
+                        const carrier_loans: DenseBitSet = if (is_carrier_base)
                             horizon.local_prov[base_loc].loan_mask
                         else
                             DenseBitSet.EMPTY;
@@ -13693,9 +13892,7 @@ fn runPass2TypestateNllAndDrops(
                             }
                         }
                         defer if (has_prior_self_let) work_state.let_loan.set(m_idx);
-                        const can_check_nursery_deref = has_leading_deref and is_safe_mut_deref and
-                            !horizon.nursery_loan_mask.isEmpty();
-                        if (!is_raw_addr_of and (!has_leading_deref or can_check_nursery_deref) and
+                        if (!is_raw_addr_of and (!has_leading_deref or is_slice_ref_deref or can_check_nursery_deref) and
                             !has_reported_path_diag[m_idx])
                         {
                             const is_scratch_access = detectContextScratchAccess(body, pool, sym_table, pl_id) != 0;
@@ -13715,7 +13912,8 @@ fn runPass2TypestateNllAndDrops(
                                 is_mut_addr,
                                 is_scratch_access,
                                 is_new_nursery,
-                                has_leading_deref,
+                                has_leading_deref and !is_slice_ref_deref,
+                                DenseBitSet.EMPTY,
                             )) |conf| {
                                 has_reported_path_diag[m_idx] = true;
                                 outcome.emitted_error_count += 1;
@@ -13810,7 +14008,10 @@ fn runPass2TypestateNllAndDrops(
                         else
                             node_fl.is_copy;
                         const is_shared_path = node_fl.is_behind_shared_ref or lookup.is_behind_shared_ref;
-                        if (!is_leaf_copy and (has_custom_drop_anc or is_shared_path or lookup.is_partial) and
+                        const is_linear_unpack_elem = lookup.is_partial and !has_custom_drop_anc and !is_shared_path and
+                            hasSubsequentLinearUnpackWholeMove(body, trie, bb_id, pos + 1, m_idx);
+                        if (!is_leaf_copy and
+                            (has_custom_drop_anc or is_shared_path or (lookup.is_partial and !is_linear_unpack_elem)) and
                             !has_reported_path_diag[m_idx])
                         {
                             has_reported_path_diag[m_idx] = true;
@@ -13840,14 +14041,20 @@ fn runPass2TypestateNllAndDrops(
                             const projs = body.getPlaceProjections(pl_id);
                             const has_leading_deref = projs.len > 0 and projs[0].kind == .deref;
                             const move_base = body.places.items[inst.operands.lhs].base;
-                            const is_safe_move_deref = has_leading_deref and move_base < local_count and
+                            const is_slice_move_deref = has_leading_deref and !node_fl.is_deref_raw_ptr and
+                                move_base < local_count and
+                                isSafeMutSliceRefBase(pool, body.locals.items[move_base].type_id);
+                            const can_check_nursery_move_deref = has_leading_deref and move_base < local_count and
                                 isSafeMutRefBase(pool, body.locals.items[move_base].type_id) and
                                 !horizon.nursery_loan_mask.isEmpty();
-                            const move_carrier_loans: DenseBitSet = if (has_leading_deref and move_base < horizon.local_prov.len)
+                            const move_carrier_loans: DenseBitSet = if (move_base < horizon.local_prov.len and
+                                (has_leading_deref or
+                                    (projs.len == 0 and move_base < local_count and
+                                        isPureBorrowedRefOrSliceType(pool, sym_table, body.locals.items[move_base].type_id))))
                                 horizon.local_prov[move_base].loan_mask
                             else
                                 DenseBitSet.EMPTY;
-                            if (!has_leading_deref or is_safe_move_deref) {
+                            if (!has_leading_deref or is_slice_move_deref or can_check_nursery_move_deref) {
                                 if (findExclusivityConflict(
                                     trie,
                                     horizon,
@@ -13858,7 +14065,8 @@ fn runPass2TypestateNllAndDrops(
                                     true,
                                     false,
                                     false,
-                                    has_leading_deref,
+                                    has_leading_deref and !is_slice_move_deref,
+                                    DenseBitSet.EMPTY,
                                 )) |conf| {
                                     has_reported_path_diag[m_idx] = true;
                                     outcome.emitted_error_count += 1;
@@ -13895,7 +14103,7 @@ fn runPass2TypestateNllAndDrops(
                             summary.consumed_param_mask |= (@as(u32, 1) << @intCast(base - 1));
                         }
 
-                        if (!node_fl.is_copy) {
+                        if (!node_fl.is_copy and !is_linear_unpack_elem) {
                             applyPathMoveOrFreeToState(trie, lookup, false, &work_state);
                         }
                     }
@@ -13961,13 +14169,20 @@ fn runPass2TypestateNllAndDrops(
                             }
                         }
 
+                        const is_slice_ghost_deref = has_leading_deref and !trie.nodes[m_idx].flags().is_deref_raw_ptr and
+                            base_loc < local_count and
+                            isSafeMutSliceRefBase(pool, body.locals.items[base_loc].type_id);
                         const can_check_ghost_deref = has_leading_deref and is_safe_mut_deref and
                             !horizon.nursery_loan_mask.isEmpty();
-                        const ghost_carrier_loans: DenseBitSet = if (has_leading_deref and base_loc < horizon.local_prov.len)
+                        const is_ghost_carrier_base = base_loc < horizon.local_prov.len and
+                            (has_leading_deref or
+                                (projs.len == 0 and base_loc < local_count and
+                                    isPureBorrowedRefOrSliceType(pool, sym_table, body.locals.items[base_loc].type_id)));
+                        const ghost_carrier_loans: DenseBitSet = if (is_ghost_carrier_base)
                             horizon.local_prov[base_loc].loan_mask
                         else
                             DenseBitSet.EMPTY;
-                        if (bkind != .addr_borrow and (!has_leading_deref or can_check_ghost_deref) and
+                        if (bkind != .addr_borrow and (!has_leading_deref or is_slice_ghost_deref or can_check_ghost_deref) and
                             !has_reported_path_diag[m_idx])
                         {
                             if (findExclusivityConflict(
@@ -13980,7 +14195,8 @@ fn runPass2TypestateNllAndDrops(
                                 is_mut_open,
                                 true,
                                 false,
-                                has_leading_deref,
+                                has_leading_deref and !is_slice_ghost_deref,
+                                DenseBitSet.EMPTY,
                             )) |conf| {
                                 has_reported_path_diag[m_idx] = true;
                                 outcome.emitted_error_count += 1;
@@ -14057,13 +14273,31 @@ fn runPass2TypestateNllAndDrops(
                         scratch_touch |= detectContextScratchAccess(body, pool, sym_table, pl_id);
 
                         // [a] Exclusivity check on direct mutation (`E0305`, ignoring own `ghost_access_set` 1-2 insts prior):
+                        const is_slice_store_deref = has_leading_deref and !trie.nodes[m_idx].flags().is_deref_raw_ptr and
+                            pl_rec.base < local_count and
+                            isSafeMutSliceRefBase(pool, body.locals.items[pl_rec.base].type_id);
                         const can_check_store_deref = has_leading_deref and is_safe_mut_deref and
                             !horizon.nursery_loan_mask.isEmpty();
-                        const store_carrier_loans: DenseBitSet = if (has_leading_deref and pl_rec.base < horizon.local_prov.len)
+                        const is_rhs_borrowed_slot = inst.operands.rhs < inst_count and
+                            inst.operands.rhs < horizon.val_prov.len and
+                            isPureBorrowedRefOrSliceType(
+                                pool,
+                                sym_table,
+                                body.getInst(MirValueId.fromInt(inst.operands.rhs)).type_id,
+                            );
+                        const is_pointer_slot_rebind = !has_leading_deref and pl_rec.proj_len == 0 and
+                            pl_rec.base < local_count and
+                            isPureBorrowedRefOrSliceType(pool, sym_table, body.locals.items[pl_rec.base].type_id);
+                        const rhs_reborrow_loans: DenseBitSet = if (is_rhs_borrowed_slot)
+                            horizon.val_prov[inst.operands.rhs].loan_mask
+                        else
+                            DenseBitSet.EMPTY;
+                        const store_carrier_loans: DenseBitSet = if ((has_leading_deref or is_pointer_slot_rebind) and
+                            pl_rec.base < horizon.local_prov.len)
                             horizon.local_prov[pl_rec.base].loan_mask
                         else
                             DenseBitSet.EMPTY;
-                        if ((!has_leading_deref or can_check_store_deref) and pl_rec.base != 0 and
+                        if ((!has_leading_deref or is_slice_store_deref or can_check_store_deref) and pl_rec.base != 0 and
                             !has_reported_path_diag[m_idx])
                         {
                             const has_prior_self_inout = work_state.inout_loan.isSet(m_idx);
@@ -14079,7 +14313,8 @@ fn runPass2TypestateNllAndDrops(
                                 true,
                                 false,
                                 false,
-                                has_leading_deref,
+                                has_leading_deref and !is_slice_store_deref,
+                                rhs_reborrow_loans,
                             )) |conf| {
                                 has_reported_path_diag[m_idx] = true;
                                 outcome.emitted_error_count += 1;
@@ -14320,6 +14555,106 @@ fn runPass2TypestateNllAndDrops(
                                     null,
                                     "`.await` the `@linear`-consuming `Future` directly instead of spawning onto `TaskGroup`",
                                 );
+                            }
+                        }
+                    } else if (ikind == .subslice_make or ikind == .slice_split_at) {
+                        if (resolveSubsliceSourcePlace(pool, body, inst)) |sub_src_pl| {
+                            if (sub_src_pl.asInt() < trie.place_map.len) {
+                                const lookup = trie.place_map[sub_src_pl.asInt()];
+                                const m_idx = lookup.id.asInt();
+                                const sub_rec = body.places.items[sub_src_pl.asInt()];
+                                const projs = body.getPlaceProjections(sub_src_pl);
+                                const has_leading_deref = projs.len > 0 and projs[0].kind == .deref;
+                                const is_slice_sub_deref = has_leading_deref and !trie.nodes[m_idx].flags().is_deref_raw_ptr and
+                                    sub_rec.base < local_count and
+                                    isSafeMutSliceRefBase(pool, body.locals.items[sub_rec.base].type_id);
+                                const can_check_sub_nursery_deref = has_leading_deref and sub_rec.base < local_count and
+                                    isSafeMutRefBase(pool, body.locals.items[sub_rec.base].type_id) and
+                                    !horizon.nursery_loan_mask.isEmpty();
+                                const minted_loan_id = if (val_idx < horizon.inst_minted_loan.len)
+                                    horizon.inst_minted_loan[val_idx]
+                                else
+                                    mir.NONE_U32;
+                                const is_mut_subslice = if (minted_loan_id < horizon.loans.len)
+                                    horizon.loans[minted_loan_id].is_mut
+                                else
+                                    isMutSubsliceResultType(pool, inst.type_id);
+                                const is_new_nursery = minted_loan_id != mir.NONE_U32 and
+                                    horizon.nursery_loan_mask.isSet(minted_loan_id);
+                                const sub_carrier_loans: DenseBitSet = if (sub_rec.base < horizon.local_prov.len and
+                                    (has_leading_deref or
+                                        (sub_rec.proj_len == 0 and sub_rec.base < local_count and
+                                            isPureBorrowedRefOrSliceType(
+                                                pool,
+                                                sym_table,
+                                                body.locals.items[sub_rec.base].type_id,
+                                            ))))
+                                    horizon.local_prov[sub_rec.base].loan_mask
+                                else
+                                    DenseBitSet.EMPTY;
+                                if ((!has_leading_deref or is_slice_sub_deref or can_check_sub_nursery_deref) and
+                                    !has_reported_path_diag[m_idx])
+                                {
+                                    const is_scratch_access =
+                                        detectContextScratchAccess(body, pool, sym_table, sub_src_pl) != 0;
+                                    if (findExclusivityConflict(
+                                        trie,
+                                        horizon,
+                                        &work_state,
+                                        loans_before[pos],
+                                        sub_carrier_loans,
+                                        lookup.id,
+                                        is_mut_subslice,
+                                        is_scratch_access,
+                                        is_new_nursery,
+                                        has_leading_deref and !is_slice_sub_deref,
+                                        DenseBitSet.EMPTY,
+                                    )) |conf| {
+                                        has_reported_path_diag[m_idx] = true;
+                                        outcome.emitted_error_count += 1;
+                                        const open_sp = if (!conf.open_tok.isNone())
+                                            resolveTokenSpan(body.file_id, conf.open_tok, eff_config, inst_span)
+                                        else
+                                            inst_span;
+                                        const sec_use: ?LabeledSpan = if (!conf.last_use_tok.isNone()) .{
+                                            .span = resolveTokenSpan(
+                                                body.file_id,
+                                                conf.last_use_tok,
+                                                eff_config,
+                                                inst_span,
+                                            ),
+                                            .label = "active borrow later used here",
+                                            .style = .secondary,
+                                        } else null;
+                                        try emitSastDiag(
+                                            eff_config.diagnostic_sink,
+                                            if (conf.is_nursery_conflict)
+                                                .e0309_concurrent_exclusivity_or_escape
+                                            else
+                                                .e0305_exclusivity_violation,
+                                            .err,
+                                            inst_span,
+                                            if (conf.is_nursery_conflict)
+                                                "concurrent task borrow in `TaskGroup` conflicts with subslice borrow"
+                                            else
+                                                "conflicting simultaneous borrows violate the Law of Exclusivity",
+                                            if (is_mut_subslice)
+                                                "mutable subslice borrow requested here"
+                                            else
+                                                "shared subslice borrow requested here",
+                                            .{
+                                                .span = open_sp,
+                                                .label = if (conf.is_existing_mut)
+                                                    "active mutable borrow opened here"
+                                                else
+                                                    "active shared borrow opened here",
+                                                .style = .secondary,
+                                            },
+                                            sec_use,
+                                            "ensure earlier conflicting borrows finish before taking a subslice",
+                                        );
+                                    }
+                                }
                             }
                         }
                     } else if (ikind == .atomic_store or
@@ -17271,11 +17606,29 @@ inline fn isSharedRefLocal(body: *const MirBody, pool: *const InternPool, base_l
     return false;
 }
 
-/// Extracts a `LoadedPlaceKey` when `val_raw` is a `place_load` of a root local or `.slice_len`.
+/// Extracts a `LoadedPlaceKey` when `val_raw` is a `place_load` of a root local / `.slice_len` or `soa_vec_len`.
 fn extractLoadedPlaceKey(body: *const MirBody, val_raw: u32) ?LoadedPlaceKey {
     const peeled = peelCopyValId(body, val_raw);
     if (peeled >= body.insts.len) return null;
     const inst = body.getInst(MirValueId.fromInt(peeled));
+    if (inst.op == .intrinsic_op and
+        @as(MirIntrinsicKind, @fromBackingInt(inst.aux_u16)) == .soa_vec_len and
+        inst.operands.rhs >= 1 and inst.operands.lhs < body.extra_args.items.len)
+    {
+        const addr_raw = peelCopyValId(body, body.extra_args.items[inst.operands.lhs]);
+        if (addr_raw >= body.insts.len) return null;
+        const addr_inst = body.getInst(MirValueId.fromInt(addr_raw));
+        if (addr_inst.op != .place_addr or addr_inst.operands.lhs >= body.places.items.len) return null;
+        const addr_pl = body.places.items[addr_inst.operands.lhs];
+        if (addr_pl.proj_len == 0) {
+            return .{ .base_local = addr_pl.base, .kind = .direct_slice_len };
+        }
+        const addr_projs = body.getPlaceProjections(PlaceId.fromInt(addr_inst.operands.lhs));
+        if (addr_projs.len == 1 and addr_projs[0].kind == .deref) {
+            return .{ .base_local = addr_pl.base, .kind = .deref_slice_len };
+        }
+        return null;
+    }
     if (inst.op != .place_load or inst.operands.lhs >= body.places.items.len) return null;
     const pl_rec = body.places.items[inst.operands.lhs];
     if (pl_rec.proj_len == 0) {
@@ -18262,9 +18615,13 @@ fn runPass4IntervalsAndPentagonBce(
                 if (!unwrapped.isError() and pool.getNode(unwrapped).tag != .ref_ty) {
                     const pl_id = PlaceId.fromInt(inst.operands.lhs);
                     const base = body.places.items[inst.operands.lhs].base;
+                    const is_post_drain_soa_temp_raw = inst.flags.is_synthetic and
+                        pool.getNode(unwrapped).tag == .raw_ptr_ty and
+                        base < local_count and
+                        body.locals.items[base].flags().is_synthetic_temp;
                     if (base < local_count) {
                         local_store_counts[base] = 2;
-                        if (!hasPlaceElementIndexProjection(body, pl_id)) {
+                        if (!hasPlaceElementIndexProjection(body, pl_id) and !is_post_drain_soa_temp_raw) {
                             has_mut_addr_taken[base] = true;
                             slice_len_store_counts[base] = 2;
                         }
@@ -18277,13 +18634,9 @@ fn runPass4IntervalsAndPentagonBce(
                 if ((ikind == .zero_pad or ikind == .drop_in_place or ikind == .drop_if_live) and
                     inst.operands.lhs < body.places.items.len)
                 {
-                    const pl_id = PlaceId.fromInt(inst.operands.lhs);
                     const base = body.places.items[inst.operands.lhs].base;
                     if (base < local_count) {
                         local_store_counts[base] +|= 1;
-                        if (!hasPlaceElementIndexProjection(body, pl_id)) {
-                            slice_len_store_counts[base] +|= 1;
-                        }
                         local_unique_val[base] = mir.NONE_U32;
                         local_unique_bb[base] = mir.NONE_U32;
                     }
@@ -25673,9 +26026,13 @@ fn solveBodySignBiasedIntervals(
                 if (!unwrapped.isError() and pool.getNode(unwrapped).tag != .ref_ty) {
                     const pl_id = PlaceId.fromInt(inst.operands.lhs);
                     const base = body.places.items[inst.operands.lhs].base;
+                    const is_post_drain_soa_temp_raw = inst.flags.is_synthetic and
+                        pool.getNode(unwrapped).tag == .raw_ptr_ty and
+                        base < local_count and
+                        body.locals.items[base].flags().is_synthetic_temp;
                     if (base < local_count) {
                         local_store_counts[base] = 2;
-                        if (!hasPlaceElementIndexProjection(body, pl_id)) {
+                        if (!hasPlaceElementIndexProjection(body, pl_id) and !is_post_drain_soa_temp_raw) {
                             has_mut_addr_taken[base] = true;
                             slice_len_store_counts[base] = 2;
                         }
@@ -25688,13 +26045,9 @@ fn solveBodySignBiasedIntervals(
                 if ((ikind == .zero_pad or ikind == .drop_in_place or ikind == .drop_if_live) and
                     inst.operands.lhs < body.places.items.len)
                 {
-                    const pl_id = PlaceId.fromInt(inst.operands.lhs);
                     const base = body.places.items[inst.operands.lhs].base;
                     if (base < local_count) {
                         local_store_counts[base] +|= 1;
-                        if (!hasPlaceElementIndexProjection(body, pl_id)) {
-                            slice_len_store_counts[base] +|= 1;
-                        }
                         local_unique_val[base] = mir.NONE_U32;
                         local_unique_bb[base] = mir.NONE_U32;
                     }

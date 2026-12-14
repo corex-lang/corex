@@ -1060,3 +1060,180 @@ test "test_fmt_root_two_blank_lines_compact_doc_groups_and_four_tier_use_sorting
         "use pkg/zeta;\n";
     try expectCanonicalFormat(tok0_src, tok0_expected, .{});
 }
+
+test "test_fmt_ir_bug07_callable_returns_guarded_or_pat_comments_and_idempotency" {
+    // [1] `> 100`-col unparenthesized `: fn(…): Ret` on `fn` and closure wraps identically on Pass 1 & Pass 2:
+    const long_callable_ret_src =
+        "pub fn build_long_packet_validator(" ++
+        "seed_offset: u64): fn(first_frame_slice: &[u8], second_frame_slice: &[u8]): bool {\n" ++
+        "    let adapter = |tag_byte: u8|: fn(first_frame_slice: &[u8], second_frame_slice: &[u8]): bool =>\n" ++
+        "        make_inner_validator(seed_offset, tag_byte);\n" ++
+        "    return adapter(1_u8);\n" ++
+        "}\n";
+
+    var callable_pass1 = try fmt_engine.formatSource(std.testing.allocator, long_callable_ret_src, FileId.fromInt(0));
+    defer callable_pass1.deinit(std.testing.allocator);
+    try std.testing.expect(!callable_pass1.has_syntax_errors);
+    try expectCanonicalFormat(callable_pass1.formatted_text, callable_pass1.formatted_text, .{});
+
+    // [2] Line comment inside `A // note\n | B where cond =>` stays attached to `A` with zero 1-tuple trailing `,`:
+    const guarded_or_comment_src =
+        "pub fn classify_code(code: i32, is_ready: bool): i32 {\n" ++
+        "    match code {\n" ++
+        "        1 // primary code note\n" ++
+        "        | 2 where is_ready => 10,\n" ++
+        "        100000001 | 100000002 | 100000003 | 100000004 | 100000005 | " ++
+        "100000006 | 100000007 | 100000008 where is_ready => 20,\n" ++
+        "        _ => 0,\n" ++
+        "    }\n" ++
+        "}\n";
+
+    var or_pass1 = try fmt_engine.formatSource(std.testing.allocator, guarded_or_comment_src, FileId.fromInt(0));
+    defer or_pass1.deinit(std.testing.allocator);
+    try std.testing.expect(!or_pass1.has_syntax_errors);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        or_pass1.formatted_text,
+        "        (\n            1  // primary code note\n                | 2\n        ) where is_ready => 10,\n",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, or_pass1.formatted_text, "| 2,") == null);
+    try expectCanonicalFormat(or_pass1.formatted_text, or_pass1.formatted_text, .{});
+}
+
+test "test_fmt_ir_bug07_single_stmt_defer_unwrapping_and_100_col_signatures" {
+    // [1] Comment-free 1-statement `SimpleCleanupStmt` `defer` / `errdefer` blocks `<= 100` cols unwrap cleanly,
+    // while `let`, control-flow, commented, multi-stmt, and `> 100`-col blocks remain braced:
+    const defer_src =
+        "pub fn manage_resource(var active: bool, fd: i32): i32!IoError {\n" ++
+        "    defer { active = false; }\n" ++
+        "    defer { close_descriptor(fd); }\n" ++
+        "    errdefer |err| { log_unwind_error(err); }\n" ++
+        "    defer { _ = flush_descriptor(fd) catch {}; }\n" ++
+        "    defer {\n" ++
+        "        // keep explanatory comment\n" ++
+        "        close_descriptor(fd);\n" ++
+        "    }\n" ++
+        "    defer {\n" ++
+        "        let guard_token = 1;\n" ++
+        "    }\n" ++
+        "    defer {\n" ++
+        "        if active {\n" ++
+        "            close_descriptor(fd);\n" ++
+        "        }\n" ++
+        "    }\n" ++
+        "    defer {\n" ++
+        "        very_long_cleanup_operation_exceeding_one_hundred_columns(" ++
+        "first_cleanup_handle, second_cleanup_handle);\n" ++
+        "    }\n" ++
+        "    .Ok(0)\n" ++
+        "}\n";
+
+    const expected_defer =
+        "pub fn manage_resource(var active: bool, fd: i32): i32!IoError {\n" ++
+        "    defer active = false;\n" ++
+        "    defer close_descriptor(fd);\n" ++
+        "    errdefer |err| log_unwind_error(err);\n" ++
+        "    defer _ = flush_descriptor(fd) catch {};\n" ++
+        "    defer {\n" ++
+        "        // keep explanatory comment\n" ++
+        "        close_descriptor(fd);\n" ++
+        "    }\n" ++
+        "    defer {\n" ++
+        "        let guard_token = 1;\n" ++
+        "    }\n" ++
+        "    defer {\n" ++
+        "        if active {\n" ++
+        "            close_descriptor(fd);\n" ++
+        "        }\n" ++
+        "    }\n" ++
+        "    defer {\n" ++
+        "        very_long_cleanup_operation_exceeding_one_hundred_columns(\n" ++
+        "            first_cleanup_handle,\n" ++
+        "            second_cleanup_handle,\n" ++
+        "        );\n" ++
+        "    }\n" ++
+        "    .Ok(0)\n" ++
+        "}\n";
+    try expectCanonicalFormat(defer_src, expected_defer, .{});
+
+    // [2] Function signatures and `FnType` aliases account for `: ReturnType` + `{` / `;` within `<= 100` cols:
+    const sig_src =
+        "type PacketDispatchHook = fn(" ++
+        "first_channel_id: u64, second_channel_id: u64, third_channel_id: u64): PacketVerdict;\n\n" ++
+        "pub fn compute_boundary_digest(" ++
+        "alpha_word: u64, beta_word: u64, gamma_word: u64): DigestResultWord {\n" ++
+        "    return alpha_word;\n" ++
+        "}\n";
+
+    var sig_pass1 = try fmt_engine.formatSource(std.testing.allocator, sig_src, FileId.fromInt(0));
+    defer sig_pass1.deinit(std.testing.allocator);
+    try std.testing.expect(!sig_pass1.has_syntax_errors);
+
+    var line_iter = std.mem.splitScalar(u8, sig_pass1.formatted_text, '\n');
+    while (line_iter.next()) |line_text| {
+        try std.testing.expect(line_text.len <= fmt_engine.MAX_LINE_WIDTH);
+    }
+    try expectCanonicalFormat(sig_pass1.formatted_text, sig_pass1.formatted_text, .{});
+}
+
+test "test_fmt_ir_bug07_own_pkg_name_tier3_sorting_and_cli_manifest_discovery" {
+    // [1] `FormatOptions.own_pkg_name` places `use my_service/…` into Tier 3 alongside `pkg/…`:
+    const use_src =
+        "use ./local_mod.LocalHelper;\n" ++
+        "use my_service/auth.Token;\n" ++
+        "use ext_http/client.Client;\n" ++
+        "use cx/io.Reader;\n" ++
+        "use pkg/config.Settings;\n";
+    const expected_use =
+        "use cx/io.Reader;\n\n" ++
+        "use ext_http/client.Client;\n\n" ++
+        "use my_service/auth.Token;\n" ++
+        "use pkg/config.Settings;\n\n" ++
+        "use ./local_mod.LocalHelper;\n";
+    try expectCanonicalFormat(use_src, expected_use, .{ .own_pkg_name = "my_service" });
+
+    // [2] End-to-end `corex fmt` CLI discovers nearest `corex.toml` `[package].name` (`kebab-case` -> `snake_case`):
+    const tmp_pkg_dir = ".zig-cache/tmp_fmt_own_pkg_cli";
+    const tmp_src_dir = ".zig-cache/tmp_fmt_own_pkg_cli/src";
+    const tmp_toml_path = ".zig-cache/tmp_fmt_own_pkg_cli/corex.toml";
+    const tmp_cx_path = ".zig-cache/tmp_fmt_own_pkg_cli/src/main.cx";
+    std.Io.Dir.cwd().deleteTree(std.testing.io, tmp_pkg_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, tmp_pkg_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, tmp_src_dir);
+
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = tmp_toml_path,
+        .data =
+        "[package]\n" ++
+            "name = \"my-service\" # normalized to my_service\n" ++
+            "version = \"0.1.0\"\n" ++
+            "edition = \"2026\"\n",
+    });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = tmp_cx_path,
+        .data = use_src,
+    });
+
+    var out_buf: [2048]u8 = undefined;
+    var err_buf: [2048]u8 = undefined;
+    var out_writer = std.Io.Writer.fixed(&out_buf);
+    var err_writer = std.Io.Writer.fixed(&err_buf);
+    const fmt_exit = try router.runCli(
+        std.testing.allocator,
+        std.testing.io,
+        null,
+        &.{ "--color=never", "fmt", tmp_cx_path },
+        &out_writer,
+        &err_writer,
+    );
+    try std.testing.expectEqual(@as(u8, 0), fmt_exit);
+
+    const disk_formatted = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        tmp_cx_path,
+        std.testing.allocator,
+        .limited(64 * 1024),
+    );
+    defer std.testing.allocator.free(disk_formatted);
+    try std.testing.expectEqualStrings(expected_use, disk_formatted);
+}

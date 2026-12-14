@@ -4870,7 +4870,7 @@ pub const Parser = struct {
                 (self.peekKind() == .prim_type or isKeywordKind(self.peekKind())) and
                 std.mem.eql(u8, self.peekLexemeNth(0), self.getTokenLexeme(last_mod_seg_tok)))
             {
-                // Allow self-named module alias on built-in segment names (`pub use ./str as str.{String};`, `use ./async as async.{…};`):
+                // Allow self-named module alias on built-in segment names (`pub use ./str as str.{String};`, `use cx/async as async.{…};`):
                 mod_alias_tok = try self.consumeLeaf(.token_leaf, .{});
             } else if (isIdentifierKind(self.peekKind()) or
                 isKeywordKind(self.peekKind()) or
@@ -6745,7 +6745,7 @@ pub const Parser = struct {
         }, item_cst);
     }
 
-    /// Parses `TestItem = [ "async" ] "test" STRING_LIT [ "(" FnParam { "," FnParam } [ "," ] ")" ] [ "->" Type ] Block` (`SE-16`).
+    /// Parses `TestItem = [ "async" ] "test" STRING_LIT [ "(" FnParam { "," FnParam } [ "," ] ")" ] [ ":" Type ] Block` (`SE-16`, `DR-29`).
     fn parseTestItem(
         self: *Parser,
         item_cst: CstNodeIndex,
@@ -6794,7 +6794,7 @@ pub const Parser = struct {
         }, item_cst);
     }
 
-    /// Parses `BenchItem = "bench" STRING_LIT "(" FnParam ")" [ "->" Type ] Block` (`SE-16`).
+    /// Parses `BenchItem = "bench" STRING_LIT "(" FnParam ")" [ ":" Type ] Block` (`SE-16`, `DR-29`).
     fn parseBenchItem(
         self: *Parser,
         item_cst: CstNodeIndex,
@@ -8066,7 +8066,7 @@ pub const Parser = struct {
                 "move `@soa` after `&` / `&mut` / `*`",
             );
 
-            const inner_ty = try self.parsePrimaryType();
+            const inner_ty = try self.parsePrimaryType(.all);
             self.cst.finishNode(outer_cst, .{ .has_error = true });
             const soa_node = try self.ast.appendNodeWithCst(.{
                 .tag = .mode_type,
@@ -8098,7 +8098,7 @@ pub const Parser = struct {
             break :blk_hash try self.consumeLeaf(.invalid_parse_leaf, .{ .has_error = true });
         };
 
-        const inner_ty = try self.parsePrimaryType();
+        const inner_ty = try self.parsePrimaryType(.all);
         self.cst.finishNode(mode_cst, .{ .has_error = has_soa_err });
         return self.ast.appendNodeWithCst(.{
             .tag = .mode_type,
@@ -8187,7 +8187,7 @@ pub const Parser = struct {
         };
         defer self.popStates(1);
 
-        var type_node = try self.parsePrefixOrPostfixType();
+        var type_node = try self.parsePrefixOrPostfixType(refinement_mode);
 
         // Tier 1 non-associative result type sugar (`Ok ! Err`, emitting `E0222` on `A ! B ! C` and `E0246` on `fn()!E`):
         if (!self.is_recovering_depth_overflow and self.peekKind() == .bang) {
@@ -8205,7 +8205,7 @@ pub const Parser = struct {
             const bang_tok = self.peekTokenIndexNth(0);
             _ = try self.precedeNode(type_cst_start, type_ast_start, .result_type, bang_tok);
             _ = try self.consumeLeaf(.token_leaf, .{});
-            const err_ty = try self.parsePrefixOrPostfixType();
+            const err_ty = try self.parsePrefixOrPostfixType(refinement_mode);
 
             var has_chain_err = is_bare_callable;
             if (is_bare_callable and callable_start_byte < callable_end_byte and
@@ -8247,7 +8247,7 @@ pub const Parser = struct {
                     null,
                     null,
                 );
-                _ = try self.parsePrefixOrPostfixType();
+                _ = try self.parsePrefixOrPostfixType(refinement_mode);
             }
 
             self.cst.finishNode(type_cst_start, .{ .has_error = has_chain_err });
@@ -8283,7 +8283,7 @@ pub const Parser = struct {
     }
 
     /// Parses Tier 2 (`&PostfixType`, `&mut PostfixType`, `&out PostfixType`, `own PostfixType`) or Tier 3.
-    fn parsePrefixOrPostfixType(self: *Parser) anyerror!NodeIndex {
+    fn parsePrefixOrPostfixType(self: *Parser, refinement_mode: TypeRefinementMode) anyerror!NodeIndex {
         if (self.isAtSoaAt(0) and (self.peekKindNth(2) == .amp or self.peekKindNth(2) == .star)) {
             return self.parseSoaModeType();
         }
@@ -8351,7 +8351,7 @@ pub const Parser = struct {
                 );
             }
 
-            const inner_ty = try self.parsePrefixOrPostfixType();
+            const inner_ty = try self.parsePrefixOrPostfixType(refinement_mode);
             self.cst.finishNode(ref_cst, .{ .has_error = has_ref_err });
             return self.ast.appendNodeWithCst(.{
                 .tag = .ref_type,
@@ -8371,7 +8371,7 @@ pub const Parser = struct {
             defer self.popStates(1);
 
             const own_tok = try self.consumeLeaf(.token_leaf, .{});
-            const inner_ty = try self.parsePrefixOrPostfixType();
+            const inner_ty = try self.parsePrefixOrPostfixType(refinement_mode);
             self.cst.finishNode(mode_cst, .{});
             return self.ast.appendNodeWithCst(.{
                 .tag = .mode_type,
@@ -8418,7 +8418,7 @@ pub const Parser = struct {
                 if (is_mut) "&mut " else "&",
                 if (is_mut) "replace `ref mut ` with `&mut `" else "replace `ref ` with `&`",
             );
-            const inner_ty = try self.parsePrefixOrPostfixType();
+            const inner_ty = try self.parsePrefixOrPostfixType(refinement_mode);
             self.cst.finishNode(ref_cst, .{ .has_error = true });
             return self.ast.appendNodeWithCst(.{
                 .tag = .ref_type,
@@ -8427,11 +8427,11 @@ pub const Parser = struct {
             }, ref_cst);
         }
 
-        return self.parsePostfixType();
+        return self.parsePostfixType(refinement_mode);
     }
 
     /// Parses Tier 3 (`PostfixType = PrimaryType { "?" } ;`, binding tighter than `&`, `own`, and `!`).
-    fn parsePostfixType(self: *Parser) anyerror!NodeIndex {
+    fn parsePostfixType(self: *Parser, refinement_mode: TypeRefinementMode) anyerror!NodeIndex {
         try self.flushCarrierTokens();
         const type_cst_start = CstNodeIndex.fromInt(@intCast(self.cst.countNodes()));
         const type_ast_start = self.ast.countNodes();
@@ -8439,7 +8439,7 @@ pub const Parser = struct {
         var chain_pushes: usize = 0;
         defer self.popStates(chain_pushes);
 
-        var type_node = try self.parsePrimaryType();
+        var type_node = try self.parsePrimaryType(refinement_mode);
         const is_bare_callable = self.isUnparenthesizedCallableTypeCst(type_cst_start);
         const callable_first_tok = if (is_bare_callable) self.cst.getNode(type_cst_start).token else TokenIndex.none;
         const callable_start_byte = if (is_bare_callable and !callable_first_tok.isNone())
@@ -8509,7 +8509,7 @@ pub const Parser = struct {
     }
 
     /// Parses Tier 4 `PrimaryType` (`DR-22` Section 3.3, including `&[T]`, `*T`, `*mut T`, `FnType`, `ClosureType`).
-    fn parsePrimaryType(self: *Parser) anyerror!NodeIndex {
+    fn parsePrimaryType(self: *Parser, refinement_mode: TypeRefinementMode) anyerror!NodeIndex {
         switch (self.peekKind()) {
             .prim_type => {
                 if (self.peekKindNth(1) == .dot) {
@@ -8541,9 +8541,9 @@ pub const Parser = struct {
                 const inner_ty = if (self.peekKind() == .lbracket or
                     self.isAtSoaAt(0) or
                     self.isRecoveredHashSoaAt(0))
-                    try self.parsePrimaryType()
+                    try self.parsePrimaryType(refinement_mode)
                 else
-                    try self.parsePrefixOrPostfixType();
+                    try self.parsePrefixOrPostfixType(refinement_mode);
                 self.cst.finishNode(ref_cst, .{});
                 return self.ast.appendNodeWithCst(.{
                     .tag = .ref_type,
@@ -8588,7 +8588,7 @@ pub const Parser = struct {
                         "replace `*const ` with `*`",
                     );
                 }
-                const inner_ty = try self.parsePrimaryType();
+                const inner_ty = try self.parsePrimaryType(refinement_mode);
                 self.cst.finishNode(ptr_cst, .{ .has_error = has_ptr_err });
                 return self.ast.appendNodeWithCst(.{
                     .tag = .ptr_type,
@@ -8606,7 +8606,7 @@ pub const Parser = struct {
                 };
                 defer self.popStates(1);
                 const mode_tok = try self.consumeLeaf(.token_leaf, .{});
-                const inner_ty = try self.parsePrefixOrPostfixType();
+                const inner_ty = try self.parsePrefixOrPostfixType(refinement_mode);
                 self.cst.finishNode(mode_cst, .{});
                 return self.ast.appendNodeWithCst(.{
                     .tag = .mode_type,
@@ -8722,7 +8722,7 @@ pub const Parser = struct {
                     };
                     defer self.popStates(1);
                     const own_tok = try self.consumeLeaf(.token_leaf, .{});
-                    const inner_ty = try self.parsePrefixOrPostfixType();
+                    const inner_ty = try self.parsePrefixOrPostfixType(refinement_mode);
                     self.cst.finishNode(mode_cst, .{});
                     return self.ast.appendNodeWithCst(.{
                         .tag = .mode_type,
@@ -8737,7 +8737,7 @@ pub const Parser = struct {
                     try self.parseAttributes(&has_err);
                 }
 
-                // Check for `ClosureType = { Attribute } [ "own" ] [ "async" ] ( "||" | "|" … "|" ) [ "->" Type ]`:
+                // Check for `ClosureType = { Attribute } [ "own" ] [ "async" ] ( "||" | "|" … "|" ) [ ":" Type ]`:
                 const is_closure_after_attrs = self.peekKind() == .pipe or
                     self.peekKind() == .pipepipe or
                     self.isOwnClosureTypeAt(0) or
@@ -8788,7 +8788,7 @@ pub const Parser = struct {
                     const parsed_clos_ret = try self.parseReturnTypeClause(
                         clos_prev_end,
                         false,
-                        .all,
+                        refinement_mode,
                         can_strip_clos_unit,
                         &has_err,
                     );
@@ -8806,7 +8806,7 @@ pub const Parser = struct {
                     }, callable_cst);
                 }
 
-                // Otherwise `FnType = { Attribute } [ "async" ] [ "unsafe" ] [ "extern" [ STRING_LIT ] ] "fn" "(" … ")" [ "->" Type ]`:
+                // Otherwise `FnType = { Attribute } [ "async" ] [ "unsafe" ] [ "extern" [ STRING_LIT ] ] "fn" "(" … ")" [ ":" Type ]`:
                 while (self.peekKind() == .kw_async or
                     self.peekKind() == .kw_unsafe or
                     self.peekKind() == .kw_extern)
@@ -8867,7 +8867,7 @@ pub const Parser = struct {
                 const parsed_fn_ret = try self.parseReturnTypeClause(
                     fn_prev_end,
                     false,
-                    .all,
+                    refinement_mode,
                     can_strip_fn_unit,
                     &has_err,
                 );
@@ -8915,9 +8915,9 @@ pub const Parser = struct {
                     defer self.popStates(1);
                     const mode_tok = try self.consumeLeaf(.token_leaf, .{});
                     const inner_ty = if (is_distinct)
-                        try self.parseType()
+                        try self.parseTypeWithMode(refinement_mode)
                     else
-                        try self.parsePrimaryType();
+                        try self.parsePrimaryType(refinement_mode);
                     self.cst.finishNode(mode_cst, .{});
                     return self.ast.appendNodeWithCst(.{
                         .tag = .mode_type,
@@ -9529,7 +9529,7 @@ pub const Parser = struct {
         return expr_node;
     }
 
-    /// Parses `LocalDeclStmt = ("let" | "var") Pattern [":" Type] ["=" Expr ["else" Block]] ";" ;` (`ADR-22B`).
+    /// Parses `LocalDeclStmt = ("let" | "var") Pattern [":" Type] ["=" Expr] ";" ;` (`ADR-22B`, `DR-32`).
     fn parseLocalDeclStmtWithCst(
         self: *Parser,
         decl_cst: CstNodeIndex,
@@ -10061,6 +10061,16 @@ pub const Parser = struct {
         }, cont_cst);
     }
 
+    /// Returns `true` if `peek(lookahead)` is `.caret` byte-adjacent to an identifier token (`^label`).
+    fn isByteAdjacentCaretLabelAt(self: *const Parser, lookahead: usize) bool {
+        if (self.peekKindNth(lookahead) != .caret or !isIdentifierKind(self.peekKindNth(lookahead + 1))) {
+            return false;
+        }
+        const caret_span = self.getTokenSpan(self.peekTokenIndexNth(lookahead));
+        const ident_span = self.getTokenSpan(self.peekTokenIndexNth(lookahead + 1));
+        return caret_span.end_byte == ident_span.start_byte;
+    }
+
     /// Parses an expression-position diverging `return`, `break`, or `continue` without a trailing `;`.
     fn parseDivergingJumpExpr(self: *Parser, is_struct_lit_allowed: bool) anyerror!NodeIndex {
         const div_cst = try self.startCstNode(.diverging_expr);
@@ -10079,7 +10089,9 @@ pub const Parser = struct {
                 const ret_tok = try self.consumeLeaf(.return_introducer, .{});
                 var val_op: PackedOperand = .NONE;
                 if (isExprStart(self.peekKind(), is_struct_lit_allowed) and
-                    (self.peekKind() != .caret or !self.peekNth(0).flags.has_leading_newline))
+                    (self.peekKind() != .caret or
+                        !self.peekNth(0).flags.has_leading_newline or
+                        self.isByteAdjacentCaretLabelAt(0)))
                 {
                     val_op = PackedOperand.initNode(try self.parseExpr(is_struct_lit_allowed));
                 }
@@ -10127,7 +10139,7 @@ pub const Parser = struct {
         }
     }
 
-    /// Parses `ForExpr = [label ":"] ["comptime"] "for" ["&" ["mut"]] Pattern ["," IDENT] "in" ExprNoStruct Block`.
+    /// Parses `ForExpr = ["^" IDENT] ["comptime"] "for" SinglePatNoStruct ["," IDENT] "in" ["own"] ExprNoStruct Block` (`DR-32`).
     fn parseForExpr(
         self: *Parser,
         opt_existing_cst: ?CstNodeIndex,
@@ -10347,7 +10359,7 @@ pub const Parser = struct {
         }, for_cst);
     }
 
-    /// Parses `WhileExpr = [label ":"] "while" CondExprNoStruct Block`.
+    /// Parses `WhileExpr = ["^" IDENT] "while" CondExprNoStruct Block` (`DR-32`).
     fn parseWhileExpr(
         self: *Parser,
         opt_existing_cst: ?CstNodeIndex,
@@ -14299,7 +14311,7 @@ pub const Parser = struct {
         }, walrus_cst);
     }
 
-    /// Parses `LoopExpr = [label ":"] "loop" Block`.
+    /// Parses `LoopExpr = ["^" IDENT] "loop" Block` (`DR-32`).
     fn parseLoopExpr(
         self: *Parser,
         opt_existing_cst: ?CstNodeIndex,
@@ -14753,7 +14765,7 @@ pub const Parser = struct {
         );
     }
 
-    /// Parses `ClosureExpr = { Attribute } ["own"] ["async"] ("||" | "|" … "|") ["->" Type] (Block | Expr)` (`SE-19`, `SE-20`).
+    /// Parses `ClosureExpr = { Attribute } ["own"] ["async"] ("||" | "|" … "|") (":" Type ("=>" Expr | Block) | Block | Expr)` (`DR-29`).
     fn parseClosureExpr(self: *Parser, is_struct_lit_allowed: bool) anyerror!NodeIndex {
         const saved_cond_header = self.is_in_cond_header;
         const saved_lhs_place = self.is_in_lhs_place;
@@ -15531,7 +15543,7 @@ pub const Parser = struct {
         }, if_cst);
     }
 
-    /// Parses `MatchExpr = [IDENT ":"] "match" ExprNoStruct "{" { MatchArm } "}" ;` (`SE-23`).
+    /// Parses `MatchExpr = ["^" IDENT] "match" ExprNoStruct "{" { MatchArm } "}" ;` (`SE-23`, `DR-32`).
     fn parseMatchExpr(self: *Parser, opt_existing_cst: ?CstNodeIndex) anyerror!NodeIndex {
         const match_cst = opt_existing_cst orelse try self.startCstNode(.match_expr);
         self.pushState(.match_arms_loop, match_cst) catch |err| switch (err) {
@@ -15742,6 +15754,88 @@ pub fn parseSource(
     );
 }
 
+/// Skips whitespace, line comments (`//`, `/#`, `/|`), and nested `/* … */` block comments up to `limit`.
+fn skipCfgScannerTrivia(source: []const u8, start_pos: usize, limit: usize) usize {
+    var pos = start_pos;
+    while (pos < limit) {
+        const cur = source[pos];
+        if (cur == ' ' or cur == '\t' or cur == '\r' or cur == '\n') {
+            pos += 1;
+        } else if (cur == '/' and pos + 1 < limit and
+            (source[pos + 1] == '/' or source[pos + 1] == '#' or source[pos + 1] == '|'))
+        {
+            pos += 2;
+            while (pos < limit and source[pos] != '\n' and source[pos] != '\r') : (pos += 1) {}
+        } else if (cur == '/' and pos + 1 < limit and source[pos + 1] == '*') {
+            var dummy_nl = false;
+            pos = Parser.skipNestedBlockCommentInSource(source, pos, limit, &dummy_nl);
+        } else {
+            break;
+        }
+    }
+    return pos;
+}
+
+/// Returns `true` if `source[start_pos..limit]` starts with at least `hash_count` `'#'` bytes.
+fn hasCfgScannerHashesAt(source: []const u8, start_pos: usize, limit: usize, hash_count: usize) bool {
+    if (start_pos + hash_count > limit) return false;
+    var idx: usize = 0;
+    while (idx < hash_count) : (idx += 1) {
+        if (source[start_pos + idx] != '#') return false;
+    }
+    return true;
+}
+
+/// Skips a raw/guarded/format string (`r#"…"#`, `br#"…"#`, `f#"…"#`, `"…"`, `'…'`) inside `findFileTopCfgDirectiveEndByte`.
+fn skipCfgScannerQuotedOrRawString(
+    source: []const u8,
+    after_prefix_pos: usize,
+    limit: usize,
+    quote_byte: u8,
+    allow_escapes: bool,
+) usize {
+    var pos = after_prefix_pos;
+    var hash_count: usize = 0;
+    if (quote_byte == '"') {
+        while (pos < limit and source[pos] == '#') : (pos += 1) {
+            hash_count += 1;
+        }
+    }
+    if (pos >= limit or source[pos] != quote_byte) return pos;
+    const is_triple = quote_byte == '"' and
+        pos + 2 < limit and
+        source[pos + 1] == '"' and
+        source[pos + 2] == '"' and
+        (pos + 3 >= limit or source[pos + 3] != '"' or hash_count > 0);
+    pos += if (is_triple) @as(usize, 3) else 1;
+
+    while (pos < limit) {
+        const cur = source[pos];
+        if (cur == quote_byte) {
+            if (is_triple) {
+                if (pos + 2 < limit and
+                    source[pos + 1] == '"' and
+                    source[pos + 2] == '"' and
+                    hasCfgScannerHashesAt(source, pos + 3, limit, hash_count))
+                {
+                    return pos + 3 + hash_count;
+                }
+                pos += 1;
+                continue;
+            }
+            if (hasCfgScannerHashesAt(source, pos + 1, limit, hash_count)) {
+                return pos + 1 + hash_count;
+            }
+        }
+        if (allow_escapes and cur == '\\') {
+            pos = @min(pos + 2, limit);
+            continue;
+        }
+        pos += 1;
+    }
+    return limit;
+}
+
 /// Scans leading trivia in `source` for a file-top `@cfg(expr);` directive, returning the byte offset right after `;`.
 fn findFileTopCfgDirectiveEndByte(source: []const u8) ?usize {
     var pos: usize = 0;
@@ -15760,30 +15854,13 @@ fn findFileTopCfgDirectiveEndByte(source: []const u8) ?usize {
         if (pos < source.len and source[pos] == '\n') pos += 1;
     }
 
-    while (pos < source.len) {
-        const cur = source[pos];
-        if (cur == ' ' or cur == '\t' or cur == '\r' or cur == '\n') {
-            pos += 1;
-        } else if (cur == '/' and pos + 1 < source.len and
-            (source[pos + 1] == '/' or source[pos + 1] == '#' or source[pos + 1] == '|'))
-        {
-            pos += 2;
-            while (pos < source.len and source[pos] != '\n' and source[pos] != '\r') : (pos += 1) {}
-        } else if (cur == '/' and pos + 1 < source.len and source[pos + 1] == '*') {
-            var dummy_nl = false;
-            pos = Parser.skipNestedBlockCommentInSource(source, pos, source.len, &dummy_nl);
-        } else {
-            break;
-        }
-    }
-
+    pos = skipCfgScannerTrivia(source, pos, source.len);
     if (pos >= source.len or source[pos] != '@') return null;
-    pos += 1;
-    while (pos < source.len and (source[pos] == ' ' or source[pos] == '\t')) : (pos += 1) {}
+    pos = skipCfgScannerTrivia(source, pos + 1, source.len);
     if (pos + 3 > source.len or !std.mem.eql(u8, source[pos .. pos + 3], "cfg")) return null;
     pos += 3;
     if (pos < source.len and isAsciiIdentContinue(source[pos])) return null;
-    while (pos < source.len and (source[pos] == ' ' or source[pos] == '\t')) : (pos += 1) {}
+    pos = skipCfgScannerTrivia(source, pos, source.len);
     if (pos >= source.len or source[pos] != '(') return null;
     pos += 1;
 
@@ -15791,17 +15868,44 @@ fn findFileTopCfgDirectiveEndByte(source: []const u8) ?usize {
     const scan_limit = @min(source.len, pos + 4096);
     while (pos < scan_limit and paren_depth > 0) {
         const cur = source[pos];
-        if (cur == '"' or cur == '\'') {
-            const quote = cur;
-            pos += 1;
-            while (pos < scan_limit and source[pos] != quote) {
-                if (source[pos] == '\\' and pos + 1 < scan_limit) {
-                    pos += 2;
-                } else {
-                    pos += 1;
-                }
+        if (cur == '/' and pos + 1 < scan_limit) {
+            const next_byte = source[pos + 1];
+            if (next_byte == '/' or next_byte == '#' or next_byte == '|') {
+                pos += 2;
+                while (pos < scan_limit and source[pos] != '\n' and source[pos] != '\r') : (pos += 1) {}
+                continue;
             }
-            if (pos < scan_limit) pos += 1;
+            if (next_byte == '*') {
+                var dummy_nl = false;
+                pos = Parser.skipNestedBlockCommentInSource(source, pos, scan_limit, &dummy_nl);
+                continue;
+            }
+        }
+        if ((cur == 'r' or cur == 'f') and
+            (pos == 0 or !isAsciiIdentContinue(source[pos - 1])) and
+            pos + 1 < scan_limit and
+            (source[pos + 1] == '"' or source[pos + 1] == '#'))
+        {
+            pos = skipCfgScannerQuotedOrRawString(source, pos + 1, scan_limit, '"', cur == 'f');
+            continue;
+        }
+        if (cur == 'b' and
+            (pos == 0 or !isAsciiIdentContinue(source[pos - 1])) and
+            pos + 1 < scan_limit)
+        {
+            if (source[pos + 1] == 'r' and pos + 2 < scan_limit and
+                (source[pos + 2] == '"' or source[pos + 2] == '#'))
+            {
+                pos = skipCfgScannerQuotedOrRawString(source, pos + 2, scan_limit, '"', false);
+                continue;
+            }
+            if (source[pos + 1] == '"' or source[pos + 1] == '\'') {
+                pos = skipCfgScannerQuotedOrRawString(source, pos + 1, scan_limit, source[pos + 1], true);
+                continue;
+            }
+        }
+        if (cur == '"' or cur == '\'') {
+            pos = skipCfgScannerQuotedOrRawString(source, pos, scan_limit, cur, true);
             continue;
         }
         if (cur == '(') {
@@ -15812,7 +15916,7 @@ fn findFileTopCfgDirectiveEndByte(source: []const u8) ?usize {
         pos += 1;
     }
     if (paren_depth != 0) return null;
-    while (pos < scan_limit and (source[pos] == ' ' or source[pos] == '\t')) : (pos += 1) {}
+    pos = skipCfgScannerTrivia(source, pos, scan_limit);
     if (pos < scan_limit and source[pos] == ';') return pos + 1;
     return null;
 }
