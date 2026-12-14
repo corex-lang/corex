@@ -2571,11 +2571,11 @@ test "test_mir_async_file0_producer_id_and_sync_wrapper_recursion_detection" {
 
     // [2] Synchronous wrapper `fn bounce() -> Future[i32] { return async_rec(); }` MUST trigger `E0317`:
     const wrapper_src =
-        \\fn bounce() -> Future[i32] {
+        \\fn bounce(): Future[i32] {
         \\    return async_rec();
         \\}
         \\
-        \\async fn async_rec() -> i32 {
+        \\async fn async_rec(): i32 {
         \\    return bounce().await;
         \\}
     ;
@@ -2604,14 +2604,14 @@ test "test_mir_async_file0_producer_id_and_sync_wrapper_recursion_detection" {
 test "test_mir_async_over_aligned_64b_local_computes_aligned_frame_layout" {
     const allocator = std.testing.allocator;
     const aligned_src =
-        \\use cx.async.yield_now;
+        \\use cx/async.yield_now;
         \\
         \\@repr(align: 64)
         \\pub struct CacheLineBlock {
         \\    pub lanes: [u64; 8],
         \\}
         \\
-        \\pub async fn compute_aligned(seed: u64) -> u64 {
+        \\pub async fn compute_aligned(seed: u64): u64 {
         \\    let block = CacheLineBlock { lanes: [seed; 8] };
         \\    yield_now().await;
         \\    return block.lanes[0] + block.lanes[7];

@@ -13,6 +13,7 @@
 const std = @import("std");
 const mem_foundation = @import("mem_foundation.zig");
 const syntax_arenas = @import("syntax_arenas.zig");
+const vfs_sourcemap = @import("vfs_sourcemap.zig");
 const lexer = @import("lexer.zig");
 const parser = @import("parser.zig");
 const symbol_resolver = @import("symbol_resolver.zig");
@@ -642,6 +643,26 @@ pub const PackageMeta = struct {
     root_module: StringId = .empty,
     /// Exclusive native C library linkage key (`links = "z"` -> `E0011` on collision).
     links: StringId = .empty,
+    /// Optional explicit exported module-stem allowlist (`exports = ["lib", "http/**"]`, `DR-30` `ADR-30C`).
+    exports: ?[]const CompiledGlob64 = null,
+
+    /// Returns `true` if `mod_stem` (`""` for package root or `"http/client"`) is exported by `self`.
+    pub fn isSubpathExported(self: PackageMeta, mod_stem: []const u8) bool {
+        const export_globs = self.exports orelse return true;
+        for (export_globs) |glob_item| {
+            if (mod_stem.len == 0) {
+                if (glob_item.matchesPath("") or
+                    glob_item.matchesPath("lib") or
+                    glob_item.matchesPath("lib.cx"))
+                {
+                    return true;
+                }
+            } else if (glob_item.matchesPath(mod_stem)) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 /// Explicit `[lib]` target configuration.
@@ -1060,6 +1081,8 @@ pub const InlineUseSpec = struct {
     alias_kebab: StringId,
     /// Upstream `kebab-case` package name derived from `<spec>` (or `alias_kebab` for paths).
     package_kebab: StringId,
+    /// Optional trailing `/`-separated `snake_case` module subpath after `@<ver>` (`.empty` when root).
+    subpath: StringId = .empty,
     /// Parsed registry, Git/GitHub, or relative path dependency source.
     source: DepSourceSpec,
 };
@@ -3813,30 +3836,36 @@ fn parsePrefixedEd25519Hex(raw_str: []const u8) ?[64]u8 {
     return out;
 }
 
-/// Parses a shorthand `"github.com/<org>/<repo>@<ref>"` or `"https://…"` string into `DepSourceSpec`.
+/// Parses a shorthand `"github.com/<org>/<repo>@<ref>[/<subpath>]"` or `"https://…"` string into `DepSourceSpec`.
 fn parseShorthandGitOrReq(
     arena: *BumpArena,
     interner: *StringInterner,
     raw_spec: []const u8,
 ) !?DepSourceSpec {
-    if (std.mem.startsWith(u8, raw_spec, "github.com/") or
-        std.mem.startsWith(u8, raw_spec, "gitlab.com/") or
-        std.mem.startsWith(u8, raw_spec, "https://") or
-        std.mem.startsWith(u8, raw_spec, "git+https://") or
-        std.mem.startsWith(u8, raw_spec, "git+ssh://") or
-        std.mem.startsWith(u8, raw_spec, "git+file://"))
+    const split_spec = vfs_sourcemap.splitInlinePackageSpecSubpath(raw_spec);
+    if (raw_spec.len > split_spec.base_spec.len and !isValidSnakeSubpath(split_spec.subpath)) {
+        return null;
+    }
+    const eff_spec = split_spec.base_spec;
+
+    if (std.mem.startsWith(u8, eff_spec, "github.com/") or
+        std.mem.startsWith(u8, eff_spec, "gitlab.com/") or
+        std.mem.startsWith(u8, eff_spec, "https://") or
+        std.mem.startsWith(u8, eff_spec, "git+https://") or
+        std.mem.startsWith(u8, eff_spec, "git+ssh://") or
+        std.mem.startsWith(u8, eff_spec, "git+file://"))
     {
-        var base_url = raw_spec;
+        var base_url = eff_spec;
         var rev_kind: GitRevKind = .default_head;
         var rev_val: StringId = .empty;
 
-        if (std.mem.lastIndexOfAny(u8, raw_spec, "@#")) |sep_idx| {
-            const scheme_end = if (std.mem.indexOf(u8, raw_spec, "://")) |sc_i| sc_i + 3 else 0;
-            const is_ssh_at = std.mem.startsWith(u8, raw_spec, "git+ssh://git@") and sep_idx < 16;
+        if (std.mem.lastIndexOfAny(u8, eff_spec, "@#")) |sep_idx| {
+            const scheme_end = if (std.mem.indexOf(u8, eff_spec, "://")) |sc_i| sc_i + 3 else 0;
+            const is_ssh_at = std.mem.startsWith(u8, eff_spec, "git+ssh://git@") and sep_idx < 16;
             if (!is_ssh_at and sep_idx > scheme_end) {
-                const ref_str = raw_spec[sep_idx + 1 ..];
+                const ref_str = eff_spec[sep_idx + 1 ..];
                 if (ref_str.len == 0) return null;
-                base_url = raw_spec[0..sep_idx];
+                base_url = eff_spec[0..sep_idx];
                 if (ref_str.len == 40 and isAllHexAscii(ref_str)) {
                     rev_kind = .rev;
                 } else {
@@ -3863,7 +3892,7 @@ fn parseShorthandGitOrReq(
         };
     }
 
-    const req = (try VersionReq.parse(interner, raw_spec)) orelse return null;
+    const req = (try VersionReq.parse(interner, eff_spec)) orelse return null;
     return .{ .registry = req };
 }
 
@@ -4697,6 +4726,138 @@ fn parseGlobArray(
             try globs.append(arena.backing_allocator, compiled);
         }
     }
+    return try arena.dupe(CompiledGlob64, globs.items);
+}
+
+/// Validates a `/`-separated `snake_case` module subpath (`"sub/mod"`, `DR-30` `ADR-30B.4`).
+fn isValidSnakeSubpath(subpath: []const u8) bool {
+    if (subpath.len == 0 or subpath[0] == '/' or subpath[subpath.len - 1] == '/') return false;
+    var seg_iter = std.mem.splitScalar(u8, subpath, '/');
+    while (seg_iter.next()) |seg| {
+        if (seg.len == 0 or seg.len > MAX_PKG_NAME_BYTES) return false;
+        if (std.mem.eql(u8, seg, "_")) return false;
+        const starts_ok = std.ascii.isLower(seg[0]) or
+            (seg[0] == '_' and seg.len >= 2 and std.ascii.isLower(seg[1]));
+        if (!starts_ok) return false;
+        var prev_underscore = (seg[0] == '_');
+        for (seg[1..]) |ch_byte| {
+            if (ch_byte == '_') {
+                if (prev_underscore) return false;
+                prev_underscore = true;
+            } else if (std.ascii.isLower(ch_byte) or std.ascii.isDigit(ch_byte)) {
+                prev_underscore = false;
+            } else {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// Parses `[package].exports = ["…"]` into `[]const CompiledGlob64`, emitting `E0013` on invalid or `internal` globs.
+fn parsePackageExportsArray(
+    arena: *BumpArena,
+    interner: *StringInterner,
+    val: TomlDomValue,
+    val_span: Span,
+    sink: ?*DiagnosticSink,
+) !?[]const CompiledGlob64 {
+    if (val != .array_val) {
+        try emitManifestFieldErr(sink, val_span, "`package.exports` must be a non-empty array of module-stem glob strings");
+        return null;
+    }
+    if (val.array_val.len == 0) {
+        try emitManifestFieldErr(sink, val_span, "`package.exports` must contain at least one exported module-stem glob");
+        return null;
+    }
+
+    var globs: std.ArrayList(CompiledGlob64) = .empty;
+    defer globs.deinit(arena.backing_allocator);
+    var has_elem_err = false;
+
+    for (val.array_val) |elem| {
+        if (elem.val != .str_val) {
+            has_elem_err = true;
+            try emitManifestFieldErr(sink, elem.span, "`package.exports` elements must be non-empty module-stem glob strings");
+            continue;
+        }
+        const raw_glob = elem.val.str_val;
+        if (raw_glob.len == 0) {
+            has_elem_err = true;
+            try emitManifestFieldErr(sink, elem.span, "`package.exports` glob pattern cannot be empty");
+            continue;
+        }
+        if (raw_glob[0] == '/' or raw_glob[raw_glob.len - 1] == '/' or
+            std.mem.startsWith(u8, raw_glob, "./") or
+            std.mem.startsWith(u8, raw_glob, "../") or
+            std.mem.indexOfAny(u8, raw_glob, "\\ \t\r\n:") != null)
+        {
+            has_elem_err = true;
+            try emitManifestFieldErr(
+                sink,
+                elem.span,
+                "`package.exports` must contain relative `/` module-stem globs without leading/trailing `/`, `\\`, or whitespace",
+            );
+            continue;
+        }
+
+        var expand_err: []const u8 = "invalid module-stem glob pattern in `package.exports`";
+        const branches = (try expandGlobBraceBranches(arena, raw_glob, &expand_err)) orelse {
+            has_elem_err = true;
+            try emitManifestFieldErr(sink, elem.span, expand_err);
+            continue;
+        };
+
+        var targets_internal_or_invalid = false;
+        for (branches) |branch| {
+            if (branch.len == 0 or branch[0] == '/' or branch[branch.len - 1] == '/') {
+                targets_internal_or_invalid = true;
+                try emitManifestFieldErr(sink, elem.span, "empty or slash-bounded branch in `package.exports` glob");
+                break;
+            }
+            var seg_iter = std.mem.splitScalar(u8, branch, '/');
+            while (seg_iter.next()) |seg| {
+                if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
+                    targets_internal_or_invalid = true;
+                    try emitManifestFieldErr(
+                        sink,
+                        elem.span,
+                        "`package.exports` glob cannot contain empty segments, `.`, or `..`",
+                    );
+                    break;
+                }
+                if (std.mem.eql(u8, seg, "internal") or std.mem.eql(u8, seg, "internal.cx")) {
+                    targets_internal_or_invalid = true;
+                    try emitManifestFieldErr(
+                        sink,
+                        elem.span,
+                        "`package.exports` cannot export `internal` directory visibility jails (`DR-30`)",
+                    );
+                    break;
+                }
+            }
+            if (targets_internal_or_invalid) break;
+        }
+        if (targets_internal_or_invalid) {
+            has_elem_err = true;
+            continue;
+        }
+
+        var probe_sink = DiagnosticSink.init(arena.backing_allocator);
+        defer probe_sink.deinit();
+        if (try compileGlob64(arena, interner, raw_glob, elem.span, &probe_sink)) |compiled| {
+            try globs.append(arena.backing_allocator, compiled);
+        } else {
+            has_elem_err = true;
+            const err_msg = if (probe_sink.diagnostics.items.len > 0)
+                try arena.dupe(u8, probe_sink.diagnostics.items[0].message)
+            else
+                "invalid module-stem glob pattern in `package.exports`";
+            try emitManifestFieldErr(sink, elem.span, err_msg);
+        }
+    }
+
+    if (has_elem_err and globs.items.len == 0) return null;
     return try arena.dupe(CompiledGlob64, globs.items);
 }
 
@@ -6076,6 +6237,7 @@ fn lowerDomToManifest(
             var pub_pol: PublishPolicy = .{ .is_allowed = true };
             var root_mod_id: StringId = .empty;
             var links_id: StringId = .empty;
+            var exports_opt: ?[]const CompiledGlob64 = null;
 
             for (pkg_tbl.entries.items) |pkv| {
                 if (std.mem.eql(u8, pkv.key, "name")) {
@@ -6306,6 +6468,12 @@ fn lowerDomToManifest(
                         continue;
                     }
                     links_id = try interner.intern(pkv.val.str_val);
+                } else if (std.mem.eql(u8, pkv.key, "exports")) {
+                    if (is_script) {
+                        try emitManifestFieldErr(sink, pkv.key_span, "`package.exports` is forbidden inside `.cx` script frontmatter");
+                        continue;
+                    }
+                    exports_opt = try parsePackageExportsArray(arena, interner, pkv.val, pkv.val_span, sink);
                 } else {
                     try emitManifestFieldErr(sink, pkv.key_span, "unknown or mistyped key in `[package]` table");
                 }
@@ -6340,6 +6508,7 @@ fn lowerDomToManifest(
                     .publish = pub_pol,
                     .root_module = root_mod_id,
                     .links = links_id,
+                    .exports = exports_opt,
                 };
             } else if (!has_seen_name or !has_seen_version) {
                 try emitManifestFieldErr(sink, pkg_tbl.header_span, "`[package]` requires both `name` and `version`");
@@ -6357,7 +6526,7 @@ fn lowerDomToManifest(
                 continue;
             }
             var lib_name: StringId = if (manifest.package) |pkg_meta| pkg_meta.module_snake else .empty;
-            var lib_path: StringId = try interner.intern("src/root.cx");
+            var lib_path: StringId = try interner.intern("src/lib.cx");
             for (top_kv.val.table_val.entries.items) |lkv| {
                 if (std.mem.eql(u8, lkv.key, "name") and lkv.val == .str_val) {
                     if (!isValidSnakeAlias(lkv.val.str_val)) {
@@ -7318,7 +7487,7 @@ pub fn computeScriptLockfilePath(
     return std.fmt.allocPrint(allocator, "{s}/target/scripts/{s}/corex.lock", .{ trimmed_home, &hex });
 }
 
-/// Parses and validates an inline `use "<spec>" as <snake_alias>;` import (`E0013` on invalid spec/alias).
+/// Parses and validates an inline `use "<spec>" [as <snake_alias>]` import (`E0013` on invalid spec/alias).
 pub fn parseInlineUseSpec(
     arena: *BumpArena,
     interner: *StringInterner,
@@ -7328,21 +7497,25 @@ pub fn parseInlineUseSpec(
     alias_span: Span,
     sink: ?*DiagnosticSink,
 ) !?InlineUseSpec {
-    if (!isValidSnakeAlias(raw_alias)) {
-        try emitManifestFieldErr(
-            sink,
-            alias_span,
-            "inline package import alias must be a valid non-reserved `snake_case` identifier",
-        );
-        return null;
+    var opt_alias_snake_id: ?StringId = null;
+    var opt_alias_kebab_id: ?StringId = null;
+    if (raw_alias.len > 0) {
+        if (!isValidSnakeAlias(raw_alias)) {
+            try emitManifestFieldErr(
+                sink,
+                alias_span,
+                "inline package import alias must be a valid non-reserved `snake_case` identifier",
+            );
+            return null;
+        }
+        opt_alias_snake_id = try interner.intern(raw_alias);
+        const alias_kebab_str = try snakeModuleToKebab(arena, raw_alias);
+        if (!isValidPackageNameKebab(alias_kebab_str)) {
+            try emitManifestFieldErr(sink, alias_span, "inline package import alias cannot contain consecutive `__` or trailing `_`");
+            return null;
+        }
+        opt_alias_kebab_id = try interner.intern(alias_kebab_str);
     }
-    const alias_snake_id = try interner.intern(raw_alias);
-    const alias_kebab_str = try snakeModuleToKebab(arena, raw_alias);
-    if (!isValidPackageNameKebab(alias_kebab_str)) {
-        try emitManifestFieldErr(sink, alias_span, "inline package import alias cannot contain consecutive `__` or trailing `_`");
-        return null;
-    }
-    const alias_kebab_id = try interner.intern(alias_kebab_str);
 
     if (raw_spec.len == 0 or raw_spec.len > 512) {
         try emitManifestFieldErr(sink, spec_span, "inline package import specifier must be `1..512` bytes");
@@ -7368,6 +7541,14 @@ pub fn parseInlineUseSpec(
 
     // [1] Local relative directory path (`./…` or `../…`):
     if (std.mem.startsWith(u8, raw_spec, "./") or std.mem.startsWith(u8, raw_spec, "../")) {
+        if (opt_alias_snake_id == null or opt_alias_kebab_id == null) {
+            try emitManifestFieldErr(
+                sink,
+                alias_span,
+                "local directory inline `use` import requires an explicit `as <snake_alias>` binding",
+            );
+            return null;
+        }
         if (std.mem.indexOfScalar(u8, raw_spec, ':') != null) {
             try emitManifestFieldErr(sink, spec_span, "local inline `use` path cannot contain `:` or drive letters");
             return null;
@@ -7388,39 +7569,69 @@ pub fn parseInlineUseSpec(
             return null;
         }
         return .{
-            .alias_snake = alias_snake_id,
-            .alias_kebab = alias_kebab_id,
-            .package_kebab = alias_kebab_id,
+            .alias_snake = opt_alias_snake_id.?,
+            .alias_kebab = opt_alias_kebab_id.?,
+            .package_kebab = opt_alias_kebab_id.?,
+            .subpath = .empty,
             .source = .{ .path = .{ .rel_path = try interner.intern(raw_spec) } },
         };
     }
 
-    // [2] Git / GitHub / HTTPS URL (`github.com/org/repo@v1.0`, `https://…`, `git+https://…`, `git+file://…`):
-    if (std.mem.startsWith(u8, raw_spec, "github.com/") or
-        std.mem.startsWith(u8, raw_spec, "gitlab.com/") or
-        std.mem.startsWith(u8, raw_spec, "https://") or
-        std.mem.startsWith(u8, raw_spec, "git+https://") or
-        std.mem.startsWith(u8, raw_spec, "git+ssh://") or
-        std.mem.startsWith(u8, raw_spec, "git+file://"))
+    const split_spec = vfs_sourcemap.splitInlinePackageSpecSubpath(raw_spec);
+    if (raw_spec.len > split_spec.base_spec.len and !isValidSnakeSubpath(split_spec.subpath)) {
+        try emitManifestFieldErr(
+            sink,
+            spec_span,
+            "module `/<subpath>` in inline `use` specifier must consist of canonical `snake_case` segments",
+        );
+        return null;
+    }
+    const subpath_id: StringId = if (split_spec.subpath.len > 0)
+        try interner.intern(split_spec.subpath)
+    else
+        .empty;
+    const base_spec = split_spec.base_spec;
+
+    // [2] Git / GitHub / HTTPS URL (`github.com/org/repo@v1.0[/sub]`, `https://…`, `git+https://…`, `git+file://…`):
+    if (std.mem.startsWith(u8, base_spec, "github.com/") or
+        std.mem.startsWith(u8, base_spec, "gitlab.com/") or
+        std.mem.startsWith(u8, base_spec, "https://") or
+        std.mem.startsWith(u8, base_spec, "git+https://") or
+        std.mem.startsWith(u8, base_spec, "git+ssh://") or
+        std.mem.startsWith(u8, base_spec, "git+file://"))
     {
-        const git_src = (try parseShorthandGitOrReq(arena, interner, raw_spec)) orelse {
+        const git_src = (try parseShorthandGitOrReq(arena, interner, base_spec)) orelse {
             try emitManifestFieldErr(sink, spec_span, "invalid Git/URL specifier in inline `use` import");
             return null;
         };
         const url_str = interner.get(git_src.git.url);
         const trimmed_url = if (std.mem.endsWith(u8, url_str, ".git")) url_str[0 .. url_str.len - 4] else url_str;
         const last_seg = if (std.mem.lastIndexOfScalar(u8, trimmed_url, '/')) |sl| trimmed_url[sl + 1 ..] else trimmed_url;
-        const derived_pkg = if (isValidPackageNameKebab(last_seg)) try interner.intern(last_seg) else alias_kebab_id;
+        const is_last_seg_kebab = isValidPackageNameKebab(last_seg);
+        if (opt_alias_kebab_id == null) {
+            if (!is_last_seg_kebab) {
+                try emitManifestFieldErr(
+                    sink,
+                    alias_span,
+                    "inline package import alias must be a valid non-reserved `snake_case` identifier",
+                );
+                return null;
+            }
+            opt_alias_kebab_id = try interner.intern(last_seg);
+            opt_alias_snake_id = try interner.intern(try kebabToSnakeModule(arena, last_seg));
+        }
+        const derived_pkg = if (is_last_seg_kebab) try interner.intern(last_seg) else opt_alias_kebab_id.?;
         return .{
-            .alias_snake = alias_snake_id,
-            .alias_kebab = alias_kebab_id,
+            .alias_snake = opt_alias_snake_id.?,
+            .alias_kebab = opt_alias_kebab_id.?,
             .package_kebab = derived_pkg,
+            .subpath = subpath_id,
             .source = git_src,
         };
     }
 
-    // [3] Registry specifier (`registry:<kebab>@<req>` or `<kebab>@<req>`):
-    const stripped = if (std.mem.startsWith(u8, raw_spec, "registry:")) raw_spec[9..] else raw_spec;
+    // [3] Registry specifier (`registry:<kebab>@<req>[/<subpath>]` or `<kebab>@<req>[/<subpath>]`):
+    const stripped = if (std.mem.startsWith(u8, base_spec, "registry:")) base_spec[9..] else base_spec;
     const at_pos = std.mem.indexOfScalar(u8, stripped, '@') orelse {
         try emitManifestFieldErr(
             sink,
@@ -7443,10 +7654,16 @@ pub fn parseInlineUseSpec(
         try emitManifestFieldErr(sink, spec_span, "invalid SemVer version requirement in inline `use` specifier");
         return null;
     };
+    const pkg_kebab_id = try interner.intern(pkg_name);
+    if (opt_alias_kebab_id == null) {
+        opt_alias_kebab_id = pkg_kebab_id;
+        opt_alias_snake_id = try interner.intern(try kebabToSnakeModule(arena, pkg_name));
+    }
     return .{
-        .alias_snake = alias_snake_id,
-        .alias_kebab = alias_kebab_id,
-        .package_kebab = try interner.intern(pkg_name),
+        .alias_snake = opt_alias_snake_id.?,
+        .alias_kebab = opt_alias_kebab_id.?,
+        .package_kebab = pkg_kebab_id,
+        .subpath = subpath_id,
         .source = .{ .registry = ver_req },
     };
 }
@@ -7641,6 +7858,13 @@ pub fn computeNormalizedManifestBlake3(
         hashLenPrefixedBytes(&hasher, interner.get(pkg.root_module));
         hashLenPrefixedBytes(&hasher, interner.get(pkg.links));
         hashPublishPolicy(&hasher, pkg.publish, interner);
+        if (pkg.exports) |export_globs| {
+            hasher.update(&[1]u8{2});
+            hasher.update(&std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(export_globs.len))));
+            for (export_globs) |glob_item| {
+                hashLenPrefixedBytes(&hasher, interner.get(glob_item.pattern_id));
+            }
+        }
     } else {
         hasher.update(&[1]u8{0});
     }
@@ -8876,5 +9100,89 @@ test "test_pkg_manifest_dr25_script_frontmatter_workspace_inheritance_and_e0018_
         try std.testing.expectEqual(@as(usize, 6), count_e0019);
         try std.testing.expectEqual(@as(usize, 5), count_e0020);
         try std.testing.expect(saw_did_you_mean);
+    }
+}
+
+test "test_pkg_manifest_dr30_package_exports_lib_default_and_inline_subpaths" {
+    const allocator = std.testing.allocator;
+    var arena = BumpArena.init(allocator);
+    defer arena.deinit();
+    var interner = try StringInterner.init(allocator);
+    defer interner.deinit();
+    const cfg_env: CfgEnv = .{};
+
+    // [1] Valid `[package].exports` + `[lib]` default `"src/lib.cx"`:
+    {
+        var ok_sink = DiagnosticSink.init(allocator);
+        defer ok_sink.deinit();
+        const ok_toml =
+            \\[package]
+            \\name = "http-kit"
+            \\version = "1.0.0"
+            \\exports = ["lib", "client", "wire/**"]
+            \\
+            \\[lib]
+            \\name = "http_kit"
+        ;
+        var parsed = try parseManifest(allocator, &arena, &interner, FileId.fromInt(10), ok_toml, &cfg_env, &ok_sink);
+        defer parsed.doc.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), ok_sink.countDiagnostics());
+
+        const pkg_meta = parsed.manifest.package.?;
+        try std.testing.expect(pkg_meta.exports != null);
+        try std.testing.expect(pkg_meta.isSubpathExported(""));
+        try std.testing.expect(pkg_meta.isSubpathExported("client"));
+        try std.testing.expect(pkg_meta.isSubpathExported("wire/v2/frame"));
+        try std.testing.expect(!pkg_meta.isSubpathExported("private_helper"));
+        try std.testing.expectEqualStrings("src/lib.cx", interner.get(parsed.manifest.lib_target.?.path));
+    }
+
+    // [2] Reject globs targeting `internal` or `**/internal/**` with `E0013`:
+    {
+        var bad_sink = DiagnosticSink.init(allocator);
+        defer bad_sink.deinit();
+        const bad_toml =
+            \\[package]
+            \\name = "http-kit"
+            \\version = "1.0.0"
+            \\exports = ["internal", "**/internal/**", "{api,internal}/*"]
+        ;
+        var parsed_bad = try parseManifest(allocator, &arena, &interner, FileId.fromInt(11), bad_toml, &cfg_env, &bad_sink);
+        defer parsed_bad.doc.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 3), bad_sink.countDiagnostics());
+        for (bad_sink.asSlice()) |diag_item| {
+            try std.testing.expectEqual(DiagnosticCode.e0013_invalid_manifest_or_pkg_name, diag_item.code);
+        }
+    }
+
+    // [3] `parseInlineUseSpec` accepts `/<subpath>` on registry and GitHub specs:
+    {
+        var sp_sink = DiagnosticSink.init(allocator);
+        defer sp_sink.deinit();
+        const reg_spec = (try parseInlineUseSpec(
+            &arena,
+            &interner,
+            "serde-json@^1.4.0/value/de",
+            "de",
+            Span.init(FileId.fromInt(12), 0, 10),
+            Span.init(FileId.fromInt(12), 14, 16),
+            &sp_sink,
+        )).?;
+        try std.testing.expectEqual(@as(usize, 0), sp_sink.countDiagnostics());
+        try std.testing.expectEqualStrings("serde-json", interner.get(reg_spec.package_kebab));
+        try std.testing.expectEqualStrings("value/de", interner.get(reg_spec.subpath));
+
+        const gh_spec = (try parseInlineUseSpec(
+            &arena,
+            &interner,
+            "github.com/corex-labs/http-router@v1.2.0/middleware/cors",
+            "cors",
+            Span.init(FileId.fromInt(12), 0, 20),
+            Span.init(FileId.fromInt(12), 24, 28),
+            &sp_sink,
+        )).?;
+        try std.testing.expectEqual(@as(usize, 0), sp_sink.countDiagnostics());
+        try std.testing.expectEqualStrings("http-router", interner.get(gh_spec.package_kebab));
+        try std.testing.expectEqualStrings("middleware/cors", interner.get(gh_spec.subpath));
     }
 }

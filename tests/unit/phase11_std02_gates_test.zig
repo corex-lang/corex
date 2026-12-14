@@ -24,19 +24,20 @@ const DiagnosticSink = corex.DiagnosticSink;
 const DiagnosticCode = corex.DiagnosticCode;
 const TargetSpec = corex.TargetSpec;
 const TypeLayoutResolver = corex.TypeLayoutResolver;
+const VfsSourceMap = corex.VfsSourceMap;
 const mir_sast = corex.mir_sast;
 
 // ---------------------------------------- TYPES ----------------------------------------
 
-/// Mounted `FileId` handles for `core/**/*.cx`, `stdlib/cx/*.cx`, and optional `__std02_probe`.
+/// Mounted `FileId` handles for `core/**/*.cx`, `stdlib/cx/**/*.cx`, and optional `std02_probe`.
 const MountedStdBundle = struct {
-    /// Fixed storage for up to `31` mounted standard-library `FileId`s.
-    storage: [CORE_MODULE_PATHS.len + CX_STDLIB_PATHS.len + 1]FileId = undefined,
-    /// Active count (`30` without probe, `31` with `__std02_probe`).
+    /// Fixed storage for up to `54` mounted standard-library `FileId`s.
+    storage: [STD_CORE_MODULES.len + 1]FileId = undefined,
+    /// Active count (`53` without probe, `54` with `std02_probe`).
     count: usize = 0,
     /// `FileId` of `stdlib/cx/path.cx` inside `db`.
     path_fid: FileId = .none,
-    /// Optional `FileId` of the mounted `cx.__std02_probe` submodule.
+    /// Optional `FileId` of the mounted `cx/std02_probe` submodule.
     probe_fid: FileId = .none,
 
     /// Returns the active slice of mounted `FileId`s for `extra_file_ids`.
@@ -47,47 +48,11 @@ const MountedStdBundle = struct {
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Canonical Stage-1 `core` source file paths in deterministic module order (`14` files).
-const CORE_MODULE_PATHS = [_][]const u8{
-    "core/root.cx",
-    "core/primitives.cx",
-    "core/mem.cx",
-    "core/atomic.cx",
-    "core/simd.cx",
-    "core/panic.cx",
-    "core/runtime.cx",
-    "core/sys/mod.cx",
-    "core/sys/linux.cx",
-    "core/sys/macos.cx",
-    "core/sys/windows.cx",
-    "core/sys/wasi.cx",
-    "core/ffi.cx",
-    "core/async.cx",
-};
+/// Canonical `core/` (`0..14`) and `stdlib/cx/` (`14..53`) module paths (`53` files).
+const STD_CORE_MODULES = corex.query_db.STD_CORE_CANONICAL_MODULES;
 
-/// Canonical mounted `stdlib/cx/` source file paths (`20` files).
-const CX_STDLIB_PATHS = [_][]const u8{
-    "stdlib/cx/mod.cx",
-    "stdlib/cx/async.cx",
-    "stdlib/cx/col.cx",
-    "stdlib/cx/crypto.cx",
-    "stdlib/cx/env.cx",
-    "stdlib/cx/fs.cx",
-    "stdlib/cx/http.cx",
-    "stdlib/cx/io.cx",
-    "stdlib/cx/math.cx",
-    "stdlib/cx/mem.cx",
-    "stdlib/cx/net.cx",
-    "stdlib/cx/path.cx",
-    "stdlib/cx/process.cx",
-    "stdlib/cx/str.cx",
-    "stdlib/cx/sync.cx",
-    "stdlib/cx/time.cx",
-    "stdlib/cx/bench.cx",
-    "stdlib/cx/cli.cx",
-    "stdlib/cx/serde.cx",
-    "stdlib/cx/test.cx",
-};
+/// Number of `core/` kernel files at the prefix of `STD_CORE_MODULES`.
+const CORE_MODULE_COUNT: usize = 14;
 
 /// Monotonic atomic counter guaranteeing collision-free `.zig-cache/std02_gates_tmp_*` directories.
 var next_tmp_seq: std.atomic.Value(u32) = .init(1);
@@ -108,21 +73,22 @@ fn normalizeLfAlloc(allocator: std.mem.Allocator, raw_bytes: []const u8) ![]u8 {
     return out_buf.toOwnedSlice(allocator);
 }
 
-/// Mounts all 14 `core/**/*.cx` and 16 `stdlib/cx/*.cx` files (plus optional `cx.__std02_probe`) into `db`.
+/// Mounts all `53` canonical `core/` and `stdlib/cx/` files (plus optional `cx/std02_probe`) into `db`.
 fn mountStdCoreAndCxIntoDb(
     allocator: std.mem.Allocator,
     io: std.Io,
     db: *CompilerDb,
+    vfs_map: *VfsSourceMap,
     base_file_id: u32,
     probe_src_opt: ?[]const u8,
 ) !MountedStdBundle {
     var bundle: MountedStdBundle = .{};
-    for (CORE_MODULE_PATHS, 0..) |mod_path, i| {
+    for (STD_CORE_MODULES, 0..) |mod_path, i| {
         const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
             io,
             mod_path,
             allocator,
-            .limited(2 * 1024 * 1024),
+            .limited(4 * 1024 * 1024),
         );
         defer allocator.free(raw_bytes);
         const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
@@ -131,96 +97,59 @@ fn mountStdCoreAndCxIntoDb(
         const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(i)));
         bundle.storage[i] = fid;
         try db.setFilePackageId(fid, .std_core);
+        if (i < CORE_MODULE_COUNT) {
+            try db.symbol_table.markCoreKernelFile(fid);
+        } else if (std.mem.eql(u8, mod_path, "stdlib/cx/path.cx")) {
+            bundle.path_fid = fid;
+        }
         try db.setFilePath(fid, mod_path);
         _ = try db.setInput(fid, norm_bytes, .high);
     }
 
     const core_root_fid = bundle.storage[0];
+    const cx_root_fid = bundle.storage[CORE_MODULE_COUNT];
     try db.registerRootModule("core", core_root_fid);
-    try db.bindExternalModule(core_root_fid, "primitives", bundle.storage[1]);
-    try db.bindExternalModule(core_root_fid, "mem", bundle.storage[2]);
-    try db.bindExternalModule(core_root_fid, "atomic", bundle.storage[3]);
-    try db.bindExternalModule(core_root_fid, "simd", bundle.storage[4]);
-    try db.bindExternalModule(core_root_fid, "panic", bundle.storage[5]);
-    try db.bindExternalModule(core_root_fid, "runtime", bundle.storage[6]);
-    try db.bindExternalModule(core_root_fid, "sys", bundle.storage[7]);
-    try db.bindExternalModule(core_root_fid, "ffi", bundle.storage[12]);
-    try db.bindExternalModule(core_root_fid, "async", bundle.storage[13]);
+    try db.registerRootModule("cx", cx_root_fid);
+    try db.registerCxStdlibPreludeRoot(cx_root_fid);
 
-    const sys_mod_fid = bundle.storage[7];
-    try db.bindExternalModule(sys_mod_fid, "linux", bundle.storage[8]);
-    try db.bindExternalModule(sys_mod_fid, "macos", bundle.storage[9]);
-    try db.bindExternalModule(sys_mod_fid, "windows", bundle.storage[10]);
-    try db.bindExternalModule(sys_mod_fid, "wasi", bundle.storage[11]);
-    try db.markCoreKernelSubtree(core_root_fid);
-
-    for (CX_STDLIB_PATHS, 0..) |cx_path, i| {
-        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
-            io,
-            cx_path,
-            allocator,
-            .limited(4 * 1024 * 1024),
-        );
-        defer allocator.free(raw_bytes);
-        const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
-        defer allocator.free(norm_bytes);
-
-        const slot_idx = CORE_MODULE_PATHS.len + i;
-        const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(slot_idx)));
-        bundle.storage[slot_idx] = fid;
-        try db.setFilePackageId(fid, .std_core);
-        try db.setFilePath(fid, cx_path);
-
-        if (i == 0 and probe_src_opt != null) {
-            const augmented_mod = try std.fmt.allocPrint(
-                allocator,
-                "{s}\npub mod __std02_probe;\n",
-                .{norm_bytes},
-            );
-            defer allocator.free(augmented_mod);
-            _ = try db.setInput(fid, augmented_mod, .high);
-        } else {
-            _ = try db.setInput(fid, norm_bytes, .high);
-        }
-    }
-
-    const cx_base = CORE_MODULE_PATHS.len;
-    const cx_mod_fid = bundle.storage[cx_base];
-    bundle.path_fid = bundle.storage[cx_base + 11];
-    try db.registerRootModule("cx", cx_mod_fid);
-    try db.registerCxStdlibPreludeRoot(cx_mod_fid);
-    try db.bindExternalModule(cx_mod_fid, "async", bundle.storage[cx_base + 1]);
-    try db.bindExternalModule(cx_mod_fid, "col", bundle.storage[cx_base + 2]);
-    try db.bindExternalModule(cx_mod_fid, "crypto", bundle.storage[cx_base + 3]);
-    try db.bindExternalModule(cx_mod_fid, "env", bundle.storage[cx_base + 4]);
-    try db.bindExternalModule(cx_mod_fid, "fs", bundle.storage[cx_base + 5]);
-    try db.bindExternalModule(cx_mod_fid, "http", bundle.storage[cx_base + 6]);
-    try db.bindExternalModule(cx_mod_fid, "io", bundle.storage[cx_base + 7]);
-    try db.bindExternalModule(cx_mod_fid, "math", bundle.storage[cx_base + 8]);
-    try db.bindExternalModule(cx_mod_fid, "mem", bundle.storage[cx_base + 9]);
-    try db.bindExternalModule(cx_mod_fid, "net", bundle.storage[cx_base + 10]);
-    try db.bindExternalModule(cx_mod_fid, "path", bundle.storage[cx_base + 11]);
-    try db.bindExternalModule(cx_mod_fid, "process", bundle.storage[cx_base + 12]);
-    try db.bindExternalModule(cx_mod_fid, "str", bundle.storage[cx_base + 13]);
-    try db.bindExternalModule(cx_mod_fid, "sync", bundle.storage[cx_base + 14]);
-    try db.bindExternalModule(cx_mod_fid, "time", bundle.storage[cx_base + 15]);
-    try db.bindExternalModule(cx_mod_fid, "bench", bundle.storage[cx_base + 16]);
-    try db.bindExternalModule(cx_mod_fid, "cli", bundle.storage[cx_base + 17]);
-    try db.bindExternalModule(cx_mod_fid, "serde", bundle.storage[cx_base + 18]);
-    try db.bindExternalModule(cx_mod_fid, "test", bundle.storage[cx_base + 19]);
-
-    bundle.count = CORE_MODULE_PATHS.len + CX_STDLIB_PATHS.len;
+    bundle.count = STD_CORE_MODULES.len;
     if (probe_src_opt) |probe_src| {
         const probe_fid = FileId.fromInt(base_file_id + @as(u32, @intCast(bundle.count)));
         bundle.storage[bundle.count] = probe_fid;
         bundle.probe_fid = probe_fid;
         bundle.count += 1;
         try db.setFilePackageId(probe_fid, .std_core);
-        try db.setFilePath(probe_fid, "stdlib/cx/__std02_probe.cx");
+        try db.setFilePath(probe_fid, "stdlib/cx/std02_probe.cx");
         _ = try db.setInput(probe_fid, probe_src, .low);
-        try db.bindExternalModule(cx_mod_fid, "__std02_probe", probe_fid);
+    }
+    try db.discoverAndMountReachableUseGraph(bundle.asSlice(), .{
+        .io = null,
+        .vfs_map = vfs_map,
+        .default_durability = .high,
+    });
+    for (bundle.asSlice()) |mounted_fid| {
+        _ = try db.parseCst(mounted_fid);
+        _ = try db.resolveSignatures(mounted_fid);
     }
     return bundle;
+}
+
+/// Mounts a user `.cx` test buffer at `path` into `db` and discovers its reachable `use` graph.
+fn mountUserSourceIntoDb(
+    io: std.Io,
+    db: *CompilerDb,
+    vfs_map: *VfsSourceMap,
+    fid: FileId,
+    path: []const u8,
+    source: []const u8,
+) !void {
+    _ = io;
+    try db.setFilePath(fid, path);
+    _ = try db.setInput(fid, source, .low);
+    try db.discoverAndMountReachableUseGraph(&.{fid}, .{
+        .io = null,
+        .vfs_map = vfs_map,
+    });
 }
 
 /// Collects all parse, signature, body, and 4-pass SAST diagnostics for `fid` into `out_sink`.
@@ -533,7 +462,7 @@ test "test_std02_gate1_io_zero_copy_streams_outbuf_bufwriter_seek_and_copy" {
     const io = std.testing.io;
 
     const gate1_src =
-        "use cx.io.{\n" ++
+        "use cx/io.{\n" ++
         "    BufReader,\n" ++
         "    BufWriter,\n" ++
         "    ByteReader,\n" ++
@@ -553,7 +482,7 @@ test "test_std02_gate1_io_zero_copy_streams_outbuf_bufwriter_seek_and_copy" {
         "    fail_flush: bool,\n" ++
         "    flush_calls: usize,\n" ++
         "}\n\n" ++
-        "fn small_sink_write(ctx: *mut opaque, data: &[u8]) -> usize!IoError {\n" ++
+        "fn small_sink_write(ctx: *mut opaque, data: &[u8]): usize!IoError {\n" ++
         "    let sink_ptr = ctx as *mut SmallChunkSink;\n" ++
         "    if sink_ptr.is_null() {\n" ++
         "        return .Ok(0_usize);\n" ++
@@ -575,7 +504,7 @@ test "test_std02_gate1_io_zero_copy_streams_outbuf_bufwriter_seek_and_copy" {
         "    }\n" ++
         "    .Ok(cap_step)\n" ++
         "}\n\n" ++
-        "fn small_sink_flush(ctx: *mut opaque) -> unit!IoError {\n" ++
+        "fn small_sink_flush(ctx: *mut opaque): unit!IoError {\n" ++
         "    let sink_ptr = ctx as *mut SmallChunkSink;\n" ++
         "    if sink_ptr.is_null() {\n" ++
         "        return .Ok(());\n" ++
@@ -587,7 +516,7 @@ test "test_std02_gate1_io_zero_copy_streams_outbuf_bufwriter_seek_and_copy" {
         "    }\n" ++
         "    .Ok(())\n" ++
         "}\n\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    var score = 0;\n\n" ++
         "    // [1] `OutBuf.over_uninit` & `OutBuf.over_slice` (`append`, `filled`, `remaining`, `clear`):\n" ++
         "    var raw_uninit: [u8; 16];\n" ++
@@ -654,7 +583,7 @@ test "test_std02_gate1_io_zero_copy_streams_outbuf_bufwriter_seek_and_copy" {
         "    }\n\n" ++
         "    // [3] `@linear BufWriter`: `over_uninit`, `new(line_buffered: true)`, `write_vectored` /\n" ++
         "    //     `write_all_vectored` after partial fill (`written == buf_len` never returning `Ok(0)`),\n" ++
-        "    //     `.print(f\"...\")`, `close(own self)` on failing flush, and `discard(own self)`:\n" ++
+        "    //     `.print(f\"…\")`, `close(own self)` on failing flush, and `discard(own self)`:\n" ++
         "    var line_dst = [0_u8; 64];\n" ++
         "    var line_sw = SliceWriter.new(&mut line_dst);\n" ++
         "    var line_bw = BufWriter.new(line_sw.as_writer(), line_buffered: true);\n" ++
@@ -773,10 +702,12 @@ test "test_std02_gate1_io_zero_copy_streams_outbuf_bufwriter_seek_and_copy" {
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
-    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, 1, null);
+    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 1, null);
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, gate1_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", gate1_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -833,9 +764,9 @@ test "test_std02_gate2_path_24b_sso_flavors_dos_stems_and_wtf8_surrogates" {
     const io = std.testing.io;
 
     const gate2_probe_src =
-        "use cx.col.Vec;\n" ++
-        "use cx.mem.Arena;\n" ++
-        "use cx.path.{\n" ++
+        "use cx/col.Vec;\n" ++
+        "use cx/mem.Arena;\n" ++
+        "use cx/path.{\n" ++
         "    Component,\n" ++
         "    ComponentsIter,\n" ++
         "    Path,\n" ++
@@ -852,8 +783,8 @@ test "test_std02_gate2_path_24b_sso_flavors_dos_stems_and_wtf8_surrogates" {
         "    should_promote_verbatim_win32,\n" ++
         "    strip_prefix_with_flavor,\n" ++
         "};\n" ++
-        "use cx.str.String;\n\n" ++
-        "fn check_reversible_components(raw_path: &[u8], flavor: PathFlavor, /) -> bool {\n" ++
+        "use cx/str.String;\n\n" ++
+        "fn check_reversible_components(raw_path: &[u8], flavor: PathFlavor, /): bool {\n" ++
         "    let view = Path.from_bytes(raw_path);\n" ++
         "    var fwd = Vec[Component].new();\n" ++
         "    var it_f: ComponentsIter = components_with_flavor(view, flavor);\n" ++
@@ -878,7 +809,7 @@ test "test_std02_gate2_path_24b_sso_flavors_dos_stems_and_wtf8_surrogates" {
         "    }\n" ++
         "    true\n" ++
         "}\n\n" ++
-        "pub fn run_gate2() -> i32 {\n" ++
+        "pub fn run_gate2(): i32 {\n" ++
         "    var score = 0;\n\n" ++
         "    // [1] `PathBuf` 24 B SSO (`<= 23 B`) -> `System` heap (`> 23 B`) -> `in_arena` -> `.rodata`:\n" ++
         "    if @size_of[PathBuf]() == 24_usize and @size_of[PathBuf?]() == 24_usize {\n" ++
@@ -988,20 +919,23 @@ test "test_std02_gate2_path_24b_sso_flavors_dos_stems_and_wtf8_surrogates" {
         "}\n";
 
     const gate2_app_src =
-        "pub fn main() -> i32 {\n" ++
-        "    cx.__std02_probe.run_gate2()\n" ++
+        "use cx/std02_probe;\n\n" ++
+        "pub fn main(): i32 {\n" ++
+        "    std02_probe.run_gate2()\n" ++
         "}\n";
 
     for ([_]TargetSpec{ TargetSpec.X86_64_LINUX, TargetSpec.X86_64_WINDOWS, TargetSpec.WASM32_WASI }) |target_spec| {
         var layout_db = try CompilerDb.init(allocator);
         defer layout_db.deinit();
+        var layout_vfs_map = VfsSourceMap.init(allocator, &layout_db.interner);
+        defer layout_vfs_map.deinit(io);
         layout_db.setTargetSpec(target_spec);
         const layout_probe =
-            "use cx.path.PathBuf;\n" ++
+            "use cx/path.PathBuf;\n" ++
             "pub type OptPathBuf = PathBuf?;\n";
-        const layout_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &layout_db, 1, null);
+        const layout_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &layout_db, &layout_vfs_map, 1, null);
         const l_fid = FileId.fromInt(0);
-        _ = try layout_db.setInput(l_fid, layout_probe, .low);
+        try mountUserSourceIntoDb(io, &layout_db, &layout_vfs_map, l_fid, "src/layout_probe.cx", layout_probe);
         _ = try layout_db.resolveSignatures(l_fid);
         _ = try layout_db.resolveSignatures(layout_bundle.path_fid);
 
@@ -1032,10 +966,12 @@ test "test_std02_gate2_path_24b_sso_flavors_dos_stems_and_wtf8_surrogates" {
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
-    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, 1, gate2_probe_src);
+    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 1, gate2_probe_src);
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, gate2_app_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", gate2_app_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -1065,7 +1001,7 @@ test "test_std02_gate3_time_clocks_u128_scaling_and_sleep" {
     const io = std.testing.io;
 
     const gate3_probe_src =
-        "use cx.time.{\n" ++
+        "use cx/time.{\n" ++
         "    Duration,\n" ++
         "    Instant,\n" ++
         "    SystemTime,\n" ++
@@ -1074,7 +1010,7 @@ test "test_std02_gate3_time_clocks_u128_scaling_and_sleep" {
         "    scale_ticks_to_nanos_hz,\n" ++
         "    sleep,\n" ++
         "};\n\n" ++
-        "pub fn run_gate3() -> i32 {\n" ++
+        "pub fn run_gate3(): i32 {\n" ++
         "    var score = 0;\n\n" ++
         "    // [1] `Duration` checked/saturating arithmetic & `Duration.MAX`:\n" ++
         "    let d_sec = Duration.from_secs(3_u64);\n" ++
@@ -1127,17 +1063,20 @@ test "test_std02_gate3_time_clocks_u128_scaling_and_sleep" {
         "}\n";
 
     const gate3_app_src =
-        "pub fn main() -> i32 {\n" ++
-        "    cx.__std02_probe.run_gate3()\n" ++
+        "use cx/std02_probe;\n\n" ++
+        "pub fn main(): i32 {\n" ++
+        "    std02_probe.run_gate3()\n" ++
         "}\n";
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
     db.setSastStrict(true);
-    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, 1, gate3_probe_src);
+    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 1, gate3_probe_src);
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, gate3_app_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", gate3_app_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -1188,8 +1127,8 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
 
     const gate4_probe_src = try std.fmt.allocPrint(
         allocator,
-        "use cx.col.Vec;\n" ++
-            "use cx.fs.{{\n" ++
+        "use cx/col.Vec;\n" ++
+            "use cx/fs.{{\n" ++
             "    Dir,\n" ++
             "    DirIter,\n" ++
             "    FS_DIAG_RING_MAGIC,\n" ++
@@ -1211,15 +1150,15 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    resolve_path,\n" ++
             "    write_atomic,\n" ++
             "}};\n" ++
-            "use cx.mem.Arena;\n" ++
-            "use cx.path.{{Path, PathBuf}};\n" ++
-            "use cx.str.String;\n" ++
-            "use cx.time.Duration;\n\n" ++
+            "use cx/mem.Arena;\n" ++
+            "use cx/path.{{Path, PathBuf}};\n" ++
+            "use cx/str.String;\n" ++
+            "use cx/time.Duration;\n\n" ++
             "const TMP_ROOT: str = \"{s}\";\n\n" ++
-            "fn join_work(rel: str, /) -> PathBuf {{\n" ++
+            "fn join_work(rel: str, /): PathBuf {{\n" ++
             "    Path.new(TMP_ROOT).join(\"work\").as_path().join(rel)\n" ++
             "}}\n\n" ++
-            "fn is_open_file_beneath_rejected(dir: &Dir, rel: str, /) -> bool {{\n" ++
+            "fn is_open_file_beneath_rejected(dir: &Dir, rel: str, /): bool {{\n" ++
             "    match dir.open_file_beneath(rel) {{\n" ++
             "        .Ok(leaked_f) => {{\n" ++
             "            leaked_f.close();\n" ++
@@ -1228,7 +1167,7 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "        .Err(_) => true,\n" ++
             "    }}\n" ++
             "}}\n\n" ++
-            "fn is_open_dir_beneath_rejected(dir: &Dir, rel: str, /) -> bool {{\n" ++
+            "fn is_open_dir_beneath_rejected(dir: &Dir, rel: str, /): bool {{\n" ++
             "    match dir.open_dir_beneath(rel) {{\n" ++
             "        .Ok(leaked_d) => {{\n" ++
             "            leaked_d.close();\n" ++
@@ -1237,7 +1176,7 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "        .Err(_) => true,\n" ++
             "    }}\n" ++
             "}}\n\n" ++
-            "pub fn run_gate4() -> i32 {{\n" ++
+            "pub fn run_gate4(): i32 {{\n" ++
             "    let work_root: PathBuf = Path.new(TMP_ROOT).join(\"work\");\n" ++
             "    remove_dir_all(work_root.as_path()) catch {{}};\n" ++
             "    create_dir_all(work_root.as_path()) catch return -1;\n" ++
@@ -1511,16 +1450,19 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
     defer allocator.free(gate4_probe_src);
 
     const gate4_app_src =
-        "pub fn main() -> i32 {\n" ++
-        "    cx.__std02_probe.run_gate4()\n" ++
+        "use cx/std02_probe;\n\n" ++
+        "pub fn main(): i32 {\n" ++
+        "    std02_probe.run_gate4()\n" ++
         "}\n";
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
-    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, 1, gate4_probe_src);
+    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 1, gate4_probe_src);
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, gate4_app_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", gate4_app_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -1571,13 +1513,18 @@ test "test_std02_gate5_env_process_zero_shell32_msvcrt_and_batbadbut" {
     if (!has_stage0_bin) {
         var helper_db = try CompilerDb.init(allocator);
         defer helper_db.deinit();
+        var helper_vfs_map = VfsSourceMap.init(allocator, &helper_db.interner);
+        defer helper_vfs_map.deinit(io);
         helper_db.setTargetSpec(TargetSpec.host());
-        const helper_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &helper_db, 1, null);
+        const helper_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &helper_db, &helper_vfs_map, 1, null);
         const helper_fid = FileId.fromInt(0);
-        _ = try helper_db.setInput(
+        try mountUserSourceIntoDb(
+            io,
+            &helper_db,
+            &helper_vfs_map,
             helper_fid,
-            "use cx.io.println;\npub fn main() -> i32 {\n    println(\"corex 0.1.0-helper\");\n    0\n}\n",
-            .low,
+            "src/main.cx",
+            "use cx/io.println;\npub fn main(): i32 {\n    println(\"corex 0.1.0-helper\");\n    0\n}\n",
         );
         var helper_art = try helper_db.compileModuleArtifact(
             helper_fid,
@@ -1595,7 +1542,7 @@ test "test_std02_gate5_env_process_zero_shell32_msvcrt_and_batbadbut" {
 
     const gate5_probe_src = try std.fmt.allocPrint(
         allocator,
-        "use cx.env.{{\n" ++
+        "use cx/env.{{\n" ++
             "    VarError,\n" ++
             "    cache_dir,\n" ++
             "    config_dir,\n" ++
@@ -1612,12 +1559,12 @@ test "test_std02_gate5_env_process_zero_shell32_msvcrt_and_batbadbut" {
             "    set_var,\n" ++
             "    temp_dir,\n" ++
             "}};\n" ++
-            "use cx.mem.Arena;\n" ++
-            "use cx.path.{{Path, PathBuf}};\n" ++
-            "use cx.process.{{Command, Output, Stdio}};\n" ++
-            "use cx.str.String;\n\n" ++
+            "use cx/mem.Arena;\n" ++
+            "use cx/path.{{Path, PathBuf}};\n" ++
+            "use cx/process.{{Command, Output, Stdio}};\n" ++
+            "use cx/str.String;\n\n" ++
             "const CHILD_EXE_PATH: str = \"{s}\";\n\n" ++
-            "pub fn run_gate5() -> i32 {{\n" ++
+            "pub fn run_gate5(): i32 {{\n" ++
             "    var score = 0;\n\n" ++
             "    // [1] `current_dir`, `current_exe`, `get_var*` (unset vs empty `\"\"` vs `InvalidName`), & standard dirs:\n" ++
             "    unsafe {{\n" ++
@@ -1669,7 +1616,7 @@ test "test_std02_gate5_env_process_zero_shell32_msvcrt_and_batbadbut" {
             "        score += 2;\n" ++
             "    }}\n" ++
             "    arena.release();\n\n" ++
-            "    // [3] `process_id() > 0` + `Command.new(...).arg(\"--version\").stdout(Stdio.piped()).output()`:\n" ++
+            "    // [3] `process_id() > 0` + `Command.new(…).arg(\"--version\").stdout(Stdio.piped()).output()`:\n" ++
             "    let pid_val: u32 = process_id();\n" ++
             "    let ver_out: Output = Command.new(CHILD_EXE_PATH)\n" ++
             "        .arg(\"--version\")\n" ++
@@ -1700,8 +1647,9 @@ test "test_std02_gate5_env_process_zero_shell32_msvcrt_and_batbadbut" {
     defer allocator.free(gate5_probe_src);
 
     const gate5_app_src =
-        "pub fn main() -> i32 {\n" ++
-        "    cx.__std02_probe.run_gate5()\n" ++
+        "use cx/std02_probe;\n\n" ++
+        "pub fn main(): i32 {\n" ++
+        "    std02_probe.run_gate5()\n" ++
         "}\n";
 
     var env_map = std.process.Environ.Map.init(allocator);
@@ -1719,10 +1667,12 @@ test "test_std02_gate5_env_process_zero_shell32_msvcrt_and_batbadbut" {
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
-    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, 1, gate5_probe_src);
+    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 1, gate5_probe_src);
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, gate5_app_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", gate5_app_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -1798,7 +1748,7 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
     const io = std.testing.io;
 
     const gate6_src =
-        "use cx.async.{\n" ++
+        "use cx/async.{\n" ++
         "    IoSubmission,\n" ++
         "    Reactor,\n" ++
         "    ReactorCtx,\n" ++
@@ -1810,9 +1760,9 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "    SIM_OP_STDIO_RW,\n" ++
         "    SIM_UNHANDLED_SENTINEL,\n" ++
         "};\n" ++
-        "use cx.fs.File;\n" ++
-        "use cx.io.{stdin_locked, stdout_locked};\n" ++
-        "use cx.time.{Duration, Instant, SystemTime, sleep};\n\n" ++
+        "use cx/fs.File;\n" ++
+        "use cx/io.{stdin_locked, stdout_locked};\n" ++
+        "use cx/time.{Duration, Instant, SystemTime, sleep};\n\n" ++
         "@repr(C)\n" ++
         "struct DetSimState {\n" ++
         "    mono_ns: u64,\n" ++
@@ -1829,34 +1779,34 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "}\n\n" ++
         "@repr(C)\n" ++
         "struct DetReactorSlots {\n" ++
-        "    monotonic_ns: (extern \"C\" fn(*mut opaque) -> u64)?,\n" ++
-        "    wall_epoch_ns: (extern \"C\" fn(*mut opaque) -> i64)?,\n" ++
+        "    monotonic_ns: (extern \"C\" fn(*mut opaque): u64)?,\n" ++
+        "    wall_epoch_ns: (extern \"C\" fn(*mut opaque): i64)?,\n" ++
         "    fill_rng: usize,\n" ++
-        "    submit_io: (extern \"C\" fn(*mut opaque, *IoSubmission) -> i64)?,\n" ++
+        "    submit_io: (extern \"C\" fn(*mut opaque, *IoSubmission): i64)?,\n" ++
         "    tail_slots: [usize; 4],\n" ++
         "}\n\n" ++
-        "fn next_splitmix64(state: &mut u64, /) -> u64 {\n" ++
-        "    state.* = state.* +% 0x9E37_79B9_7F4A_7C15_u64;\n" ++
+        "fn next_splitmix64(state: &mut u64, /): u64 {\n" ++
+        "    state.* +%= 0x9E37_79B9_7F4A_7C15_u64;\n" ++
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
         "    z_val ^ (z_val >> 31_u64)\n" ++
         "}\n\n" ++
-        "extern \"C\" fn sim_mono_cb(ctx_raw: *mut opaque) -> u64 {\n" ++
+        "extern \"C\" fn sim_mono_cb(ctx_raw: *mut opaque): u64 {\n" ++
         "    let st_ptr = ctx_raw as *mut DetSimState;\n" ++
         "    if st_ptr.is_null() {\n" ++
         "        return 0_u64;\n" ++
         "    }\n" ++
         "    unsafe { st_ptr.*.mono_ns }\n" ++
         "}\n\n" ++
-        "extern \"C\" fn sim_wall_cb(ctx_raw: *mut opaque) -> i64 {\n" ++
+        "extern \"C\" fn sim_wall_cb(ctx_raw: *mut opaque): i64 {\n" ++
         "    let st_ptr = ctx_raw as *mut DetSimState;\n" ++
         "    if st_ptr.is_null() {\n" ++
         "        return 0_i64;\n" ++
         "    }\n" ++
         "    unsafe { st_ptr.*.wall_ns }\n" ++
         "}\n\n" ++
-        "extern \"C\" fn sim_submit_cb(ctx_raw: *mut opaque, sub_ptr: *IoSubmission) -> i64 {\n" ++
+        "extern \"C\" fn sim_submit_cb(ctx_raw: *mut opaque, sub_ptr: *IoSubmission): i64 {\n" ++
         "    let st_ptr = ctx_raw as *mut DetSimState;\n" ++
         "    if st_ptr.is_null() {\n" ++
         "        return SIM_UNHANDLED_SENTINEL;\n" ++
@@ -1867,8 +1817,8 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "    let st: &mut DetSimState = unsafe { &mut st_ptr.* };\n" ++
         "    let sub: IoSubmission = unsafe { sub_ptr.* };\n" ++
         "    if sub.kind == SIM_OP_SLEEP_NS {\n" ++
-        "        st.mono_ns = st.mono_ns +% sub.offset_or_ns;\n" ++
-        "        st.wall_ns = st.wall_ns +% (sub.offset_or_ns as i64);\n" ++
+        "        st.mono_ns +%= sub.offset_or_ns;\n" ++
+        "        st.wall_ns +%= (sub.offset_or_ns as i64);\n" ++
         "        return 0_i64;\n" ++
         "    }\n" ++
         "    if sub.kind == SIM_OP_STDIO_RW {\n" ++
@@ -1927,7 +1877,7 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "    }\n" ++
         "    SIM_UNHANDLED_SENTINEL\n" ++
         "}\n\n" ++
-        "fn execute_sim_episode(seed: u64, /) -> u64 {\n" ++
+        "fn execute_sim_episode(seed: u64, /): u64 {\n" ++
         "    var state = DetSimState {\n" ++
         "        mono_ns: 1_000_000_000_u64,\n" ++
         "        wall_ns: 1_700_000_000_000_000_000_i64,\n" ++
@@ -2006,7 +1956,7 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "    }\n" ++
         "    digest ^ (state.fs_bytes_written as u64) ^ ((state.eintr_injected as u64) << 16_u64)\n" ++
         "}\n\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    let run_a: u64 = execute_sim_episode(0x5EED_2026_1102_0001_u64);\n" ++
         "    let run_b: u64 = execute_sim_episode(0x5EED_2026_1102_0001_u64);\n" ++
         "    let run_c: u64 = execute_sim_episode(0x9999_AAAA_BBBB_CCCC_u64);\n" ++
@@ -2015,10 +1965,12 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
-    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, 1, null);
+    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 1, null);
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, gate6_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", gate6_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -2062,20 +2014,22 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 77 }, sim_run.term);
     try std.testing.expect(elapsed_ns < 500 * std.time.ns_per_ms);
 
-    // Cross-target `wasm32-unknown-wasi` verification across `cx.{io,path,fs,time,env,process}`:
+    // Cross-target `wasm32-unknown-wasi` verification across `cx/{io,path,fs,time,env,process}`:
     var wasi_db = try CompilerDb.init(allocator);
     defer wasi_db.deinit();
+    var wasi_vfs_map = VfsSourceMap.init(allocator, &wasi_db.interner);
+    defer wasi_vfs_map.deinit(io);
     wasi_db.setTargetSpec(TargetSpec.WASM32_WASI);
-    const wasi_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &wasi_db, 1, null);
+    const wasi_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &wasi_db, &wasi_vfs_map, 1, null);
     const wasi_src =
-        "use cx.env.{current_dir, get_var};\n" ++
-        "use cx.fs.{Dir, File, load_file_thresholded};\n" ++
-        "use cx.io.{BufReader, BufWriter, ByteReader, OutBuf, SliceWriter};\n" ++
-        "use cx.mem.Arena;\n" ++
-        "use cx.path.PathBuf;\n" ++
-        "use cx.process.{Command, Stdio};\n" ++
-        "use cx.time.{Duration, Instant, SystemTime, sleep};\n\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "use cx/env.{current_dir, get_var};\n" ++
+        "use cx/fs.{Dir, File, load_file_thresholded};\n" ++
+        "use cx/io.{BufReader, BufWriter, ByteReader, OutBuf, SliceWriter};\n" ++
+        "use cx/mem.Arena;\n" ++
+        "use cx/path.PathBuf;\n" ++
+        "use cx/process.{Command, Stdio};\n" ++
+        "use cx/time.{Duration, Instant, SystemTime, sleep};\n\n" ++
+        "pub fn main(): i32 {\n" ++
         "    var raw: [u8; 16];\n" ++
         "    var ob = OutBuf.over_uninit(&out raw);\n" ++
         "    _ = ob.append(b\"wasi\");\n" ++
@@ -2101,7 +2055,7 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "    ob.filled_len() as i32\n" ++
         "}\n";
     const wasi_fid = FileId.fromInt(0);
-    _ = try wasi_db.setInput(wasi_fid, wasi_src, .low);
+    try mountUserSourceIntoDb(io, &wasi_db, &wasi_vfs_map, wasi_fid, "src/main.cx", wasi_src);
 
     var wasi_sink = DiagnosticSink.init(allocator);
     defer wasi_sink.deinit();
@@ -2130,9 +2084,11 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
     db.setSastStrict(true);
-    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, 1, null);
+    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 1, null);
     const app_fid = FileId.fromInt(0);
 
     const NegCase = struct {
@@ -2146,81 +2102,84 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
         // [A] All 11 `@linear` resource leak cases (`E0304`):
         .{
             .label = "linear_leak_file",
-            .source = "use cx.fs.File;\npub fn leak_file(file: own File) { _ = file.as_raw_fd(); }\n",
+            .source = "use cx/fs.File;\npub fn leak_file(file: own File) { _ = file.as_raw_fd(); }\n",
             .expected = .e0304_resource_or_memory_leak,
         },
         .{
             .label = "linear_leak_dir",
-            .source = "use cx.fs.Dir;\npub fn leak_dir(dir: own Dir) { _ = dir.as_raw_fd(); }\n",
+            .source = "use cx/fs.Dir;\npub fn leak_dir(dir: own Dir) { _ = dir.as_raw_fd(); }\n",
             .expected = .e0304_resource_or_memory_leak,
         },
         .{
             .label = "linear_leak_mmap",
-            .source = "use cx.fs.Mmap;\npub fn leak_mmap(mapped: own Mmap) -> usize { mapped.len() }\n",
+            .source = "use cx/fs.Mmap;\npub fn leak_mmap(mapped: own Mmap): usize { mapped.len() }\n",
             .expected = .e0304_resource_or_memory_leak,
         },
         .{
             .label = "linear_leak_bufwriter",
-            .source = "use cx.io.{BufWriter, Writer};\npub fn leak_bw() { let _bw = BufWriter.new(Writer.sink()); }\n",
+            .source = "use cx/io.{BufWriter, Writer};\npub fn leak_bw() { let _bw = BufWriter.new(Writer.sink()); }\n",
             .expected = .e0304_resource_or_memory_leak,
         },
         .{
             .label = "linear_leak_child_process",
-            .source = "use cx.process.ChildProcess;\npub fn leak_child(child: own ChildProcess) -> u32 { child.pid }\n",
+            .source = "use cx/process.ChildProcess;\npub fn leak_child(child: own ChildProcess): u32 { child.pid }\n",
             .expected = .e0304_resource_or_memory_leak,
         },
         .{
             .label = "linear_leak_stdin_lock",
-            .source = "use cx.io.stdin_locked;\npub fn leak_stdin() { let _lk = stdin_locked(); }\n",
+            .source = "use cx/io.stdin_locked;\npub fn leak_stdin() { let _lk = stdin_locked(); }\n",
             .expected = .e0304_resource_or_memory_leak,
         },
         .{
             .label = "linear_leak_stdout_lock",
-            .source = "use cx.io.stdout_locked;\npub fn leak_stdout() { let _lk = stdout_locked(); }\n",
+            .source = "use cx/io.stdout_locked;\npub fn leak_stdout() { let _lk = stdout_locked(); }\n",
             .expected = .e0304_resource_or_memory_leak,
         },
         .{
             .label = "linear_leak_file_lock",
-            .source = "use cx.fs.FileLock;\npub fn leak_flock(flock: own FileLock) {}\n",
+            .source = "use cx/fs.FileLock;\npub fn leak_flock(flock: own FileLock) {}\n",
             .expected = .e0304_resource_or_memory_leak,
         },
         .{
             .label = "linear_leak_fs_watcher",
-            .source = "use cx.fs.FsWatcher;\npub fn leak_watcher(watcher: own FsWatcher) {}\n",
+            .source = "use cx/fs.FsWatcher;\npub fn leak_watcher(watcher: own FsWatcher) {}\n",
             .expected = .e0304_resource_or_memory_leak,
         },
         .{
             .label = "linear_leak_staged_atomic",
-            .source = "use cx.fs.StagedAtomicFile;\npub fn leak_staged(staged: own StagedAtomicFile) {}\n",
+            .source = "use cx/fs.StagedAtomicFile;\npub fn leak_staged(staged: own StagedAtomicFile) {}\n",
             .expected = .e0304_resource_or_memory_leak,
         },
         .{
             .label = "linear_leak_stdio_piped",
-            .source = "use cx.process.Stdio;\npub fn leak_stdio() { let _piped = Stdio.piped(); }\n",
+            .source = "use cx/process.Stdio;\npub fn leak_stdio() { let _piped = Stdio.piped(); }\n",
             .expected = .e0304_resource_or_memory_leak,
         },
 
         // [B] `@no_block` violations (`E0322`) calling blocking `cx.fs`, `cx.time`, and `cx.process` APIs:
         .{
             .label = "noblock_fs_open",
-            .source = "use cx.fs.File;\n@no_block\npub fn bad_nb_fs() {\n    if File.open(\"a.txt\") is .Ok(file) { file.close(); }\n}\n",
+            .source = "use cx/fs.File;\n@no_block\npub fn bad_nb_fs() {\n" ++
+                "    if File.open(\"a.txt\") is .Ok(file) { file.close(); }\n}\n",
             .expected = .e0322_no_block_contract_violation,
         },
         .{
             .label = "noblock_time_sleep",
-            .source = "use cx.time.{Duration, sleep};\n@no_block\npub fn bad_nb_sleep() { sleep(Duration.from_millis(1_u64)); }\n",
+            .source = "use cx/time.{Duration, sleep};\n@no_block\npub fn bad_nb_sleep() {\n" ++
+                "    sleep(Duration.from_millis(1_u64));\n}\n",
             .expected = .e0322_no_block_contract_violation,
         },
         .{
             .label = "noblock_process_status",
-            .source = "use cx.process.Command;\n@no_block\npub fn bad_nb_proc() {\n    if Command.new(\"tool\").status() is .Ok(_) {}\n}\n",
+            .source = "use cx/process.Command;\n@no_block\npub fn bad_nb_proc() {\n" ++
+                "    if Command.new(\"tool\").status() is .Ok(_) {}\n}\n",
             .expected = .e0322_no_block_contract_violation,
         },
 
         // [C] `OutBuf` / `&out` soundness (`E0305` concurrent borrow, `E0306` escape, `E0422` fn-pointer reification):
         .{
             .label = "outbuf_concurrent_borrow_e0305",
-            .source = "use cx.io.OutBuf;\npub fn bad_alias() -> usize {\n" ++
+            .source = "use cx/io.OutBuf;\npub fn bad_alias(): usize {\n" ++
                 "    var raw = [0_u8; 32];\n" ++
                 "    var out_buf = OutBuf.over_uninit(&out raw);\n" ++
                 "    let shared: &[u8] = &raw;\n" ++
@@ -2231,7 +2190,7 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
         },
         .{
             .label = "outbuf_escape_local_array_e0306",
-            .source = "use cx.io.OutBuf;\npub fn bad_escape() -> OutBuf {\n" ++
+            .source = "use cx/io.OutBuf;\npub fn bad_escape(): OutBuf {\n" ++
                 "    var local_raw: [u8; 32];\n" ++
                 "    OutBuf.over_uninit(&out local_raw)\n}\n",
             .expected = .e0306_region_escape_violation,
@@ -2239,23 +2198,23 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
         },
         .{
             .label = "outbuf_reify_fnptr_e0422",
-            .source = "use cx.io.OutBuf;\npub fn bad_fnptr_outbuf() -> usize {\n" ++
-                "    let ctor: fn(&out [u8; 32]) -> OutBuf = OutBuf.over_uninit[32];\n" ++
+            .source = "use cx/io.OutBuf;\npub fn bad_fnptr_outbuf(): usize {\n" ++
+                "    let ctor: fn(&out [u8; 32]): OutBuf = OutBuf.over_uninit[32];\n" ++
                 "    var raw: [u8; 32];\n" ++
                 "    ctor(&out raw).capacity()\n}\n",
             .expected = .e0422_out_param_contract_violation,
         },
         .{
             .label = "bufreader_reify_fnptr_e0422",
-            .source = "use cx.io.{BufReader, Reader};\npub fn bad_fnptr_bufrd() -> usize {\n" ++
-                "    let ctor: fn(Reader, &out [u8; 32]) -> BufReader = BufReader.over_uninit[32];\n" ++
+            .source = "use cx/io.{BufReader, Reader};\npub fn bad_fnptr_bufrd(): usize {\n" ++
+                "    let ctor: fn(Reader, &out [u8; 32]): BufReader = BufReader.over_uninit[32];\n" ++
                 "    var raw: [u8; 32];\n" ++
                 "    ctor(Reader.empty(), &out raw).capacity()\n}\n",
             .expected = .e0422_out_param_contract_violation,
         },
         .{
             .label = "bufwriter_reify_fnptr_e0422",
-            .source = "use cx.io.{BufWriter, Writer};\npub fn bad_fnptr_bufwr() {\n" ++
+            .source = "use cx/io.{BufWriter, Writer};\npub fn bad_fnptr_bufwr() {\n" ++
                 "    let ctor = BufWriter.over_uninit[32];\n" ++
                 "    _ = ctor;\n" ++
                 "    _ = Writer.sink();\n}\n",
@@ -2265,24 +2224,24 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
         // [D] `comptime` hermeticity (`E0325` / `E0503` on host OS I/O or clocks inside `comptime`):
         .{
             .label = "comptime_hermetic_fs_open",
-            .source = "use cx.fs.File;\nconst BAD_CT_FS: i32 = comptime {\n" ++
+            .source = "use cx/fs.File;\nconst BAD_CT_FS: i32 = comptime {\n" ++
                 "    if File.open(\"Cargo.toml\") is .Ok(file) { file.close(); }\n" ++
-                "    1\n};\npub fn main() -> i32 { BAD_CT_FS }\n",
+                "    1\n};\npub fn main(): i32 { BAD_CT_FS }\n",
             .expected = .e0503_forbidden_comptime_operation,
             .needs_module_compile = true,
         },
         .{
             .label = "comptime_hermetic_instant_now",
-            .source = "use cx.time.Instant;\nconst BAD_CT_CLK: u64 = comptime {\n" ++
+            .source = "use cx/time.Instant;\nconst BAD_CT_CLK: u64 = comptime {\n" ++
                 "    let now_val = Instant.now();\n" ++
-                "    now_val.elapsed().as_nanos()\n};\npub fn main() -> i32 { BAD_CT_CLK as i32 }\n",
+                "    now_val.elapsed().as_nanos()\n};\npub fn main(): i32 { BAD_CT_CLK as i32 }\n",
             .expected = .e0503_forbidden_comptime_operation,
             .needs_module_compile = true,
         },
     };
 
     for (neg_cases) |case_item| {
-        _ = try db.setInput(app_fid, case_item.source, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", case_item.source);
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();
         if (case_item.needs_module_compile) {
@@ -2316,22 +2275,22 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
     const cap_cases = [_]CapViolationCase{
         .{
             .label = "cap_deny_fs_e0324",
-            .source = "use cx.fs.File;\npub fn touch_fs() {\n    if File.open(\"x.txt\") is .Ok(file) { file.close(); }\n}\n",
+            .source = "use cx/fs.File;\npub fn touch_fs() {\n    if File.open(\"x.txt\") is .Ok(file) { file.close(); }\n}\n",
             .denied_cap_bit = (mir_sast.EffectCapabilityMask{ .fs = true }).asBits(),
         },
         .{
             .label = "cap_deny_env_e0324",
-            .source = "use cx.env.get_var;\npub fn touch_env() -> bool { get_var(\"PATH\") is .Ok(_) }\n",
+            .source = "use cx/env.get_var;\npub fn touch_env(): bool { get_var(\"PATH\") is .Ok(_) }\n",
             .denied_cap_bit = (mir_sast.EffectCapabilityMask{ .env = true }).asBits(),
         },
         .{
             .label = "cap_deny_process_e0324",
-            .source = "use cx.process.Command;\npub fn touch_proc() { if Command.new(\"corex\").status() is .Ok(_) {} }\n",
+            .source = "use cx/process.Command;\npub fn touch_proc() { if Command.new(\"corex\").status() is .Ok(_) {} }\n",
             .denied_cap_bit = (mir_sast.EffectCapabilityMask{ .process = true }).asBits(),
         },
         .{
             .label = "cap_deny_clock_e0324",
-            .source = "use cx.time.Instant;\npub fn touch_clock() -> u64 { Instant.now().elapsed().as_nanos() }\n",
+            .source = "use cx/time.Instant;\npub fn touch_clock(): u64 { Instant.now().elapsed().as_nanos() }\n",
             .denied_cap_bit = (mir_sast.EffectCapabilityMask{ .clock = true }).asBits(),
         },
     };
@@ -2339,10 +2298,15 @@ test "test_std02_gate7_negative_compile_fail_linear_caps_noblock_outbuf_comptime
     db.setPackageGraphMounted(true);
     const sandbox_pkg = PackageId.fromInt(2);
     const sandbox_fid = FileId.fromInt(900);
+    try db.setFilePath(sandbox_fid, "deps/sandbox/src/lib.cx");
     try db.registerPackageRootFile(sandbox_pkg, sandbox_fid);
 
     for (cap_cases) |cap_case| {
         _ = try db.setInput(sandbox_fid, cap_case.source, .low);
+        try db.discoverAndMountReachableUseGraph(&.{sandbox_fid}, .{
+            .io = io,
+            .vfs_map = &vfs_map,
+        });
         const allow_bits: u16 = 0x0FFF & ~cap_case.denied_cap_bit;
         try db.setPackageCapPolicy(sandbox_pkg, .{
             .package_name = "sandboxed-dep@1.0.0",
@@ -2378,18 +2342,18 @@ test "test_std02_cross_module_from_error_fserror_to_ioerror_upcast_4tier" {
     const io = std.testing.io;
 
     const upcast_src =
-        "use cx.fs.{Dir, File};\n" ++
-        "use cx.io.IoError;\n\n" ++
-        "fn try_open_missing_file() -> usize!IoError {\n" ++
+        "use cx/fs.{Dir, File};\n" ++
+        "use cx/io.IoError;\n\n" ++
+        "fn try_open_missing_file(): usize!IoError {\n" ++
         "    let handle = File.open(\"__cx_std02_missing_from_error_probe__.bin\")?;\n" ++
         "    handle.close();\n" ++
         "    .Ok(1_usize)\n" ++
         "}\n\n" ++
-        "fn try_open_missing_dir() -> usize!IoError {\n" ++
+        "fn try_open_missing_dir(): usize!IoError {\n" ++
         "    Dir.open(\"__cx_std02_missing_from_error_dir__\")?.close();\n" ++
         "    .Ok(2_usize)\n" ++
         "}\n\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    var score = 0;\n" ++
         "    if try_open_missing_file() is .Err(file_err) and\n" ++
         "        file_err.kind() == .NotFound and file_err.op() == .Open\n" ++
@@ -2406,10 +2370,12 @@ test "test_std02_cross_module_from_error_fserror_to_ioerror_upcast_4tier" {
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
-    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, 1, null);
+    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 1, null);
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, upcast_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", upcast_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();

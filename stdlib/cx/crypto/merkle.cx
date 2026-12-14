@@ -1,0 +1,139 @@
+/# Iterative `O(1)`-Space RFC 9162 Certificate Transparency Merkle Proofs (`cx.crypto.merkle`)
+/#
+/# Implements zero-allocation SHA-256 leaf/node hashing and RFC 6962 / RFC 9162 inclusion
+/# and consistency proof verification in `O(1)` stack space (`STD-03` §2.1.5).
+
+use ../crypto.{CryptoError, constant_time_eq};
+use ./sha256;
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| Domain-separation byte prepended to leaf data (`0x00`).
+pub const LEAF_PREFIX: u8 = 0x00;
+/| Domain-separation byte prepended to internal `(left || right)` pairs (`0x01`).
+pub const NODE_PREFIX: u8 = 0x01;
+
+// ------------------------------------- PUBLIC API --------------------------------------
+/| Computes RFC 9162 §2.1.1 leaf hash `SHA-256(0x00 || leaf_data)`.
+@no_alloc @no_panic @no_block
+pub fn leaf_hash(leaf_data: &[u8], /): [u8; 32] {
+    var hasher = sha256.Hasher.new();
+    hasher.update(&[LEAF_PREFIX]);
+    hasher.update(leaf_data);
+    hasher.finalize()
+}
+
+/| Computes RFC 9162 §2.1.1 internal node hash `SHA-256(0x01 || left || right)`.
+@no_alloc @no_panic @no_block
+pub fn node_hash(left: &[u8; 32], right: &[u8; 32], /): [u8; 32] {
+    var hasher = sha256.Hasher.new();
+    hasher.update(&[NODE_PREFIX]);
+    hasher.update(left);
+    hasher.update(right);
+    hasher.finalize()
+}
+
+/| Verifies an RFC 9162 §2.1.3.2 inclusion proof in `O(1)` stack space (`0` heap allocations).
+@no_alloc @no_panic @no_block
+pub fn verify_inclusion(
+    leaf_hash: &[u8; 32],
+    leaf_index: u64,
+    tree_size: u64,
+    proof: &[[u8; 32]],
+    expected_root: &[u8; 32],
+    /,
+): unit!CryptoError {
+    if tree_size == 0_u64 or leaf_index >= tree_size or proof.len() > 64 {
+        return .Err(.InvalidProof);
+    }
+    var fn_idx: u64 = leaf_index;
+    var sn_idx: u64 = tree_size - 1_u64;
+    var running: [u8; 32] = leaf_hash.*;
+
+    var i: usize = 0;
+    while i < proof.len() {
+        if sn_idx == 0_u64 {
+            return .Err(.InvalidProof);
+        }
+        let sibling: [u8; 32] = proof[i];
+        if (fn_idx & 1_u64) == 1_u64 or fn_idx == sn_idx {
+            running = node_hash(&sibling, &running);
+            while fn_idx != 0_u64 and (fn_idx & 1_u64) == 0_u64 {
+                fn_idx >>= 1_u64;
+                sn_idx >>= 1_u64;
+            }
+        } else {
+            running = node_hash(&running, &sibling);
+        }
+        fn_idx >>= 1_u64;
+        sn_idx >>= 1_u64;
+        i += 1;
+    }
+
+    if sn_idx != 0_u64 or not constant_time_eq(&running, expected_root) {
+        return .Err(.InvalidProof);
+    }
+    .Ok(())
+}
+
+/| Verifies an RFC 9162 §2.1.4.2 consistency proof between `(first_size, first_root)` and `(second_size, second_root)`.
+@no_alloc @no_panic @no_block
+pub fn verify_consistency(
+    first_size: u64,
+    second_size: u64,
+    proof: &[[u8; 32]],
+    first_root: &[u8; 32],
+    second_root: &[u8; 32],
+    /,
+): unit!CryptoError {
+    if first_size == 0_u64 or second_size == 0_u64 or first_size > second_size or proof.len() > 64 {
+        return .Err(.InvalidProof);
+    }
+    if first_size == second_size {
+        if proof.is_empty() and constant_time_eq(first_root, second_root) {
+            return .Ok(());
+        }
+        return .Err(.InvalidProof);
+    }
+    if proof.is_empty() {
+        return .Err(.InvalidProof);
+    }
+
+    let is_pow2: bool = (first_size & (first_size - 1_u64)) == 0_u64;
+    var cursor: usize = if is_pow2 => 0_usize else 1_usize;
+    var first_acc: [u8; 32] = if is_pow2 => first_root.* else proof[0];
+    var second_acc: [u8; 32] = first_acc;
+
+    var fn_idx: u64 = first_size - 1_u64;
+    var sn_idx: u64 = second_size - 1_u64;
+    while (fn_idx & 1_u64) == 1_u64 {
+        fn_idx >>= 1_u64;
+        sn_idx >>= 1_u64;
+    }
+
+    while cursor < proof.len() {
+        if sn_idx == 0_u64 {
+            return .Err(.InvalidProof);
+        }
+        let step_node: [u8; 32] = proof[cursor];
+        cursor += 1;
+        if (fn_idx & 1_u64) == 1_u64 or fn_idx == sn_idx {
+            first_acc = node_hash(&step_node, &first_acc);
+            second_acc = node_hash(&step_node, &second_acc);
+            while fn_idx != 0_u64 and (fn_idx & 1_u64) == 0_u64 {
+                fn_idx >>= 1_u64;
+                sn_idx >>= 1_u64;
+            }
+        } else {
+            second_acc = node_hash(&second_acc, &step_node);
+        }
+        fn_idx >>= 1_u64;
+        sn_idx >>= 1_u64;
+    }
+
+    if sn_idx != 0_u64
+        or not constant_time_eq(&first_acc, first_root)
+        or not constant_time_eq(&second_acc, second_root) {
+        return .Err(.InvalidProof);
+    }
+    .Ok(())
+}

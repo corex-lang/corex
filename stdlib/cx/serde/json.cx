@@ -1,0 +1,3193 @@
+/# Two-Stage SIMD/SWAR `JsonTape`, Streaming JSON Serde, and LSP Framing (`cx.serde.json`)
+/#
+/# Implements a `simdjson`-class two-stage `4 x Simd[u8, 16]` / SWAR 64-bit `JsonTape` parser,
+/# zero-copy RFC 6901 JSON Pointer navigation, streaming JSON Serde, and bounded LSP JSON-RPC 2.0 framing (`STD-04` §2.3).
+
+use ../col.Vec;
+use ../io.{BufReader, IoError, Reader, Writer, WriterVTable};
+use ../mem.{Arena, Layout};
+use ../serde.{
+    Deserialize,
+    Deserializer,
+    DeserializerVTable,
+    EnumTag,
+    SerdeError,
+    SerdeErrorKind,
+    Serialize,
+    Serializer,
+    SerializerVTable,
+    ascii_to_lower,
+    deserialize_value,
+    read_byte_at,
+    serialize_value,
+};
+use ../str.{
+    String,
+    eisel_lemire_f64,
+    format_float,
+    format_int,
+    format_u64_jeaiii,
+    is_valid_utf8,
+    parse_float,
+};
+
+// ---------------------------------------- TYPES ----------------------------------------
+/| Configurable recursion depth and byte budget limits for `parse_tape`, `from_slice`, and `from_str`.
+@derive(Copy, Equatable, Clone, Debug)
+pub struct JsonLimits {
+    /| Maximum `{` / `[` nesting depth (`default: MAX_JSON_DEPTH = 64`).
+    pub max_depth: u32 = MAX_JSON_DEPTH,
+    /| Maximum input byte length (`default: DEFAULT_MAX_JSON_BYTES = 64 MiB`).
+    pub max_bytes: usize = DEFAULT_MAX_JSON_BYTES,
+}
+
+/| High-byte discriminant tag (`bits 63..56`) stored inside each 64-bit `TapeWord` (`STD-04` §2.3).
+@derive(Copy, Equatable, Clone, Debug)
+pub enum TapeTag: u8 {
+    /| Root document wrapper (`'r' = 0x72`); `words[0]` jumps to `words.len()`.
+    Root = 0x72,
+    /| Object opening word (`'{' = 0x7B`); `jump_idx` = word index after `ObjectEnd`, `count_or_len` = entry count.
+    ObjectStart = 0x7B,
+    /| Object closing word (`'}' = 0x7D`); `jump_idx` = word index of matching `ObjectStart`.
+    ObjectEnd = 0x7D,
+    /| Array opening word (`'[' = 0x5B`); `jump_idx` = word index after `ArrayEnd`, `count_or_len` = element count.
+    ArrayStart = 0x5B,
+    /| Array closing word (`']' = 0x5D`); `jump_idx` = word index of matching `ArrayStart`.
+    ArrayEnd = 0x5D,
+    /| Unescaped UTF-8 string slice borrowed directly from `raw_utf8` (`'"' = 0x22`).
+    StrBorrowed = 0x22,
+    /| Unescaped UTF-8 string slice decoded into `string_buf` (`'s' = 0x73`).
+    StrArena = 0x73,
+    /| Signed 64-bit integer (`'l' = 0x6C`); companion `words[idx + 1]` stores two's-complement `i64` bits.
+    Int64 = 0x6C,
+    /| Unsigned 64-bit integer (`'u' = 0x75`); companion `words[idx + 1]` stores `u64` bits.
+    Uint64 = 0x75,
+    /| IEEE-754 double (`'d' = 0x64`); companion `words[idx + 1]` stores `f64` bits.
+    Float64 = 0x64,
+    /| Boolean `true` literal (`'t' = 0x74`).
+    True = 0x74,
+    /| Boolean `false` literal (`'f' = 0x66`).
+    False = 0x66,
+    /| JSON `null` literal (`'n' = 0x6E`).
+    Null = 0x6E,
+}
+
+/| Contiguous 64-bit `JsonTape` word packing `(tag_u8 << 56) | payload56` (`@size_of[TapeWord]() == 8`).
+@repr(C) @derive(Copy, Equatable, Clone, Debug)
+pub struct TapeWord {
+    /| Packed `(tag << 56) | payload56` representation.
+    pub raw: u64,
+}
+
+comptime {
+    @compile_assert(@size_of[TapeWord]() == 8_usize, "TapeWord must be exactly 8 bytes");
+}
+
+/| Arena-allocated flat 64-bit JSON document tape borrowing unescaped strings directly from `raw_utf8`.
+pub struct JsonTape {
+    /| Original validated UTF-8 input slice.
+    pub raw_utf8: &[u8],
+    /| Contiguous 64-bit `TapeWord` stream (`words[0]` = `Root`).
+    pub words: &[TapeWord],
+    /| Contiguous unescaped UTF-8 scratch buffer referenced by `TapeTag.StrArena` entries.
+    pub string_buf: &[u8],
+}
+
+/| Lightweight `Copy` cursor (`16 B` on 64-bit) navigating `JsonTape` with $O(1)$ `skip_value`.
+@derive(Copy)
+pub struct TapeCursor {
+    /| Borrowed `JsonTape` document.
+    pub tape: &JsonTape,
+    /| Current index inside `tape.words`.
+    pub idx: usize,
+}
+
+/| Compact `8 B` `Copy` JSON error descriptor embedded inside `LspFrameError.Json` (`<= 16 B` total).
+@repr(C) @derive(Copy, Equatable, Clone, Debug)
+pub struct LspJsonError {
+    /| Underlying `SerdeErrorKind` classification.
+    pub kind: SerdeErrorKind,
+    /| Auxiliary offending byte (`UnescapedControlChar`, etc.).
+    pub code_aux: u8 = 0,
+    /| 1-based line number clamped to `u16`.
+    pub line: u16 = 0,
+    /| 0-based byte offset within the LSP JSON payload (`<= MAX_LSP_FRAME_BYTES`).
+    pub byte_offset: u32 = 0,
+}
+
+/| Register-sized (`<= 16 B`) `Copy` error returned by `read_lsp_frame` (`PLAN.md` §2, `@derive(From)` for `IoError`).
+@derive(Copy, Equatable, Clone, Debug, From)
+pub enum LspFrameError {
+    /| Clean EOF reached before the start of a new `Content-Length` header block.
+    Eof,
+    /| Underlying stream read error (`From[IoError]`).
+    Io(IoError),
+    /| Header block ended (`\r\n\r\n`) without a `Content-Length` header.
+    MissingContentLength,
+    /| Declared `Content-Length` exceeded `max_bytes`.
+    FrameTooLarge {
+        /| Declared payload byte count (clamped to `u32.MAX`).
+        len: u32,
+        /| Configured `max_bytes` cap (clamped to `u32.MAX`).
+        max: u32,
+    },
+    /| Missing `\r\n`, header block `> 8 KiB`, non-decimal `Content-Length`, or truncated frame body.
+    MalformedHeader,
+    /| Payload failed UTF-8 or RFC 8259 `JsonTape` validation.
+    Json(LspJsonError),
+}
+
+comptime {
+    @compile_assert(@size_of[LspFrameError]() <= 16_usize, "LspFrameError must fit in 16 bytes");
+}
+
+/| Stage-1 64-byte character class bitmasks produced identically by SIMD and SWAR classifiers.
+@derive(Copy, Equatable, Debug)
+struct Stage1Masks64 {
+    /| Bitmask of `b'"'` (`0x22`) bytes.
+    pub quote_mask: u64,
+    /| Bitmask of `b'\\'` (`0x5C`) bytes.
+    pub bs_mask: u64,
+    /| Bitmask of `{`, `}`, `[`, `]`, `:`, `,` bytes.
+    pub struct_mask: u64,
+    /| Bitmask of `' '`, `'\t'`, `'\n'`, `'\r'` bytes.
+    pub ws_mask: u64,
+    /| Bitmask of `< 0x20` (`0x00..=0x1F`) ASCII control bytes.
+    pub ctrl_mask: u64,
+}
+
+/| Open container frame on the fixed `[OpenScope; 64]` Stage-2 stack.
+@derive(Copy)
+struct OpenScope {
+    /| `true` for `{ … }`, `false` for `[ … ]`.
+    is_object: bool = false,
+    /| Index in `words` of the opening `ObjectStart` / `ArrayStart` word.
+    open_word_idx: usize = 0,
+    /| Direct element count (arrays) or key-value pair count (objects), saturated at `0x00FF_FFFE`.
+    count: u32 = 0,
+}
+
+/| Deterministic Stage-2 grammar state for RFC 8259 validation.
+@derive(Copy, Equatable)
+enum Stage2State: u8 {
+    /| Expecting root value, array element, or object field value after `:`.
+    ValueStart = 0,
+    /| Immediately after `{`: expecting `"` key or `}`.
+    ObjectFirstKeyOrEnd = 1,
+    /| Immediately after `,` in object: expecting `"` key (`rejects trailing comma`).
+    ObjectKey = 2,
+    /| Immediately after object key string: expecting `:`.
+    ObjectColon = 3,
+    /| Immediately after object field value: expecting `,` or `}`.
+    ObjectCommaOrEnd = 4,
+    /| Immediately after `[`: expecting value or `]`.
+    ArrayFirstValOrEnd = 5,
+    /| Immediately after array element: expecting `,` or `]`.
+    ArrayCommaOrEnd = 6,
+    /| Completed root value (`any remaining structural index is TrailingCharacters`).
+    RootDone = 7,
+}
+
+/| Stack-buffered streaming JSON encoder writing directly to `&mut Writer` (`compact` or `pretty`).
+@repr(C)
+struct JsonSerializerState {
+    /| Target `Writer` pointer.
+    writer_ptr: *mut Writer,
+    /| `512 B` stack coalescing buffer minimizing `Writer.write_all` calls.
+    scratch: [u8; 512],
+    /| Active bytes buffered in `scratch` (`0..=512`).
+    filled: usize = 0,
+    /| Total bytes emitted so far.
+    emitted: usize = 0,
+    /| Active `{` / `[` indentation depth (`<= MAX_JSON_DEPTH`).
+    depth: u32 = 0,
+    /| Enables 2-space newline indentation and `": "` separators.
+    is_pretty: bool = false,
+    /| Tracks per-depth whether the active container has emitted at least one item (`bit d` in `u64`).
+    non_empty_mask: u64 = 0,
+    /| Sticky `IoError` preserved across `SerdeErrorKind.IoFailure`.
+    sticky_io_err: IoError? = .None,
+}
+
+/| Active container frame inside `JsonDeserializerState` over `JsonTape`.
+@derive(Copy)
+struct JsonDeScope {
+    /| Exclusive `tape.words` index right after the matching `ObjectEnd` / `ArrayEnd` (`close_word_idx`).
+    close_word_idx: usize = 0,
+}
+
+/| Lossless cursor and container-scope checkpoint for `json_de_save_cursor` / `json_de_restore_cursor`.
+@derive(Copy)
+struct JsonCheckpoint {
+    /| Saved `TapeCursor.idx` word offset.
+    cursor_idx: usize = 0,
+    /| Saved active container `depth`.
+    depth: u32 = 0,
+    /| Saved active top scope (`scopes[depth - 1]` when `depth > 0`).
+    top_scope: JsonDeScope = JsonDeScope { .. },
+}
+
+/| Zero-copy `JsonTape`-backed `Deserializer` state borrowing unescaped `str` directly from `raw_utf8`.
+@repr(C)
+struct JsonDeserializerState {
+    /| Active `TapeCursor` walking `tape.words`.
+    cursor: TapeCursor,
+    /| Active container nesting depth (`0..=MAX_JSON_DEPTH`).
+    depth: u32 = 0,
+    /| Fixed 64-entry container boundary stack.
+    scopes: [JsonDeScope; 64],
+    /| Bounded 64-entry checkpoint ring for `@serde(tag: …)` and `@serde(untagged: true)` rewind.
+    checkpoints: [JsonCheckpoint; 64],
+    /| Number of checkpoints pushed (`ring-indexed via & 63`).
+    checkpoint_len: u32 = 0,
+    /| Backing `Arena` pointer for `&[T]` slice allocations.
+    arena_ptr: *mut Arena,
+}
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| Maximum structural `{` / `[` nesting depth in `cx.serde.json` (`64`).
+pub const MAX_JSON_DEPTH: u32 = 64_u32;
+
+/| Default maximum JSON input size (`64 MiB`).
+pub const DEFAULT_MAX_JSON_BYTES: usize = 67_108_864_usize;
+
+/| Default maximum LSP JSON-RPC 2.0 frame payload size (`16 MiB`).
+pub const MAX_LSP_FRAME_BYTES: usize = 16_777_216_usize;
+
+/| Maximum HTTP-style header block bytes accepted by `read_lsp_frame` (`8 KiB`).
+const MAX_LSP_HEADER_BYTES: usize = 8_192_usize;
+
+/| Sentinel `count_or_len` (`0x00FF_FFFF`) indicating an overflow 64-bit string length word follows.
+const TAPE_STR_LEN_OVERFLOW: u32 = 0x00FF_FFFF_u32;
+
+/| Even bitplane mask (`bits 0, 2, 4, …, 62`) for branchless backslash escape propagation.
+const EVEN_BITS: u64 = 0x5555_5555_5555_5555_u64;
+
+/| Odd bitplane mask (`bits 1, 3, 5, …, 63`) for branchless backslash escape propagation (`STD-04` §2.3).
+const ODD_BITS: u64 = 0xAAAA_AAAA_AAAA_AAAA_u64;
+
+/| SWAR broadcast multiplier (`0x01` in every byte lane of `u64`).
+const SWAR_ONES: u64 = 0x0101_0101_0101_0101_u64;
+
+/| SWAR MSB lane mask (`0x80` in every byte lane of `u64`).
+const SWAR_HIGHS: u64 = 0x8080_8080_8080_8080_u64;
+
+/| Low-nibble (`b & 0x0F`) 16-byte SIMD classification LUT (`bit0=' '`, `bit1=\t\n\r`, `bit2=','`, `bit3=':'`, `bit4=[]{}`).
+const LO_NIBBLE_LUT: [u8; 16] = [
+    0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x02_u8, 0x0A_u8, 0x10_u8, 0x04_u8, 0x12_u8, 0x00_u8, 0x00_u8,
+];
+
+/| High-nibble (`b >> 4`) 16-byte SIMD classification LUT paired with `LO_NIBBLE_LUT` (`zero false positives`).
+const HI_NIBBLE_LUT: [u8; 16] = [
+    0x02_u8, 0x00_u8, 0x05_u8, 0x08_u8, 0x00_u8, 0x10_u8, 0x00_u8, 0x10_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+];
+
+/| Uppercase hex digits used for `\u00XX` control character escaping.
+const HEX_DIGITS_UPPER: [u8; 16] = [
+    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',
+    b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F',
+];
+
+/| 32 ASCII spaces used for fast chunked pretty-print indentation.
+const INDENT_SPACES_32: str = "                                ";
+
+// -------------------------------------- INTERNALS --------------------------------------
+// ---- Stage 1 SIMD & SWAR 64-Byte Block Character Scanners ----
+/| Packs byte MSB bits (`0x80` in each of the 8 lanes of `word`) into an 8-bit `u64` mask (`0..=0xFF`).
+fn swar_pack_msbs_u8(word: u64, /): u64 {
+    let masked: u64 = (word & SWAR_HIGHS) >> 7_u64;
+    // Multiply by `0x0204_0810_2040_8101` collects bit `8*k` into bits `56..63` (`k = 0..7`):
+    // Explicit shift-or avoids carry cross-talk and compiles to 6 ALU ops:
+    let p2: u64 = masked | (masked >> 7_u64);
+    let p4: u64 = p2 | (p2 >> 14_u64);
+    (p4 | (p4 >> 28_u64)) & 0xFF_u64
+}
+
+/| Returns an 8-bit lane mask (`bit k == 1` iff byte `k` of `word` equals `target`, borrow-free across lanes).
+fn swar_eq_byte8(word: u64, target: u8, /): u64 {
+    let xored: u64 = word ^ ((target as u64) *% SWAR_ONES);
+    let nonzero_lo7: u64 = (xored & 0x7F7F_7F7F_7F7F_7F7F_u64) +% 0x7F7F_7F7F_7F7F_7F7F_u64;
+    let zero_lanes: u64 = (~(nonzero_lo7 | xored)) & SWAR_HIGHS;
+    swar_pack_msbs_u8(zero_lanes)
+}
+
+/| Portable 64-bit SWAR classifier for an aligned/unaligned 64-byte block `block_ptr` (`0` SIMD required).
+@std_cap_boundary(clears: [unsafe_op])
+fn classify_block64_swar(block_ptr: *u8, /): Stage1Masks64 {
+    if block_ptr.is_null() {
+        return Stage1Masks64 {
+            quote_mask: 0_u64,
+            bs_mask: 0_u64,
+            struct_mask: 0_u64,
+            ws_mask: 0_u64,
+            ctrl_mask: 0_u64,
+        };
+    }
+    var quote_acc = 0_u64;
+    var bs_acc = 0_u64;
+    var struct_acc = 0_u64;
+    var ws_acc = 0_u64;
+    var ctrl_acc = 0_u64;
+
+    var chunk_idx = 0_usize;
+    while chunk_idx < 8_usize {
+        var word = 0_u64;
+        let src_off: usize = chunk_idx << 3_usize;
+        unsafe {
+            @memcpy((&raw mut word) as *mut opaque, block_ptr.add(src_off) as *opaque, 8_usize);
+        }
+        let shift = (chunk_idx << 3_usize) as u64;
+
+        let q8: u64 = swar_eq_byte8(word, b'"');
+        let b8: u64 = swar_eq_byte8(word, b'\\');
+
+        // `{` (`0x7B`) | `[` (`0x5B`) → `(byte | 0x20) == 0x7B`; `}` (`0x7D`) | `]` (`0x5D`) → `(byte | 0x20) == 0x7D`:
+        let folded_word: u64 = word | (0x20_u64 *% SWAR_ONES);
+        let open8: u64 = swar_eq_byte8(folded_word, b'{');
+        let close8: u64 = swar_eq_byte8(folded_word, b'}');
+        let colon8: u64 = swar_eq_byte8(word, b':');
+        let comma8: u64 = swar_eq_byte8(word, b',');
+        let s8: u64 = open8 | close8 | colon8 | comma8;
+
+        let sp8: u64 = swar_eq_byte8(word, b' ');
+        let tab8: u64 = swar_eq_byte8(word, b'\t');
+        let lf8: u64 = swar_eq_byte8(word, b'\n');
+        let cr8: u64 = swar_eq_byte8(word, b'\r');
+        let w8: u64 = sp8 | tab8 | lf8 | cr8;
+
+        // Unsigned `< 0x20` iff `(byte & 0xE0) == 0`:
+        let hi3: u64 = word & (0xE0_u64 *% SWAR_ONES);
+        let ctrl_lanes: u64 = (hi3 -% SWAR_ONES) & (~hi3) & SWAR_HIGHS;
+        let c8: u64 = swar_pack_msbs_u8(ctrl_lanes);
+
+        quote_acc |= q8 << shift;
+        bs_acc |= b8 << shift;
+        struct_acc |= s8 << shift;
+        ws_acc |= w8 << shift;
+        ctrl_acc |= c8 << shift;
+        chunk_idx += 1_usize;
+    }
+
+    Stage1Masks64 {
+        quote_mask: quote_acc,
+        bs_mask: bs_acc,
+        struct_mask: struct_acc,
+        ws_mask: ws_acc,
+        ctrl_mask: ctrl_acc,
+    }
+}
+
+/| Classifies a single `16 B` vector via 2-LUT nibble `swizzle` on `x86_64` and `aarch64`.
+@cfg(target.arch == "x86_64" or target.arch == "aarch64")
+fn classify_vec16_simd(vec: [u8; 16], /): (u16, u16, u16, u16, u16) {
+    let low_mask: [u8; 16] = @simd_splat[[u8; 16]](0x0F_u8);
+    let zero_vec: [u8; 16] = @simd_splat[[u8; 16]](0_u8);
+    let quote_vec: [u8; 16] = @simd_splat[[u8; 16]](b'"');
+    let bs_vec: [u8; 16] = @simd_splat[[u8; 16]](b'\\');
+    let ctrl_top_mask: [u8; 16] = @simd_splat[[u8; 16]](0xE0_u8);
+    let ws_bits_vec: [u8; 16] = @simd_splat[[u8; 16]](0x03_u8);
+    let struct_bits_vec: [u8; 16] = @simd_splat[[u8; 16]](0x1C_u8);
+
+    let lo_lut: [u8; 16] = LO_NIBBLE_LUT;
+    let hi_lut: [u8; 16] = HI_NIBBLE_LUT;
+    let cls_lo: [u8; 16] = @simd_swizzle(lo_lut, @simd_and(vec, low_mask));
+    let cls_hi: [u8; 16] = @simd_swizzle(hi_lut, @simd_shr_u8(vec, 4_u32));
+    let cls: [u8; 16] = @simd_and(cls_lo, cls_hi);
+
+    let q16: u16 = @simd_bitmask(@simd_eq(vec, quote_vec));
+    let b16: u16 = @simd_bitmask(@simd_eq(vec, bs_vec));
+    let c16: u16 = @simd_bitmask(@simd_eq(@simd_and(vec, ctrl_top_mask), zero_vec));
+    let w16: u16 = ~@simd_bitmask(@simd_eq(@simd_and(cls, ws_bits_vec), zero_vec));
+    let s16: u16 = ~@simd_bitmask(@simd_eq(@simd_and(cls, struct_bits_vec), zero_vec));
+    (q16, b16, s16, w16, c16)
+}
+
+/| `4 x Simd[u8, 16]` 2-LUT nibble classifier on `x86_64` and `aarch64` (`STD-04` §2.3).
+@cfg(target.arch == "x86_64" or target.arch == "aarch64") @std_cap_boundary(clears: [unsafe_op])
+fn classify_block64_fast(block_ptr: *u8, /): Stage1Masks64 {
+    if block_ptr.is_null() {
+        return Stage1Masks64 {
+            quote_mask: 0_u64,
+            bs_mask: 0_u64,
+            struct_mask: 0_u64,
+            ws_mask: 0_u64,
+            ctrl_mask: 0_u64,
+        };
+    }
+    let v0: [u8; 16] = unsafe {
+        @simd_load_unaligned[[u8; 16]](block_ptr)
+    };
+    let v1: [u8; 16] = unsafe {
+        @simd_load_unaligned[[u8; 16]](block_ptr.add(16_usize))
+    };
+    let v2: [u8; 16] = unsafe {
+        @simd_load_unaligned[[u8; 16]](block_ptr.add(32_usize))
+    };
+    let v3: [u8; 16] = unsafe {
+        @simd_load_unaligned[[u8; 16]](block_ptr.add(48_usize))
+    };
+
+    let (q0, b0, s0, w0, c0) = classify_vec16_simd(v0);
+    let (q1, b1, s1, w1, c1) = classify_vec16_simd(v1);
+    let (q2, b2, s2, w2, c2) = classify_vec16_simd(v2);
+    let (q3, b3, s3, w3, c3) = classify_vec16_simd(v3);
+
+    Stage1Masks64 {
+        quote_mask: (q0 as u64)
+            | ((q1 as u64) << 16_u64)
+            | ((q2 as u64) << 32_u64)
+            | ((q3 as u64) << 48_u64),
+        bs_mask: (b0 as u64)
+            | ((b1 as u64) << 16_u64)
+            | ((b2 as u64) << 32_u64)
+            | ((b3 as u64) << 48_u64),
+        struct_mask: (s0 as u64)
+            | ((s1 as u64) << 16_u64)
+            | ((s2 as u64) << 32_u64)
+            | ((s3 as u64) << 48_u64),
+        ws_mask: (w0 as u64)
+            | ((w1 as u64) << 16_u64)
+            | ((w2 as u64) << 32_u64)
+            | ((w3 as u64) << 48_u64),
+        ctrl_mask: (c0 as u64)
+            | ((c1 as u64) << 16_u64)
+            | ((c2 as u64) << 32_u64)
+            | ((c3 as u64) << 48_u64),
+    }
+}
+
+/| Portable SWAR fallback on `wasm32` and non-SIMD targets.
+@cfg(not (target.arch == "x86_64" or target.arch == "aarch64"))
+fn classify_block64_fast(block_ptr: *u8, /): Stage1Masks64 {
+    classify_block64_swar(block_ptr)
+}
+
+/| Branchless `ODD_BITS`/`EVEN_BITS` backslash escape mask computation with cross-block `prev_escaped` carry.
+fn compute_escaped_mask64(bs_mask: u64, prev_escaped: &mut u64, /): u64 {
+    let potential: u64 = bs_mask & (~prev_escaped.*);
+    let starts: u64 = potential & (~(potential << 1_u64));
+    let even_starts: u64 = starts & EVEN_BITS;
+    let odd_starts: u64 = starts & ODD_BITS;
+
+    let even_sum: u64 = potential +% even_starts;
+    let odd_sum: u64 = potential +% odd_starts;
+    let next_carry: u64 = if odd_sum < potential => 1_u64 else 0_u64;
+
+    let escaped_even: u64 = (even_sum ^ potential) & ODD_BITS;
+    let escaped_odd: u64 = (odd_sum ^ potential) & EVEN_BITS;
+    let escaped: u64 = prev_escaped.* | escaped_even | escaped_odd;
+    prev_escaped.* = next_carry;
+    escaped
+}
+
+/| Prefix-XOR carryless multiply emulation (`CLMUL(mask, -1)`) toggling `in_string` on unescaped quotes.
+fn prefix_xor_64(var mask: u64, /): u64 {
+    mask ^= mask << 1_u64;
+    mask ^= mask << 2_u64;
+    mask ^= mask << 4_u64;
+    mask ^= mask << 8_u64;
+    mask ^= mask << 16_u64;
+    mask ^= mask << 32_u64;
+    mask
+}
+
+/| Counts 1-based line number up to `byte_offset` in `raw_utf8` (computed lazily ONLY on error paths!).
+fn compute_json_line(raw_utf8: &[u8], byte_offset: usize, /): u32 {
+    var line = 1_u32;
+    let limit: usize = if byte_offset <= raw_utf8.len() => byte_offset else raw_utf8.len();
+    var i = 0_usize;
+    while i < limit {
+        if read_byte_at(raw_utf8, i) == .Some(b'\n') {
+            line +|= 1_u32;
+        }
+        i += 1_usize;
+    }
+    line
+}
+
+/| Constructs a `SerdeError` with lazily computed 1-based `line` and `byte_offset`.
+fn make_json_err(
+    raw_utf8: &[u8],
+    kind: SerdeErrorKind,
+    byte_offset: usize,
+    depth: u32,
+    code_aux: u8,
+    /,
+): SerdeError {
+    SerdeError {
+        kind,
+        code_aux,
+        depth: depth as u16,
+        line: compute_json_line(raw_utf8, byte_offset),
+        byte_offset,
+    }
+}
+
+/| Stage-1 structural index extractor (`force_swar == true` forces portable SWAR for differential parity tests).
+@std_cap_boundary(clears: [unsafe_op])
+fn extract_stage1_indices(
+    raw_utf8: &[u8],
+    out_indices: &mut Vec[u32],
+    force_swar: bool,
+    /,
+): unit!SerdeError {
+    let total_len: usize = raw_utf8.len();
+    if total_len == 0_usize {
+        return .Ok(());
+    }
+    let base_ptr: *u8 = raw_utf8.as_ptr();
+    if base_ptr.is_null() {
+        return .Ok(());
+    }
+
+    var prev_escaped = 0_u64;
+    var prev_in_string = 0_u64;
+    var prev_was_scalar = 0_u64;
+    var first_open_quote_off = 0_usize;
+    var block_off = 0_usize;
+
+    while block_off < total_len {
+        let rem: usize = total_len - block_off;
+        var tail_pad: [u8; 64] = [0x20_u8; 64];
+        let masks: Stage1Masks64 = if rem >= 64_usize {
+            let ptr64: *u8 = unsafe {
+                base_ptr.add(block_off)
+            };
+            if force_swar => classify_block64_swar(ptr64) else classify_block64_fast(ptr64)
+        } else {
+            unsafe {
+                @memcpy(
+                    tail_pad.as_mut_ptr() as *mut opaque,
+                    base_ptr.add(block_off) as *opaque,
+                    rem,
+                );
+            }
+            let pad_ptr: *u8 = tail_pad.as_ptr();
+            if force_swar => classify_block64_swar(pad_ptr) else classify_block64_fast(pad_ptr)
+        };
+
+        let valid_lane_mask: u64 = if rem >= 64_usize => u64.MAX
+            else ((1_u64 << (rem as u64)) - 1_u64);
+        let escaped_mask: u64 = compute_escaped_mask64(
+            masks.bs_mask & valid_lane_mask,
+            &mut prev_escaped,
+        );
+        let unescaped_quotes: u64 = (masks.quote_mask & valid_lane_mask) & (~escaped_mask);
+
+        if prev_in_string == 0_u64 and unescaped_quotes != 0_u64 {
+            first_open_quote_off = block_off + (unescaped_quotes.trailing_zeros() as usize);
+        }
+        let in_string: u64 = prefix_xor_64(unescaped_quotes) ^ prev_in_string;
+        let next_in_string: u64 = 0_u64 -% ((in_string >> 63_u64) & 1_u64);
+
+        // Detect unescaped `< 0x20` ASCII control bytes inside string interiors (`RFC 8259` §7):
+        let string_interior: u64 = (in_string & (~unescaped_quotes)) & valid_lane_mask;
+        let ctrl_in_str: u64 = masks.ctrl_mask & string_interior;
+        if ctrl_in_str != 0_u64 {
+            let bad_off: usize = block_off + (ctrl_in_str.trailing_zeros() as usize);
+            let bad_byte: u8 = read_byte_at(raw_utf8, bad_off) orelse 0_u8;
+            return .Err(make_json_err(raw_utf8, .UnescapedControlChar, bad_off, 0_u32, bad_byte));
+        }
+
+        let op_struct: u64 = (masks.struct_mask & (~in_string)) & valid_lane_mask;
+        let op_ws: u64 = (masks.ws_mask & (~in_string)) & valid_lane_mask;
+        let non_scalar: u64 = in_string | unescaped_quotes | op_struct | op_ws;
+        let scalar_chars: u64 = (~non_scalar) & valid_lane_mask;
+        let scalar_starts: u64 = scalar_chars & (~((scalar_chars << 1_u64) | prev_was_scalar));
+        prev_was_scalar = (scalar_chars >> 63_u64) & 1_u64;
+        prev_in_string = next_in_string;
+
+        var stage1_bits: u64 = unescaped_quotes | op_struct | scalar_starts;
+        while stage1_bits != 0_u64 {
+            let bit_pos = stage1_bits.trailing_zeros() as usize;
+            out_indices.push((block_off + bit_pos) as u32);
+            stage1_bits &= stage1_bits - 1_u64;
+        }
+
+        block_off += 64_usize;
+    }
+
+    if prev_in_string != 0_u64 {
+        return .Err(make_json_err(raw_utf8, .UnclosedString, first_open_quote_off, 0_u32, 0_u8));
+    }
+    .Ok(())
+}
+
+// --- Stage 2 String Unescaping, Surrogates & Number Parsing ---
+/| Decodes a single ASCII hex digit (`'0'..'9'`, `'a'..'f'`, `'A'..'F'`) into `0..=15`.
+fn decode_hex_nibble(ch_b: u8, /): u32? {
+    if ch_b >= b'0' and ch_b <= b'9' {
+        return .Some((ch_b - b'0') as u32);
+    }
+    if ch_b >= b'a' and ch_b <= b'f' {
+        return .Some(((ch_b - b'a') + 10_u8) as u32);
+    }
+    if ch_b >= b'A' and ch_b <= b'F' {
+        return .Some(((ch_b - b'A') + 10_u8) as u32);
+    }
+    .None
+}
+
+/| Parses 4 hex digits at `src[pos .. pos + 4]` into a 16-bit code unit `u32`.
+fn parse_hex4_at(src: &[u8], pos: usize, /): u32? {
+    let d0: u32 = decode_hex_nibble(read_byte_at(src, pos)?)?;
+    let d1: u32 = decode_hex_nibble(read_byte_at(src, pos + 1_usize)?)?;
+    let d2: u32 = decode_hex_nibble(read_byte_at(src, pos + 2_usize)?)?;
+    let d3: u32 = decode_hex_nibble(read_byte_at(src, pos + 3_usize)?)?;
+    .Some((d0 << 12_u32) | (d1 << 8_u32) | (d2 << 4_u32) | d3)
+}
+
+/| Encodes validated Unicode scalar `cp` (`0..=0x10_FFFF`, non-surrogate) as UTF-8 into `dst`.
+fn append_utf8_codepoint(dst: &mut Vec[u8], cp: u32, /) {
+    if cp < 0x80_u32 {
+        dst.push(cp as u8);
+    } else if cp < 0x800_u32 {
+        dst.push((0xC0_u32 | (cp >> 6_u32)) as u8);
+        dst.push((0x80_u32 | (cp & 0x3F_u32)) as u8);
+    } else if cp < 0x1_0000_u32 {
+        dst.push((0xE0_u32 | (cp >> 12_u32)) as u8);
+        dst.push((0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as u8);
+        dst.push((0x80_u32 | (cp & 0x3F_u32)) as u8);
+    } else {
+        dst.push((0xF0_u32 | (cp >> 18_u32)) as u8);
+        dst.push((0x80_u32 | ((cp >> 12_u32) & 0x3F_u32)) as u8);
+        dst.push((0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as u8);
+        dst.push((0x80_u32 | (cp & 0x3F_u32)) as u8);
+    }
+}
+
+/| Returns the index of the first `b'\\'` inside `slice`, or `.None` when unescaped (`zero-copy fast path`).
+@std_cap_boundary(clears: [unsafe_op])
+fn find_first_backslash(slice: &[u8], /): usize? {
+    let len: usize = slice.len();
+    let base_ptr: *u8 = slice.as_ptr();
+    if len == 0_usize or base_ptr.is_null() {
+        return .None;
+    }
+    var idx = 0_usize;
+    if len >= 8_usize {
+        let bs_bcast: u64 = (b'\\' as u64) *% SWAR_ONES;
+        while idx <= len - 8_usize {
+            var word = 0_u64;
+            unsafe {
+                @memcpy((&raw mut word) as *mut opaque, base_ptr.add(idx) as *opaque, 8_usize);
+            }
+            let xored: u64 = word ^ bs_bcast;
+            let hits: u64 = (xored -% SWAR_ONES) & (~xored) & SWAR_HIGHS;
+            if hits != 0_u64 {
+                return .Some(idx + ((hits.trailing_zeros() >> 3_u32) as usize));
+            }
+            idx += 8_usize;
+        }
+    }
+    while idx < len {
+        if read_byte_at(slice, idx) == .Some(b'\\') {
+            return .Some(idx);
+        }
+        idx += 1_usize;
+    }
+    .None
+}
+
+/| Appends a `StrBorrowed` or `StrArena` `TapeWord` (with 2-word overflow support when `len >= 16 MiB - 1`).
+fn push_string_tape_word(words: &mut Vec[TapeWord], tag: TapeTag, off: usize, len: usize, /) {
+    let off_u64: u64 = (off as u64) & 0xFFFF_FFFF_u64;
+    if len < (TAPE_STR_LEN_OVERFLOW as usize) {
+        let pay: u64 = ((len as u64) << 32_u64) | off_u64;
+        words.push(TapeWord.pack(tag, pay));
+    } else {
+        let pay: u64 = ((TAPE_STR_LEN_OVERFLOW as u64) << 32_u64) | off_u64;
+        words.push(TapeWord.pack(tag, pay));
+        words.push(TapeWord { raw: len as u64 });
+    }
+}
+
+/| Decodes JSON string `[open_q + 1 .. close_q]` zero-copy when unescaped or into `str_buf` with surrogate handling.
+@std_cap_boundary(clears: [unsafe_op])
+fn parse_json_string_into_tape(
+    raw_utf8: &[u8],
+    open_q: usize,
+    close_q: usize,
+    depth: u32,
+    words: &mut Vec[TapeWord],
+    str_buf: &mut Vec[u8],
+    /,
+): unit!SerdeError {
+    let content_start: usize = open_q + 1_usize;
+    if close_q < content_start or close_q > raw_utf8.len() {
+        return .Err(make_json_err(raw_utf8, .UnclosedString, open_q, depth, 0_u8));
+    }
+    let raw_len: usize = close_q - content_start;
+    if raw_len == 0_usize {
+        push_string_tape_word(words, .StrBorrowed, content_start, 0_usize);
+        return .Ok(());
+    }
+    let body: &[u8] = unsafe {
+        @slice_from_raw_parts(raw_utf8.as_ptr().add(content_start), raw_len)
+    };
+    let first_bs: usize = match find_first_backslash(body) {
+        .None => {
+            push_string_tape_word(words, .StrBorrowed, content_start, raw_len);
+            return .Ok(());
+        },
+        .Some(pos) => pos,
+    };
+
+    let arena_start: usize = str_buf.len();
+    if first_bs > 0_usize {
+        let prefix: &[u8] = unsafe {
+            @slice_from_raw_parts(body.as_ptr(), first_bs)
+        };
+        str_buf.extend_from_slice(prefix);
+    }
+
+    var cursor: usize = first_bs;
+    while cursor < raw_len {
+        let ch_b: u8 = read_byte_at(body, cursor) orelse break;
+        if ch_b != b'\\' {
+            let run_start: usize = cursor;
+            cursor += 1_usize;
+            while cursor < raw_len and read_byte_at(body, cursor) != .Some(b'\\') {
+                cursor += 1_usize;
+            }
+            let run_slice: &[u8] = unsafe {
+                @slice_from_raw_parts(body.as_ptr().add(run_start), cursor - run_start)
+            };
+            str_buf.extend_from_slice(run_slice);
+            continue;
+        }
+
+        let esc_doc_off: usize = content_start + cursor;
+        cursor += 1_usize;
+        let esc_ch: u8 = read_byte_at(body, cursor) orelse {
+            return .Err(make_json_err(raw_utf8, .InvalidEscape, esc_doc_off, depth, 0_u8));
+        };
+        cursor += 1_usize;
+
+        match esc_ch {
+            b'"' => str_buf.push(b'"'),
+            b'\\' => str_buf.push(b'\\'),
+            b'/' => str_buf.push(b'/'),
+            b'b' => str_buf.push(0x08_u8),
+            b'f' => str_buf.push(0x0C_u8),
+            b'n' => str_buf.push(b'\n'),
+            b'r' => str_buf.push(b'\r'),
+            b't' => str_buf.push(b'\t'),
+            b'u' => {
+                if cursor + 4_usize > raw_len {
+                    return .Err(
+                        make_json_err(raw_utf8, .InvalidEscape, esc_doc_off, depth, b'u'),
+                    );
+                }
+                let cu1: u32 = parse_hex4_at(body, cursor) orelse {
+                    return .Err(
+                        make_json_err(raw_utf8, .InvalidEscape, esc_doc_off, depth, b'u'),
+                    );
+                };
+                cursor += 4_usize;
+
+                if cu1 >= 0xDC00_u32 and cu1 <= 0xDFFF_u32 {
+                    return .Err(
+                        make_json_err(
+                            raw_utf8,
+                            .InvalidUnicodeSurrogate,
+                            esc_doc_off,
+                            depth,
+                            0_u8,
+                        ),
+                    );
+                }
+                if cu1 >= 0xD800_u32 and cu1 <= 0xDBFF_u32 {
+                    if cursor + 6_usize > raw_len
+                        or read_byte_at(body, cursor) != .Some(b'\\')
+                        or read_byte_at(body, cursor + 1_usize) != .Some(b'u') {
+                        return .Err(
+                            make_json_err(
+                                raw_utf8,
+                                .InvalidUnicodeSurrogate,
+                                esc_doc_off,
+                                depth,
+                                0_u8,
+                            ),
+                        );
+                    }
+                    let cu2: u32 = parse_hex4_at(body, cursor + 2_usize) orelse {
+                        return .Err(
+                            make_json_err(
+                                raw_utf8,
+                                .InvalidUnicodeSurrogate,
+                                esc_doc_off,
+                                depth,
+                                0_u8,
+                            ),
+                        );
+                    };
+                    if cu2 < 0xDC00_u32 or cu2 > 0xDFFF_u32 {
+                        return .Err(
+                            make_json_err(
+                                raw_utf8,
+                                .InvalidUnicodeSurrogate,
+                                esc_doc_off,
+                                depth,
+                                0_u8,
+                            ),
+                        );
+                    }
+                    cursor += 6_usize;
+                    let combined_cp: u32 = 0x1_0000_u32
+                        + (((cu1 - 0xD800_u32) << 10_u32) | (cu2 - 0xDC00_u32));
+                    append_utf8_codepoint(str_buf, combined_cp);
+                } else {
+                    append_utf8_codepoint(str_buf, cu1);
+                }
+            },
+            other_esc => {
+                return .Err(
+                    make_json_err(raw_utf8, .InvalidEscape, esc_doc_off, depth, other_esc),
+                );
+            },
+        }
+    }
+
+    let decoded_len: usize = str_buf.len() - arena_start;
+    push_string_tape_word(words, .StrArena, arena_start, decoded_len);
+    .Ok(())
+}
+
+/| Returns `true` when `raw_utf8[pos]` is EOF or a valid JSON scalar token delimiter (`ws`, `,`, `]`, `}`).
+fn is_json_value_delimiter(raw_utf8: &[u8], pos: usize, /): bool {
+    let next_b: u8 = read_byte_at(raw_utf8, pos) orelse return true;
+    next_b == b' '
+        or next_b == b'\t'
+        or next_b == b'\n'
+        or next_b == b'\r'
+        or next_b == b','
+        or next_b == b']'
+        or next_b == b'}'
+}
+
+/| Parses an RFC 8259 numeric token at `raw_utf8[start_off..]` into `Int64`, `Uint64`, or `Float64` on `words`.
+@std_cap_boundary(clears: [unsafe_op])
+fn parse_json_number_into_tape(
+    raw_utf8: &[u8],
+    start_off: usize,
+    depth: u32,
+    words: &mut Vec[TapeWord],
+    /,
+): unit!SerdeError {
+    let total_len: usize = raw_utf8.len();
+    var pos: usize = start_off;
+    var is_neg = false;
+
+    if read_byte_at(raw_utf8, pos) == .Some(b'-') {
+        is_neg = true;
+        pos += 1_usize;
+    }
+
+    let first_dig: u8 = read_byte_at(raw_utf8, pos) orelse {
+        return .Err(make_json_err(raw_utf8, .InvalidNumber, start_off, depth, 0_u8));
+    };
+    if first_dig < b'0' or first_dig > b'9' {
+        return .Err(make_json_err(raw_utf8, .InvalidNumber, start_off, depth, first_dig));
+    }
+
+    var u64_acc = 0_u64;
+    var u64_overflow = false;
+    if first_dig == b'0' {
+        pos += 1_usize;
+        // Leading zero followed by another digit (`01`, `-00`) is forbidden by RFC 8259 §6:
+        if read_byte_at(raw_utf8, pos) is .Some(after_zero)
+            and after_zero >= b'0'
+            and after_zero <= b'9' {
+            return .Err(make_json_err(raw_utf8, .InvalidNumber, start_off, depth, after_zero));
+        }
+    } else {
+        while pos < total_len {
+            let dig_b: u8 = read_byte_at(raw_utf8, pos) orelse break;
+            if dig_b < b'0' or dig_b > b'9' {
+                break;
+            }
+            let d_val = (dig_b - b'0') as u64;
+            if not u64_overflow {
+                if u64_acc > 1_844_674_407_370_955_161_u64
+                    or (u64_acc == 1_844_674_407_370_955_161_u64 and d_val > 5_u64) {
+                    u64_overflow = true;
+                } else {
+                    u64_acc = (u64_acc * 10_u64) + d_val;
+                }
+            }
+            pos += 1_usize;
+        }
+    }
+
+    var is_float = false;
+    if read_byte_at(raw_utf8, pos) == .Some(b'.') {
+        is_float = true;
+        pos += 1_usize;
+        let frac_first: u8 = read_byte_at(raw_utf8, pos) orelse {
+            return .Err(make_json_err(raw_utf8, .InvalidNumber, start_off, depth, b'.'));
+        };
+        if frac_first < b'0' or frac_first > b'9' {
+            return .Err(make_json_err(raw_utf8, .InvalidNumber, start_off, depth, frac_first));
+        }
+        pos += 1_usize;
+        while pos < total_len {
+            let fb: u8 = read_byte_at(raw_utf8, pos) orelse break;
+            if fb < b'0' or fb > b'9' {
+                break;
+            }
+            pos += 1_usize;
+        }
+    }
+
+    if read_byte_at(raw_utf8, pos) is .Some(exp_ch) and (exp_ch == b'e' or exp_ch == b'E') {
+        is_float = true;
+        pos += 1_usize;
+        if read_byte_at(raw_utf8, pos) is .Some(sign_ch) and (sign_ch == b'+' or sign_ch == b'-') {
+            pos += 1_usize;
+        }
+        let exp_first: u8 = read_byte_at(raw_utf8, pos) orelse {
+            return .Err(make_json_err(raw_utf8, .InvalidNumber, start_off, depth, exp_ch));
+        };
+        if exp_first < b'0' or exp_first > b'9' {
+            return .Err(make_json_err(raw_utf8, .InvalidNumber, start_off, depth, exp_first));
+        }
+        pos += 1_usize;
+        while pos < total_len {
+            let eb: u8 = read_byte_at(raw_utf8, pos) orelse break;
+            if eb < b'0' or eb > b'9' {
+                break;
+            }
+            pos += 1_usize;
+        }
+    }
+
+    if not is_json_value_delimiter(raw_utf8, pos) {
+        let trailing_b: u8 = read_byte_at(raw_utf8, pos) orelse 0_u8;
+        return .Err(make_json_err(raw_utf8, .InvalidNumber, pos, depth, trailing_b));
+    }
+
+    let num_len: usize = pos - start_off;
+    let span_len_u24: u64 = if num_len <= 0x00FF_FFFF_usize => num_len as u64 else 0x00FF_FFFF_u64;
+    let span_payload: u64 = (span_len_u24 << 32_u64) | ((start_off as u64) & 0xFFFF_FFFF_u64);
+
+    // Preserve `-0.0` sign bit when JSON `-0` (`is_neg and u64_acc == 0`) is read as `f64`,
+    // except integer `-0` decodes as `0_i64` unless fractional/exponent syntax was present:
+    if not is_float and not u64_overflow {
+        if not is_neg {
+            words.push(TapeWord.pack(.Uint64, span_payload));
+            words.push(TapeWord { raw: u64_acc });
+            return .Ok(());
+        }
+        if u64_acc == 0_u64 {
+            words.push(TapeWord.pack(.Int64, span_payload));
+            words.push(TapeWord { raw: 0_u64 });
+            return .Ok(());
+        }
+        if u64_acc <= 9_223_372_036_854_775_808_u64 {
+            let signed_bits: u64 = 0_u64 -% u64_acc;
+            words.push(TapeWord.pack(.Int64, span_payload));
+            words.push(TapeWord { raw: signed_bits });
+            return .Ok(());
+        }
+    }
+
+    let num_slice: &[u8] = unsafe {
+        @slice_from_raw_parts(raw_utf8.as_ptr().add(start_off), num_len)
+    };
+    let flt_val: f64 = parse_f64_eisel_lemire(num_slice) catch {
+        return .Err(make_json_err(raw_utf8, .InvalidNumber, start_off, depth, 0_u8));
+    };
+    words.push(TapeWord.pack(.Float64, span_payload));
+    words.push(TapeWord { raw: @bit_cast[u64](flt_val) });
+    .Ok(())
+}
+
+/| Overwrites `words[idx]` in place when `idx < words.len()` (`used for container jump backpatching`).
+fn set_tape_word_at(words: &mut Vec[TapeWord], idx: usize, val: TapeWord, /) {
+    let slice: &mut [TapeWord] = words.as_mut_slice();
+    if idx < slice.len() {
+        slice[idx] = val;
+    }
+}
+
+/| Core Stage-1 + Stage-2 `JsonTape` builder (`force_swar` selects SWAR vs target SIMD).
+fn parse_tape_impl(
+    arena: &mut Arena,
+    raw_utf8: &[u8],
+    limits: JsonLimits,
+    force_swar: bool,
+    /,
+): JsonTape!SerdeError {
+    if raw_utf8.len() > limits.max_bytes or raw_utf8.len() > 0x7FFF_FF00_usize {
+        return .Err(make_json_err(raw_utf8, .PayloadTooLarge, raw_utf8.len(), 0_u32, 0_u8));
+    }
+    if not is_valid_utf8(raw_utf8) {
+        return .Err(make_json_err(raw_utf8, .InvalidUtf8, 0_usize, 0_u32, 0_u8));
+    }
+    let eff_max_depth: u32 = if limits.max_depth <= MAX_JSON_DEPTH => limits.max_depth
+        else MAX_JSON_DEPTH;
+
+    var struct_indices = Vec[u32].with_capacity((raw_utf8.len() >> 2_usize) + 8_usize);
+    extract_stage1_indices(raw_utf8, &mut struct_indices, force_swar)?;
+
+    let idx_count: usize = struct_indices.len();
+    if idx_count == 0_usize {
+        return .Err(make_json_err(raw_utf8, .UnexpectedToken, 0_usize, 0_u32, 0_u8));
+    }
+
+    var words = Vec[TapeWord].with_capacity(idx_count + 4_usize);
+    var str_buf = Vec[u8].new();
+    words.push(TapeWord.pack(.Root, 0_u64));
+
+    var scopes: [OpenScope; 64] = [OpenScope { .. }; 64];
+    var depth = 0_u32;
+    var state: Stage2State = .ValueStart;
+    let idx_slice: &[u32] = struct_indices.as_slice();
+    var cursor = 0_usize;
+
+    while cursor < idx_count {
+        let byte_off = (if cursor < idx_slice.len() => idx_slice[cursor] else 0_u32) as usize;
+        cursor += 1_usize;
+        let tok_byte: u8 = read_byte_at(raw_utf8, byte_off) orelse {
+            return .Err(make_json_err(raw_utf8, .UnexpectedToken, byte_off, depth, 0_u8));
+        };
+
+        if state == .RootDone {
+            return .Err(make_json_err(raw_utf8, .TrailingCharacters, byte_off, 0_u32, tok_byte));
+        }
+
+        if state == .ObjectFirstKeyOrEnd or state == .ObjectKey {
+            if state == .ObjectFirstKeyOrEnd and tok_byte == b'}' {
+                depth -= 1_u32;
+                let frame: OpenScope = scopes[(depth as usize) & 63_usize];
+                words.push(TapeWord.pack(.ObjectEnd, frame.open_word_idx as u64));
+                let after_close: usize = words.len();
+                let open_pay: u64 = ((frame.count as u64) << 32_u64)
+                    | ((after_close as u64) & 0xFFFF_FFFF_u64);
+                set_tape_word_at(
+                    &mut words,
+                    frame.open_word_idx,
+                    TapeWord.pack(.ObjectStart, open_pay),
+                );
+                state = if depth == 0_u32 => .RootDone
+                    else if scopes[((depth - 1_u32) as usize) & 63_usize].is_object => .ObjectCommaOrEnd
+                    else .ArrayCommaOrEnd;
+                continue;
+            }
+            if tok_byte != b'"' or cursor >= idx_count {
+                return .Err(make_json_err(raw_utf8, .UnexpectedToken, byte_off, depth, tok_byte));
+            }
+            let close_q = (if cursor < idx_slice.len() => idx_slice[cursor] else 0_u32) as usize;
+            cursor += 1_usize;
+            parse_json_string_into_tape(
+                raw_utf8,
+                byte_off,
+                close_q,
+                depth,
+                &mut words,
+                &mut str_buf,
+            )?;
+            let top_idx: usize = ((depth - 1_u32) as usize) & 63_usize;
+            if scopes[top_idx].count < 0x00FF_FFFE_u32 {
+                scopes[top_idx].count += 1_u32;
+            }
+            state = .ObjectColon;
+            continue;
+        }
+
+        if state == .ObjectColon {
+            if tok_byte != b':' {
+                return .Err(make_json_err(raw_utf8, .UnexpectedToken, byte_off, depth, tok_byte));
+            }
+            state = .ValueStart;
+            continue;
+        }
+
+        if state == .ObjectCommaOrEnd {
+            if tok_byte == b',' {
+                state = .ObjectKey;
+                continue;
+            }
+            if tok_byte == b'}' {
+                depth -= 1_u32;
+                let frame: OpenScope = scopes[(depth as usize) & 63_usize];
+                words.push(TapeWord.pack(.ObjectEnd, frame.open_word_idx as u64));
+                let after_close: usize = words.len();
+                let open_pay: u64 = ((frame.count as u64) << 32_u64)
+                    | ((after_close as u64) & 0xFFFF_FFFF_u64);
+                set_tape_word_at(
+                    &mut words,
+                    frame.open_word_idx,
+                    TapeWord.pack(.ObjectStart, open_pay),
+                );
+                state = if depth == 0_u32 => .RootDone
+                    else if scopes[((depth - 1_u32) as usize) & 63_usize].is_object => .ObjectCommaOrEnd
+                    else .ArrayCommaOrEnd;
+                continue;
+            }
+            return .Err(make_json_err(raw_utf8, .UnexpectedToken, byte_off, depth, tok_byte));
+        }
+
+        if state == .ArrayCommaOrEnd {
+            if tok_byte == b',' {
+                state = .ValueStart;
+                continue;
+            }
+            if tok_byte == b']' {
+                depth -= 1_u32;
+                let frame: OpenScope = scopes[(depth as usize) & 63_usize];
+                words.push(TapeWord.pack(.ArrayEnd, frame.open_word_idx as u64));
+                let after_close: usize = words.len();
+                let open_pay: u64 = ((frame.count as u64) << 32_u64)
+                    | ((after_close as u64) & 0xFFFF_FFFF_u64);
+                set_tape_word_at(
+                    &mut words,
+                    frame.open_word_idx,
+                    TapeWord.pack(.ArrayStart, open_pay),
+                );
+                state = if depth == 0_u32 => .RootDone
+                    else if scopes[((depth - 1_u32) as usize) & 63_usize].is_object => .ObjectCommaOrEnd
+                    else .ArrayCommaOrEnd;
+                continue;
+            }
+            return .Err(make_json_err(raw_utf8, .UnexpectedToken, byte_off, depth, tok_byte));
+        }
+
+        // `state == .ValueStart` or `state == .ArrayFirstValOrEnd`:
+        if state == .ArrayFirstValOrEnd and tok_byte == b']' {
+            depth -= 1_u32;
+            let frame: OpenScope = scopes[(depth as usize) & 63_usize];
+            words.push(TapeWord.pack(.ArrayEnd, frame.open_word_idx as u64));
+            let after_close: usize = words.len();
+            let open_pay: u64 = (after_close as u64) & 0xFFFF_FFFF_u64;
+            set_tape_word_at(
+                &mut words,
+                frame.open_word_idx,
+                TapeWord.pack(.ArrayStart, open_pay),
+            );
+            state = if depth == 0_u32 => .RootDone
+                else if scopes[((depth - 1_u32) as usize) & 63_usize].is_object => .ObjectCommaOrEnd
+                else .ArrayCommaOrEnd;
+            continue;
+        }
+
+        // Bump enclosing array element counter when starting an array element:
+        if depth > 0_u32 and not scopes[((depth - 1_u32) as usize) & 63_usize].is_object {
+            let arr_idx: usize = ((depth - 1_u32) as usize) & 63_usize;
+            if scopes[arr_idx].count < 0x00FF_FFFE_u32 {
+                scopes[arr_idx].count += 1_u32;
+            }
+        }
+
+        match tok_byte {
+            b'{' => {
+                if depth >= eff_max_depth {
+                    return .Err(
+                        make_json_err(raw_utf8, .DepthLimitExceeded, byte_off, depth, b'{'),
+                    );
+                }
+                let open_idx: usize = words.len();
+                words.push(TapeWord.pack(.ObjectStart, 0_u64));
+                scopes[(depth as usize) & 63_usize] = OpenScope {
+                    is_object: true,
+                    open_word_idx: open_idx,
+                    count: 0_u32,
+                };
+                depth += 1_u32;
+                state = .ObjectFirstKeyOrEnd;
+            },
+            b'[' => {
+                if depth >= eff_max_depth {
+                    return .Err(
+                        make_json_err(raw_utf8, .DepthLimitExceeded, byte_off, depth, b'['),
+                    );
+                }
+                let open_idx: usize = words.len();
+                words.push(TapeWord.pack(.ArrayStart, 0_u64));
+                scopes[(depth as usize) & 63_usize] = OpenScope {
+                    is_object: false,
+                    open_word_idx: open_idx,
+                    count: 0_u32,
+                };
+                depth += 1_u32;
+                state = .ArrayFirstValOrEnd;
+            },
+            b'"' => {
+                if cursor >= idx_count {
+                    return .Err(make_json_err(raw_utf8, .UnclosedString, byte_off, depth, b'"'));
+                }
+                let close_q = (if cursor < idx_slice.len() => idx_slice[cursor] else 0_u32) as usize;
+                cursor += 1_usize;
+                parse_json_string_into_tape(
+                    raw_utf8,
+                    byte_off,
+                    close_q,
+                    depth,
+                    &mut words,
+                    &mut str_buf,
+                )?;
+                state = if depth == 0_u32 => .RootDone
+                    else if scopes[((depth - 1_u32) as usize) & 63_usize].is_object => .ObjectCommaOrEnd
+                    else .ArrayCommaOrEnd;
+            },
+            b't' => {
+                if byte_off + 4_usize > raw_utf8.len()
+                    or read_byte_at(raw_utf8, byte_off + 1_usize) != .Some(b'r')
+                    or read_byte_at(raw_utf8, byte_off + 2_usize) != .Some(b'u')
+                    or read_byte_at(raw_utf8, byte_off + 3_usize) != .Some(b'e')
+                    or not is_json_value_delimiter(raw_utf8, byte_off + 4_usize) {
+                    return .Err(make_json_err(raw_utf8, .UnexpectedToken, byte_off, depth, b't'));
+                }
+                words.push(TapeWord.pack(.True, 0_u64));
+                state = if depth == 0_u32 => .RootDone
+                    else if scopes[((depth - 1_u32) as usize) & 63_usize].is_object => .ObjectCommaOrEnd
+                    else .ArrayCommaOrEnd;
+            },
+            b'f' => {
+                if byte_off + 5_usize > raw_utf8.len()
+                    or read_byte_at(raw_utf8, byte_off + 1_usize) != .Some(b'a')
+                    or read_byte_at(raw_utf8, byte_off + 2_usize) != .Some(b'l')
+                    or read_byte_at(raw_utf8, byte_off + 3_usize) != .Some(b's')
+                    or read_byte_at(raw_utf8, byte_off + 4_usize) != .Some(b'e')
+                    or not is_json_value_delimiter(raw_utf8, byte_off + 5_usize) {
+                    return .Err(make_json_err(raw_utf8, .UnexpectedToken, byte_off, depth, b'f'));
+                }
+                words.push(TapeWord.pack(.False, 0_u64));
+                state = if depth == 0_u32 => .RootDone
+                    else if scopes[((depth - 1_u32) as usize) & 63_usize].is_object => .ObjectCommaOrEnd
+                    else .ArrayCommaOrEnd;
+            },
+            b'n' => {
+                if byte_off + 4_usize > raw_utf8.len()
+                    or read_byte_at(raw_utf8, byte_off + 1_usize) != .Some(b'u')
+                    or read_byte_at(raw_utf8, byte_off + 2_usize) != .Some(b'l')
+                    or read_byte_at(raw_utf8, byte_off + 3_usize) != .Some(b'l')
+                    or not is_json_value_delimiter(raw_utf8, byte_off + 4_usize) {
+                    return .Err(make_json_err(raw_utf8, .UnexpectedToken, byte_off, depth, b'n'));
+                }
+                words.push(TapeWord.pack(.Null, 0_u64));
+                state = if depth == 0_u32 => .RootDone
+                    else if scopes[((depth - 1_u32) as usize) & 63_usize].is_object => .ObjectCommaOrEnd
+                    else .ArrayCommaOrEnd;
+            },
+            b'-' | b'0'..=b'9' => {
+                parse_json_number_into_tape(raw_utf8, byte_off, depth, &mut words)?;
+                state = if depth == 0_u32 => .RootDone
+                    else if scopes[((depth - 1_u32) as usize) & 63_usize].is_object => .ObjectCommaOrEnd
+                    else .ArrayCommaOrEnd;
+            },
+            bad_ch => {
+                return .Err(make_json_err(raw_utf8, .UnexpectedToken, byte_off, depth, bad_ch));
+            },
+        }
+    }
+
+    if depth != 0_u32 or state != .RootDone {
+        return .Err(make_json_err(raw_utf8, .UnexpectedToken, raw_utf8.len(), depth, 0_u8));
+    }
+
+    words.push(TapeWord.pack(.Root, 0_u64));
+    let total_words: usize = words.len();
+    set_tape_word_at(
+        &mut words,
+        0_usize,
+        TapeWord.pack(.Root, (total_words as u64) & 0xFFFF_FFFF_u64),
+    );
+
+    let arena_words: &[TapeWord] = arena.dupe[TapeWord](words.as_slice());
+    let arena_strs: &[u8] = if str_buf.is_empty() => b"" else arena.dupe[u8](str_buf.as_slice());
+    .Ok(
+        JsonTape {
+            raw_utf8,
+            words: arena_words,
+            string_buf: arena_strs,
+        },
+    )
+}
+
+// --------- TapeCursor & RFC 6901 JSON Pointer Helpers ---------
+/| Reads `tape.words[idx]`, returning `TapeWord.pack(.Null, 0)` if `idx >= tape.words.len()`.
+fn read_tape_word_at(words: &[TapeWord], idx: usize, /): TapeWord {
+    if idx < words.len() {
+        return words[idx];
+    }
+    TapeWord.pack(.Null, 0_u64)
+}
+
+/| Reads `(str_view, is_borrowed)` from `cur` and advances `cur.idx`.
+@std_cap_boundary(clears: [unsafe_op])
+fn cursor_read_str_pair(cur: &mut TapeCursor, /): (str, bool)!SerdeError {
+    if cur.idx >= cur.tape.words.len() {
+        return .Err(SerdeError { kind: .UnexpectedToken, .. });
+    }
+    let word: TapeWord = read_tape_word_at(cur.tape.words, cur.idx);
+    let tag: TapeTag = word.tag();
+    if tag != .StrBorrowed and tag != .StrArena {
+        return .Err(SerdeError { kind: .TypeMismatch, .. });
+    }
+    let off: usize = word.jump_idx();
+    let len_field: u32 = word.count_or_len();
+    var actual_len = len_field as usize;
+    if len_field == TAPE_STR_LEN_OVERFLOW {
+        actual_len = read_tape_word_at(cur.tape.words, cur.idx + 1_usize).raw as usize;
+        cur.idx += 2_usize;
+    } else {
+        cur.idx += 1_usize;
+    }
+
+    let backing: &[u8] = if tag == .StrBorrowed => cur.tape.raw_utf8 else cur.tape.string_buf;
+    if actual_len == 0_usize {
+        return .Ok(("", tag == .StrBorrowed));
+    }
+    if actual_len > backing.len() -| off {
+        return .Err(SerdeError { kind: .UnexpectedToken, .. });
+    }
+    let view: str = unsafe {
+        @str_from_utf8_unchecked(@slice_from_raw_parts(backing.as_ptr().add(off), actual_len))
+    };
+    .Ok((view, tag == .StrBorrowed))
+}
+
+/| Validates and compares RFC 6901 escaped segment `seg` (`~0` → `~`, `~1` → `/`) against `candidate_key` (`0` allocs).
+fn matches_rfc6901_segment(seg: &[u8], candidate_key: &[u8], /): bool? {
+    var seg_i = 0_usize;
+    var key_i = 0_usize;
+    let seg_len: usize = seg.len();
+    let key_len: usize = candidate_key.len();
+
+    while seg_i < seg_len {
+        let sb: u8 = read_byte_at(seg, seg_i) orelse break;
+        var decoded: u8 = sb;
+        if sb == b'~' {
+            let esc_code: u8 = read_byte_at(seg, seg_i + 1_usize) orelse return .None;
+            if esc_code == b'0' {
+                decoded = b'~';
+            } else if esc_code == b'1' {
+                decoded = b'/';
+            } else {
+                return .None;
+            }
+            seg_i += 2_usize;
+        } else {
+            seg_i += 1_usize;
+        }
+
+        if key_i < key_len {
+            if read_byte_at(candidate_key, key_i) != .Some(decoded) {
+                // Still validate remaining escapes in `seg` before returning `Some(false)`:
+                while seg_i < seg_len {
+                    if read_byte_at(seg, seg_i) == .Some(b'~') {
+                        let rem_esc: u8 = read_byte_at(seg, seg_i + 1_usize) orelse return .None;
+                        if rem_esc != b'0' and rem_esc != b'1' {
+                            return .None;
+                        }
+                        seg_i += 2_usize;
+                    } else {
+                        seg_i += 1_usize;
+                    }
+                }
+                return .Some(false);
+            }
+            key_i += 1_usize;
+        } else {
+            while seg_i < seg_len {
+                if read_byte_at(seg, seg_i) == .Some(b'~') {
+                    let rem_esc: u8 = read_byte_at(seg, seg_i + 1_usize) orelse return .None;
+                    if rem_esc != b'0' and rem_esc != b'1' {
+                        return .None;
+                    }
+                    seg_i += 2_usize;
+                } else {
+                    seg_i += 1_usize;
+                }
+            }
+            return .Some(false);
+        }
+    }
+    .Some(key_i == key_len)
+}
+
+/| Parses strict RFC 6901 array index (`"0"` or `[1-9][0-9]*`, rejecting leading zeros).
+fn parse_rfc6901_array_index(seg: &[u8], /): usize? {
+    let len: usize = seg.len();
+    if len == 0_usize {
+        return .None;
+    }
+    let first_b: u8 = read_byte_at(seg, 0_usize)?;
+    if first_b == b'0' {
+        return if len == 1_usize => .Some(0_usize) else .None;
+    }
+    if first_b < b'1' or first_b > b'9' {
+        return .None;
+    }
+    var acc = (first_b - b'0') as usize;
+    var i = 1_usize;
+    while i < len {
+        let db: u8 = read_byte_at(seg, i)?;
+        if db < b'0' or db > b'9' {
+            return .None;
+        }
+        let digit = (db - b'0') as usize;
+        if acc > (usize.MAX - digit) / 10_usize {
+            return .None;
+        }
+        acc = (acc * 10_usize) + digit;
+        i += 1_usize;
+    }
+    .Some(acc)
+}
+
+// ------------- Streaming JsonSerializer Callbacks -------------
+/| Casts `ctx` to `&mut JsonSerializerState` after non-null check.
+@std_cap_boundary(clears: [unsafe_op])
+fn as_json_ser(ctx: *mut opaque, /): (&mut JsonSerializerState)!SerdeError {
+    let ptr = ctx as *mut JsonSerializerState;
+    if ptr.is_null() {
+        return .Err(SerdeError { kind: .IoFailure, .. });
+    }
+    .Ok(
+        unsafe {
+            &mut ptr.*
+        },
+    )
+}
+
+/| Flushes `state.scratch[0..state.filled]` into `state.writer_ptr`.
+@std_cap_boundary(clears: [unsafe_op])
+fn json_ser_flush_scratch(state: &mut JsonSerializerState, /): unit!SerdeError {
+    if state.filled == 0_usize {
+        return .Ok(());
+    }
+    let writer_ptr: *mut Writer = state.writer_ptr;
+    if writer_ptr.is_null() {
+        return .Err(SerdeError { kind: .IoFailure, byte_offset: state.emitted, .. });
+    }
+    let writer_ref: &mut Writer = unsafe {
+        &mut writer_ptr.*
+    };
+    let chunk: &[u8] = unsafe {
+        @slice_from_raw_parts(state.scratch.as_ptr(), state.filled)
+    };
+    state.filled = 0_usize;
+    writer_ref.write_all(chunk) catch |io_err| {
+        state.sticky_io_err = .Some(io_err);
+        return .Err(SerdeError { kind: .IoFailure, byte_offset: state.emitted, .. });
+    };
+    .Ok(())
+}
+
+/| Appends `chunk` into `state.scratch` (coalescing up to `512 B` before writing to `Writer`).
+@std_cap_boundary(clears: [unsafe_op])
+fn json_ser_emit_bytes(state: &mut JsonSerializerState, chunk: &[u8], /): unit!SerdeError {
+    let len: usize = chunk.len();
+    if len == 0_usize {
+        return .Ok(());
+    }
+    if len <= 512_usize -| state.filled {
+        unsafe {
+            @memcpy(
+                state.scratch.as_mut_ptr().add(state.filled) as *mut opaque,
+                chunk.as_ptr() as *opaque,
+                len,
+            );
+        }
+        state.filled += len;
+        state.emitted += len;
+        return .Ok(());
+    }
+    json_ser_flush_scratch(state)?;
+    if len >= 512_usize {
+        let writer_ptr: *mut Writer = state.writer_ptr;
+        if writer_ptr.is_null() {
+            return .Err(SerdeError { kind: .IoFailure, byte_offset: state.emitted, .. });
+        }
+        let writer_ref: &mut Writer = unsafe {
+            &mut writer_ptr.*
+        };
+        writer_ref.write_all(chunk) catch |io_err| {
+            state.sticky_io_err = .Some(io_err);
+            return .Err(SerdeError { kind: .IoFailure, byte_offset: state.emitted, .. });
+        };
+        state.emitted += len;
+        return .Ok(());
+    }
+    unsafe {
+        @memcpy(state.scratch.as_mut_ptr() as *mut opaque, chunk.as_ptr() as *opaque, len);
+    }
+    state.filled = len;
+    state.emitted += len;
+    .Ok(())
+}
+
+/| Emits `\n` + `2 * depth` spaces when `state.is_pretty` is enabled.
+@std_cap_boundary(clears: [unsafe_op])
+fn json_ser_emit_newline_indent(state: &mut JsonSerializerState, depth: u32, /): unit!SerdeError {
+    json_ser_emit_bytes(state, b"\n")?;
+    var rem_spaces: usize = (depth as usize) * 2_usize;
+    let spaces_bytes: &[u8] = INDENT_SPACES_32.as_bytes();
+    while rem_spaces >= 32_usize {
+        json_ser_emit_bytes(state, spaces_bytes)?;
+        rem_spaces -= 32_usize;
+    }
+    if rem_spaces > 0_usize {
+        let tail_spaces: &[u8] = unsafe {
+            @slice_from_raw_parts(spaces_bytes.as_ptr(), rem_spaces)
+        };
+        json_ser_emit_bytes(state, tail_spaces)?;
+    }
+    .Ok(())
+}
+
+/| Emits RFC 8259 quoted & escaped UTF-8 string `"…"` (flushing unescaped runs in bulk).
+@std_cap_boundary(clears: [unsafe_op])
+fn json_ser_emit_quoted_str(state: &mut JsonSerializerState, val: str, /): unit!SerdeError {
+    json_ser_emit_bytes(state, b"\"")?;
+    let raw: &[u8] = val.as_bytes();
+    let len: usize = raw.len();
+    var run_start = 0_usize;
+    var i = 0_usize;
+
+    while i < len {
+        let ch_b: u8 = read_byte_at(raw, i) orelse break;
+        if ch_b == b'"' or ch_b == b'\\' or ch_b < 0x20_u8 {
+            if i > run_start {
+                let span: &[u8] = unsafe {
+                    @slice_from_raw_parts(raw.as_ptr().add(run_start), i - run_start)
+                };
+                json_ser_emit_bytes(state, span)?;
+            }
+            match ch_b {
+                b'"' => json_ser_emit_bytes(state, b"\\\"")?,
+                b'\\' => json_ser_emit_bytes(state, b"\\\\")?,
+                0x08_u8 => json_ser_emit_bytes(state, b"\\b")?,
+                0x0C_u8 => json_ser_emit_bytes(state, b"\\f")?,
+                b'\n' => json_ser_emit_bytes(state, b"\\n")?,
+                b'\r' => json_ser_emit_bytes(state, b"\\r")?,
+                b'\t' => json_ser_emit_bytes(state, b"\\t")?,
+                ctrl_b => {
+                    let hi_hex: u8 = HEX_DIGITS_UPPER[((ctrl_b >> 4_u8) as usize) & 15_usize];
+                    let lo_hex: u8 = HEX_DIGITS_UPPER[(ctrl_b as usize) & 15_usize];
+                    let esc6: [u8; 6] = [b'\\', b'u', b'0', b'0', hi_hex, lo_hex];
+                    json_ser_emit_bytes(state, &esc6)?;
+                },
+            }
+            run_start = i + 1_usize;
+        }
+        i += 1_usize;
+    }
+    if run_start < len {
+        let tail: &[u8] = unsafe {
+            @slice_from_raw_parts(raw.as_ptr().add(run_start), len - run_start)
+        };
+        json_ser_emit_bytes(state, tail)?;
+    }
+    json_ser_emit_bytes(state, b"\"")
+}
+
+/| Writes `bool` (`true` / `false`).
+fn json_ser_write_bool(ctx: *mut opaque, val: bool, /): unit!SerdeError {
+    let state = as_json_ser(ctx)?;
+    json_ser_emit_bytes(state, if val => b"true" else b"false")
+}
+
+/| Writes signed 64-bit integer via `cx.str.format_int`.
+fn json_ser_write_i64(ctx: *mut opaque, val: i64, /): unit!SerdeError {
+    let state = as_json_ser(ctx)?;
+    var buf: [u8; 32] = [0_u8; 32];
+    let text: str = format_int[i64](&mut buf, val) catch {
+        return .Err(SerdeError { kind: .InvalidNumber, byte_offset: state.emitted, .. });
+    };
+    json_ser_emit_bytes(state, text.as_bytes())
+}
+
+/| Writes signed 128-bit integer via `cx.str.format_int`.
+fn json_ser_write_i128(ctx: *mut opaque, val: i128, /): unit!SerdeError {
+    let state = as_json_ser(ctx)?;
+    var buf: [u8; 48] = [0_u8; 48];
+    let text: str = format_int[i128](&mut buf, val) catch {
+        return .Err(SerdeError { kind: .InvalidNumber, byte_offset: state.emitted, .. });
+    };
+    json_ser_emit_bytes(state, text.as_bytes())
+}
+
+/| Writes unsigned 64-bit integer via `cx.str.format_u64_jeaiii`.
+@std_cap_boundary(clears: [unsafe_op])
+fn json_ser_write_u64(ctx: *mut opaque, val: u64, /): unit!SerdeError {
+    let state = as_json_ser(ctx)?;
+    var buf: [u8; 24] = [0_u8; 24];
+    let len: usize = format_u64_jeaiii(&raw mut buf[0], val);
+    let digits: &[u8] = unsafe {
+        @slice_from_raw_parts(buf.as_ptr(), len)
+    };
+    json_ser_emit_bytes(state, digits)
+}
+
+/| Writes unsigned 128-bit integer via `cx.str.format_int`.
+fn json_ser_write_u128(ctx: *mut opaque, val: u128, /): unit!SerdeError {
+    let state = as_json_ser(ctx)?;
+    var buf: [u8; 48] = [0_u8; 48];
+    let text: str = format_int[u128](&mut buf, val) catch {
+        return .Err(SerdeError { kind: .InvalidNumber, byte_offset: state.emitted, .. });
+    };
+    json_ser_emit_bytes(state, text.as_bytes())
+}
+
+/| Writes finite `f32` via `cx.str.format_float` (`Schubfach`), rejecting `NaN`/`Inf` per RFC 8259.
+fn json_ser_write_f32(ctx: *mut opaque, val: f32, /): unit!SerdeError {
+    let state = as_json_ser(ctx)?;
+    let bits: u32 = @bit_cast[u32](val);
+    if ((bits >> 23_u32) & 0xFF_u32) == 0xFF_u32 {
+        return .Err(
+            SerdeError {
+                kind: .InvalidNumber,
+                depth: state.depth as u16,
+                byte_offset: state.emitted,
+                ..
+            },
+        );
+    }
+    var buf: [u8; 32] = [0_u8; 32];
+    let text: str = format_float[f32](&mut buf, val) catch {
+        return .Err(SerdeError { kind: .InvalidNumber, byte_offset: state.emitted, .. });
+    };
+    json_ser_emit_bytes(state, text.as_bytes())
+}
+
+/| Writes finite `f64` via `cx.str.format_float` (`Schubfach`), rejecting `NaN`/`Inf` per RFC 8259.
+fn json_ser_write_f64(ctx: *mut opaque, val: f64, /): unit!SerdeError {
+    let state = as_json_ser(ctx)?;
+    let bits: u64 = @bit_cast[u64](val);
+    if ((bits >> 52_u64) & 0x7FF_u64) == 0x7FF_u64 {
+        return .Err(
+            SerdeError {
+                kind: .InvalidNumber,
+                depth: state.depth as u16,
+                byte_offset: state.emitted,
+                ..
+            },
+        );
+    }
+    var buf: [u8; 40] = [0_u8; 40];
+    let text: str = format_float[f64](&mut buf, val) catch {
+        return .Err(SerdeError { kind: .InvalidNumber, byte_offset: state.emitted, .. });
+    };
+    json_ser_emit_bytes(state, text.as_bytes())
+}
+
+/| Writes `char` as a 1-scalar quoted UTF-8 JSON string.
+@std_cap_boundary(clears: [unsafe_op])
+fn json_ser_write_char(ctx: *mut opaque, val: char, /): unit!SerdeError {
+    let state = as_json_ser(ctx)?;
+    let cp = val as u32;
+    var utf8_buf: [u8; 4] = [0_u8; 4];
+    var width = 1_usize;
+    if cp < 0x80_u32 {
+        utf8_buf[0] = cp as u8;
+    } else if cp < 0x800_u32 {
+        utf8_buf[0] = (0xC0_u32 | (cp >> 6_u32)) as u8;
+        utf8_buf[1] = (0x80_u32 | (cp & 0x3F_u32)) as u8;
+        width = 2_usize;
+    } else if cp < 0x1_0000_u32 {
+        utf8_buf[0] = (0xE0_u32 | (cp >> 12_u32)) as u8;
+        utf8_buf[1] = (0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as u8;
+        utf8_buf[2] = (0x80_u32 | (cp & 0x3F_u32)) as u8;
+        width = 3_usize;
+    } else {
+        utf8_buf[0] = (0xF0_u32 | (cp >> 18_u32)) as u8;
+        utf8_buf[1] = (0x80_u32 | ((cp >> 12_u32) & 0x3F_u32)) as u8;
+        utf8_buf[2] = (0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)) as u8;
+        utf8_buf[3] = (0x80_u32 | (cp & 0x3F_u32)) as u8;
+        width = 4_usize;
+    }
+    let ch_str: str = unsafe {
+        @str_from_utf8_unchecked(@slice_from_raw_parts(utf8_buf.as_ptr(), width))
+    };
+    json_ser_emit_quoted_str(state, ch_str)
+}
+
+/| Writes quoted & escaped `str`.
+fn json_ser_write_str(ctx: *mut opaque, val: str, /): unit!SerdeError {
+    let state = as_json_ser(ctx)?;
+    json_ser_emit_quoted_str(state, val)
+}
+
+/| Writes `&[u8]` as a JSON array of integer byte literals `[b0, b1, …]`.
+fn json_ser_write_bytes(ctx: *mut opaque, val: &[u8], /): unit!SerdeError {
+    json_ser_seq_begin(ctx, .Some(val.len()))?;
+    var i = 0_usize;
+    while i < val.len() {
+        json_ser_seq_elem(ctx, i)?;
+        let byte_v: u8 = read_byte_at(val, i) orelse 0_u8;
+        json_ser_write_u64(ctx, byte_v as u64)?;
+        i += 1_usize;
+    }
+    json_ser_seq_end(ctx)
+}
+
+/| Writes JSON `null`.
+fn json_ser_write_none(ctx: *mut opaque, /): unit!SerdeError {
+    let state = as_json_ser(ctx)?;
+    json_ser_emit_bytes(state, b"null")
+}
+
+/| No-op prefix for `Option.Some(inner)` in JSON.
+fn json_ser_write_some_begin(ctx: *mut opaque, /): unit!SerdeError {
+    _ = ctx;
+    .Ok(())
+}
+
+/| Opens a JSON array `[` (enforcing `MAX_JSON_DEPTH`).
+fn json_ser_seq_begin(ctx: *mut opaque, len: usize?, /): unit!SerdeError {
+    _ = len;
+    let state = as_json_ser(ctx)?;
+    if state.depth >= MAX_JSON_DEPTH {
+        return .Err(
+            SerdeError {
+                kind: .DepthLimitExceeded,
+                depth: state.depth as u16,
+                byte_offset: state.emitted,
+                ..
+            },
+        );
+    }
+    json_ser_emit_bytes(state, b"[")?;
+    state.non_empty_mask &= ~(1_u64 << (state.depth as u64));
+    state.depth += 1_u32;
+    .Ok(())
+}
+
+/| Emits `,` (and newline + indent in `pretty` mode) before sequence element `idx`.
+fn json_ser_seq_elem(ctx: *mut opaque, idx: usize, /): unit!SerdeError {
+    let state = as_json_ser(ctx)?;
+    if idx > 0_usize {
+        json_ser_emit_bytes(state, b",")?;
+    }
+    if state.depth > 0_u32 {
+        state.non_empty_mask |= 1_u64 << ((state.depth - 1_u32) as u64);
+    }
+    if state.is_pretty {
+        json_ser_emit_newline_indent(state, state.depth)?;
+    }
+    .Ok(())
+}
+
+/| Closes a JSON array `]`.
+fn json_ser_seq_end(ctx: *mut opaque, /): unit!SerdeError {
+    let state = as_json_ser(ctx)?;
+    if state.depth == 0_u32 {
+        return .Err(SerdeError { kind: .UnexpectedToken, byte_offset: state.emitted, .. });
+    }
+    state.depth -= 1_u32;
+    let was_non_empty: bool = (state.non_empty_mask & (1_u64 << (state.depth as u64))) != 0_u64;
+    if state.is_pretty and was_non_empty {
+        json_ser_emit_newline_indent(state, state.depth)?;
+    }
+    json_ser_emit_bytes(state, b"]")
+}
+
+/| Opens a JSON object `{` (enforcing `MAX_JSON_DEPTH`).
+fn json_ser_map_begin(ctx: *mut opaque, len: usize?, /): unit!SerdeError {
+    _ = len;
+    let state = as_json_ser(ctx)?;
+    if state.depth >= MAX_JSON_DEPTH {
+        return .Err(
+            SerdeError {
+                kind: .DepthLimitExceeded,
+                depth: state.depth as u16,
+                byte_offset: state.emitted,
+                ..
+            },
+        );
+    }
+    json_ser_emit_bytes(state, b"{")?;
+    state.non_empty_mask &= ~(1_u64 << (state.depth as u64));
+    state.depth += 1_u32;
+    .Ok(())
+}
+
+/| Emits `,` (and newline + indent in `pretty` mode) before map key `idx`.
+fn json_ser_map_key(ctx: *mut opaque, idx: usize, /): unit!SerdeError {
+    json_ser_seq_elem(ctx, idx)
+}
+
+/| Emits `:` (or `": "` in `pretty` mode) after a map key.
+fn json_ser_map_val(ctx: *mut opaque, /): unit!SerdeError {
+    let state = as_json_ser(ctx)?;
+    json_ser_emit_bytes(state, if state.is_pretty => b": " else b":")
+}
+
+/| Closes a JSON object `}`.
+fn json_ser_map_end(ctx: *mut opaque, /): unit!SerdeError {
+    let state = as_json_ser(ctx)?;
+    if state.depth == 0_u32 {
+        return .Err(SerdeError { kind: .UnexpectedToken, byte_offset: state.emitted, .. });
+    }
+    state.depth -= 1_u32;
+    let was_non_empty: bool = (state.non_empty_mask & (1_u64 << (state.depth as u64))) != 0_u64;
+    if state.is_pretty and was_non_empty {
+        json_ser_emit_newline_indent(state, state.depth)?;
+    }
+    json_ser_emit_bytes(state, b"}")
+}
+
+/| Writes externally tagged unit enum variant as `"Variant"`.
+fn json_ser_enum_unit(ctx: *mut opaque, ordinal: u32, name: str, /): unit!SerdeError {
+    _ = ordinal;
+    json_ser_write_str(ctx, name)
+}
+
+/| Opens externally tagged newtype enum variant `{"Variant":`.
+fn json_ser_enum_newtype_begin(ctx: *mut opaque, ordinal: u32, name: str, /): unit!SerdeError {
+    _ = ordinal;
+    json_ser_map_begin(ctx, .Some(1_usize))?;
+    json_ser_map_key(ctx, 0_usize)?;
+    json_ser_write_str(ctx, name)?;
+    json_ser_map_val(ctx)
+}
+
+/| Closes externally tagged newtype enum variant `}`.
+fn json_ser_enum_newtype_end(ctx: *mut opaque, /): unit!SerdeError {
+    json_ser_map_end(ctx)
+}
+
+/| Opens externally tagged struct enum variant `{"Variant": {`.
+fn json_ser_enum_struct_begin(ctx: *mut opaque, ordinal: u32, name: str, len: usize?, /): unit!SerdeError {
+    json_ser_enum_newtype_begin(ctx, ordinal, name)?;
+    json_ser_map_begin(ctx, len)
+}
+
+/| Closes externally tagged struct enum variant `}}`.
+fn json_ser_enum_struct_end(ctx: *mut opaque, /): unit!SerdeError {
+    json_ser_map_end(ctx)?;
+    json_ser_enum_newtype_end(ctx)
+}
+
+// ----------- Tape-Backed JsonDeserializer Callbacks -----------
+/| Casts `ctx` to `&mut JsonDeserializerState` after non-null check.
+@std_cap_boundary(clears: [unsafe_op])
+fn as_json_de(ctx: *mut opaque, /): (&mut JsonDeserializerState)!SerdeError {
+    let ptr = ctx as *mut JsonDeserializerState;
+    if ptr.is_null() {
+        return .Err(SerdeError { kind: .IoFailure, .. });
+    }
+    .Ok(
+        unsafe {
+            &mut ptr.*
+        },
+    )
+}
+
+/| Reads `bool` from `JsonTape`.
+fn json_de_read_bool(ctx: *mut opaque, /): bool!SerdeError {
+    let state = as_json_de(ctx)?;
+    state.cursor.read_bool()
+}
+
+/| Reads `i64` from `JsonTape`.
+fn json_de_read_i64(ctx: *mut opaque, /): i64!SerdeError {
+    let state = as_json_de(ctx)?;
+    state.cursor.read_i64()
+}
+
+/| Parses exact `u128` from raw ASCII digits `slice`, returning `.None` on non-digit or overflow.
+fn parse_exact_u128_ascii(slice: &[u8], /): u128? {
+    if slice.is_empty() {
+        return .None;
+    }
+    var acc = 0_u128;
+    var i = 0_usize;
+    while i < slice.len() {
+        let db: u8 = read_byte_at(slice, i)?;
+        if db < b'0' or db > b'9' {
+            return .None;
+        }
+        let d_u128 = (db - b'0') as u128;
+        if acc > (u128.MAX - d_u128) / 10_u128 {
+            return .None;
+        }
+        acc = (acc * 10_u128) + d_u128;
+        i += 1_usize;
+    }
+    .Some(acc)
+}
+
+/| Reads exact `i128` from `JsonTape` (using raw ASCII span when `> 64`-bit integer was stored as `Float64`).
+@std_cap_boundary(clears: [unsafe_op])
+fn json_de_read_i128(ctx: *mut opaque, /): i128!SerdeError {
+    let state = as_json_de(ctx)?;
+    let word: TapeWord = read_tape_word_at(state.cursor.tape.words, state.cursor.idx);
+    match word.tag() {
+        .Int64 => {
+            let v64: i64 = state.cursor.read_i64()?;
+            .Ok(v64 as i128)
+        },
+        .Uint64 => {
+            let u64_v: u64 = state.cursor.read_u64()?;
+            .Ok(u64_v as i128)
+        },
+        .Float64 => {
+            let raw_off: usize = word.jump_idx();
+            let raw_len = word.count_or_len() as usize;
+            let backing: &[u8] = state.cursor.tape.raw_utf8;
+            if raw_len == 0_usize or raw_len > backing.len() -| raw_off {
+                return .Err(SerdeError { kind: .InvalidNumber, .. });
+            }
+            let span: &[u8] = unsafe {
+                @slice_from_raw_parts(backing.as_ptr().add(raw_off), raw_len)
+            };
+            var is_neg = false;
+            var digits: &[u8] = span;
+            if read_byte_at(span, 0_usize) == .Some(b'-') {
+                is_neg = true;
+                digits = unsafe {
+                    @slice_from_raw_parts(span.as_ptr().add(1_usize), raw_len - 1_usize)
+                };
+            }
+            let mag: u128 = parse_exact_u128_ascii(digits) orelse {
+                return .Err(SerdeError { kind: .InvalidNumber, byte_offset: raw_off, .. });
+            };
+            if not is_neg {
+                if mag > (i128.MAX as u128) {
+                    return .Err(SerdeError { kind: .InvalidNumber, byte_offset: raw_off, .. });
+                }
+                state.cursor.idx += 2_usize;
+                return .Ok(mag as i128);
+            }
+            let min_mag: u128 = (i128.MAX as u128) + 1_u128;
+            if mag > min_mag {
+                return .Err(SerdeError { kind: .InvalidNumber, byte_offset: raw_off, .. });
+            }
+            state.cursor.idx += 2_usize;
+            .Ok(@bit_cast[i128](0_u128 -% mag))
+        },
+        _ => .Err(SerdeError { kind: .TypeMismatch, .. }),
+    }
+}
+
+/| Reads `u64` from `JsonTape`.
+fn json_de_read_u64(ctx: *mut opaque, /): u64!SerdeError {
+    let state = as_json_de(ctx)?;
+    state.cursor.read_u64()
+}
+
+/| Reads exact `u128` from `JsonTape` (using raw ASCII span when `> 64`-bit integer was stored as `Float64`).
+@std_cap_boundary(clears: [unsafe_op])
+fn json_de_read_u128(ctx: *mut opaque, /): u128!SerdeError {
+    let state = as_json_de(ctx)?;
+    let word: TapeWord = read_tape_word_at(state.cursor.tape.words, state.cursor.idx);
+    match word.tag() {
+        .Uint64 => {
+            let u64_v: u64 = state.cursor.read_u64()?;
+            .Ok(u64_v as u128)
+        },
+        .Int64 => {
+            let i64_v: i64 = state.cursor.read_i64()?;
+            if i64_v < 0_i64 {
+                return .Err(SerdeError { kind: .InvalidNumber, .. });
+            }
+            .Ok((i64_v as u64) as u128)
+        },
+        .Float64 => {
+            let raw_off: usize = word.jump_idx();
+            let raw_len = word.count_or_len() as usize;
+            let backing: &[u8] = state.cursor.tape.raw_utf8;
+            if raw_len == 0_usize or raw_len > backing.len() -| raw_off {
+                return .Err(SerdeError { kind: .InvalidNumber, .. });
+            }
+            let span: &[u8] = unsafe {
+                @slice_from_raw_parts(backing.as_ptr().add(raw_off), raw_len)
+            };
+            let mag: u128 = parse_exact_u128_ascii(span) orelse {
+                return .Err(SerdeError { kind: .InvalidNumber, byte_offset: raw_off, .. });
+            };
+            state.cursor.idx += 2_usize;
+            .Ok(mag)
+        },
+        _ => .Err(SerdeError { kind: .TypeMismatch, .. }),
+    }
+}
+
+/| Reads `f32` from `JsonTape`, rejecting finite-to-infinite narrowing overflow.
+fn json_de_read_f32(ctx: *mut opaque, /): f32!SerdeError {
+    let state = as_json_de(ctx)?;
+    let v64: f64 = state.cursor.read_f64()?;
+    let v32 = v64 as f32;
+    if ((@bit_cast[u32](v32) >> 23_u32) & 0xFF_u32) == 0xFF_u32 {
+        return .Err(SerdeError { kind: .InvalidNumber, .. });
+    }
+    .Ok(v32)
+}
+
+/| Reads `f64` from `JsonTape`.
+fn json_de_read_f64(ctx: *mut opaque, /): f64!SerdeError {
+    let state = as_json_de(ctx)?;
+    state.cursor.read_f64()
+}
+
+/| Reads a single Unicode scalar `char` from a 1-character JSON string.
+fn json_de_read_char(ctx: *mut opaque, /): char!SerdeError {
+    let view: str = json_de_read_str(ctx)?;
+    var iter = view.chars();
+    let first_ch: char = iter.next() orelse return .Err(SerdeError { kind: .InvalidEscape, .. });
+    if iter.next() is .Some(_) {
+        return .Err(SerdeError { kind: .TypeMismatch, .. });
+    }
+    .Ok(first_ch)
+}
+
+/| Reads `str` from `JsonTape` (zero-copy from `raw_utf8` when unescaped).
+fn json_de_read_str(ctx: *mut opaque, /): str!SerdeError {
+    let state = as_json_de(ctx)?;
+    state.cursor.read_str()
+}
+
+/| Reads `(str, is_borrowed)` for `CowStr` zero-copy vs owned preservation.
+fn json_de_read_str_borrowed_flag(ctx: *mut opaque, /): (str, bool)!SerdeError {
+    let state = as_json_de(ctx)?;
+    cursor_read_str_pair(&mut state.cursor)
+}
+
+/| Reads `&[u8]` from a JSON array of `u8` numbers into `arena`.
+@std_cap_boundary(clears: [unsafe_op])
+fn json_de_read_bytes(ctx: *mut opaque, /): (&[u8])!SerdeError {
+    let opt_len: usize? = json_de_seq_begin(ctx)?;
+    var temp = Vec[u8].with_capacity(opt_len orelse 0_usize);
+    while json_de_seq_has_next(ctx)? {
+        let elem_u64: u64 = json_de_read_u64(ctx)?;
+        if elem_u64 > 255_u64 {
+            return .Err(SerdeError { kind: .InvalidNumber, .. });
+        }
+        temp.push(elem_u64 as u8);
+    }
+    json_de_seq_end(ctx)?;
+    if temp.is_empty() {
+        return .Ok(&[]);
+    }
+    let state = as_json_de(ctx)?;
+    let arena_ptr: *mut Arena = state.arena_ptr;
+    if arena_ptr.is_null() {
+        return .Err(SerdeError { kind: .BufferTooSmall, .. });
+    }
+    let arena: &mut Arena = unsafe {
+        &mut arena_ptr.*
+    };
+    .Ok(arena.dupe[u8](temp.as_slice()))
+}
+
+/| Consumes `Null` (`returns false`) or leaves non-null value in place for `Option.Some` (`returns true`).
+fn json_de_read_is_some(ctx: *mut opaque, /): bool!SerdeError {
+    let state = as_json_de(ctx)?;
+    if state.cursor.kind() == .Null {
+        state.cursor.idx += 1_usize;
+        return .Ok(false);
+    }
+    .Ok(true)
+}
+
+/| Opens a JSON array (`ArrayStart`) on `JsonTape`.
+fn json_de_seq_begin(ctx: *mut opaque, /): usize?!SerdeError {
+    let state = as_json_de(ctx)?;
+    if state.depth >= MAX_JSON_DEPTH {
+        return .Err(SerdeError { kind: .DepthLimitExceeded, depth: state.depth as u16, .. });
+    }
+    let word: TapeWord = read_tape_word_at(state.cursor.tape.words, state.cursor.idx);
+    if word.tag() != .ArrayStart {
+        return .Err(SerdeError { kind: .TypeMismatch, .. });
+    }
+    let after_end: usize = word.jump_idx();
+    let close_idx: usize = after_end -| 1_usize;
+    let elem_count = word.count_or_len() as usize;
+    state.scopes[(state.depth as usize) & 63_usize] = JsonDeScope { close_word_idx: close_idx };
+    state.depth += 1_u32;
+    state.cursor.idx += 1_usize;
+    .Ok(if elem_count < 0x00FF_FFFE_usize => .Some(elem_count) else .None)
+}
+
+/| Returns `true` when `cursor.idx < close_word_idx` inside the active JSON array.
+fn json_de_seq_has_next(ctx: *mut opaque, /): bool!SerdeError {
+    let state = as_json_de(ctx)?;
+    if state.depth == 0_u32 {
+        return .Err(SerdeError { kind: .UnexpectedToken, .. });
+    }
+    let close_idx: usize = state.scopes[((state.depth - 1_u32) as usize) & 63_usize].close_word_idx;
+    .Ok(state.cursor.idx < close_idx)
+}
+
+/| Steps past `ArrayEnd` and pops sequence depth.
+fn json_de_seq_end(ctx: *mut opaque, /): unit!SerdeError {
+    let state = as_json_de(ctx)?;
+    if state.depth == 0_u32 {
+        return .Err(SerdeError { kind: .UnexpectedToken, .. });
+    }
+    let close_idx: usize = state.scopes[((state.depth - 1_u32) as usize) & 63_usize].close_word_idx;
+    if state.cursor.idx != close_idx {
+        return .Err(SerdeError { kind: .TrailingCharacters, .. });
+    }
+    state.cursor.idx = close_idx + 1_usize;
+    state.depth -= 1_u32;
+    .Ok(())
+}
+
+/| Opens a JSON object (`ObjectStart`) on `JsonTape`.
+fn json_de_map_begin(ctx: *mut opaque, /): usize?!SerdeError {
+    let state = as_json_de(ctx)?;
+    if state.depth >= MAX_JSON_DEPTH {
+        return .Err(SerdeError { kind: .DepthLimitExceeded, depth: state.depth as u16, .. });
+    }
+    let word: TapeWord = read_tape_word_at(state.cursor.tape.words, state.cursor.idx);
+    if word.tag() != .ObjectStart {
+        return .Err(SerdeError { kind: .TypeMismatch, .. });
+    }
+    let after_end: usize = word.jump_idx();
+    let close_idx: usize = after_end -| 1_usize;
+    let pair_count = word.count_or_len() as usize;
+    state.scopes[(state.depth as usize) & 63_usize] = JsonDeScope { close_word_idx: close_idx };
+    state.depth += 1_u32;
+    state.cursor.idx += 1_usize;
+    .Ok(if pair_count < 0x00FF_FFFE_usize => .Some(pair_count) else .None)
+}
+
+/| Returns `true` when `cursor.idx < close_word_idx` inside the active JSON object.
+fn json_de_map_has_next(ctx: *mut opaque, /): bool!SerdeError {
+    json_de_seq_has_next(ctx)
+}
+
+/| Reads the next object key string, or `.None` at `ObjectEnd`.
+fn json_de_map_next_key(ctx: *mut opaque, /): str?!SerdeError {
+    if not json_de_map_has_next(ctx)? {
+        return .Ok(.None);
+    }
+    .Ok(.Some(json_de_read_str(ctx)?))
+}
+
+/| No-op transition between key and value on `JsonTape`.
+fn json_de_map_val(ctx: *mut opaque, /): unit!SerdeError {
+    _ = ctx;
+    .Ok(())
+}
+
+/| Steps past `ObjectEnd` and pops object depth.
+fn json_de_map_end(ctx: *mut opaque, /): unit!SerdeError {
+    json_de_seq_end(ctx)
+}
+
+/| Reads externally tagged enum (`"UnitVariant"` or single-entry `{"Variant": payload}`).
+fn json_de_enum_begin(ctx: *mut opaque, /): (EnumTag, bool)!SerdeError {
+    let state = as_json_de(ctx)?;
+    let kind: TapeTag = state.cursor.kind();
+    if kind == .StrBorrowed or kind == .StrArena {
+        let var_name: str = state.cursor.read_str()?;
+        return .Ok((.Name(var_name), false));
+    }
+    if kind == .ObjectStart {
+        let opt_len: usize? = json_de_map_begin(ctx)?;
+        if opt_len is .Some(pair_n) and pair_n != 1_usize {
+            return .Err(SerdeError { kind: .TypeMismatch, .. });
+        }
+        let var_name: str = json_de_map_next_key(ctx)? orelse {
+            return .Err(SerdeError { kind: .UnexpectedToken, .. });
+        };
+        return .Ok((.Name(var_name), true));
+    }
+    .Err(SerdeError { kind: .TypeMismatch, .. })
+}
+
+/| Closes externally tagged enum object wrapper when `has_wrapper` is `true`.
+fn json_de_enum_end(ctx: *mut opaque, has_wrapper: bool, /): unit!SerdeError {
+    if has_wrapper {
+        return json_de_map_end(ctx);
+    }
+    .Ok(())
+}
+
+/| Skips the current JSON value in $O(1)$ via `TapeCursor.skip_value`.
+fn json_de_skip_value(ctx: *mut opaque, /): unit!SerdeError {
+    let state = as_json_de(ctx)?;
+    state.cursor.skip_value();
+    .Ok(())
+}
+
+/| Saves `(cursor.idx, depth, active_top_scope)` in $O(1)$ for `@serde(tag: …)` / `@serde(untagged: true)` rewind.
+fn json_de_save_cursor(ctx: *mut opaque, /): usize {
+    if as_json_de(ctx) is .Ok(state) {
+        let top_scope: JsonDeScope = if state.depth > 0_u32 {
+            state.scopes[((state.depth - 1_u32) as usize) & 63_usize]
+        } else {
+            JsonDeScope { .. }
+        };
+        if state.checkpoint_len > 0_u32 {
+            let prev_slot: usize = ((state.checkpoint_len - 1_u32) as usize) & 63_usize;
+            let prev: JsonCheckpoint = state.checkpoints[prev_slot];
+            if prev.cursor_idx == state.cursor.idx
+                and prev.depth == state.depth
+                and prev.top_scope.close_word_idx == top_scope.close_word_idx {
+                return prev_slot;
+            }
+        }
+        let slot: usize = (state.checkpoint_len as usize) & 63_usize;
+        state.checkpoints[slot] = JsonCheckpoint {
+            cursor_idx: state.cursor.idx,
+            depth: state.depth,
+            top_scope,
+        };
+        state.checkpoint_len +%= 1_u32;
+        return slot;
+    }
+    0_usize
+}
+
+/| Restores `(cursor.idx, depth, active_top_scope)` in $O(1)$ from `pos`.
+fn json_de_restore_cursor(ctx: *mut opaque, pos: usize, /) {
+    if as_json_de(ctx) is .Ok(state) {
+        if state.checkpoint_len == 0_u32
+            or pos >= 64_usize
+            or (state.checkpoint_len < 64_u32 and pos >= (state.checkpoint_len as usize)) {
+            return;
+        }
+        let snap: JsonCheckpoint = state.checkpoints[pos];
+        if snap.cursor_idx <= state.cursor.tape.words.len() {
+            state.cursor.idx = snap.cursor_idx;
+        }
+        state.depth = snap.depth;
+        if snap.depth > 0_u32 {
+            state.scopes[((snap.depth - 1_u32) as usize) & 63_usize] = snap.top_scope;
+        }
+    }
+}
+
+/| Allocates `layout` inside `state.arena_ptr`.
+@std_cap_boundary(clears: [unsafe_op])
+fn json_de_alloc_arena(ctx: *mut opaque, layout: Layout, /): *mut u8!SerdeError {
+    let state = as_json_de(ctx)?;
+    let arena_ptr: *mut Arena = state.arena_ptr;
+    if arena_ptr.is_null() {
+        return .Err(SerdeError { kind: .BufferTooSmall, .. });
+    }
+    let arena: &mut Arena = unsafe {
+        &mut arena_ptr.*
+    };
+    let raw_ptr: *mut u8 = arena.alloc_raw(layout) catch {
+        return .Err(SerdeError { kind: .BufferTooSmall, .. });
+    };
+    .Ok(raw_ptr)
+}
+
+// ----------------- LSP Header Parsing Helpers -----------------
+/| Case-insensitive ASCII slice equality (`used for Content-Length header matching`).
+fn eq_ascii_ignore_case(lhs: &[u8], rhs: &[u8], /): bool {
+    if lhs.len() != rhs.len() {
+        return false;
+    }
+    var i = 0_usize;
+    while i < lhs.len() {
+        let lb: u8 = ascii_to_lower(read_byte_at(lhs, i) orelse 0_u8);
+        let rb: u8 = ascii_to_lower(read_byte_at(rhs, i) orelse 0_u8);
+        if lb != rb {
+            return false;
+        }
+        i += 1_usize;
+    }
+    true
+}
+
+/| Trims leading and trailing ASCII `' '` / `'\t'` horizontal whitespace from `slice`.
+@std_cap_boundary(clears: [unsafe_op])
+fn trim_ascii_hws(slice: &[u8], /): &[u8] {
+    var start = 0_usize;
+    var end: usize = slice.len();
+    while start < end {
+        let ws_b: u8 = read_byte_at(slice, start) orelse break;
+        if ws_b != b' ' and ws_b != b'\t' {
+            break;
+        }
+        start += 1_usize;
+    }
+    while end > start {
+        let ws_b: u8 = read_byte_at(slice, end - 1_usize) orelse break;
+        if ws_b != b' ' and ws_b != b'\t' {
+            break;
+        }
+        end -= 1_usize;
+    }
+    if start >= end {
+        return b"";
+    }
+    unsafe {
+        @slice_from_raw_parts(slice.as_ptr().add(start), end - start)
+    }
+}
+
+/| Clamps `val` (`usize`) to `u32` for `LspFrameError.FrameTooLarge`.
+fn clamp_usize_to_u32(val: usize, /): u32 {
+    if val > (u32.MAX as usize) => u32.MAX else val as u32
+}
+
+/| `WriterVTable.write` callback appending emitted JSON bytes into a `Vec[u8]` buffer.
+@std_cap_boundary(clears: [unsafe_op])
+fn json_vec_writer_cb(wctx: *mut opaque, chunk: &[u8], /): usize!IoError {
+    let vp = wctx as *mut Vec[u8];
+    if vp.is_null() {
+        return .Ok(0_usize);
+    }
+    let vref: &mut Vec[u8] = unsafe {
+        &mut vp.*
+    };
+    vref.try_reserve(chunk.len()) catch {
+        return .Err(IoError.from_kind(.OutOfMemory, op: .Write));
+    };
+    vref.extend_from_slice(chunk);
+    .Ok(chunk.len())
+}
+
+/| Constructs the `SerializerVTable` for `JsonSerializerState`.
+fn make_json_ser_vtable(): SerializerVTable {
+    SerializerVTable {
+        format: .Json,
+        write_bool: json_ser_write_bool,
+        write_i64: json_ser_write_i64,
+        write_i128: json_ser_write_i128,
+        write_u64: json_ser_write_u64,
+        write_u128: json_ser_write_u128,
+        write_f32: json_ser_write_f32,
+        write_f64: json_ser_write_f64,
+        write_char: json_ser_write_char,
+        write_str: json_ser_write_str,
+        write_bytes: json_ser_write_bytes,
+        write_none: json_ser_write_none,
+        write_some_begin: json_ser_write_some_begin,
+        seq_begin: json_ser_seq_begin,
+        seq_elem: json_ser_seq_elem,
+        seq_end: json_ser_seq_end,
+        map_begin: json_ser_map_begin,
+        map_key: json_ser_map_key,
+        map_val: json_ser_map_val,
+        map_end: json_ser_map_end,
+        enum_unit: json_ser_enum_unit,
+        enum_newtype_begin: json_ser_enum_newtype_begin,
+        enum_newtype_end: json_ser_enum_newtype_end,
+        enum_struct_begin: json_ser_enum_struct_begin,
+        enum_struct_end: json_ser_enum_struct_end,
+    }
+}
+
+/| Constructs the `DeserializerVTable` for `JsonDeserializerState`.
+fn make_json_de_vtable(): DeserializerVTable {
+    DeserializerVTable {
+        format: .Json,
+        read_bool: json_de_read_bool,
+        read_i64: json_de_read_i64,
+        read_i128: json_de_read_i128,
+        read_u64: json_de_read_u64,
+        read_u128: json_de_read_u128,
+        read_f32: json_de_read_f32,
+        read_f64: json_de_read_f64,
+        read_char: json_de_read_char,
+        read_str: json_de_read_str,
+        read_str_borrowed_flag: json_de_read_str_borrowed_flag,
+        read_bytes: json_de_read_bytes,
+        read_is_some: json_de_read_is_some,
+        seq_begin: json_de_seq_begin,
+        seq_has_next: json_de_seq_has_next,
+        seq_end: json_de_seq_end,
+        map_begin: json_de_map_begin,
+        map_has_next: json_de_map_has_next,
+        map_next_key: json_de_map_next_key,
+        map_val: json_de_map_val,
+        map_end: json_de_map_end,
+        enum_begin: json_de_enum_begin,
+        enum_end: json_de_enum_end,
+        skip_value: json_de_skip_value,
+        save_cursor: json_de_save_cursor,
+        restore_cursor: json_de_restore_cursor,
+        alloc_arena: json_de_alloc_arena,
+    }
+}
+
+// ------------------------------------- PUBLIC API --------------------------------------
+impl TapeWord {
+    /| Packs `(tag << 56) | (payload & ((1 << 56) - 1))` into an 8-byte `TapeWord`.
+    @inline @no_alloc @no_panic
+    pub fn pack(tag: TapeTag, payload: u64, /): TapeWord {
+        TapeWord {
+            raw: ((tag as u64) << 56_u64) | (payload & 0x00FF_FFFF_FFFF_FFFF_u64),
+        }
+    }
+
+    /| Extracts the high-byte `TapeTag` (`bits 63..56`).
+    @inline @no_alloc @no_panic
+    pub fn tag(self): TapeTag {
+        match (self.raw >> 56_u64) as u8 {
+            0x72_u8 => .Root,
+            0x7B_u8 => .ObjectStart,
+            0x7D_u8 => .ObjectEnd,
+            0x5B_u8 => .ArrayStart,
+            0x5D_u8 => .ArrayEnd,
+            0x22_u8 => .StrBorrowed,
+            0x73_u8 => .StrArena,
+            0x6C_u8 => .Int64,
+            0x75_u8 => .Uint64,
+            0x64_u8 => .Float64,
+            0x74_u8 => .True,
+            0x66_u8 => .False,
+            _ => .Null,
+        }
+    }
+
+    /| Returns the low 56-bit payload (`bits 55..0`).
+    @no_alloc @no_panic
+    pub fn payload56(self): u64 => self.raw & 0x00FF_FFFF_FFFF_FFFF_u64;
+
+    /| Returns `bits 31..0` as `usize` (`jump_idx` on containers or byte offset on strings/numbers).
+    @no_alloc @no_panic
+    pub fn jump_idx(self): usize => (self.raw & 0xFFFF_FFFF_u64) as usize;
+
+    /| Returns `bits 55..32` (`24`-bit container item count or string/number byte length).
+    @no_alloc @no_panic
+    pub fn count_or_len(self): u32 => ((self.raw >> 32_u64) & 0x00FF_FFFF_u64) as u32;
+}
+
+impl JsonTape {
+    /| Returns a `TapeCursor` positioned at the root JSON value (`words[1]`).
+    @inline @no_alloc @no_panic
+    pub fn root(&self): TapeCursor {
+        TapeCursor {
+            tape: self,
+            idx: if self.words.len() >= 2_usize => 1_usize else 0_usize,
+        }
+    }
+}
+
+impl TapeCursor {
+    /| Returns the `TapeTag` at `self.idx` (`or .Null if exhausted`).
+    @inline @no_alloc @no_panic
+    pub fn kind(&self): TapeTag {
+        read_tape_word_at(self.tape.words, self.idx).tag()
+    }
+
+    /| Skips the entire JSON value (including arbitrarily nested `{…}` / `[…]`) in $O(1)$.
+    @no_alloc @no_panic
+    pub fn skip_value(&mut self) {
+        if self.idx >= self.tape.words.len() {
+            return;
+        }
+        let word: TapeWord = read_tape_word_at(self.tape.words, self.idx);
+        match word.tag() {
+            .ObjectStart | .ArrayStart => {
+                self.idx = word.jump_idx();
+            },
+            .Int64 | .Uint64 | .Float64 => {
+                self.idx +%= 2_usize;
+            },
+            .StrBorrowed | .StrArena => {
+                let step: usize = if word.count_or_len() == TAPE_STR_LEN_OVERFLOW => 2_usize
+                    else 1_usize;
+                self.idx +%= step;
+            },
+            _ => {
+                self.idx +%= 1_usize;
+            },
+        }
+    }
+
+    /| Reads a zero-copy or unescaped UTF-8 `str` and advances `self`.
+    @no_alloc
+    pub fn read_str(&mut self): str!SerdeError {
+        let (view, _) = cursor_read_str_pair(self)?;
+        .Ok(view)
+    }
+
+    /| Reads a signed 64-bit integer and advances `self`.
+    @no_alloc
+    pub fn read_i64(&mut self): i64!SerdeError {
+        let word: TapeWord = read_tape_word_at(self.tape.words, self.idx);
+        match word.tag() {
+            .Int64 => {
+                let raw_bits: u64 = read_tape_word_at(self.tape.words, self.idx + 1_usize).raw;
+                self.idx += 2_usize;
+                .Ok(@bit_cast[i64](raw_bits))
+            },
+            .Uint64 => {
+                let u_val: u64 = read_tape_word_at(self.tape.words, self.idx + 1_usize).raw;
+                if u_val > (i64.MAX as u64) {
+                    return .Err(
+                        SerdeError { kind: .InvalidNumber, byte_offset: word.jump_idx(), .. },
+                    );
+                }
+                self.idx += 2_usize;
+                .Ok(u_val as i64)
+            },
+            _ => .Err(SerdeError { kind: .TypeMismatch, .. }),
+        }
+    }
+
+    /| Reads an unsigned 64-bit integer and advances `self`.
+    @no_alloc
+    pub fn read_u64(&mut self): u64!SerdeError {
+        let word: TapeWord = read_tape_word_at(self.tape.words, self.idx);
+        match word.tag() {
+            .Uint64 => {
+                let u_val: u64 = read_tape_word_at(self.tape.words, self.idx + 1_usize).raw;
+                self.idx += 2_usize;
+                .Ok(u_val)
+            },
+            .Int64 => {
+                let i_val: i64 = @bit_cast[i64](
+                    read_tape_word_at(self.tape.words, self.idx + 1_usize).raw,
+                );
+                if i_val < 0_i64 {
+                    return .Err(
+                        SerdeError { kind: .InvalidNumber, byte_offset: word.jump_idx(), .. },
+                    );
+                }
+                self.idx += 2_usize;
+                .Ok(i_val as u64)
+            },
+            _ => .Err(SerdeError { kind: .TypeMismatch, .. }),
+        }
+    }
+
+    /| Reads an `f64` (accepting `Float64`, `Int64`, or `Uint64` JSON numbers) and advances `self`.
+    @no_alloc
+    pub fn read_f64(&mut self): f64!SerdeError {
+        let word: TapeWord = read_tape_word_at(self.tape.words, self.idx);
+        match word.tag() {
+            .Float64 => {
+                let bits: u64 = read_tape_word_at(self.tape.words, self.idx + 1_usize).raw;
+                self.idx += 2_usize;
+                .Ok(@bit_cast[f64](bits))
+            },
+            .Int64 => {
+                let i_val: i64 = @bit_cast[i64](
+                    read_tape_word_at(self.tape.words, self.idx + 1_usize).raw,
+                );
+                self.idx += 2_usize;
+                .Ok(i_val as f64)
+            },
+            .Uint64 => {
+                let u_val: u64 = read_tape_word_at(self.tape.words, self.idx + 1_usize).raw;
+                self.idx += 2_usize;
+                .Ok(u_val as f64)
+            },
+            _ => .Err(SerdeError { kind: .TypeMismatch, .. }),
+        }
+    }
+
+    /| Reads a `bool` (`True` / `False`) and advances `self`.
+    @no_alloc
+    pub fn read_bool(&mut self): bool!SerdeError {
+        match self.kind() {
+            .True => {
+                self.idx += 1_usize;
+                .Ok(true)
+            },
+            .False => {
+                self.idx += 1_usize;
+                .Ok(false)
+            },
+            _ => .Err(SerdeError { kind: .TypeMismatch, .. }),
+        }
+    }
+
+    /| Finds `key` inside a JSON object (`skipping non-matching subtrees in O(1)`) and returns a value cursor.
+    @no_alloc
+    pub fn find_object_field(&self, key: str, /): TapeCursor? {
+        let tape_ref: &JsonTape = self.tape;
+        let open_word: TapeWord = read_tape_word_at(tape_ref.words, self.idx);
+        if open_word.tag() != .ObjectStart {
+            return .None;
+        }
+        let close_idx: usize = open_word.jump_idx() -| 1_usize;
+        var scan = TapeCursor { tape: tape_ref, idx: self.idx + 1_usize };
+        while scan.idx < close_idx {
+            let entry_key: str = scan.read_str() catch return .None;
+            if entry_key == key {
+                return .Some(TapeCursor { tape: tape_ref, idx: scan.idx });
+            }
+            scan.skip_value();
+        }
+        .None
+    }
+
+    /| Resolves an RFC 6901 JSON Pointer (`""`, `"/a/b/0"`, `"~0"` → `"~"`, `"~1"` → `"/"`) with `@no_alloc`.
+    @std_cap_boundary(clears: [unsafe_op]) @no_alloc
+    pub fn at_pointer(&self, rfc6901_ptr: str, /): TapeCursor? {
+        let tape_ref: &JsonTape = self.tape;
+        if rfc6901_ptr.is_empty() {
+            return .Some(TapeCursor { tape: tape_ref, idx: self.idx });
+        }
+        let ptr_bytes: &[u8] = rfc6901_ptr.as_bytes();
+        if read_byte_at(ptr_bytes, 0_usize) != .Some(b'/') {
+            return .None;
+        }
+
+        var cur_idx: usize = self.idx;
+        var pos = 1_usize;
+        let total: usize = ptr_bytes.len();
+
+        while pos <= total {
+            var seg_end: usize = pos;
+            var has_tilde = false;
+            while seg_end < total {
+                let ch_b: u8 = read_byte_at(ptr_bytes, seg_end) orelse break;
+                if ch_b == b'/' {
+                    break;
+                }
+                if ch_b == b'~' {
+                    has_tilde = true;
+                }
+                seg_end += 1_usize;
+            }
+            let seg_len: usize = seg_end - pos;
+            let seg_bytes: &[u8] = if seg_len == 0_usize {
+                b""
+            } else {
+                unsafe {
+                    @slice_from_raw_parts(ptr_bytes.as_ptr().add(pos), seg_len)
+                }
+            };
+
+            let open_w: TapeWord = read_tape_word_at(tape_ref.words, cur_idx);
+            match open_w.tag() {
+                .ObjectStart => {
+                    let close_idx: usize = open_w.jump_idx() -| 1_usize;
+                    var scan = TapeCursor { tape: tape_ref, idx: cur_idx + 1_usize };
+                    var found = false;
+                    while scan.idx < close_idx {
+                        let cand_key: str = scan.read_str() catch return .None;
+                        let is_hit: bool = if not has_tilde => (cand_key.as_bytes() == seg_bytes)
+                            else matches_rfc6901_segment(seg_bytes, cand_key.as_bytes())?;
+                        if is_hit {
+                            cur_idx = scan.idx;
+                            found = true;
+                            break;
+                        }
+                        scan.skip_value();
+                    }
+                    if not found {
+                        return .None;
+                    }
+                },
+                .ArrayStart => {
+                    let target_idx: usize = parse_rfc6901_array_index(seg_bytes)?;
+                    let close_idx: usize = open_w.jump_idx() -| 1_usize;
+                    var scan = TapeCursor { tape: tape_ref, idx: cur_idx + 1_usize };
+                    var elem_i = 0_usize;
+                    while elem_i < target_idx {
+                        if scan.idx >= close_idx {
+                            return .None;
+                        }
+                        scan.skip_value();
+                        elem_i += 1_usize;
+                    }
+                    if scan.idx >= close_idx {
+                        return .None;
+                    }
+                    cur_idx = scan.idx;
+                },
+                _ => return .None,
+            }
+
+            if seg_end >= total {
+                break;
+            }
+            pos = seg_end + 1_usize;
+        }
+        .Some(TapeCursor { tape: tape_ref, idx: cur_idx })
+    }
+}
+
+impl LspJsonError {
+    /| Compacts a `SerdeError` into an `8 B` `LspJsonError`.
+    @no_alloc @no_panic
+    pub fn from_serde_error(err: SerdeError, /): LspJsonError {
+        LspJsonError {
+            kind: err.kind,
+            code_aux: err.code_aux,
+            line: if err.line > (u16.MAX as u32) => u16.MAX else err.line as u16,
+            byte_offset: clamp_usize_to_u32(err.byte_offset),
+        }
+    }
+
+    /| Expands `self` back into a full `SerdeError`.
+    @no_alloc @no_panic
+    pub fn to_serde_error(self): SerdeError {
+        SerdeError {
+            kind: self.kind,
+            code_aux: self.code_aux,
+            depth: 0_u16,
+            line: self.line as u32,
+            byte_offset: self.byte_offset as usize,
+        }
+    }
+}
+
+/| Parses `raw_num` (`RFC 8259` number bytes) via `cx.str.eisel_lemire_f64` + `cx.str.parse_float[f64]` fallback (`0` table duplication).
+@std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
+pub fn parse_f64_eisel_lemire(raw_num: &[u8], /): f64!SerdeError {
+    let len: usize = raw_num.len();
+    if len == 0_usize {
+        return .Err(SerdeError { kind: .InvalidNumber, .. });
+    }
+    var pos = 0_usize;
+    var is_neg = false;
+    if read_byte_at(raw_num, 0_usize) == .Some(b'-') {
+        is_neg = true;
+        pos = 1_usize;
+    }
+    let first_b: u8 = read_byte_at(raw_num, pos) orelse {
+        return .Err(SerdeError { kind: .InvalidNumber, .. });
+    };
+    if first_b < b'0' or first_b > b'9' {
+        return .Err(SerdeError { kind: .InvalidNumber, .. });
+    }
+
+    var mantissa = 0_u64;
+    var sig_digits = 0_u32;
+    var exp10_adj = 0_i32;
+    var truncated_digits = false;
+
+    if first_b == b'0' {
+        pos += 1_usize;
+        if read_byte_at(raw_num, pos) is .Some(after_z) and after_z >= b'0' and after_z <= b'9' {
+            return .Err(SerdeError { kind: .InvalidNumber, .. });
+        }
+    } else {
+        while pos < len {
+            let db: u8 = read_byte_at(raw_num, pos) orelse break;
+            if db < b'0' or db > b'9' {
+                break;
+            }
+            if sig_digits < 19_u32 {
+                mantissa = (mantissa * 10_u64) + ((db - b'0') as u64);
+                sig_digits += 1_u32;
+            } else {
+                truncated_digits = true;
+                exp10_adj +|= 1_i32;
+            }
+            pos += 1_usize;
+        }
+    }
+
+    if read_byte_at(raw_num, pos) == .Some(b'.') {
+        pos += 1_usize;
+        let f0: u8 = read_byte_at(raw_num, pos) orelse {
+            return .Err(SerdeError { kind: .InvalidNumber, .. });
+        };
+        if f0 < b'0' or f0 > b'9' {
+            return .Err(SerdeError { kind: .InvalidNumber, .. });
+        }
+        while pos < len {
+            let fb: u8 = read_byte_at(raw_num, pos) orelse break;
+            if fb < b'0' or fb > b'9' {
+                break;
+            }
+            if mantissa == 0_u64 and fb == b'0' {
+                exp10_adj -|= 1_i32;
+            } else if sig_digits < 19_u32 {
+                mantissa = (mantissa * 10_u64) + ((fb - b'0') as u64);
+                sig_digits += 1_u32;
+                exp10_adj -|= 1_i32;
+            } else if fb != b'0' {
+                truncated_digits = true;
+            }
+            pos += 1_usize;
+        }
+    }
+
+    var explicit_exp = 0_i32;
+    if read_byte_at(raw_num, pos) is .Some(ech) and (ech == b'e' or ech == b'E') {
+        pos += 1_usize;
+        var exp_neg = false;
+        if read_byte_at(raw_num, pos) is .Some(sch) {
+            if sch == b'-' {
+                exp_neg = true;
+                pos += 1_usize;
+            } else if sch == b'+' {
+                pos += 1_usize;
+            }
+        }
+        let e0: u8 = read_byte_at(raw_num, pos) orelse {
+            return .Err(SerdeError { kind: .InvalidNumber, .. });
+        };
+        if e0 < b'0' or e0 > b'9' {
+            return .Err(SerdeError { kind: .InvalidNumber, .. });
+        }
+        var exp_acc = 0_i32;
+        while pos < len {
+            let eb: u8 = read_byte_at(raw_num, pos) orelse break;
+            if eb < b'0' or eb > b'9' {
+                break;
+            }
+            if exp_acc < 100_000_i32 {
+                exp_acc = (exp_acc * 10_i32) + ((eb - b'0') as i32);
+            }
+            pos += 1_usize;
+        }
+        explicit_exp = if exp_neg => (0_i32 - exp_acc) else exp_acc;
+    }
+
+    if pos != len {
+        return .Err(SerdeError { kind: .InvalidNumber, .. });
+    }
+
+    if mantissa == 0_u64 {
+        return .Ok(if is_neg => @bit_cast[f64](0x8000_0000_0000_0000_u64) else 0.0);
+    }
+
+    let total_exp10: i32 = exp10_adj +| explicit_exp;
+    if not truncated_digits and eisel_lemire_f64(mantissa, total_exp10) is .Some(fast_pos) {
+        let fast_bits: u64 = @bit_cast[u64](fast_pos);
+        if ((fast_bits >> 52_u64) & 0x7FF_u64) == 0x7FF_u64 {
+            return .Err(SerdeError { kind: .InvalidNumber, .. });
+        }
+        let signed_bits: u64 = if is_neg => (fast_bits | 0x8000_0000_0000_0000_u64) else fast_bits;
+        return .Ok(@bit_cast[f64](signed_bits));
+    }
+
+    // Exact `[u8; 864]` HPD fallback in `cx.str.parse_float[f64]`:
+    if not is_valid_utf8(raw_num) {
+        return .Err(SerdeError { kind: .InvalidUtf8, .. });
+    }
+    let num_str: str = unsafe {
+        @str_from_utf8_unchecked(raw_num)
+    };
+    let exact_val: f64 = parse_float[f64](num_str) catch {
+        return .Err(SerdeError { kind: .InvalidNumber, .. });
+    };
+    let exact_bits: u64 = @bit_cast[u64](exact_val);
+    if ((exact_bits >> 52_u64) & 0x7FF_u64) == 0x7FF_u64 {
+        return .Err(SerdeError { kind: .InvalidNumber, .. });
+    }
+    .Ok(exact_val)
+}
+
+/| Parses `raw_utf8` into an arena-backed 64-bit `JsonTape` using Stage-1 SIMD (`4 x Simd[u8, 16]`) + Stage-2 tape builder.
+pub fn parse_tape(
+    arena: &mut Arena,
+    raw_utf8: &[u8],
+    /,
+    *,
+    limits: JsonLimits = JsonLimits { .. },
+): JsonTape!SerdeError {
+    parse_tape_impl(arena, raw_utf8, limits, false)
+}
+
+/| Portable 64-bit SWAR `parse_tape` entrypoint (`0` SIMD required; used by `wasm32` and differential parity tests).
+pub fn parse_tape_swar(
+    arena: &mut Arena,
+    raw_utf8: &[u8],
+    /,
+    *,
+    limits: JsonLimits = JsonLimits { .. },
+): JsonTape!SerdeError {
+    parse_tape_impl(arena, raw_utf8, limits, true)
+}
+
+/| Deserializes `T` from UTF-8 JSON byte slice `raw_utf8` (borrowing unescaped `str` directly from `raw_utf8`).
+pub fn from_slice[T: Deserialize](
+    arena: &mut Arena,
+    raw_utf8: &[u8],
+    /,
+    *,
+    limits: JsonLimits = JsonLimits { .. },
+): T!SerdeError {
+    let tape: JsonTape = parse_tape(arena, raw_utf8, limits: limits)?;
+    var state = JsonDeserializerState {
+        cursor: tape.root(),
+        depth: 0_u32,
+        scopes: [JsonDeScope { .. }; 64],
+        checkpoints: [JsonCheckpoint { .. }; 64],
+        checkpoint_len: 0_u32,
+        arena_ptr: &raw mut arena.*,
+    };
+    let local_vtable: DeserializerVTable = make_json_de_vtable();
+    var de = Deserializer {
+        ctx: (&raw mut state) as *mut opaque,
+        vtable: &raw local_vtable,
+    };
+    deserialize_value[T](&mut de)
+}
+
+/| Deserializes `T` from JSON `source` (`str`), borrowing unescaped `str` slices in place.
+pub fn from_str[T: Deserialize](
+    arena: &mut Arena,
+    source: str,
+    /,
+    *,
+    limits: JsonLimits = JsonLimits { .. },
+): T!SerdeError {
+    from_slice[T](arena, source.as_bytes(), limits: limits)
+}
+
+/| Streams `val` (`&T`) as RFC 8259 JSON directly into `out` (`&mut Writer`).
+pub fn to_writer[T: Serialize](out: &mut Writer, val: &T, /, *, pretty: bool = false): unit!IoError {
+    var state = JsonSerializerState {
+        writer_ptr: &raw mut out.*,
+        scratch: [0_u8; 512],
+        is_pretty: pretty,
+        ..
+    };
+    let local_vtable: SerializerVTable = make_json_ser_vtable();
+    var ser = Serializer {
+        ctx: (&raw mut state) as *mut opaque,
+        vtable: &raw local_vtable,
+    };
+    serialize_value[T](val, &mut ser) catch {
+        if state.sticky_io_err is .Some(io_err) {
+            return .Err(io_err);
+        }
+        return .Err(IoError.from_kind(.InvalidData, op: .Write));
+    };
+    json_ser_flush_scratch(&mut state) catch {
+        if state.sticky_io_err is .Some(io_err) {
+            return .Err(io_err);
+        }
+        return .Err(IoError.from_kind(.Other, op: .Write));
+    };
+    .Ok(())
+}
+
+/| Serializes `val` (`&T`) into a `Vec[u8]` buffer (shared helper for `to_slice`, `to_str`, `to_string`, `to_string_pretty`).
+@std_cap_boundary(clears: [unsafe_op])
+fn serialize_json_to_vec[T: Serialize](val: &T, pretty: bool, /): Vec[u8]!SerdeError {
+    var vec_buf = Vec[u8].with_capacity(128_usize);
+    let vec_wt = WriterVTable {
+        write: json_vec_writer_cb,
+        write_vectored: .None,
+        flush: .None,
+    };
+    var writer = unsafe {
+        Writer.from_raw((&raw mut vec_buf) as *mut opaque, &raw vec_wt)
+    };
+    var state = JsonSerializerState {
+        writer_ptr: &raw mut writer,
+        scratch: [0_u8; 512],
+        is_pretty: pretty,
+        ..
+    };
+    let local_vtable: SerializerVTable = make_json_ser_vtable();
+    var ser = Serializer {
+        ctx: (&raw mut state) as *mut opaque,
+        vtable: &raw local_vtable,
+    };
+    serialize_value[T](val, &mut ser)?;
+    json_ser_flush_scratch(&mut state)?;
+    .Ok(own vec_buf)
+}
+
+/| Serializes `val` (`&T`) as compact JSON bytes inside `arena`.
+pub fn to_slice[T: Serialize](arena: &mut Arena, val: &T, /): (&[u8])!SerdeError {
+    let vec_buf: Vec[u8] = serialize_json_to_vec[T](val, false)?;
+    if vec_buf.is_empty() {
+        return .Ok(b"");
+    }
+    .Ok(arena.dupe[u8](vec_buf.as_slice()))
+}
+
+/| Serializes `val` (`&T`) as a compact UTF-8 JSON `str` inside `arena`.
+@std_cap_boundary(clears: [unsafe_op])
+pub fn to_str[T: Serialize](arena: &mut Arena, val: &T, /): str!SerdeError {
+    let bytes: &[u8] = to_slice[T](arena, val)?;
+    .Ok(
+        unsafe {
+            @str_from_utf8_unchecked(bytes)
+        },
+    )
+}
+
+/| Serializes `val` (`&T`) into an owned compact JSON `String` (`O(1)` buffer transfer when `> 23` bytes).
+pub fn to_string[T: Serialize](val: &T, /): String!SerdeError {
+    let vec_buf: Vec[u8] = serialize_json_to_vec[T](val, false)?;
+    let out_str: String = String.from_utf8(own vec_buf) catch {
+        return .Err(SerdeError { kind: .InvalidUtf8, .. });
+    };
+    .Ok(own out_str)
+}
+
+/| Serializes `val` (`&T`) into an owned 2-space pretty-printed JSON `String` (`O(1)` buffer transfer when `> 23` bytes).
+pub fn to_string_pretty[T: Serialize](val: &T, /): String!SerdeError {
+    let vec_buf: Vec[u8] = serialize_json_to_vec[T](val, true)?;
+    let out_str: String = String.from_utf8(own vec_buf) catch {
+        return .Err(SerdeError { kind: .InvalidUtf8, .. });
+    };
+    .Ok(own out_str)
+}
+
+/| Reads a single LSP JSON-RPC 2.0 `Content-Length` frame from `reader` and parses its `JsonTape` in `arena`.
+@std_cap_boundary(clears: [unsafe_op])
+pub fn read_lsp_frame(
+    arena: &mut Arena,
+    reader: &mut BufReader,
+    /,
+    *,
+    max_bytes: usize = MAX_LSP_FRAME_BYTES,
+): JsonTape!LspFrameError {
+    var total_header_bytes = 0_usize;
+    var saw_any_header = false;
+    var content_length: usize? = .None;
+    var line_buf = Vec[u8].with_capacity(128_usize);
+
+    while true {
+        line_buf.clear();
+        let remaining_hdr_budget: usize = MAX_LSP_HEADER_BYTES -| total_header_bytes;
+        if remaining_hdr_budget == 0_usize {
+            return .Err(.MalformedHeader);
+        }
+        let read_n: usize = reader.read_until_into(
+            b'\n',
+            &mut line_buf,
+            max_bytes: remaining_hdr_budget,
+        ) catch |io_err| {
+            if io_err.kind() == .StreamTooLong {
+                return .Err(.MalformedHeader);
+            }
+            return .Err(.Io(io_err));
+        };
+        if read_n == 0_usize {
+            if not saw_any_header {
+                return .Err(.Eof);
+            }
+            return .Err(.MalformedHeader);
+        }
+        saw_any_header = true;
+        total_header_bytes += read_n;
+
+        let line_slice: &[u8] = line_buf.as_slice();
+        let line_len: usize = line_slice.len();
+        // Enforce strict `\r\n` LSP header line termination:
+        if line_len < 2_usize
+            or read_byte_at(line_slice, line_len - 1_usize) != .Some(b'\n')
+            or read_byte_at(line_slice, line_len - 2_usize) != .Some(b'\r') {
+            return .Err(.MalformedHeader);
+        }
+
+        let body_len: usize = line_len - 2_usize;
+        if body_len == 0_usize {
+            break;
+        }
+
+        let hdr_line: &[u8] = unsafe {
+            @slice_from_raw_parts(line_slice.as_ptr(), body_len)
+        };
+        var colon_pos: usize? = .None;
+        var i = 0_usize;
+        while i < body_len {
+            if read_byte_at(hdr_line, i) == .Some(b':') {
+                colon_pos = .Some(i);
+                break;
+            }
+            i += 1_usize;
+        }
+        let split_at: usize = colon_pos orelse return .Err(.MalformedHeader);
+        if split_at == 0_usize {
+            return .Err(.MalformedHeader);
+        }
+
+        let name_bytes: &[u8] = unsafe {
+            @slice_from_raw_parts(hdr_line.as_ptr(), split_at)
+        };
+        let val_raw: &[u8] = if split_at + 1_usize < body_len {
+            unsafe {
+                @slice_from_raw_parts(
+                    hdr_line.as_ptr().add(split_at + 1_usize),
+                    body_len - (split_at + 1_usize),
+                )
+            }
+        } else {
+            b""
+        };
+        let val_trimmed: &[u8] = trim_ascii_hws(val_raw);
+
+        if eq_ascii_ignore_case(name_bytes, b"Content-Length") {
+            if val_trimmed.is_empty() or content_length is .Some(_) {
+                return .Err(.MalformedHeader);
+            }
+            var parsed_len = 0_usize;
+            var d_idx = 0_usize;
+            while d_idx < val_trimmed.len() {
+                let db: u8 = read_byte_at(val_trimmed, d_idx)
+                    orelse return .Err(.MalformedHeader);
+                if db < b'0' or db > b'9' {
+                    return .Err(.MalformedHeader);
+                }
+                let d_val = (db - b'0') as usize;
+                if parsed_len > (usize.MAX - d_val) / 10_usize {
+                    return .Err(.MalformedHeader);
+                }
+                parsed_len = (parsed_len * 10_usize) + d_val;
+                d_idx += 1_usize;
+            }
+            content_length = .Some(parsed_len);
+        }
+    }
+
+    let exact_len: usize = content_length orelse return .Err(.MissingContentLength);
+    if exact_len > max_bytes {
+        return .Err(
+            .FrameTooLarge {
+                len: clamp_usize_to_u32(exact_len),
+                max: clamp_usize_to_u32(max_bytes),
+            },
+        );
+    }
+
+    let payload_buf: &mut [u8] = arena.alloc_slice[u8](exact_len, zeroed: false);
+    if exact_len > 0_usize {
+        var stream: Reader = reader.as_reader();
+        stream.read_exact(payload_buf) catch |io_err| {
+            if io_err.kind() == .UnexpectedEof {
+                return .Err(.MalformedHeader);
+            }
+            return .Err(.Io(io_err));
+        };
+    }
+
+    let tape: JsonTape = parse_tape(
+        arena,
+        payload_buf,
+        limits: JsonLimits { max_depth: MAX_JSON_DEPTH, max_bytes },
+    ) catch |json_err| {
+        return .Err(.Json(LspJsonError.from_serde_error(json_err)));
+    };
+    .Ok(own tape)
+}
+
+/| Serializes `payload` (`&T`) and writes a complete `Content-Length: <N>\r\n\r\n<json>` LSP frame to `out`.
+@std_cap_boundary(clears: [unsafe_op])
+pub fn write_lsp_frame[T: Serialize](out: &mut Writer, payload: &T, /): unit!IoError {
+    let json_bytes: Vec[u8] = serialize_json_to_vec[T](payload, false) catch {
+        return .Err(IoError.from_kind(.InvalidData, op: .Write));
+    };
+    let payload_len: usize = json_bytes.len();
+
+    // Build `"Content-Length: <digits>\r\n\r\n"` in a 64-byte stack array:
+    var hdr_buf: [u8; 64] = [0_u8; 64];
+    let prefix: &[u8] = b"Content-Length: ";
+    unsafe {
+        @memcpy(hdr_buf.as_mut_ptr() as *mut opaque, prefix.as_ptr() as *opaque, 16_usize);
+    }
+    let dig_len: usize = format_u64_jeaiii(
+        unsafe {
+            hdr_buf.as_mut_ptr().add(16_usize)
+        },
+        payload_len as u64,
+    );
+    let crlf2_off: usize = 16_usize + dig_len;
+    if crlf2_off + 4_usize <= 64_usize {
+        hdr_buf[crlf2_off & 63_usize] = b'\r';
+        hdr_buf[(crlf2_off + 1_usize) & 63_usize] = b'\n';
+        hdr_buf[(crlf2_off + 2_usize) & 63_usize] = b'\r';
+        hdr_buf[(crlf2_off + 3_usize) & 63_usize] = b'\n';
+    }
+    let hdr_total: usize = crlf2_off + 4_usize;
+    let hdr_slice: &[u8] = unsafe {
+        @slice_from_raw_parts(hdr_buf.as_ptr(), hdr_total)
+    };
+
+    out.write_all(hdr_slice)?;
+    out.write_all(json_bytes.as_slice())?;
+    out.flush()
+}

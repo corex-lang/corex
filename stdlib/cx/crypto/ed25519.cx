@@ -1,0 +1,811 @@
+/# Constant-Time Strict FIPS 186-5 and RFC 8032 Ed25519 Signatures (`cx.crypto.ed25519`)
+/#
+/# Implements 5-limb radix-`2^51` `GF(2^255 - 19)` arithmetic, deterministic Ed25519 signing,
+/# and non-malleable FIPS 186-5 / RFC 8032 cofactor-checked verification (`STD-03` §2.1.2).
+
+use ../crypto.{
+    CryptoError,
+    add_carry_u64,
+    constant_time_eq,
+    mul_acc_pair_u64,
+    mul_add2_u64,
+    sub_borrow_u64,
+    zeroize,
+};
+use ../math.widening_mul_u64;
+use ./sha512;
+
+// ---------------------------------------- TYPES ----------------------------------------
+/| 5-limb radix-`2^51` field element over `GF(2^255 - 19)`.
+pub(super) type Fe25519 = [u64; 5];
+
+/| Extended twisted Edwards projective point `(X : Y : Z : T)` with `X * Y = Z * T`.
+@repr(C) @derive(Copy)
+struct ExtPoint {
+    /| Extended projective `X` coordinate.
+    x: Fe25519,
+    /| Extended projective `Y` coordinate.
+    y: Fe25519,
+    /| Extended projective `Z` coordinate.
+    z: Fe25519,
+    /| Extended auxiliary `T = X * Y / Z` coordinate.
+    t_coord: Fe25519,
+}
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| Ed25519 secret seed byte length (`32`).
+pub const SEED_LEN: usize = 32;
+/| Ed25519 compressed public key byte length (`32`).
+pub const PUBLIC_KEY_LEN: usize = 32;
+/| Ed25519 signature byte length (`64`).
+pub const SIGNATURE_LEN: usize = 64;
+
+/| 51-bit limb mask `(1 << 51) - 1`.
+const MASK51: u64 = 0x0007_FFFF_FFFF_FFFF_u64;
+
+/| Additive identity `0` in `GF(2^255 - 19)`.
+pub(super) const FE_ZERO: Fe25519 = [0, 0, 0, 0, 0];
+/| Multiplicative identity `1` in `GF(2^255 - 19)`.
+pub(super) const FE_ONE: Fe25519 = [1, 0, 0, 0, 0];
+
+/| Twisted Edwards curve constant `d = -121665 / 121666 mod (2^255 - 19)`.
+const FE_D: Fe25519 = [
+    0x0003_4DCA_1359_78A3_u64,
+    0x0001_A828_3B15_6EBD_u64,
+    0x0005_E7A2_6001_C029_u64,
+    0x0007_39C6_63A0_3CBB_u64,
+    0x0005_2036_CEE2_B6FF_u64,
+];
+
+/| Principal square root of `-1` (`2^((p - 1) / 4) mod p`) in `GF(2^255 - 19)`.
+const FE_SQRT_M1: Fe25519 = [
+    0x0006_1B27_4A0E_A0B0_u64,
+    0x0000_D5A5_FC8F_189D_u64,
+    0x0007_EF5E_9CBD_0C60_u64,
+    0x0007_8595_A680_4C9E_u64,
+    0x0002_B832_4804_FC1D_u64,
+];
+
+/| Canonical 32-byte compressed encoding of the Ed25519 base point `B` (`y = 4 / 5`).
+const BASE_POINT_BYTES: [u8; 32] = [
+    0x58_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8,
+    0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8,
+    0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8,
+    0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8,
+];
+
+/| Prime subgroup order `L = 2^252 + 27742317777372353535851937790883648493` in little-endian `u64` limbs.
+const ORDER_L: [u64; 4] = [
+    0x5812_631A_5CF5_D3ED_u64,
+    0x14DE_F9DE_A2F7_9CD6_u64,
+    0x0000_0000_0000_0000_u64,
+    0x1000_0000_0000_0000_u64,
+];
+
+// -------------------------------------- INTERNALS --------------------------------------
+/| Reads an 8-byte little-endian `u64` from `raw[off .. off + 8]`.
+fn read_u64_le32(raw: &[u8; 32], off: usize, /): u64 {
+    let b1: usize = off +% 1;
+    let b2: usize = off +% 2;
+    let b3: usize = off +% 3;
+    let b4: usize = off +% 4;
+    let b5: usize = off +% 5;
+    let b6: usize = off +% 6;
+    let b7: usize = off +% 7;
+    if off < 32 and b1 < 32 and b2 < 32 and b3 < 32 and b4 < 32 and b5 < 32 and b6 < 32 and b7 < 32 {
+        return @from_le_bytes[u64](
+            [raw[off], raw[b1], raw[b2], raw[b3], raw[b4], raw[b5], raw[b6], raw[b7]],
+        );
+    }
+    0_u64
+}
+
+/| Propagates carries across 5 radix-`2^51` limbs, folding top carry `* 19` into limb 0.
+fn fe_carry(limbs: &Fe25519, /): Fe25519 {
+    var out: Fe25519 = limbs.*;
+    let c0: u64 = out[0] >> 51_u64;
+    out[0] &= MASK51;
+    out[1] +%= c0;
+    let c1: u64 = out[1] >> 51_u64;
+    out[1] &= MASK51;
+    out[2] +%= c1;
+    let c2: u64 = out[2] >> 51_u64;
+    out[2] &= MASK51;
+    out[3] +%= c2;
+    let c3: u64 = out[3] >> 51_u64;
+    out[3] &= MASK51;
+    out[4] +%= c3;
+    let c4: u64 = out[4] >> 51_u64;
+    out[4] &= MASK51;
+    out[0] +%= c4 *% 19_u64;
+    let c0_again: u64 = out[0] >> 51_u64;
+    out[0] &= MASK51;
+    out[1] +%= c0_again;
+    out
+}
+
+/| Constant-time field addition `(lhs + rhs) mod (2^255 - 19)`.
+pub(super) fn fe_add(lhs: &Fe25519, rhs: &Fe25519, /): Fe25519 {
+    let sum: Fe25519 = [
+        lhs[0] +% rhs[0],
+        lhs[1] +% rhs[1],
+        lhs[2] +% rhs[2],
+        lhs[3] +% rhs[3],
+        lhs[4] +% rhs[4],
+    ];
+    fe_carry(&sum)
+}
+
+/| Constant-time field subtraction `(lhs - rhs) mod (2^255 - 19)` using a `4 * p` bias.
+pub(super) fn fe_sub(lhs: &Fe25519, rhs: &Fe25519, /): Fe25519 {
+    let diff: Fe25519 = [
+        (lhs[0] +% 0x001F_FFFF_FFFF_FFB4_u64) -% rhs[0],
+        (lhs[1] +% 0x001F_FFFF_FFFF_FFFC_u64) -% rhs[1],
+        (lhs[2] +% 0x001F_FFFF_FFFF_FFFC_u64) -% rhs[2],
+        (lhs[3] +% 0x001F_FFFF_FFFF_FFFC_u64) -% rhs[3],
+        (lhs[4] +% 0x001F_FFFF_FFFF_FFFC_u64) -% rhs[4],
+    ];
+    fe_carry(&diff)
+}
+
+/| Constant-time field negation `(-val) mod (2^255 - 19)`.
+fn fe_neg(val: &Fe25519, /): Fe25519 {
+    fe_sub(&FE_ZERO, val)
+}
+
+/| Constant-time field multiplication `(lhs * rhs) mod (2^255 - 19)` using pure `u64` pairs (zero `u128`).
+pub(super) fn fe_mul(lhs: &Fe25519, rhs: &Fe25519, /): Fe25519 {
+    let b1_19: u64 = rhs[1] *% 19_u64;
+    let b2_19: u64 = rhs[2] *% 19_u64;
+    let b3_19: u64 = rhs[3] *% 19_u64;
+    let b4_19: u64 = rhs[4] *% 19_u64;
+
+    var (r0_lo, r0_hi) = widening_mul_u64(lhs[0], rhs[0]);
+    (r0_lo, r0_hi) = mul_acc_pair_u64(r0_lo, r0_hi, lhs[1], b4_19);
+    (r0_lo, r0_hi) = mul_acc_pair_u64(r0_lo, r0_hi, lhs[2], b3_19);
+    (r0_lo, r0_hi) = mul_acc_pair_u64(r0_lo, r0_hi, lhs[3], b2_19);
+    (r0_lo, r0_hi) = mul_acc_pair_u64(r0_lo, r0_hi, lhs[4], b1_19);
+
+    var (r1_lo, r1_hi) = widening_mul_u64(lhs[0], rhs[1]);
+    (r1_lo, r1_hi) = mul_acc_pair_u64(r1_lo, r1_hi, lhs[1], rhs[0]);
+    (r1_lo, r1_hi) = mul_acc_pair_u64(r1_lo, r1_hi, lhs[2], b4_19);
+    (r1_lo, r1_hi) = mul_acc_pair_u64(r1_lo, r1_hi, lhs[3], b3_19);
+    (r1_lo, r1_hi) = mul_acc_pair_u64(r1_lo, r1_hi, lhs[4], b2_19);
+
+    var (r2_lo, r2_hi) = widening_mul_u64(lhs[0], rhs[2]);
+    (r2_lo, r2_hi) = mul_acc_pair_u64(r2_lo, r2_hi, lhs[1], rhs[1]);
+    (r2_lo, r2_hi) = mul_acc_pair_u64(r2_lo, r2_hi, lhs[2], rhs[0]);
+    (r2_lo, r2_hi) = mul_acc_pair_u64(r2_lo, r2_hi, lhs[3], b4_19);
+    (r2_lo, r2_hi) = mul_acc_pair_u64(r2_lo, r2_hi, lhs[4], b3_19);
+
+    var (r3_lo, r3_hi) = widening_mul_u64(lhs[0], rhs[3]);
+    (r3_lo, r3_hi) = mul_acc_pair_u64(r3_lo, r3_hi, lhs[1], rhs[2]);
+    (r3_lo, r3_hi) = mul_acc_pair_u64(r3_lo, r3_hi, lhs[2], rhs[1]);
+    (r3_lo, r3_hi) = mul_acc_pair_u64(r3_lo, r3_hi, lhs[3], rhs[0]);
+    (r3_lo, r3_hi) = mul_acc_pair_u64(r3_lo, r3_hi, lhs[4], b4_19);
+
+    var (r4_lo, r4_hi) = widening_mul_u64(lhs[0], rhs[4]);
+    (r4_lo, r4_hi) = mul_acc_pair_u64(r4_lo, r4_hi, lhs[1], rhs[3]);
+    (r4_lo, r4_hi) = mul_acc_pair_u64(r4_lo, r4_hi, lhs[2], rhs[2]);
+    (r4_lo, r4_hi) = mul_acc_pair_u64(r4_lo, r4_hi, lhs[3], rhs[1]);
+    (r4_lo, r4_hi) = mul_acc_pair_u64(r4_lo, r4_hi, lhs[4], rhs[0]);
+
+    let c0: u64 = (r0_lo >> 51_u64) | (r0_hi << 13_u64);
+    var o0: u64 = r0_lo & MASK51;
+    let (s1_lo, s1_c) = add_carry_u64(r1_lo, c0, 0_u64);
+    let s1_hi: u64 = r1_hi +% s1_c;
+
+    let c1: u64 = (s1_lo >> 51_u64) | (s1_hi << 13_u64);
+    var o1: u64 = s1_lo & MASK51;
+    let (s2_lo, s2_c) = add_carry_u64(r2_lo, c1, 0_u64);
+    let s2_hi: u64 = r2_hi +% s2_c;
+
+    let c2: u64 = (s2_lo >> 51_u64) | (s2_hi << 13_u64);
+    let o2: u64 = s2_lo & MASK51;
+    let (s3_lo, s3_c) = add_carry_u64(r3_lo, c2, 0_u64);
+    let s3_hi: u64 = r3_hi +% s3_c;
+
+    let c3: u64 = (s3_lo >> 51_u64) | (s3_hi << 13_u64);
+    let o3: u64 = s3_lo & MASK51;
+    let (s4_lo, s4_c) = add_carry_u64(r4_lo, c3, 0_u64);
+    let s4_hi: u64 = r4_hi +% s4_c;
+
+    let c4: u64 = (s4_lo >> 51_u64) | (s4_hi << 13_u64);
+    let o4: u64 = s4_lo & MASK51;
+
+    o0 +%= (c4 *% 19_u64);
+    o1 +%= (o0 >> 51_u64);
+    o0 &= MASK51;
+    [o0, o1, o2, o3, o4]
+}
+
+/| Constant-time field squaring `val^2 mod (2^255 - 19)`.
+pub(super) fn fe_sqr(val: &Fe25519, /): Fe25519 {
+    fe_mul(val, val)
+}
+
+/| Constant-time scalar-limb multiplication `(val * small_c) mod (2^255 - 19)` using pure `u64` pairs.
+pub(super) fn fe_mul_small(val: &Fe25519, small_c: u64, /): Fe25519 {
+    let (r0_lo, r0_hi) = widening_mul_u64(val[0], small_c);
+    let (r1_lo, r1_hi) = widening_mul_u64(val[1], small_c);
+    let (r2_lo, r2_hi) = widening_mul_u64(val[2], small_c);
+    let (r3_lo, r3_hi) = widening_mul_u64(val[3], small_c);
+    let (r4_lo, r4_hi) = widening_mul_u64(val[4], small_c);
+
+    let c0: u64 = (r0_lo >> 51_u64) | (r0_hi << 13_u64);
+    var o0: u64 = r0_lo & MASK51;
+    let (s1_lo, s1_c) = add_carry_u64(r1_lo, c0, 0_u64);
+    let s1_hi: u64 = r1_hi +% s1_c;
+
+    let c1: u64 = (s1_lo >> 51_u64) | (s1_hi << 13_u64);
+    var o1: u64 = s1_lo & MASK51;
+    let (s2_lo, s2_c) = add_carry_u64(r2_lo, c1, 0_u64);
+    let s2_hi: u64 = r2_hi +% s2_c;
+
+    let c2: u64 = (s2_lo >> 51_u64) | (s2_hi << 13_u64);
+    let o2: u64 = s2_lo & MASK51;
+    let (s3_lo, s3_c) = add_carry_u64(r3_lo, c2, 0_u64);
+    let s3_hi: u64 = r3_hi +% s3_c;
+
+    let c3: u64 = (s3_lo >> 51_u64) | (s3_hi << 13_u64);
+    let o3: u64 = s3_lo & MASK51;
+    let (s4_lo, s4_c) = add_carry_u64(r4_lo, c3, 0_u64);
+    let s4_hi: u64 = r4_hi +% s4_c;
+
+    let c4: u64 = (s4_lo >> 51_u64) | (s4_hi << 13_u64);
+    let o4: u64 = s4_lo & MASK51;
+
+    o0 +%= (c4 *% 19_u64);
+    o1 +%= (o0 >> 51_u64);
+    o0 &= MASK51;
+    [o0, o1, o2, o3, o4]
+}
+
+/| Branchless constant-time select: returns `when_zero` if `choice == 0`, else `when_one` (`choice == 1`).
+fn fe_select(choice: u64, when_zero: &Fe25519, when_one: &Fe25519, /): Fe25519 {
+    let mask: u64 = 0_u64 -% (choice & 1_u64);
+    [
+        when_zero[0] ^ ((when_zero[0] ^ when_one[0]) & mask),
+        when_zero[1] ^ ((when_zero[1] ^ when_one[1]) & mask),
+        when_zero[2] ^ ((when_zero[2] ^ when_one[2]) & mask),
+        when_zero[3] ^ ((when_zero[3] ^ when_one[3]) & mask),
+        when_zero[4] ^ ((when_zero[4] ^ when_one[4]) & mask),
+    ]
+}
+
+/| Unpacks 255 little-endian bits (clearing MSB bit 255) into `Fe25519`.
+pub(super) fn fe_from_bytes_masked(raw: &[u8; 32], /): Fe25519 {
+    var clean: [u8; 32] = raw.*;
+    clean[31] &= 0x7F_u8;
+    let l0: u64 = read_u64_le32(&clean, 0) & MASK51;
+    let l1: u64 = (read_u64_le32(&clean, 6) >> 3_u64) & MASK51;
+    let l2: u64 = (read_u64_le32(&clean, 12) >> 6_u64) & MASK51;
+    let l3: u64 = (read_u64_le32(&clean, 19) >> 1_u64) & MASK51;
+    let l4: u64 = (read_u64_le32(&clean, 24) >> 12_u64) & MASK51;
+    [l0, l1, l2, l3, l4]
+}
+
+/| Reduces `val` canonically modulo `2^255 - 19` and serializes to 32 little-endian bytes.
+pub(super) fn fe_to_bytes(val: &Fe25519, /): [u8; 32] {
+    var limbs: Fe25519 = fe_carry(val);
+    var quot: u64 = (limbs[0] +% 19_u64) >> 51_u64;
+    quot = (limbs[1] +% quot) >> 51_u64;
+    quot = (limbs[2] +% quot) >> 51_u64;
+    quot = (limbs[3] +% quot) >> 51_u64;
+    quot = (limbs[4] +% quot) >> 51_u64;
+
+    limbs[0] +%= 19_u64 *% quot;
+    let c0: u64 = limbs[0] >> 51_u64;
+    limbs[0] &= MASK51;
+    limbs[1] +%= c0;
+    let c1: u64 = limbs[1] >> 51_u64;
+    limbs[1] &= MASK51;
+    limbs[2] +%= c1;
+    let c2: u64 = limbs[2] >> 51_u64;
+    limbs[2] &= MASK51;
+    limbs[3] +%= c2;
+    let c3: u64 = limbs[3] >> 51_u64;
+    limbs[3] &= MASK51;
+    limbs[4] = (limbs[4] +% c3) & MASK51;
+
+    let w0: [u8; 8] = @to_le_bytes(limbs[0] | (limbs[1] << 51_u64));
+    let w1: [u8; 8] = @to_le_bytes((limbs[1] >> 13_u64) | (limbs[2] << 38_u64));
+    let w2: [u8; 8] = @to_le_bytes((limbs[2] >> 26_u64) | (limbs[3] << 25_u64));
+    let w3: [u8; 8] = @to_le_bytes((limbs[3] >> 39_u64) | (limbs[4] << 12_u64));
+    var out: [u8; 32] = [0; 32];
+    var i: usize = 0;
+    while i < 8 {
+        let idx8: usize = 8 +% i;
+        let idx16: usize = 16 +% i;
+        let idx24: usize = 24 +% i;
+        out[i] = w0[i];
+        if idx8 < 32 and idx16 < 32 and idx24 < 32 {
+            out[idx8] = w1[i];
+            out[idx16] = w2[i];
+            out[idx24] = w3[i];
+        }
+        i +%= 1;
+    }
+    out
+}
+
+/| Computes `z^(2^252 - 3) mod (2^255 - 19)` via a fixed 252-step addition chain.
+fn fe_pow22523(z_in: &Fe25519, /): Fe25519 {
+    var t0: Fe25519 = fe_sqr(z_in);
+    let t0_sq: Fe25519 = fe_sqr(&t0);
+    var t1: Fe25519 = fe_sqr(&t0_sq);
+    t1 = fe_mul(z_in, &t1);
+    t0 = fe_mul(&t0, &t1);
+    t0 = fe_sqr(&t0);
+    t0 = fe_mul(&t1, &t0);
+    t1 = fe_sqr(&t0);
+    var i: usize = 1;
+    while i < 5 {
+        t1 = fe_sqr(&t1);
+        i +%= 1;
+    }
+    t0 = fe_mul(&t1, &t0);
+    t1 = fe_sqr(&t0);
+    i = 1;
+    while i < 10 {
+        t1 = fe_sqr(&t1);
+        i +%= 1;
+    }
+    t1 = fe_mul(&t1, &t0);
+    var t2: Fe25519 = fe_sqr(&t1);
+    i = 1;
+    while i < 20 {
+        t2 = fe_sqr(&t2);
+        i +%= 1;
+    }
+    t1 = fe_mul(&t2, &t1);
+    t1 = fe_sqr(&t1);
+    i = 1;
+    while i < 10 {
+        t1 = fe_sqr(&t1);
+        i +%= 1;
+    }
+    t0 = fe_mul(&t1, &t0);
+    t1 = fe_sqr(&t0);
+    i = 1;
+    while i < 50 {
+        t1 = fe_sqr(&t1);
+        i +%= 1;
+    }
+    t1 = fe_mul(&t1, &t0);
+    t2 = fe_sqr(&t1);
+    i = 1;
+    while i < 100 {
+        t2 = fe_sqr(&t2);
+        i +%= 1;
+    }
+    t1 = fe_mul(&t2, &t1);
+    t1 = fe_sqr(&t1);
+    i = 1;
+    while i < 50 {
+        t1 = fe_sqr(&t1);
+        i +%= 1;
+    }
+    t0 = fe_mul(&t1, &t0);
+    t0 = fe_sqr(&t0);
+    t0 = fe_sqr(&t0);
+    fe_mul(&t0, z_in)
+}
+
+/| Computes constant-time Fermat inverse `z^(p - 2) mod (2^255 - 19)`.
+pub(super) fn fe_invert(z_in: &Fe25519, /): Fe25519 {
+    let p2523: Fe25519 = fe_pow22523(z_in);
+    let sq1: Fe25519 = fe_sqr(&p2523);
+    let sq2: Fe25519 = fe_sqr(&sq1);
+    let z8: Fe25519 = fe_sqr(&sq2);
+    let z2: Fe25519 = fe_sqr(z_in);
+    let z3: Fe25519 = fe_mul(&z2, z_in);
+    fe_mul(&z8, &z3)
+}
+
+/| Returns the neutral extended twisted Edwards identity point `(0 : 1 : 1 : 0)`.
+fn identity_point(): ExtPoint {
+    ExtPoint {
+        x: FE_ZERO,
+        y: FE_ONE,
+        z: FE_ONE,
+        t_coord: FE_ZERO,
+    }
+}
+
+/| Branchless constant-time point selector.
+fn pt_select(choice: u64, when_zero: &ExtPoint, when_one: &ExtPoint, /): ExtPoint {
+    ExtPoint {
+        x: fe_select(choice, &when_zero.x, &when_one.x),
+        y: fe_select(choice, &when_zero.y, &when_one.y),
+        z: fe_select(choice, &when_zero.z, &when_one.z),
+        t_coord: fe_select(choice, &when_zero.t_coord, &when_one.t_coord),
+    }
+}
+
+/| Complete unified extended twisted Edwards addition (`Hisil-Wong-Carter-Dawson 2008`, `a = -1`).
+fn point_add(pt_p: &ExtPoint, pt_q: &ExtPoint, /): ExtPoint {
+    let fe_2d: Fe25519 = fe_add(&FE_D, &FE_D);
+    let val_a: Fe25519 = fe_mul(&fe_sub(&pt_p.y, &pt_p.x), &fe_sub(&pt_q.y, &pt_q.x));
+    let val_b: Fe25519 = fe_mul(&fe_add(&pt_p.y, &pt_p.x), &fe_add(&pt_q.y, &pt_q.x));
+    let val_c: Fe25519 = fe_mul(&fe_2d, &fe_mul(&pt_p.t_coord, &pt_q.t_coord));
+    let zz: Fe25519 = fe_mul(&pt_p.z, &pt_q.z);
+    let val_d: Fe25519 = fe_add(&zz, &zz);
+    let val_e: Fe25519 = fe_sub(&val_b, &val_a);
+    let val_f: Fe25519 = fe_sub(&val_d, &val_c);
+    let val_g: Fe25519 = fe_add(&val_d, &val_c);
+    let val_h: Fe25519 = fe_add(&val_b, &val_a);
+    ExtPoint {
+        x: fe_mul(&val_e, &val_f),
+        y: fe_mul(&val_g, &val_h),
+        z: fe_mul(&val_f, &val_g),
+        t_coord: fe_mul(&val_e, &val_h),
+    }
+}
+
+/| Constant-time 4-bit fixed-window scalar multiplication `[scalar] * base_pt`.
+fn scalar_mul_ct(scalar: &[u8; 32], base_pt: &ExtPoint, /): ExtPoint {
+    let id_pt: ExtPoint = identity_point();
+    var table: [ExtPoint; 16] = [id_pt; 16];
+    table[1] = base_pt.*;
+    var t_i: usize = 2;
+    while t_i < 16 {
+        let prev_idx: usize = t_i -% 1;
+        if prev_idx < 16 {
+            let prev_pt: ExtPoint = table[prev_idx];
+            table[t_i] = point_add(&prev_pt, base_pt);
+        }
+        t_i +%= 1;
+    }
+
+    var acc: ExtPoint = id_pt;
+    var nib_idx: usize = 64;
+    while nib_idx > 0 {
+        nib_idx -%= 1;
+        acc = point_add(&acc, &acc);
+        acc = point_add(&acc, &acc);
+        acc = point_add(&acc, &acc);
+        acc = point_add(&acc, &acc);
+
+        let byte_pos: usize = nib_idx >> 1;
+        let raw_byte: u8 = if byte_pos < 32 => scalar[byte_pos] else 0_u8;
+        let nibble: u8 = if (nib_idx & 1) == 1 => raw_byte >> 4_u8 else raw_byte & 0x0F_u8;
+        var chosen: ExtPoint = id_pt;
+        var k: usize = 0;
+        while k < 16 {
+            let eq_bit: u64 = if nibble == (k as u8) => 1_u64 else 0_u64;
+            chosen = pt_select(eq_bit, &chosen, &table[k]);
+            k +%= 1;
+        }
+        acc = point_add(&acc, &chosen);
+    }
+    acc
+}
+
+/| Compresses extended point `pt` into its canonical 32-byte RFC 8032 representation.
+fn encode_point(pt: &ExtPoint, /): [u8; 32] {
+    let z_inv: Fe25519 = fe_invert(&pt.z);
+    let x_bytes: [u8; 32] = fe_to_bytes(&fe_mul(&pt.x, &z_inv));
+    var y_bytes: [u8; 32] = fe_to_bytes(&fe_mul(&pt.y, &z_inv));
+    y_bytes[31] |= (x_bytes[0] & 1_u8) << 7_u8;
+    y_bytes
+}
+
+/| Strictly decodes a canonical 32-byte Ed25519 point (`y < p`, non-negative zero, on-curve).
+fn decode_point_strict(encoded: &[u8; 32], fail_err: CryptoError, /): ExtPoint!CryptoError {
+    let x_sign: u8 = encoded[31] >> 7_u8;
+    var y_clean: [u8; 32] = encoded.*;
+    y_clean[31] &= 0x7F_u8;
+
+    let y_fe: Fe25519 = fe_from_bytes_masked(&y_clean);
+    let y_canon: [u8; 32] = fe_to_bytes(&y_fe);
+    if not constant_time_eq(&y_canon, &y_clean) {
+        return .Err(fail_err);
+    }
+
+    let y2: Fe25519 = fe_sqr(&y_fe);
+    let num_u: Fe25519 = fe_sub(&y2, &FE_ONE);
+    let den_v: Fe25519 = fe_add(&fe_mul(&y2, &FE_D), &FE_ONE);
+    let v2: Fe25519 = fe_sqr(&den_v);
+    let v3: Fe25519 = fe_mul(&v2, &den_v);
+    let v6: Fe25519 = fe_sqr(&v3);
+    let v7: Fe25519 = fe_mul(&v6, &den_v);
+    let uv3: Fe25519 = fe_mul(&num_u, &v3);
+    let uv7: Fe25519 = fe_mul(&num_u, &v7);
+    var x_fe: Fe25519 = fe_mul(&uv3, &fe_pow22523(&uv7));
+
+    let vx2: Fe25519 = fe_mul(&den_v, &fe_sqr(&x_fe));
+    let chk_pos: [u8; 32] = fe_to_bytes(&fe_sub(&vx2, &num_u));
+    let chk_neg: [u8; 32] = fe_to_bytes(&fe_add(&vx2, &num_u));
+    let zeros32: [u8; 32] = [0; 32];
+    let is_pos: bool = constant_time_eq(&chk_pos, &zeros32);
+    let is_neg: bool = constant_time_eq(&chk_neg, &zeros32);
+    if not is_pos and not is_neg {
+        return .Err(fail_err);
+    }
+
+    let x_rot: Fe25519 = fe_mul(&x_fe, &FE_SQRT_M1);
+    x_fe = fe_select(if is_neg => 1_u64 else 0_u64, &x_fe, &x_rot);
+    let x_bytes: [u8; 32] = fe_to_bytes(&x_fe);
+    if constant_time_eq(&x_bytes, &zeros32) and x_sign == 1_u8 {
+        return .Err(fail_err);
+    }
+    let need_neg: u64 = if (x_bytes[0] & 1_u8) != x_sign => 1_u64 else 0_u64;
+    let neg_x: Fe25519 = fe_neg(&x_fe);
+    x_fe = fe_select(need_neg, &x_fe, &neg_x);
+    .Ok(
+        ExtPoint {
+            x: x_fe,
+            y: y_fe,
+            z: FE_ONE,
+            t_coord: fe_mul(&x_fe, &y_fe),
+        },
+    )
+}
+
+/| Returns `true` if `[8] * pt == Identity` (`X_8 == 0` and `Y_8 == Z_8`), catching all 8 torsion points.
+fn is_small_order_torsion(pt: &ExtPoint, /): bool {
+    let pt2: ExtPoint = point_add(pt, pt);
+    let pt4: ExtPoint = point_add(&pt2, &pt2);
+    let pt8: ExtPoint = point_add(&pt4, &pt4);
+    let zeros32: [u8; 32] = [0; 32];
+    let x8_bytes: [u8; 32] = fe_to_bytes(&pt8.x);
+    let y_sub_z: [u8; 32] = fe_to_bytes(&fe_sub(&pt8.y, &pt8.z));
+    constant_time_eq(&x8_bytes, &zeros32) and constant_time_eq(&y_sub_z, &zeros32)
+}
+
+/| Returns `true` in constant time iff little-endian 256-bit `scalar_bytes` is strictly `< L`.
+fn is_canonical_scalar(scalar_bytes: &[u8; 32], /): bool {
+    if (scalar_bytes[31] & 0xE0_u8) != 0_u8 {
+        return false;
+    }
+    var borrow: u64 = 0;
+    var i: usize = 0;
+    while i < 4 {
+        let limb: u64 = read_u64_le32(scalar_bytes, i *% 8);
+        let (_, next_b) = sub_borrow_u64(limb, ORDER_L[i], borrow);
+        borrow = next_b;
+        i +%= 1;
+    }
+    borrow == 1_u64
+}
+
+/| Constant-time reduction of a 512-bit little-endian integer modulo subgroup order `L`.
+fn sc_reduce_512(wide: &[u8; 64], /): [u8; 32] {
+    var rem: [u64; 5] = [0; 5];
+    var bit_pos: usize = 512;
+    while bit_pos > 0 {
+        bit_pos -%= 1;
+        let byte_idx: usize = bit_pos >> 3;
+        let bit_in_byte: u8 = ((bit_pos & 7) as u8) & 7_u8;
+        let in_bit: u64 = if byte_idx < 64 => ((wide[byte_idx] >> bit_in_byte) & 1_u8) as u64
+            else 0_u64;
+
+        rem[4] = (rem[4] << 1_u64) | (rem[3] >> 63_u64);
+        rem[3] = (rem[3] << 1_u64) | (rem[2] >> 63_u64);
+        rem[2] = (rem[2] << 1_u64) | (rem[1] >> 63_u64);
+        rem[1] = (rem[1] << 1_u64) | (rem[0] >> 63_u64);
+        rem[0] = (rem[0] << 1_u64) | in_bit;
+
+        var diff: [u64; 5] = [0; 5];
+        var borrow: u64 = 0;
+        var k: usize = 0;
+        while k < 5 {
+            let l_limb: u64 = if k < 4 => ORDER_L[k] else 0_u64;
+            let (sub_d, next_b) = sub_borrow_u64(rem[k], l_limb, borrow);
+            diff[k] = sub_d;
+            borrow = next_b;
+            k +%= 1;
+        }
+        let keep_sub_mask: u64 = 0_u64 -% (1_u64 -% borrow);
+        var m_i: usize = 0;
+        while m_i < 5 {
+            rem[m_i] ^= (rem[m_i] ^ diff[m_i]) & keep_sub_mask;
+            m_i +%= 1;
+        }
+    }
+
+    var out: [u8; 32] = [0; 32];
+    var w_i: usize = 0;
+    while w_i < 4 {
+        let le_b: [u8; 8] = @to_le_bytes(rem[w_i]);
+        let base: usize = w_i *% 8;
+        var b_i: usize = 0;
+        while b_i < 8 {
+            let dst_idx: usize = base +% b_i;
+            if dst_idx < 32 {
+                out[dst_idx] = le_b[b_i];
+            }
+            b_i +%= 1;
+        }
+        w_i +%= 1;
+    }
+    out
+}
+
+/| Computes `(scalar_c + scalar_a * scalar_b) mod L` in constant time.
+fn sc_muladd(scalar_a: &[u8; 32], scalar_b: &[u8; 32], scalar_c: &[u8; 32], /): [u8; 32] {
+    var limbs_a: [u64; 4] = [0; 4];
+    var limbs_b: [u64; 4] = [0; 4];
+    var prod: [u64; 8] = [0; 8];
+    var i: usize = 0;
+    while i < 4 {
+        let off: usize = i *% 8;
+        limbs_a[i] = read_u64_le32(scalar_a, off);
+        limbs_b[i] = read_u64_le32(scalar_b, off);
+        prod[i] = read_u64_le32(scalar_c, off);
+        i +%= 1;
+    }
+
+    var idx_a: usize = 0;
+    while idx_a < 4 {
+        var carry: u64 = 0;
+        var idx_b: usize = 0;
+        while idx_b < 4 {
+            let slot: usize = idx_a +% idx_b;
+            if slot < 8 {
+                let (lo_w, hi_w) = mul_add2_u64(
+                    prod[slot],
+                    limbs_a[idx_a],
+                    limbs_b[idx_b],
+                    carry,
+                );
+                prod[slot] = lo_w;
+                carry = hi_w;
+            }
+            idx_b +%= 1;
+        }
+        let top_slot: usize = idx_a +% 4;
+        if top_slot < 8 {
+            prod[top_slot] +%= carry;
+        }
+        idx_a +%= 1;
+    }
+
+    var wide_bytes: [u8; 64] = [0; 64];
+    var w_i: usize = 0;
+    while w_i < 8 {
+        let b8: [u8; 8] = @to_le_bytes(prod[w_i]);
+        let base: usize = w_i *% 8;
+        var b_i: usize = 0;
+        while b_i < 8 {
+            let dst_idx: usize = base +% b_i;
+            if dst_idx < 64 {
+                wide_bytes[dst_idx] = b8[b_i];
+            }
+            b_i +%= 1;
+        }
+        w_i +%= 1;
+    }
+    let reduced: [u8; 32] = sc_reduce_512(&wide_bytes);
+    zeroize(&mut wide_bytes);
+    reduced
+}
+
+// ------------------------------------- PUBLIC API --------------------------------------
+/| Derives the canonical 32-byte Ed25519 public key from 32-byte `seed`.
+@no_alloc @no_panic @no_block
+pub fn public_key_from_seed(seed: &[u8; 32], /): [u8; 32] {
+    var expanded: [u8; 64] = sha512.hash(seed);
+    var clamped: [u8; 32] = [0; 32];
+    var i: usize = 0;
+    while i < 32 {
+        clamped[i] = expanded[i];
+        i += 1;
+    }
+    clamped[0] &= 248_u8;
+    clamped[31] &= 127_u8;
+    clamped[31] |= 64_u8;
+
+    let base_pt: ExtPoint = decode_point_strict(&BASE_POINT_BYTES, .InvalidPublicKey)
+        catch identity_point();
+    let pub_pt: ExtPoint = scalar_mul_ct(&clamped, &base_pt);
+    let pub_bytes: [u8; 32] = encode_point(&pub_pt);
+    zeroize(&mut expanded);
+    zeroize(&mut clamped);
+    pub_bytes
+}
+
+/| Deterministically signs `msg` under 32-byte `seed` per RFC 8032 §5.1.6.
+@no_alloc @no_panic @no_block
+pub fn sign(seed: &[u8; 32], msg: &[u8], /): [u8; 64] {
+    var expanded: [u8; 64] = sha512.hash(seed);
+    var scalar_a: [u8; 32] = [0; 32];
+    var prefix32: [u8; 32] = [0; 32];
+    var i: usize = 0;
+    while i < 32 {
+        scalar_a[i] = expanded[i];
+        let p_src: usize = 32 +% i;
+        if p_src < 64 {
+            prefix32[i] = expanded[p_src];
+        }
+        i +%= 1;
+    }
+    scalar_a[0] &= 248_u8;
+    scalar_a[31] &= 127_u8;
+    scalar_a[31] |= 64_u8;
+
+    let base_pt: ExtPoint = decode_point_strict(&BASE_POINT_BYTES, .InvalidPublicKey)
+        catch identity_point();
+    let pub_bytes: [u8; 32] = encode_point(&scalar_mul_ct(&scalar_a, &base_pt));
+
+    var nonce_hasher = sha512.Hasher.new();
+    nonce_hasher.update(&prefix32);
+    nonce_hasher.update(msg);
+    var nonce_wide: [u8; 64] = nonce_hasher.finalize();
+    var nonce_scalar: [u8; 32] = sc_reduce_512(&nonce_wide);
+    let r_bytes: [u8; 32] = encode_point(&scalar_mul_ct(&nonce_scalar, &base_pt));
+
+    var chal_hasher = sha512.Hasher.new();
+    chal_hasher.update(&r_bytes);
+    chal_hasher.update(&pub_bytes);
+    chal_hasher.update(msg);
+    let chal_wide: [u8; 64] = chal_hasher.finalize();
+    let chal_k: [u8; 32] = sc_reduce_512(&chal_wide);
+    let s_bytes: [u8; 32] = sc_muladd(&chal_k, &scalar_a, &nonce_scalar);
+
+    zeroize(&mut expanded);
+    zeroize(&mut prefix32);
+    zeroize(&mut scalar_a);
+    zeroize(&mut nonce_wide);
+    zeroize(&mut nonce_scalar);
+
+    var sig: [u8; 64] = [0; 64];
+    var out_i: usize = 0;
+    while out_i < 32 {
+        sig[out_i] = r_bytes[out_i];
+        let s_dst: usize = 32 +% out_i;
+        if s_dst < 64 {
+            sig[s_dst] = s_bytes[out_i];
+        }
+        out_i +%= 1;
+    }
+    sig
+}
+
+/| Strictly verifies `sig` over `msg` under `pub_key` (`H-03`: canonical `y < p`, `[8]A != O`, `S < L`, canonical `R`).
+@no_alloc @no_panic @no_block
+pub fn verify(pub_key: &[u8; 32], msg: &[u8], sig: &[u8; 64], /): unit!CryptoError {
+    let pt_a: ExtPoint = decode_point_strict(pub_key, .InvalidPublicKey)?;
+    if is_small_order_torsion(&pt_a) {
+        return .Err(.InvalidPublicKey);
+    }
+
+    var r_bytes: [u8; 32] = [0; 32];
+    var s_bytes: [u8; 32] = [0; 32];
+    var i: usize = 0;
+    while i < 32 {
+        r_bytes[i] = sig[i];
+        let s_src: usize = 32 +% i;
+        if s_src < 64 {
+            s_bytes[i] = sig[s_src];
+        }
+        i +%= 1;
+    }
+    if not is_canonical_scalar(&s_bytes) {
+        return .Err(.InvalidSignature);
+    }
+    _ = decode_point_strict(&r_bytes, .InvalidSignature)?;
+
+    var hasher = sha512.Hasher.new();
+    hasher.update(&r_bytes);
+    hasher.update(pub_key);
+    hasher.update(msg);
+    let chal_wide: [u8; 64] = hasher.finalize();
+    let k_bytes: [u8; 32] = sc_reduce_512(&chal_wide);
+
+    let base_pt: ExtPoint = decode_point_strict(&BASE_POINT_BYTES, .InvalidSignature)?;
+    let neg_a = ExtPoint {
+        x: fe_sub(&FE_ZERO, &pt_a.x),
+        y: pt_a.y,
+        z: pt_a.z,
+        t_coord: fe_sub(&FE_ZERO, &pt_a.t_coord),
+    };
+    let sb_pt: ExtPoint = scalar_mul_ct(&s_bytes, &base_pt);
+    let k_neg_a: ExtPoint = scalar_mul_ct(&k_bytes, &neg_a);
+    let r_calc_bytes: [u8; 32] = encode_point(&point_add(&sb_pt, &k_neg_a));
+    if not constant_time_eq(&r_calc_bytes, &r_bytes) {
+        return .Err(.InvalidSignature);
+    }
+    .Ok(())
+}

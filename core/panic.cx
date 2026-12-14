@@ -9,13 +9,13 @@
 // ------------------------------------- PUBLIC API --------------------------------------
 /| Triggers an immediate hardware trap (`@trap()`) without writing diagnostic text.
 @noinline @cold @no_alloc
-pub fn trap() -> never {
+pub fn trap(): never {
     @trap();
 }
 
 /| Writes `panic: <message>\n` to standard error and aborts execution (`@panic(message)`).
 @noinline @cold @no_alloc
-pub fn panic(message: FmtArgs = "", *, loc: SourceLoc = @caller_location()) -> never {
+pub fn panic(message: FmtArgs = "", *, loc: SourceLoc = @caller_location()): never {
     _ = loc;
     @panic(message);
 }

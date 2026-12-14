@@ -814,8 +814,8 @@ pub const LoweredAstArtifact = struct {
 
 /// Classification of top-level declarations in a file's `ItemTree`.
 pub const ItemKind = enum(u8) {
-    /// Module declaration (`mod`).
-    mod_decl = 0,
+    /// File-top `@cfg(expr);` directive (`ADR-30A.2`).
+    file_cfg_decl = 0,
     /// Import declaration (`use`).
     use_decl = 1,
     /// Function declaration (`fn`).
@@ -908,6 +908,8 @@ pub const ItemTree = struct {
     file_id: FileId = .none,
     /// Whether `test` and `bench` declarations were retained when extracting `entries`.
     is_including_tests: bool = true,
+    /// `false` when a file-top `@cfg(expr);` directive evaluated to `false` (`ADR-30A.2`).
+    is_cfg_active: bool = true,
     /// Top-of-file `/#` module doc-comment span (excluded from `tree_fingerprint` to preserve Early Cutoff).
     mod_doc: DocTriviaSpan = .{},
     /// 128-bit fingerprint of all item signatures in this file (excluding function bodies).
@@ -2132,6 +2134,93 @@ pub const SAST_SUMMARY_PROJ_FLAG: u8 = 1 << 1;
 const BODY_BLOCK_OMITTED_MARKER: u8 = 0xB0;
 /// Sentinel byte hashed for parser-injected error recovery leaves (`is_missing_or_injected and has_error`).
 const INJECTED_ERROR_LEAF_MARKER: u8 = 0xEE;
+/// Maximum number of mounted `.cx` files visited during `discoverAndMountReachableUseGraph` (`AGENTS.md` §2).
+pub const MAX_MOUNTED_MODULE_FILES: usize = 65_536;
+
+/// Canonical `53`-file `Phase 11.4a` bijective `core/` + `stdlib/cx/` module topology (`DR-30` `ADR-30A`).
+pub const STD_CORE_CANONICAL_MODULES = [53][]const u8{
+    "core/lib.cx",
+    "core/primitives.cx",
+    "core/mem.cx",
+    "core/atomic.cx",
+    "core/simd.cx",
+    "core/panic.cx",
+    "core/runtime.cx",
+    "core/sys.cx",
+    "core/sys/linux.cx",
+    "core/sys/macos.cx",
+    "core/sys/windows.cx",
+    "core/sys/wasi.cx",
+    "core/ffi.cx",
+    "core/async.cx",
+    "stdlib/cx/lib.cx",
+    "stdlib/cx/async.cx",
+    "stdlib/cx/bench.cx",
+    "stdlib/cx/cli.cx",
+    "stdlib/cx/col.cx",
+    "stdlib/cx/crypto.cx",
+    "stdlib/cx/env.cx",
+    "stdlib/cx/fs.cx",
+    "stdlib/cx/http.cx",
+    "stdlib/cx/io.cx",
+    "stdlib/cx/math.cx",
+    "stdlib/cx/mem.cx",
+    "stdlib/cx/net.cx",
+    "stdlib/cx/path.cx",
+    "stdlib/cx/process.cx",
+    "stdlib/cx/serde.cx",
+    "stdlib/cx/str.cx",
+    "stdlib/cx/sync.cx",
+    "stdlib/cx/test.cx",
+    "stdlib/cx/time.cx",
+    "stdlib/cx/cli/glyphs.cx",
+    "stdlib/cx/sync/futex.cx",
+    "stdlib/cx/serde/json.cx",
+    "stdlib/cx/serde/toml.cx",
+    "stdlib/cx/serde/bin.cx",
+    "stdlib/cx/test/sim.cx",
+    "stdlib/cx/test/fuzz.cx",
+    "stdlib/cx/crypto/blake3.cx",
+    "stdlib/cx/crypto/sha256.cx",
+    "stdlib/cx/crypto/sha512.cx",
+    "stdlib/cx/crypto/ed25519.cx",
+    "stdlib/cx/crypto/x25519.cx",
+    "stdlib/cx/crypto/p256.cx",
+    "stdlib/cx/crypto/chacha20_poly1305.cx",
+    "stdlib/cx/crypto/aes128_gcm.cx",
+    "stdlib/cx/crypto/tls_sig.cx",
+    "stdlib/cx/crypto/merkle.cx",
+    "stdlib/cx/crypto/wyhash.cx",
+    "stdlib/cx/crypto/csprng.cx",
+};
+
+comptime {
+    std.debug.assert(STD_CORE_CANONICAL_MODULES.len == 53);
+}
+
+/// Configuration for `CompilerDb.discoverAndMountReachableUseGraph` (`DR-30` `ADR-30A`–`ADR-30B`).
+pub const UseGraphMountOptions = struct {
+    /// Optional Zig `Io` handle for host filesystem reads and `verifyExactDiskPathCase`.
+    io: ?std.Io = null,
+    /// Optional mutable `VfsSourceMap` allocating deterministic `FileId`s for newly mounted `.cx` files.
+    vfs_map: ?*vfs_sourcemap.VfsSourceMap = null,
+    /// Optional repository prefix (`""` or `"../"`) locating `stdlib/cx/` and `core/` on disk.
+    stdlib_repo_prefix: ?[]const u8 = null,
+    /// Durability tier assigned to newly mounted non-stdlib `.cx` files.
+    default_durability: Durability = .medium,
+    /// When `true`, mounts targets of `@cfg`-false `use` edges and inactive file-top `@cfg(…);` files for `.cxi` capability audits.
+    include_inactive_cfg_edges: bool = false,
+    /// Optional opaque context passed to `inline_pkg_resolver_fn`.
+    inline_pkg_resolver_ctx: ?*anyopaque = null,
+    /// Optional callback resolving inline `"<url_or_pkg>@<ver>"` base specs to a mounted `PackageId`.
+    inline_pkg_resolver_fn: ?*const fn (
+        ctx: ?*anyopaque,
+        db: *CompilerDb,
+        caller_fid: FileId,
+        base_spec: []const u8,
+        spec_span: Span,
+    ) anyerror!PackageId = null,
+};
 
 // -------------------------------------- INTERNALS --------------------------------------
 
@@ -2171,18 +2260,66 @@ fn resolveScopeContainerNameId(sym_table: *const SymbolTable, scope_id: ScopeId)
     return .none;
 }
 
-/// Packs `(owner_def_id, container_name, member_ordinal, name)` into a revision-invariant 64-bit SAST summary key.
+/// Packs `(owner_def_id, container_name, target_ord, member_ordinal, name)` into a 64-bit SAST summary key.
 inline fn packOwnerMethodSummaryKey(
     sym_table: *const SymbolTable,
     owner_def_id: DefId,
+    sym_idx: SymbolIndex,
     sym_rec: symbol_resolver.SymbolRecord,
 ) u64 {
+    const target_ord: u16 = if (!sym_idx.isNone())
+        (sym_table.impl_member_target_ord.get(sym_idx.asInt()) orelse 0)
+    else
+        0;
     var hasher = StructuralHasher.init();
     hasher.updateU32(owner_def_id.asInt());
     hasher.updateU32(resolveScopeContainerNameId(sym_table, sym_rec.scope_id).asInt());
+    hasher.updateU16(target_ord);
     hasher.updateU16(sym_rec.member_ordinal);
     hasher.updateU32(sym_rec.name.asInt());
     return hasher.final().low;
+}
+
+/// Scans leading trivia of `source` without backtracking to detect if the first token may be `@cfg(…);`.
+fn mightHaveLeadingFileCfgDirective(source: []const u8) bool {
+    var pos: usize = 0;
+    if (source.len >= 3 and source[0] == 0xEF and source[1] == 0xBB and source[2] == 0xBF) {
+        pos = 3;
+    }
+    while (pos < source.len) {
+        const byte_val = source[pos];
+        if (byte_val == ' ' or byte_val == '\t' or byte_val == '\r' or byte_val == '\n') {
+            pos += 1;
+            continue;
+        }
+        if (byte_val == '/' and pos + 1 < source.len) {
+            const next_byte = source[pos + 1];
+            if (next_byte == '/' or next_byte == '|' or next_byte == '#') {
+                pos += 2;
+                while (pos < source.len and source[pos] != '\n') : (pos += 1) {}
+                continue;
+            }
+            if (next_byte == '*') {
+                pos += 2;
+                var block_depth: u32 = 1;
+                while (pos + 1 < source.len and block_depth > 0) {
+                    if (source[pos] == '/' and source[pos + 1] == '*') {
+                        block_depth += 1;
+                        pos += 2;
+                    } else if (source[pos] == '*' and source[pos + 1] == '/') {
+                        block_depth -= 1;
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                if (block_depth > 0) return false;
+                continue;
+            }
+        }
+        return byte_val == '@';
+    }
+    return false;
 }
 
 // ---------- Position-Independent Structural Hashers -----------
@@ -2888,8 +3025,8 @@ pub fn computeItemBodyFingerprint(
         cst_arena.countNodes(),
     );
 
-    // For `trait`, `impl`, or inline `mod` containers, hash any member `.block`, `.subscript_arm`, `const`, or `= expr;` bodies:
-    if (root_rec.kind == .trait_item or root_rec.kind == .impl_item or root_rec.kind == .mod_item) {
+    // For `trait` or `impl` containers, hash any member `.block`, `.subscript_arm`, `const`, or `=> expr;` bodies:
+    if (root_rec.kind == .trait_item or root_rec.kind == .impl_item) {
         var has_any_block = false;
         var cursor: usize = root_idx + 1;
         while (cursor < end_idx) {
@@ -2905,8 +3042,7 @@ pub fn computeItemBodyFingerprint(
                 }
             }
             if (sub_node.kind == .block or sub_node.kind == .fn_expr_body or
-                sub_node.kind == .subscript_arm or
-                (root_rec.kind == .mod_item and sub_node.kind == .const_item))
+                sub_node.kind == .subscript_arm)
             {
                 has_any_block = true;
                 hashPositionIndependentCstSubtree(&hasher, source, token_buffer, cst_arena, sub_id);
@@ -2958,7 +3094,7 @@ pub fn computeItemBodyFingerprint(
 /// Maps an `AstTag` at top-level item position to its corresponding `ItemKind`, or `null` for holes.
 fn astTagToItemKind(tag: AstTag) ?ItemKind {
     return switch (tag) {
-        .mod_decl => .mod_decl,
+        .file_cfg_decl => .file_cfg_decl,
         .use_decl => .use_decl,
         .fn_decl => .fn_decl,
         .struct_decl, .bit_field_decl => .struct_decl,
@@ -3186,6 +3322,7 @@ fn extractItemNameSlice(
     main_token: TokenIndex,
     item_cst_node: CstNodeIndex,
 ) []const u8 {
+    if (item_kind == .file_cfg_decl) return "@cfg";
     if (item_kind == .extern_block) return "comptime";
     if (item_kind == .ffi_extern_block) return "extern";
     if (item_kind == .extern_static) {
@@ -3307,9 +3444,7 @@ fn extractItemNameSlice(
             }
             break;
         }
-        if (isIdentifierTokenKind(tok_kind) or
-            (item_kind == .mod_decl and symbol_resolver.isModuleSegmentExtraToken(tok_kind)))
-        {
+        if (isIdentifierTokenKind(tok_kind)) {
             return getTokenLexeme(source, token_buffer, node.token);
         }
     }
@@ -3772,9 +3907,11 @@ fn extractItemTreeFromAst(
     parsed: *const ParsedCstArtifact,
     is_including_tests: bool,
     pkg_cfg_fp: Fingerprint128,
+    cfg_env: *const type_system.CfgEnv,
 ) !ItemTree {
     var entries_list: std.ArrayList(ItemTreeEntry) = .empty;
     errdefer entries_list.deinit(allocator);
+    var is_cfg_active = true;
 
     if (parsed.ast_arena.countNodes() > 0 and !parsed.root_node.isNone()) {
         const root_ast = parsed.ast_arena.getNode(parsed.root_node);
@@ -3783,8 +3920,9 @@ fn extractItemTreeFromAst(
                 ExtraIndex.fromInt(root_ast.lhs.payload),
                 root_ast.rhs.payload,
             );
-            for (raw_items) |raw_node_idx| {
+            for (raw_items, 0..) |raw_node_idx, item_pos| {
                 if (entries_list.items.len >= MAX_ITEMS_PER_FILE) break;
+                const item_node_id = NodeIndex.fromInt(raw_node_idx);
                 try appendExtractedAstItemEntry(
                     allocator,
                     interner,
@@ -3792,16 +3930,31 @@ fn extractItemTreeFromAst(
                     source,
                     parsed,
                     is_including_tests,
-                    NodeIndex.fromInt(raw_node_idx),
+                    item_node_id,
                     null,
                     &entries_list,
                 );
+                if (item_pos == 0 and item_node_id.asInt() < parsed.ast_arena.countNodes() and
+                    parsed.ast_arena.getNode(item_node_id).tag == .file_cfg_decl)
+                {
+                    if (!symbol_resolver.evaluateFileCfgFromTokens(
+                        cfg_env,
+                        file_id,
+                        &parsed.token_buffer,
+                        source,
+                        null,
+                    )) {
+                        is_cfg_active = false;
+                        break;
+                    }
+                }
             }
         }
     }
 
     var sig_tree_hasher = StructuralHasher.init();
     sig_tree_hasher.updateU32(file_id.asInt());
+    sig_tree_hasher.updateU8(@intFromBool(is_cfg_active));
     sig_tree_hasher.updateU32(@intCast(entries_list.items.len));
     if (!Fingerprint128.eql(pkg_cfg_fp, Fingerprint128.ZERO)) {
         sig_tree_hasher.updateFingerprint(pkg_cfg_fp);
@@ -3826,6 +3979,7 @@ fn extractItemTreeFromAst(
         .entries = try entries_list.toOwnedSlice(allocator),
         .file_id = file_id,
         .is_including_tests = is_including_tests,
+        .is_cfg_active = is_cfg_active,
         .mod_doc = mod_doc,
         .tree_fingerprint = tree_fp,
         .combined_fingerprint = combined_hasher.final(),
@@ -4021,9 +4175,9 @@ fn findMemberIdentSpanInOwnerCst(
             .union_sym => sub.kind == .union_item,
             .bit_field_sym => sub.kind == .bit_field_item,
             .trait_sym => sub.kind == .trait_item,
-            .module_sym => sub.kind == .mod_item,
+            .module_sym => sub.kind == .use_item,
             .extern_static_sym => sub.kind == .extern_static_item,
-            .use_alias_sym => sub.kind == .use_item or sub.kind == .use_tree,
+            .use_alias_sym => sub.kind == .use_item or symbol_resolver.isUseSymbolTreeKind(sub.kind),
             .local_let_sym, .local_var_sym => sub.kind == .ident_pat or
                 sub.kind == .local_decl_stmt or sub.kind == .walrus_cond_expr,
             else => false,
@@ -5111,6 +5265,18 @@ pub const CompilerDb = struct {
     is_including_tests: bool = true,
     /// Whether this database backs a live `corex lsp` session (retaining `.std_core` `test`/`bench` items).
     is_lsp_session: bool = false,
+    /// `true` in `corex lsp` / `fmt` / `upgrade` so inactive `@cfg(…);` files parse full lossless CSTs (`ADR-30A.2`).
+    is_ide_lossless_mode: bool = false,
+    /// Canonical normalized package source root directories (`src/`, `stdlib/cx/`, `core/`) per `PackageId`.
+    package_source_roots: std.AutoHashMapUnmanaged(PackageId, []u8) = .empty,
+    /// Own `snake_case` package name per `PackageId` for intra-package `use <own_pkg>/…` resolution (`ADR-30C`).
+    package_names: std.AutoHashMapUnmanaged(PackageId, SymbolId) = .empty,
+    /// Directed `HeaderUseItem` module edges `caller_fid -> []target_fid` discovered during VFS mounting.
+    file_use_edges: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(FileId)) = .empty,
+    /// Per-file VFS module discovery diagnostic sinks (`E0023`, `E0024`, `E0218`) replayed into `sig_diagnostics`.
+    discovery_diagnostics: std.AutoHashMapUnmanaged(u32, DiagnosticSink) = .empty,
+    /// Owned `[package].exports` compiled glob slices referenced by `SymbolTable.package_export_globs`.
+    owned_export_glob_slices: std.ArrayListUnmanaged([]pkg_manifest.CompiledGlob64) = .empty,
     /// Monotonic counter bumped when a file's `Durability.high` stdlib privilege toggles in `setInput`.
     stdlib_privilege_epoch: u64 = 0,
     /// Optional workspace root directory path for VFS-sandboxed `@embed_bytes` (`DR-05` §3.3).
@@ -5245,6 +5411,7 @@ pub const CompilerDb = struct {
         symbol_table.cfg_env = type_system.CfgEnv.fromTargetSpec(host_spec, true);
         symbol_table.refreshCxFfiTargetAliases(&interner);
         symbol_table.c_import_loader = &loadCImportFromDb;
+        symbol_table.interner_ref = null;
 
         return .{
             .allocator = allocator,
@@ -5394,6 +5561,19 @@ pub const CompilerDb = struct {
         }
         self.package_lint_filters.deinit(self.allocator);
         self.explicit_lint_target_files.deinit(self.allocator);
+
+        var pkg_src_it = self.package_source_roots.valueIterator();
+        while (pkg_src_it.next()) |owned_root| self.allocator.free(owned_root.*);
+        self.package_source_roots.deinit(self.allocator);
+        self.package_names.deinit(self.allocator);
+        var use_edge_it = self.file_use_edges.valueIterator();
+        while (use_edge_it.next()) |edge_list_ptr| edge_list_ptr.deinit(self.allocator);
+        self.file_use_edges.deinit(self.allocator);
+        var disc_diag_it = self.discovery_diagnostics.valueIterator();
+        while (disc_diag_it.next()) |disc_sink_ptr| disc_sink_ptr.deinit();
+        self.discovery_diagnostics.deinit(self.allocator);
+        for (self.owned_export_glob_slices.items) |glob_slice| self.allocator.free(glob_slice);
+        self.owned_export_glob_slices.deinit(self.allocator);
 
         self.c_import_cache.deinit(self.allocator);
         for (self.c_import_defines.items) |owned_def| self.allocator.free(owned_def);
@@ -6469,8 +6649,12 @@ pub const CompilerDb = struct {
 
     /// Assigns `pkg_id` to `file_id` (and its bound `mod` children) for `pub(pkg)` & privilege isolation.
     pub fn setFilePackageId(self: *CompilerDb, file_id: FileId, pkg_id: PackageId) !void {
-        if (self.symbol_table.getFilePackageId(file_id) == pkg_id) return;
+        if (self.symbol_table.getFilePackageId(file_id) == pkg_id) {
+            try self.syncFileModRelPath(file_id);
+            return;
+        }
         try self.propagateSubtreePackageId(file_id, pkg_id);
+        try self.syncFileModRelPath(file_id);
         self.bumpConfigInput(CONFIG_KEY_TARGET_LAYOUT);
     }
 
@@ -6620,6 +6804,7 @@ pub const CompilerDb = struct {
 
         // Synchronize `SymbolTable` per-`PackageId` feature sets (`O(1)` `@cfg(cfg.feature.<name>)`):
         self.symbol_table.interner_ref = &self.interner;
+        self.symbol_table.is_ide_lossless_mode = self.is_ide_lossless_mode;
         var stale_en: std.ArrayListUnmanaged(symbol_resolver.PkgFeatureKey) = .empty;
         defer stale_en.deinit(self.allocator);
         var en_it = self.symbol_table.package_enabled_features.keyIterator();
@@ -6652,13 +6837,1071 @@ pub const CompilerDb = struct {
         }
     }
 
-    /// Registers `root_file_id` as the canonical root module of `pkg_id` (`use pkg.…` anchor).
+    /// Registers `root_file_id` as the canonical root module of `pkg_id` (`use pkg/…` anchor).
     pub fn registerPackageRootFile(self: *CompilerDb, pkg_id: PackageId, root_file_id: FileId) !void {
         try self.propagateSubtreePackageId(root_file_id, pkg_id);
         const prev_opt = self.package_root_files.get(pkg_id);
         try self.package_root_files.put(self.allocator, pkg_id, root_file_id);
+        try self.syncPackageFilesModRelPaths(pkg_id);
         if (prev_opt != root_file_id) {
             self.bumpConfigInput(CONFIG_KEY_TARGET_LAYOUT);
+        }
+    }
+
+    /// Toggles `is_ide_lossless_mode` (`true` in `corex lsp`/`fmt`/`upgrade` to parse inactive `@cfg(…);` files in full).
+    pub fn setIdeLosslessMode(self: *CompilerDb, is_enabled: bool) void {
+        self.symbol_table.is_ide_lossless_mode = is_enabled;
+        if (self.is_ide_lossless_mode == is_enabled) return;
+        self.is_ide_lossless_mode = is_enabled;
+        self.bumpConfigInput(CONFIG_KEY_TARGET_LAYOUT);
+    }
+
+    /// Registers the canonical normalized source root directory (`src/`, `stdlib/cx/`, `core/`) for `pkg_id`.
+    pub fn setPackageSourceRoot(self: *CompilerDb, pkg_id: PackageId, src_root: []const u8) !void {
+        var norm_buf = try self.allocator.dupe(u8, src_root);
+        errdefer self.allocator.free(norm_buf);
+        for (norm_buf) |*byte_ptr| {
+            if (byte_ptr.* == '\\') byte_ptr.* = '/';
+        }
+        while (norm_buf.len > 1 and norm_buf[norm_buf.len - 1] == '/') {
+            const trimmed = try self.allocator.dupe(u8, norm_buf[0 .. norm_buf.len - 1]);
+            self.allocator.free(norm_buf);
+            norm_buf = trimmed;
+        }
+        if (try self.package_source_roots.fetchPut(self.allocator, pkg_id, norm_buf)) |prev_kv| {
+            self.allocator.free(prev_kv.value);
+        }
+        try self.syncPackageFilesModRelPaths(pkg_id);
+    }
+
+    /// Registers `own_pkg_snake` as `pkg_id`'s canonical `snake_case` package name for `use <own_pkg>/…`.
+    pub fn setPackageOwnName(self: *CompilerDb, pkg_id: PackageId, own_pkg_snake: []const u8) !void {
+        if (own_pkg_snake.len == 0) return;
+        const name_id = try self.interner.intern(own_pkg_snake);
+        try self.package_names.put(self.allocator, pkg_id, name_id);
+    }
+
+    /// Configures `[package].exports` compiled glob allowlist patterns for `pkg_id` (`ADR-30C`, `E0025`).
+    pub fn setPackageExportPatterns(
+        self: *CompilerDb,
+        pkg_id: PackageId,
+        opt_globs: ?[]const pkg_manifest.CompiledGlob64,
+    ) !void {
+        if (opt_globs) |globs| {
+            const owned_copy = try self.allocator.dupe(pkg_manifest.CompiledGlob64, globs);
+            errdefer self.allocator.free(owned_copy);
+            try self.owned_export_glob_slices.append(self.allocator, owned_copy);
+            try self.symbol_table.setPackageExportPatterns(pkg_id, owned_copy);
+        } else {
+            try self.symbol_table.setPackageExportPatterns(pkg_id, null);
+        }
+        self.bumpConfigInput(CONFIG_KEY_TARGET_LAYOUT);
+    }
+
+    /// Returns `true` iff `caller_fid` is permitted to `use` `target_fid` (`ADR-30D` `**/internal/**` & exports).
+    pub inline fn canImportModule(self: *const CompilerDb, caller_fid: FileId, target_fid: FileId) bool {
+        return self.symbol_table.canImportModule(caller_fid, target_fid);
+    }
+
+    /// Returns `true` iff `sym_idx` is visible from `caller_fid` under `ADR-30D` four-tier visibility.
+    pub inline fn canAccessSymbolFromFile(
+        self: *const CompilerDb,
+        caller_fid: FileId,
+        sym_idx: SymbolIndex,
+    ) bool {
+        return self.symbol_table.canAccessSymbolFromFile(caller_fid, sym_idx);
+    }
+
+    /// Appends all mounted `FileId`s owned by `pkg_id` into `out_files` in deterministic ascending `FileId` order.
+    pub fn collectMountedPackageFiles(
+        self: *const CompilerDb,
+        pkg_id: PackageId,
+        out_files: *std.ArrayListUnmanaged(FileId),
+    ) !void {
+        const start_idx = out_files.items.len;
+        var inp_it = self.source_inputs.keyIterator();
+        while (inp_it.next()) |raw_fid_ptr| {
+            const cand_fid = FileId.fromInt(raw_fid_ptr.*);
+            if (self.symbol_table.getFilePackageId(cand_fid) != pkg_id) continue;
+            var is_present = false;
+            for (out_files.items[0..start_idx]) |existing_fid| {
+                if (existing_fid == cand_fid) {
+                    is_present = true;
+                    break;
+                }
+            }
+            if (!is_present) {
+                try out_files.append(self.allocator, cand_fid);
+            }
+        }
+        const OrderCtx = struct {
+            fn lessThan(_: void, lhs: FileId, rhs: FileId) bool {
+                return lhs.asInt() < rhs.asInt();
+            }
+        };
+        std.mem.sort(FileId, out_files.items[start_idx..], {}, OrderCtx.lessThan);
+    }
+
+    /// Records a resolved `(caller_fid, use_item_cst) -> target_fid` module import edge on `self` and `SymbolTable`.
+    pub fn bindUseTargetFile(
+        self: *CompilerDb,
+        caller_fid: FileId,
+        use_item_cst: CstNodeIndex,
+        target_fid: FileId,
+    ) !void {
+        if (caller_fid.isNone() or target_fid.isNone()) return;
+        try self.symbol_table.bindUseItemTargetFile(caller_fid, use_item_cst, target_fid);
+        const edge_gop = try self.file_use_edges.getOrPut(self.allocator, caller_fid.asInt());
+        if (!edge_gop.found_existing) {
+            edge_gop.value_ptr.* = .empty;
+        }
+        for (edge_gop.value_ptr.items) |existing_target| {
+            if (existing_target == target_fid) return;
+        }
+        try edge_gop.value_ptr.append(self.allocator, target_fid);
+    }
+
+    /// Resolves the normalized package source root directory (`/` separators, no trailing `/`) for `file_id`.
+    pub fn inferSourceRootForFile(self: *const CompilerDb, file_id: FileId, norm_file_path: []const u8) []const u8 {
+        if (std.mem.indexOf(u8, norm_file_path, "stdlib/cx/")) |std_idx| {
+            if (std_idx == 0 or norm_file_path[std_idx - 1] == '/') {
+                return norm_file_path[0 .. std_idx + "stdlib/cx".len];
+            }
+        }
+        if (std.mem.indexOf(u8, norm_file_path, "core/")) |core_idx| {
+            if (core_idx == 0 or norm_file_path[core_idx - 1] == '/') {
+                return norm_file_path[0 .. core_idx + "core".len];
+            }
+        }
+        const pkg_id = self.symbol_table.getFilePackageId(file_id);
+        if (self.package_source_roots.get(pkg_id)) |explicit_root| {
+            if (vfs_sourcemap.isPathWithinRoot(explicit_root, norm_file_path)) {
+                return explicit_root;
+            }
+        }
+        if (self.package_root_files.get(pkg_id)) |root_fid| {
+            if (self.file_paths.get(root_fid.asInt())) |root_path| {
+                if (std.mem.lastIndexOfScalar(u8, root_path, '/')) |slash_pos| {
+                    const root_dir = root_path[0..slash_pos];
+                    if (vfs_sourcemap.isPathWithinRoot(root_dir, norm_file_path)) {
+                        return root_dir;
+                    }
+                } else {
+                    return "";
+                }
+            }
+        }
+        if (std.mem.startsWith(u8, norm_file_path, "src/")) {
+            return "src";
+        }
+        if (std.mem.lastIndexOf(u8, norm_file_path, "/src/")) |src_idx| {
+            return norm_file_path[0 .. src_idx + "/src".len];
+        }
+        if (std.mem.lastIndexOfScalar(u8, norm_file_path, '/')) |slash_pos| {
+            return norm_file_path[0..slash_pos];
+        }
+        return "";
+    }
+
+    /// Synchronizes `SymbolTable.setFileModRelPath` for `file_id` from `file_paths` and its package source root.
+    fn syncFileModRelPath(self: *CompilerDb, file_id: FileId) !void {
+        self.symbol_table.interner_ref = &self.interner;
+        self.symbol_table.is_ide_lossless_mode = self.is_ide_lossless_mode;
+        const raw_path = self.file_paths.get(file_id.asInt()) orelse return;
+        const src_root = self.inferSourceRootForFile(file_id, raw_path);
+        var rel_slice = raw_path;
+        if (src_root.len > 0 and raw_path.len > src_root.len and
+            std.mem.startsWith(u8, raw_path, src_root) and
+            raw_path[src_root.len] == '/')
+        {
+            rel_slice = raw_path[src_root.len + 1 ..];
+        } else if (src_root.len == 0) {
+            if (std.mem.lastIndexOfScalar(u8, raw_path, '/')) |slash_pos| {
+                rel_slice = raw_path[slash_pos + 1 ..];
+            }
+        }
+        try self.symbol_table.setFileModRelPath(&self.interner, file_id, rel_slice);
+    }
+
+    /// Re-synchronizes `mod_rel` and `mod_stem` for all registered files belonging to `pkg_id`.
+    fn syncPackageFilesModRelPaths(self: *CompilerDb, pkg_id: PackageId) !void {
+        var fp_it = self.file_paths.keyIterator();
+        while (fp_it.next()) |raw_fid_ptr| {
+            const cand_fid = FileId.fromInt(raw_fid_ptr.*);
+            if (self.symbol_table.getFilePackageId(cand_fid) == pkg_id) {
+                try self.syncFileModRelPath(cand_fid);
+            }
+        }
+    }
+
+    /// Outcome of probing a single normalized `.cx` module path in `VfsSourceMap` or on host disk.
+    const ModuleFileProbeOutcome = union(enum) {
+        /// Exact `.cx` module file was found and mounted into `CompilerDb`.
+        mounted: FileId,
+        /// File exists on a case-insensitive filesystem with different letter casing (`E0023`).
+        case_mismatch: void,
+        /// Target `<dir>.cx` is missing, while retired `<dir>/mod.cx` or `<dir>/index.cx` exists (`E0023`).
+        legacy_hub_found: void,
+        /// Target `.cx` file does not exist in `VfsSourceMap` or on disk (`E0023`).
+        missing: void,
+    };
+
+    /// Emits a VFS discovery error (`E0023`, `E0024`, or `E0218`) into `discovery_diagnostics[caller_fid]` and `sig_diagnostics`.
+    fn emitDiscoveryDiagnostic(
+        self: *CompilerDb,
+        caller_fid: FileId,
+        code: diagnostic.DiagnosticCode,
+        span: Span,
+        message: []const u8,
+        label_text: []const u8,
+        help_opt: ?[]const u8,
+    ) !void {
+        const disc_sink = try resetOrCreateExistingDiagSink(&self.discovery_diagnostics, self.allocator, caller_fid.asInt());
+        for (disc_sink.asSlice()) |existing_d| {
+            if (existing_d.code == code and
+                existing_d.primary_span.start_byte == span.start_byte and
+                existing_d.primary_span.end_byte == span.end_byte)
+            {
+                return;
+            }
+        }
+        const sink_alloc = disc_sink.arena.asAllocator();
+        const msg_copy = try sink_alloc.dupe(u8, message);
+        const lbl_copy = try sink_alloc.dupe(u8, label_text);
+        const labels = try sink_alloc.alloc(LabeledSpan, 1);
+        labels[0] = .{ .span = span, .label = lbl_copy, .style = .primary };
+        var notes_slice: []const []const u8 = &.{};
+        if (help_opt) |help_str| {
+            const notes_arr = try sink_alloc.alloc([]const u8, 1);
+            notes_arr[0] = try sink_alloc.dupe(u8, help_str);
+            notes_slice = notes_arr;
+        }
+        const diag_rec = diagnostic.Diagnostic{
+            .code = code,
+            .severity = .err,
+            .primary_span = span,
+            .message = msg_copy,
+            .labels = labels,
+            .notes = notes_slice,
+        };
+        try disc_sink.emit(diag_rec);
+        if (self.sig_diagnostics.getPtr(caller_fid.asInt())) |live_sig_sink| {
+            try live_sig_sink.emit(diag_rec);
+        }
+    }
+
+    /// Returns or initializes `sink_map[raw_key]` without clearing previously appended diagnostics.
+    fn resetOrCreateExistingDiagSink(
+        sink_map: *std.AutoHashMapUnmanaged(u32, DiagnosticSink),
+        allocator: std.mem.Allocator,
+        raw_key: u32,
+    ) !*DiagnosticSink {
+        const gop = try sink_map.getOrPut(allocator, raw_key);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = DiagnosticSink.init(allocator);
+        }
+        return gop.value_ptr;
+    }
+
+    /// Probes `candidate_path` in `opts.vfs_map` or on host disk (`O(1)` exact path, zero `mod.cx` probing).
+    fn probeAndMountExactModuleFile(
+        self: *CompilerDb,
+        candidate_path: []const u8,
+        target_pkg_id: PackageId,
+        is_core_kernel: bool,
+        target_durability: Durability,
+        opts: UseGraphMountOptions,
+    ) !ModuleFileProbeOutcome {
+        var norm_buf: [1024]u8 = undefined;
+        if (candidate_path.len > norm_buf.len) return .missing;
+        for (candidate_path, 0..) |ch_byte, idx| {
+            norm_buf[idx] = if (ch_byte == '\\') '/' else ch_byte;
+        }
+        if (candidate_path.len >= 2 and std.ascii.isAlphabetic(norm_buf[0]) and norm_buf[1] == ':') {
+            norm_buf[0] = std.ascii.toLower(norm_buf[0]);
+        }
+        const norm_slice = norm_buf[0..candidate_path.len];
+
+        // [1] Check already-registered `VfsSourceMap` entries (`.cxtree` archives, editor overlays, loaded disk files):
+        if (opts.vfs_map) |vfs_ptr| {
+            if (vfs_ptr.interner.lookup(norm_slice)) |vfs_str_id| {
+                if (vfs_ptr.path_to_file_id.get(vfs_str_id)) |existing_fid| {
+                    if (!self.source_inputs.contains(existing_fid.asInt())) {
+                        const src_bytes = vfs_ptr.getFileSource(existing_fid) orelse return .missing;
+                        try self.setFilePackageId(existing_fid, target_pkg_id);
+                        if (is_core_kernel) try self.symbol_table.markCoreKernelFile(existing_fid);
+                        try self.setFilePath(existing_fid, candidate_path);
+                        _ = try self.setInput(existing_fid, src_bytes, target_durability);
+                    } else {
+                        if (self.file_paths.get(existing_fid.asInt()) == null) {
+                            try self.setFilePath(existing_fid, candidate_path);
+                        }
+                        if (is_core_kernel) try self.symbol_table.markCoreKernelFile(existing_fid);
+                    }
+                    return .{ .mounted = existing_fid };
+                }
+            }
+        }
+        // Also check already-mounted `CompilerDb.file_paths` in case tests called `setFilePath` directly:
+        {
+            var fp_it = self.file_paths.iterator();
+            while (fp_it.next()) |fp_kv| {
+                const stored_path = fp_kv.value_ptr.*;
+                const is_win_drive_match = stored_path.len == norm_slice.len and
+                    stored_path.len >= 2 and stored_path[1] == ':' and norm_slice[1] == ':' and
+                    std.ascii.toLower(stored_path[0]) == norm_slice[0] and
+                    std.mem.eql(u8, stored_path[2..], norm_slice[2..]);
+                if (std.mem.eql(u8, stored_path, candidate_path) or
+                    std.mem.eql(u8, stored_path, norm_slice) or
+                    is_win_drive_match)
+                {
+                    const found_fid = FileId.fromInt(fp_kv.key_ptr.*);
+                    if (is_core_kernel) try self.symbol_table.markCoreKernelFile(found_fid);
+                    return .{ .mounted = found_fid };
+                }
+            }
+        }
+
+        // [2] Probe host disk via `opts.io` (skipping host disk if `target_pkg_id` is jailed to `.cxtree_only`):
+        if (self.package_embed_jails.get(target_pkg_id)) |jail| {
+            if (jail == .cxtree_only) return .missing;
+        }
+        const io = opts.io orelse return .missing;
+        const vfs_ptr = opts.vfs_map orelse return .missing;
+        const stat_res = std.Io.Dir.cwd().statFile(io, candidate_path, .{}) catch {
+            if (std.mem.endsWith(u8, candidate_path, ".cx")) {
+                const stem_no_ext = candidate_path[0 .. candidate_path.len - 3];
+                var hub_buf: [1040]u8 = undefined;
+                if (std.fmt.bufPrint(&hub_buf, "{s}/mod.cx", .{stem_no_ext})) |mod_hub| {
+                    if (std.Io.Dir.cwd().statFile(io, mod_hub, .{})) |hub_st| {
+                        if (hub_st.kind == .file) return .legacy_hub_found;
+                    } else |_| {}
+                } else |_| {}
+                if (std.fmt.bufPrint(&hub_buf, "{s}/index.cx", .{stem_no_ext})) |idx_hub| {
+                    if (std.Io.Dir.cwd().statFile(io, idx_hub, .{})) |idx_st| {
+                        if (idx_st.kind == .file) return .legacy_hub_found;
+                    } else |_| {}
+                } else |_| {}
+            }
+            return .missing;
+        };
+        if (stat_res.kind != .file) return .missing;
+        var case_segments_to_check: usize = vfs_sourcemap.MAX_LEXICAL_PATH_SEGMENTS;
+        const target_src_root = self.package_source_roots.get(target_pkg_id) orelse
+            self.inferSourceRootForFile(.none, norm_slice);
+        if (target_src_root.len > 0 and norm_slice.len > target_src_root.len and
+            std.mem.startsWith(u8, norm_slice, target_src_root) and
+            norm_slice[target_src_root.len] == '/')
+        {
+            const rel_under_root = norm_slice[target_src_root.len + 1 ..];
+            var seg_cnt: usize = 1;
+            for (rel_under_root) |ch_b| {
+                if (ch_b == '/') seg_cnt += 1;
+            }
+            case_segments_to_check = seg_cnt;
+        }
+        if (!vfs_sourcemap.verifyExactDiskPathCaseWithinSegments(
+            io,
+            self.allocator,
+            candidate_path,
+            case_segments_to_check,
+        )) {
+            return .case_mismatch;
+        }
+        const mounted_fid = vfs_ptr.resolveOrCreatePath(
+            io,
+            candidate_path,
+            vfs_sourcemap.PackageId.fromInt(target_pkg_id.asInt()),
+        ) catch return .missing;
+        if (!self.source_inputs.contains(mounted_fid.asInt())) {
+            const src_bytes = vfs_ptr.getFileSource(mounted_fid) orelse return .missing;
+            try self.setFilePackageId(mounted_fid, target_pkg_id);
+            if (is_core_kernel) try self.symbol_table.markCoreKernelFile(mounted_fid);
+            try self.setFilePath(mounted_fid, candidate_path);
+            _ = try self.setInput(mounted_fid, src_bytes, target_durability);
+        } else {
+            if (is_core_kernel) try self.symbol_table.markCoreKernelFile(mounted_fid);
+            try self.setFilePath(mounted_fid, candidate_path);
+        }
+        return .{ .mounted = mounted_fid };
+    }
+
+    /// Joins `base_dir` and `segments[0..].cx` with `/` into `out_buf`, returning `null` on overflow or forbidden hub names.
+    fn joinModuleSegmentsToCxPath(
+        base_dir: []const u8,
+        segments: []const []const u8,
+        out_buf: *[1024]u8,
+    ) ?[]const u8 {
+        if (segments.len == 0) return null;
+        var cursor: usize = 0;
+        if (base_dir.len > 0) {
+            if (base_dir.len + 1 >= out_buf.len) return null;
+            for (base_dir) |ch_byte| {
+                out_buf[cursor] = if (ch_byte == '\\') '/' else ch_byte;
+                cursor += 1;
+            }
+            while (cursor > 1 and out_buf[cursor - 1] == '/') {
+                cursor -= 1;
+            }
+            out_buf[cursor] = '/';
+            cursor += 1;
+        }
+        for (segments, 0..) |seg, seg_i| {
+            if (seg.len == 0) return null;
+            if (seg_i > 0) {
+                if (cursor + 1 >= out_buf.len) return null;
+                out_buf[cursor] = '/';
+                cursor += 1;
+            }
+            if (cursor + seg.len + 3 >= out_buf.len) return null;
+            @memcpy(out_buf[cursor .. cursor + seg.len], seg);
+            cursor += seg.len;
+        }
+        @memcpy(out_buf[cursor .. cursor + 3], ".cx");
+        cursor += 3;
+        return out_buf[0..cursor];
+    }
+
+    /// Discovers and mounts the reachable `HeaderUseItem` `.cx` module graph in $O(1)$ per import (`DR-30` `ADR-30A`–`ADR-30B`).
+    pub fn discoverAndMountReachableUseGraph(
+        self: *CompilerDb,
+        seed_files: []const FileId,
+        opts: UseGraphMountOptions,
+    ) !void {
+        var queue: std.ArrayListUnmanaged(FileId) = .empty;
+        defer queue.deinit(self.allocator);
+        var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer visited.deinit(self.allocator);
+
+        for (seed_files) |seed_fid| {
+            if (seed_fid.isNone()) continue;
+            if (!(try visited.getOrPut(self.allocator, seed_fid.asInt())).found_existing) {
+                try queue.append(self.allocator, seed_fid);
+            }
+        }
+
+        const stdlib_prefix = opts.stdlib_repo_prefix orelse "";
+        const PrevUseBinding = struct {
+            key: u64,
+            target_fid: FileId,
+        };
+        var prev_use_bindings: std.ArrayListUnmanaged(PrevUseBinding) = .empty;
+        defer prev_use_bindings.deinit(self.allocator);
+
+        var head: usize = 0;
+        while (head < queue.items.len and head < MAX_MOUNTED_MODULE_FILES) : (head += 1) {
+            const caller_fid = queue.items[head];
+            prev_use_bindings.clearRetainingCapacity();
+            var use_kv_it = self.symbol_table.use_spec_target_files.iterator();
+            while (use_kv_it.next()) |uk_kv| {
+                if ((uk_kv.key_ptr.* >> 32) == @as(u64, caller_fid.asInt())) {
+                    try prev_use_bindings.append(self.allocator, .{
+                        .key = uk_kv.key_ptr.*,
+                        .target_fid = uk_kv.value_ptr.*,
+                    });
+                }
+            }
+            for (prev_use_bindings.items) |prev_bind| {
+                _ = self.symbol_table.use_spec_target_files.remove(prev_bind.key);
+            }
+            const had_prev_disc_diags = if (self.discovery_diagnostics.getPtr(caller_fid.asInt())) |old_disc| blk_disc: {
+                const had_any = old_disc.asSlice().len > 0;
+                old_disc.resetRetainingCapacity();
+                break :blk_disc had_any;
+            } else false;
+            const edge_init = try self.file_use_edges.getOrPut(self.allocator, caller_fid.asInt());
+            if (!edge_init.found_existing) {
+                edge_init.value_ptr.* = .empty;
+            } else {
+                edge_init.value_ptr.clearRetainingCapacity();
+            }
+            defer {
+                var new_use_count: usize = 0;
+                var cur_use_it = self.symbol_table.use_spec_target_files.keyIterator();
+                while (cur_use_it.next()) |cur_key_ptr| {
+                    if ((cur_key_ptr.* >> 32) == @as(u64, caller_fid.asInt())) {
+                        new_use_count += 1;
+                    }
+                }
+                var has_bindings_changed = new_use_count != prev_use_bindings.items.len;
+                if (!has_bindings_changed) {
+                    for (prev_use_bindings.items) |prev_bind| {
+                        if (self.symbol_table.use_spec_target_files.get(prev_bind.key) != prev_bind.target_fid) {
+                            has_bindings_changed = true;
+                            break;
+                        }
+                    }
+                }
+                const has_new_disc_diags = if (self.discovery_diagnostics.getPtr(caller_fid.asInt())) |cur_disc|
+                    cur_disc.asSlice().len > 0
+                else
+                    false;
+                if (has_bindings_changed or had_prev_disc_diags or has_new_disc_diags) {
+                    _ = self.file_pass1_states.remove(caller_fid.asInt());
+                    _ = self.memos.remove(QueryKey.forFile(.resolve_signatures, caller_fid).asU64());
+                }
+            }
+
+            const caller_path = self.file_paths.get(caller_fid.asInt()) orelse
+                if (opts.vfs_map) |vfs_ptr| vfs_ptr.getFilePath(caller_fid) else "";
+            if (caller_path.len > 0 and vfs_sourcemap.isForbiddenHubBasename(caller_path)) {
+                try self.emitDiscoveryDiagnostic(
+                    caller_fid,
+                    .e0023_invalid_or_missing_module_file,
+                    Span.init(caller_fid, 0, 0),
+                    "hub module filename `mod.cx` / `index.cx` is retired under `1 File == 1 Module`",
+                    "retired directory hub module file",
+                    "help: run `corex upgrade` to rename `lib.cx` or `<dir>.cx`",
+                );
+            }
+
+            _ = self.parseCst(caller_fid) catch |parse_err| switch (parse_err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            const tree_ptr = self.extractItemTree(caller_fid) catch |tree_err| switch (tree_err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            // `ADR-30A.2`: Inactive `@cfg(expr);` files stop after `<= 11` tokens and skip active imports unless auditing `.cxi` capabilities:
+            var inactive_full_parsed: ?ParsedCstArtifact = null;
+            defer if (inactive_full_parsed) |*fp| fp.deinit();
+            if (!tree_ptr.is_cfg_active) {
+                if (!opts.include_inactive_cfg_edges) continue;
+                const full_src = if (self.source_inputs.getPtr(caller_fid.asInt())) |si| si.owned_text else continue;
+                var tmp_parsed = ParsedCstArtifact.init(self.allocator);
+                _ = parser.parseSourceWithOptions(
+                    full_src,
+                    caller_fid,
+                    &tmp_parsed.token_buffer,
+                    &tmp_parsed.cst_arena,
+                    &tmp_parsed.ast_arena,
+                    &tmp_parsed.diagnostics,
+                    &self.interner,
+                    .{},
+                ) catch {
+                    tmp_parsed.deinit();
+                    continue;
+                };
+                inactive_full_parsed = tmp_parsed;
+            }
+
+            const is_inc_tests = self.isIncludingTestsForFile(caller_fid) catch true;
+            const eff_cfg = self.resolveCfgEnvForFile(caller_fid, is_inc_tests);
+            const caller_pkg = self.symbol_table.getFilePackageId(caller_fid);
+            const caller_src_root = self.inferSourceRootForFile(caller_fid, caller_path);
+            const caller_dir: []const u8 = if (std.mem.lastIndexOfScalar(u8, caller_path, '/')) |sl_pos|
+                caller_path[0..sl_pos]
+            else
+                "";
+
+            // Snapshot `.use_decl` CST indices before mounting mutates `CompilerDb` maps:
+            var use_csts: std.ArrayListUnmanaged(CstNodeIndex) = .empty;
+            defer use_csts.deinit(self.allocator);
+            if (inactive_full_parsed) |*fp| {
+                const total_cst = fp.cst_arena.countNodes();
+                var cst_cur: usize = 1;
+                while (cst_cur < total_cst) {
+                    const c_idx = CstNodeIndex.fromInt(@intCast(cst_cur));
+                    const c_node = fp.cst_arena.getNode(c_idx);
+                    if (c_node.kind == .use_item) {
+                        try use_csts.append(self.allocator, c_idx);
+                    }
+                    cst_cur += @max(@as(usize, c_node.subtree_size), 1);
+                }
+            } else {
+                for (tree_ptr.entries) |entry| {
+                    if (entry.kind == .use_decl and !entry.cst_node.isNone()) {
+                        try use_csts.append(self.allocator, entry.cst_node);
+                    }
+                }
+            }
+
+            for (use_csts.items) |use_cst| {
+                const inp_ptr = self.source_inputs.getPtr(caller_fid.asInt()) orelse break;
+                const par_ptr = if (inactive_full_parsed) |*fp|
+                    fp
+                else
+                    (self.parsed_artifacts.getPtr(caller_fid.asInt()) orelse break);
+                var is_use_active = tree_ptr.is_cfg_active;
+                const use_meta = symbol_resolver.extractItemHeaderMetadata(
+                    inp_ptr.owned_text,
+                    &par_ptr.token_buffer,
+                    &par_ptr.cst_arena,
+                    use_cst,
+                    .none,
+                );
+                if (is_use_active and use_meta.has_cfg_attr) {
+                    is_use_active = symbol_resolver.evaluateCstNodeCfgWithEnv(
+                        &eff_cfg,
+                        caller_fid,
+                        inp_ptr.owned_text,
+                        &par_ptr.token_buffer,
+                        &par_ptr.cst_arena,
+                        use_cst,
+                        null,
+                    ) catch true;
+                    if (!is_use_active and !opts.include_inactive_cfg_edges) continue;
+                }
+
+                const hdr_view = symbol_resolver.extractHeaderUseSpecView(
+                    inp_ptr.owned_text,
+                    caller_fid,
+                    &par_ptr.token_buffer,
+                    &par_ptr.cst_arena,
+                    use_cst,
+                ) orelse continue;
+                if (hdr_view.is_legacy_use_tree) continue;
+
+                var seg_slices: [symbol_resolver.MAX_USE_PATH_SEGMENTS][]const u8 = undefined;
+                var seg_len: usize = 0;
+                while (seg_len < hdr_view.segment_count) : (seg_len += 1) {
+                    seg_slices[seg_len] = hdr_view.segmentSlice(seg_len);
+                }
+                const segs = seg_slices[0..seg_len];
+                if (seg_len > 0) {
+                    const last_seg = segs[seg_len - 1];
+                    if ((hdr_view.kind == .relative_current or hdr_view.kind == .relative_parent or seg_len >= 2) and
+                        (std.mem.eql(u8, last_seg, "mod") or std.mem.eql(u8, last_seg, "index")))
+                    {
+                        try self.emitDiscoveryDiagnostic(
+                            caller_fid,
+                            .e0023_invalid_or_missing_module_file,
+                            hdr_view.spec_span,
+                            "importing `mod` or `index` hub filenames is forbidden under `1 File == 1 Module`",
+                            "retired hub module specifier",
+                            "help: import the parent stem directly or run `corex upgrade`",
+                        );
+                        continue;
+                    }
+                }
+
+                var path_buf: [1024]u8 = undefined;
+                var target_fid_opt: ?FileId = null;
+                var cand_path_opt: ?[]const u8 = null;
+                var target_pkg: PackageId = caller_pkg;
+                var is_core_kernel = self.symbol_table.isCoreKernelFile(caller_fid);
+                var target_durability: Durability = if (caller_pkg == .std_core) .high else opts.default_durability;
+
+                switch (hdr_view.kind) {
+                    .relative_current => {
+                        const joined = joinModuleSegmentsToCxPath(caller_dir, segs, &path_buf) orelse continue;
+                        if (caller_src_root.len > 0 and !vfs_sourcemap.isPathWithinRoot(caller_src_root, joined)) {
+                            try self.emitDiscoveryDiagnostic(
+                                caller_fid,
+                                .e0024_module_root_escape_or_reexport_cycle,
+                                hdr_view.spec_span,
+                                "relative module path escapes package source root",
+                                "escapes owning package root",
+                                null,
+                            );
+                            continue;
+                        }
+                        cand_path_opt = joined;
+                    },
+                    .relative_parent => {
+                        var rel_dir_depth: usize = 0;
+                        var cur_dir = caller_dir;
+                        if (caller_src_root.len > 0 and std.mem.startsWith(u8, caller_dir, caller_src_root)) {
+                            const sub_dir = if (caller_dir.len > caller_src_root.len and caller_dir[caller_src_root.len] == '/')
+                                caller_dir[caller_src_root.len + 1 ..]
+                            else
+                                "";
+                            if (sub_dir.len > 0) {
+                                rel_dir_depth = 1;
+                                for (sub_dir) |ch_b| {
+                                    if (ch_b == '/') rel_dir_depth += 1;
+                                }
+                            }
+                        } else if (caller_src_root.len == 0 and caller_dir.len > 0) {
+                            rel_dir_depth = 0;
+                        }
+                        if (hdr_view.up_hops > rel_dir_depth) {
+                            try self.emitDiscoveryDiagnostic(
+                                caller_fid,
+                                .e0024_module_root_escape_or_reexport_cycle,
+                                hdr_view.spec_span,
+                                "relative `../` module path climbs above owning package source root",
+                                "climbs above package source root",
+                                "help: intra-package imports cannot escape `src/`",
+                            );
+                            continue;
+                        }
+                        var hops_left: usize = hdr_view.up_hops;
+                        while (hops_left > 0) : (hops_left -= 1) {
+                            if (std.mem.lastIndexOfScalar(u8, cur_dir, '/')) |parent_sl| {
+                                cur_dir = cur_dir[0..parent_sl];
+                            } else {
+                                cur_dir = "";
+                            }
+                        }
+                        const joined = joinModuleSegmentsToCxPath(cur_dir, segs, &path_buf) orelse continue;
+                        if (caller_src_root.len > 0 and !vfs_sourcemap.isPathWithinRoot(caller_src_root, joined)) {
+                            try self.emitDiscoveryDiagnostic(
+                                caller_fid,
+                                .e0024_module_root_escape_or_reexport_cycle,
+                                hdr_view.spec_span,
+                                "relative module path escapes package source root",
+                                "escapes owning package root",
+                                null,
+                            );
+                            continue;
+                        }
+                        cand_path_opt = joined;
+                    },
+                    .rooted_path => {
+                        if (seg_len == 0) continue;
+                        const first_seg = segs[0];
+                        if (std.mem.eql(u8, first_seg, "self") and seg_len == 1) {
+                            target_fid_opt = caller_fid;
+                        } else if (std.mem.eql(u8, first_seg, "cx")) {
+                            if (seg_len == 2 and std.mem.eql(u8, segs[1], "meta")) {
+                                continue;
+                            }
+                            target_pkg = .std_core;
+                            is_core_kernel = false;
+                            target_durability = .high;
+                            if (seg_len == 1) {
+                                if (!self.cx_stdlib_root_fid.isNone()) {
+                                    target_fid_opt = self.cx_stdlib_root_fid;
+                                } else {
+                                    cand_path_opt = std.fmt.bufPrint(&path_buf, "{s}stdlib/cx/lib.cx", .{stdlib_prefix}) catch continue;
+                                }
+                            } else {
+                                var std_base_buf: [512]u8 = undefined;
+                                const std_base = std.fmt.bufPrint(&std_base_buf, "{s}stdlib/cx", .{stdlib_prefix}) catch continue;
+                                const std_cand = joinModuleSegmentsToCxPath(std_base, segs[1..], &path_buf) orelse continue;
+                                const std_probe = try self.probeAndMountExactModuleFile(
+                                    std_cand,
+                                    .std_core,
+                                    false,
+                                    .high,
+                                    opts,
+                                );
+                                switch (std_probe) {
+                                    .mounted => |m_fid| target_fid_opt = m_fid,
+                                    else => {
+                                        if (symbol_resolver.CX_KERNEL_OVERLAY_SEGMENTS.has(segs[1])) {
+                                            var core_base_buf: [512]u8 = undefined;
+                                            const core_base = std.fmt.bufPrint(&core_base_buf, "{s}core", .{stdlib_prefix}) catch continue;
+                                            cand_path_opt = joinModuleSegmentsToCxPath(core_base, segs[1..], &path_buf) orelse continue;
+                                            is_core_kernel = true;
+                                        } else {
+                                            cand_path_opt = std_cand;
+                                        }
+                                    },
+                                }
+                            }
+                        } else if (std.mem.eql(u8, first_seg, "core")) {
+                            if (!self.isCoreAllowedForFile(caller_fid)) {
+                                try self.emitDiscoveryDiagnostic(
+                                    caller_fid,
+                                    .e0218_direct_core_import_forbidden,
+                                    hdr_view.spec_span,
+                                    "direct `core` kernel import is forbidden outside `--internal-core`",
+                                    "import through `cx/*` instead",
+                                    "help: use `cx/*` (`cx/ffi`, `cx/simd`, `cx/atomic`, `cx/sys`)",
+                                );
+                                continue;
+                            }
+                            target_pkg = .std_core;
+                            is_core_kernel = true;
+                            target_durability = .high;
+                            if (seg_len == 1) {
+                                if (self.interner.lookup("core")) |core_sym| {
+                                    if (self.root_module_files.get(core_sym.asInt())) |core_rfid| {
+                                        target_fid_opt = core_rfid;
+                                    }
+                                }
+                                if (target_fid_opt == null) {
+                                    cand_path_opt = std.fmt.bufPrint(&path_buf, "{s}core/lib.cx", .{stdlib_prefix}) catch continue;
+                                }
+                            } else {
+                                var core_base_buf: [512]u8 = undefined;
+                                const core_base = std.fmt.bufPrint(&core_base_buf, "{s}core", .{stdlib_prefix}) catch continue;
+                                cand_path_opt = joinModuleSegmentsToCxPath(core_base, segs[1..], &path_buf) orelse continue;
+                            }
+                        } else {
+                            const first_sym_id = try self.interner.intern(first_seg);
+                            const is_own_pkg_alias = std.mem.eql(u8, first_seg, "pkg") or
+                                (self.package_names.get(caller_pkg) == first_sym_id);
+                            if (is_own_pkg_alias) {
+                                target_pkg = caller_pkg;
+                                is_core_kernel = self.symbol_table.isCoreKernelFile(caller_fid);
+                                if (seg_len == 1) {
+                                    if (self.package_root_files.get(caller_pkg)) |own_root_fid| {
+                                        target_fid_opt = own_root_fid;
+                                    } else {
+                                        cand_path_opt = joinModuleSegmentsToCxPath(caller_src_root, &.{"lib"}, &path_buf);
+                                    }
+                                } else {
+                                    cand_path_opt = joinModuleSegmentsToCxPath(caller_src_root, segs[1..], &path_buf);
+                                }
+                            } else if (self.package_dep_files.get(.{
+                                .caller_pkg = caller_pkg,
+                                .alias_sym = first_sym_id,
+                            })) |dep_root_fid| {
+                                const dep_pkg = self.symbol_table.getFilePackageId(dep_root_fid);
+                                target_pkg = dep_pkg;
+                                is_core_kernel = self.symbol_table.isCoreKernelFile(dep_root_fid);
+                                target_durability = if (dep_pkg == .root) opts.default_durability else .high;
+                                if (seg_len == 1) {
+                                    target_fid_opt = dep_root_fid;
+                                } else {
+                                    const dep_root_path = self.file_paths.get(dep_root_fid.asInt()) orelse
+                                        if (opts.vfs_map) |vfs_ptr| vfs_ptr.getFilePath(dep_root_fid) else "";
+                                    const dep_src_root = self.inferSourceRootForFile(dep_root_fid, dep_root_path);
+                                    cand_path_opt = joinModuleSegmentsToCxPath(dep_src_root, segs[1..], &path_buf);
+                                }
+                            } else if (!self.is_package_graph_mounted and
+                                self.root_module_files.get(first_sym_id.asInt()) != null)
+                            {
+                                const ws_root_fid = self.root_module_files.get(first_sym_id.asInt()).?;
+                                const ws_pkg = self.symbol_table.getFilePackageId(ws_root_fid);
+                                target_pkg = ws_pkg;
+                                is_core_kernel = self.symbol_table.isCoreKernelFile(ws_root_fid);
+                                if (seg_len == 1) {
+                                    target_fid_opt = ws_root_fid;
+                                } else {
+                                    const ws_root_path = self.file_paths.get(ws_root_fid.asInt()) orelse
+                                        if (opts.vfs_map) |vfs_ptr| vfs_ptr.getFilePath(ws_root_fid) else "";
+                                    const ws_src_root = self.inferSourceRootForFile(ws_root_fid, ws_root_path);
+                                    cand_path_opt = joinModuleSegmentsToCxPath(ws_src_root, segs[1..], &path_buf);
+                                }
+                            } else if (seg_len >= 2) {
+                                var hint_buf: [256]u8 = undefined;
+                                var rel_check_buf: [1024]u8 = undefined;
+                                var help_msg: ?[]const u8 = null;
+                                if (joinModuleSegmentsToCxPath(caller_dir, segs, &rel_check_buf)) |rel_cand| {
+                                    if (opts.io) |io| {
+                                        if (std.Io.Dir.cwd().statFile(io, rel_cand, .{})) |rel_st| {
+                                            if (rel_st.kind == .file) {
+                                                const spec_raw = inp_ptr.owned_text[hdr_view.spec_span.start_byte..@min(
+                                                    @as(usize, hdr_view.spec_span.end_byte),
+                                                    inp_ptr.owned_text.len,
+                                                )];
+                                                help_msg = std.fmt.bufPrint(
+                                                    &hint_buf,
+                                                    "help: relative file imports require `./{s}`",
+                                                    .{spec_raw},
+                                                ) catch null;
+                                            }
+                                        } else |_| {}
+                                    }
+                                }
+                                var err_msg_buf: [256]u8 = undefined;
+                                const err_msg = std.fmt.bufPrint(
+                                    &err_msg_buf,
+                                    "unknown package or missing `./` prefix in module specifier `{s}`",
+                                    .{first_seg},
+                                ) catch "unknown package in module specifier";
+                                try self.emitDiscoveryDiagnostic(
+                                    caller_fid,
+                                    .e0023_invalid_or_missing_module_file,
+                                    hdr_view.spec_span,
+                                    err_msg,
+                                    "undeclared package or relative path missing `./`",
+                                    help_msg,
+                                );
+                                continue;
+                            } else {
+                                // Single-segment `use Foo.{Bar};` may refer to a local nominal/enum in `caller_fid`:
+                                continue;
+                            }
+                        }
+                    },
+                    .inline_package_string => {
+                        const split_spec = vfs_sourcemap.splitInlinePackageSpecSubpath(hdr_view.unquoted_string_spec);
+                        if (split_spec.base_spec.len == 0) continue;
+                        var dep_pkg: PackageId = .none;
+                        if (opts.inline_pkg_resolver_fn) |resolver_fn| {
+                            dep_pkg = try resolver_fn(
+                                opts.inline_pkg_resolver_ctx,
+                                self,
+                                caller_fid,
+                                split_spec.base_spec,
+                                hdr_view.spec_span,
+                            );
+                        } else {
+                            if (self.interner.lookup(split_spec.base_spec)) |base_sym| {
+                                if (self.package_dep_files.get(.{ .caller_pkg = caller_pkg, .alias_sym = base_sym })) |dfid| {
+                                    dep_pkg = self.symbol_table.getFilePackageId(dfid);
+                                }
+                            }
+                            if (dep_pkg == .none and !hdr_view.mod_alias_token.isNone()) {
+                                const explicit_alias = getTokenLexeme(
+                                    inp_ptr.owned_text,
+                                    &par_ptr.token_buffer,
+                                    hdr_view.mod_alias_token,
+                                );
+                                if (explicit_alias.len > 0 and !std.mem.eql(u8, explicit_alias, "_")) {
+                                    if (self.interner.lookup(explicit_alias)) |alias_sym| {
+                                        if (self.package_dep_files.get(.{
+                                            .caller_pkg = caller_pkg,
+                                            .alias_sym = alias_sym,
+                                        })) |dfid| {
+                                            dep_pkg = self.symbol_table.getFilePackageId(dfid);
+                                        }
+                                    }
+                                }
+                            }
+                            if (dep_pkg == .none) {
+                                var inline_arena = mem_foundation.BumpArena.init(self.allocator);
+                                defer inline_arena.deinit();
+                                if (pkg_manifest.parseInlineUseSpec(
+                                    &inline_arena,
+                                    &self.interner,
+                                    split_spec.base_spec,
+                                    "",
+                                    hdr_view.spec_span,
+                                    hdr_view.decl_span,
+                                    null,
+                                ) catch null) |parsed_inl| {
+                                    if (self.package_dep_files.get(.{
+                                        .caller_pkg = caller_pkg,
+                                        .alias_sym = parsed_inl.alias_snake,
+                                    })) |dfid| {
+                                        dep_pkg = self.symbol_table.getFilePackageId(dfid);
+                                    }
+                                }
+                            }
+                        }
+                        if (dep_pkg == .none) continue;
+                        const dep_root_fid = self.package_root_files.get(dep_pkg) orelse continue;
+                        target_pkg = dep_pkg;
+                        is_core_kernel = false;
+                        target_durability = .high;
+                        if (split_spec.subpath.len == 0) {
+                            target_fid_opt = dep_root_fid;
+                        } else {
+                            var sub_segs: [symbol_resolver.MAX_USE_PATH_SEGMENTS][]const u8 = undefined;
+                            var sub_cnt: usize = 0;
+                            var has_bad_sub = false;
+                            var sub_it = std.mem.splitScalar(u8, split_spec.subpath, '/');
+                            while (sub_it.next()) |piece| {
+                                if (piece.len == 0 or std.mem.eql(u8, piece, ".") or std.mem.eql(u8, piece, "..")) {
+                                    has_bad_sub = true;
+                                    break;
+                                }
+                                if (sub_cnt >= sub_segs.len) {
+                                    has_bad_sub = true;
+                                    break;
+                                }
+                                sub_segs[sub_cnt] = piece;
+                                sub_cnt += 1;
+                            }
+                            if (has_bad_sub or sub_cnt == 0) {
+                                try self.emitDiscoveryDiagnostic(
+                                    caller_fid,
+                                    .e0024_module_root_escape_or_reexport_cycle,
+                                    hdr_view.spec_span,
+                                    "invalid subpath in inline package specifier",
+                                    "subpath cannot contain `..` or empty segments",
+                                    null,
+                                );
+                                continue;
+                            }
+                            if (std.mem.eql(u8, sub_segs[sub_cnt - 1], "mod") or
+                                std.mem.eql(u8, sub_segs[sub_cnt - 1], "index"))
+                            {
+                                try self.emitDiscoveryDiagnostic(
+                                    caller_fid,
+                                    .e0023_invalid_or_missing_module_file,
+                                    hdr_view.spec_span,
+                                    "hub filename `mod` or `index` is retired in inline package subpaths",
+                                    "retired hub module subpath",
+                                    null,
+                                );
+                                continue;
+                            }
+                            const dep_root_path = self.file_paths.get(dep_root_fid.asInt()) orelse
+                                if (opts.vfs_map) |vfs_ptr| vfs_ptr.getFilePath(dep_root_fid) else "";
+                            const dep_src_root = self.inferSourceRootForFile(dep_root_fid, dep_root_path);
+                            cand_path_opt = joinModuleSegmentsToCxPath(dep_src_root, sub_segs[0..sub_cnt], &path_buf);
+                        }
+                    },
+                }
+
+                if (target_fid_opt == null) {
+                    if (cand_path_opt) |cand_path| {
+                        const probe_res = try self.probeAndMountExactModuleFile(
+                            cand_path,
+                            target_pkg,
+                            is_core_kernel,
+                            target_durability,
+                            opts,
+                        );
+                        switch (probe_res) {
+                            .mounted => |m_fid| target_fid_opt = m_fid,
+                            .case_mismatch => {
+                                var msg_buf: [320]u8 = undefined;
+                                const msg = std.fmt.bufPrint(
+                                    &msg_buf,
+                                    "module file `{s}` has mismatched casing on disk",
+                                    .{cand_path},
+                                ) catch "module file has mismatched casing on disk";
+                                try self.emitDiscoveryDiagnostic(
+                                    caller_fid,
+                                    .e0023_invalid_or_missing_module_file,
+                                    hdr_view.spec_span,
+                                    msg,
+                                    "exact case-sensitive filename required across all OSes",
+                                    null,
+                                );
+                                continue;
+                            },
+                            .legacy_hub_found => {
+                                var msg_buf: [320]u8 = undefined;
+                                const msg = std.fmt.bufPrint(
+                                    &msg_buf,
+                                    "module file `{s}` not found (found retired `mod.cx`/`index.cx` hub directory instead)",
+                                    .{cand_path},
+                                ) catch "retired `mod.cx` directory hub found instead of `.cx` module file";
+                                try self.emitDiscoveryDiagnostic(
+                                    caller_fid,
+                                    .e0023_invalid_or_missing_module_file,
+                                    hdr_view.spec_span,
+                                    msg,
+                                    "retired directory hub module",
+                                    "help: run `corex upgrade` to relocate `<dir>/mod.cx` to `<dir>.cx`",
+                                );
+                                continue;
+                            },
+                            .missing => {
+                                var msg_buf: [320]u8 = undefined;
+                                const msg = std.fmt.bufPrint(
+                                    &msg_buf,
+                                    "module file `{s}` does not exist",
+                                    .{cand_path},
+                                ) catch "module file does not exist";
+                                try self.emitDiscoveryDiagnostic(
+                                    caller_fid,
+                                    .e0023_invalid_or_missing_module_file,
+                                    hdr_view.spec_span,
+                                    msg,
+                                    "unresolved module file path",
+                                    null,
+                                );
+                                continue;
+                            },
+                        }
+                    }
+                }
+
+                if (target_fid_opt) |resolved_target_fid| {
+                    if (is_use_active) {
+                        try self.bindUseTargetFile(caller_fid, use_cst, resolved_target_fid);
+                    }
+                    const is_prewarmed_std_core = caller_pkg != .std_core and
+                        self.symbol_table.getFilePackageId(resolved_target_fid) == .std_core and
+                        self.file_use_edges.contains(resolved_target_fid.asInt());
+                    if (!is_prewarmed_std_core and
+                        !(try visited.getOrPut(self.allocator, resolved_target_fid.asInt())).found_existing)
+                    {
+                        try queue.append(self.allocator, resolved_target_fid);
+                    }
+                }
+            }
         }
     }
 
@@ -6674,6 +7917,7 @@ pub const CompilerDb = struct {
         }
         for (stale_fids.items) |fid_raw| {
             _ = self.file_pass1_states.remove(fid_raw);
+            _ = self.memos.remove(QueryKey.forFile(.resolve_signatures, FileId.fromInt(fid_raw)).asU64());
         }
     }
 
@@ -6944,13 +8188,17 @@ pub const CompilerDb = struct {
         self.bumpConfigInput(CONFIG_KEY_EMBED_SANDBOX);
     }
 
-    /// Associates `file_id` with its virtual or filesystem `path` for caller-relative `@c_import` lookups.
+    /// Associates `file_id` with its virtual or filesystem `path` for `@c_import` and `DR-30` `mod_stem` resolution.
     pub fn setFilePath(self: *CompilerDb, file_id: FileId, path: []const u8) !void {
         const cloned_path = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(cloned_path);
+        for (cloned_path) |*byte_ptr| {
+            if (byte_ptr.* == '\\') byte_ptr.* = '/';
+        }
         if (try self.file_paths.fetchPut(self.allocator, file_id.asInt(), cloned_path)) |prev_kv| {
             self.allocator.free(prev_kv.value);
         }
+        try self.syncFileModRelPath(file_id);
     }
 
     /// Configures `-D` macro defines (`"NAME"` / `"NAME=VAL"`) and `-I` include directories for `@c_import`.
@@ -8131,12 +9379,12 @@ pub const CompilerDb = struct {
             }
         }
 
-        // [3] Module-level `use` alias or inline `mod` fallback across `ItemTree` entries:
+        // [3] Module-level `use` alias or `impl` fallback across `ItemTree` entries:
         var best_fallback: ?Span = null;
         var best_dist: u32 = std.math.maxInt(u32);
         for (tree.entries) |entry| {
-            const is_scan_needed = (sym.kind == .use_alias_sym and (entry.kind == .use_decl or entry.kind == .mod_decl)) or
-                entry.kind == .mod_decl or entry.kind == .impl_decl;
+            const is_scan_needed = (sym.kind == .use_alias_sym and entry.kind == .use_decl) or
+                entry.kind == .impl_decl;
             if (!is_scan_needed) continue;
             if (findMemberIdentSpanInOwnerCst(
                 src,
@@ -9388,33 +10636,55 @@ pub const CompilerDb = struct {
         return self.projected_file_diagnostics.getPtr(file_id.asInt()) orelse error.MissingSourceInput;
     }
 
-    /// Appends `file_id` and its transitive `external_mod_files` children into `out_files` in dependency-first order.
+    /// Appends `file_id` and its transitive `file_use_edges` / `parent_to_child_mods` children in post-order.
     fn appendModuleSubtreePostOrder(
         self: *CompilerDb,
         file_id: FileId,
         seen_files: *std.AutoHashMapUnmanaged(u32, void),
         out_files: *std.ArrayListUnmanaged(FileId),
+        same_pkg_only: ?PackageId,
         depth: u32,
     ) QueryError!void {
-        if (file_id.isNone() or depth >= 64) return;
+        if (file_id.isNone() or depth >= 128) return;
+        if (same_pkg_only) |req_pkg| {
+            if (self.symbol_table.getFilePackageId(file_id) != req_pkg) return;
+        }
         const seen_gop = try seen_files.getOrPut(self.allocator, file_id.asInt());
         if (seen_gop.found_existing) return;
 
-        const init_entries = (try self.extractItemTree(file_id)).entries;
-        var entry_idx: usize = 0;
-        while (entry_idx < init_entries.len) : (entry_idx += 1) {
-            const entry = (try self.extractItemTree(file_id)).entries[entry_idx];
-            if (entry.kind == .mod_decl) {
-                const ext_key: u64 = (@as(u64, file_id.asInt()) << 32) | @as(u64, entry.name_symbol.asInt());
-                if (self.external_mod_files.get(ext_key)) |child_fid| {
-                    try self.appendModuleSubtreePostOrder(child_fid, seen_files, out_files, depth + 1);
+        const tree_ptr = try self.extractItemTree(file_id);
+        if (tree_ptr.is_cfg_active) {
+            if (self.file_use_edges.getPtr(file_id.asInt())) |use_targets| {
+                const edge_snapshot = try self.allocator.dupe(FileId, use_targets.items);
+                defer self.allocator.free(edge_snapshot);
+                for (edge_snapshot) |child_fid| {
+                    try self.appendModuleSubtreePostOrder(
+                        child_fid,
+                        seen_files,
+                        out_files,
+                        same_pkg_only,
+                        depth + 1,
+                    );
+                }
+            }
+            if (self.parent_to_child_mods.getPtr(file_id.asInt())) |child_links| {
+                const link_snapshot = try self.allocator.dupe(ModLink, child_links.items);
+                defer self.allocator.free(link_snapshot);
+                for (link_snapshot) |link| {
+                    try self.appendModuleSubtreePostOrder(
+                        link.child_fid,
+                        seen_files,
+                        out_files,
+                        same_pkg_only,
+                        depth + 1,
+                    );
                 }
             }
         }
         try out_files.append(self.allocator, file_id);
     }
 
-    /// Collects `root_files` and their explicit `mod` children in post-order (excluding unrequested ambient roots).
+    /// Collects `root_files` and their intra-package `use` children in post-order (excluding unrequested ambient roots).
     pub fn collectExplicitModSubtreeFiles(
         self: *CompilerDb,
         root_files: []const FileId,
@@ -9423,7 +10693,8 @@ pub const CompilerDb = struct {
         var seen_files: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer seen_files.deinit(self.allocator);
         for (root_files) |rfid| {
-            try self.appendModuleSubtreePostOrder(rfid, &seen_files, out_files, 0);
+            const req_pkg = self.symbol_table.getFilePackageId(rfid);
+            try self.appendModuleSubtreePostOrder(rfid, &seen_files, out_files, req_pkg, 0);
         }
     }
 
@@ -9447,7 +10718,7 @@ pub const CompilerDb = struct {
         for (root_syms.items) |sym_raw| {
             if (self.root_module_files.get(sym_raw)) |pkg_root_fid| {
                 if (pkg_root_fid != root_file_id) {
-                    try self.appendModuleSubtreePostOrder(pkg_root_fid, &seen_files, out_files, 0);
+                    try self.appendModuleSubtreePostOrder(pkg_root_fid, &seen_files, out_files, null, 0);
                 }
             }
         }
@@ -9464,7 +10735,7 @@ pub const CompilerDb = struct {
                 const pkg_handle = PackageId.fromInt(raw_pkg_id);
                 if (self.package_root_files.get(pkg_handle)) |pkg_fid| {
                     if (pkg_fid != root_file_id) {
-                        try self.appendModuleSubtreePostOrder(pkg_fid, &seen_files, out_files, 0);
+                        try self.appendModuleSubtreePostOrder(pkg_fid, &seen_files, out_files, null, 0);
                     }
                 }
             }
@@ -9472,10 +10743,10 @@ pub const CompilerDb = struct {
 
         for (extra_file_ids) |extra_fid| {
             if (extra_fid != root_file_id) {
-                try self.appendModuleSubtreePostOrder(extra_fid, &seen_files, out_files, 0);
+                try self.appendModuleSubtreePostOrder(extra_fid, &seen_files, out_files, null, 0);
             }
         }
-        try self.appendModuleSubtreePostOrder(root_file_id, &seen_files, out_files, 0);
+        try self.appendModuleSubtreePostOrder(root_file_id, &seen_files, out_files, null, 0);
     }
 
     /// Collects all `DefId`s across `reachable_files` to type-check and lower for `root_files`.
@@ -9489,8 +10760,16 @@ pub const CompilerDb = struct {
         reachable_files: []const FileId,
         out_defs: *std.ArrayListUnmanaged(DefId),
     ) QueryError!void {
-        for (reachable_files) |mod_fid| {
-            _ = try self.resolveSignatures(mod_fid);
+        var sig_pass: u8 = 0;
+        while (sig_pass < 4) : (sig_pass += 1) {
+            var has_unresolved = false;
+            for (reachable_files) |mod_fid| {
+                if (sig_pass == 0 or !self.resolved_signatures.contains(mod_fid.asInt())) {
+                    _ = try self.resolveSignatures(mod_fid);
+                    has_unresolved = true;
+                }
+            }
+            if (sig_pass > 0 and !has_unresolved) break;
         }
 
         var has_std_core_root = false;
@@ -9515,6 +10794,27 @@ pub const CompilerDb = struct {
                 for (self.symbol_table.getScopeMembers(sym_rec.target_scope)) |m_idx| {
                     const m_sym = self.symbol_table.getSymbol(m_idx).*;
                     if (m_sym.kind == .fn_sym and !m_sym.name.isNone()) {
+                        if (std.mem.eql(u8, m_sym.name_text, "serialize") or
+                            std.mem.eql(u8, m_sym.name_text, "deserialize") or
+                            std.mem.eql(u8, m_sym.name_text, "arbitrary") or
+                            std.mem.eql(u8, m_sym.name_text, "shrink") or
+                            std.mem.eql(u8, m_sym.name_text, "parse_cli_str") or
+                            std.mem.eql(u8, m_sym.name_text, "apply_cli_flag") or
+                            std.mem.eql(u8, m_sym.name_text, "parse_cli_flag") or
+                            std.mem.eql(u8, m_sym.name_text, "read") or
+                            std.mem.eql(u8, m_sym.name_text, "write") or
+                            std.mem.eql(u8, m_sym.name_text, "flush") or
+                            std.mem.eql(u8, m_sym.name_text, "seek") or
+                            std.mem.eql(u8, m_sym.name_text, "next_u64") or
+                            std.mem.eql(u8, m_sym.name_text, "fill_bytes") or
+                            std.mem.eql(u8, m_sym.name_text, "seed_from_u64") or
+                            std.mem.eql(u8, m_sym.name_text, "source") or
+                            std.mem.eql(u8, m_sym.name_text, "fmt") or
+                            std.mem.eql(u8, m_sym.name_text, "fmt_debug") or
+                            std.mem.eql(u8, m_sym.name_text, "hash"))
+                        {
+                            continue;
+                        }
                         try trait_method_names.put(allocator, m_sym.name.asInt(), {});
                     }
                 }
@@ -9538,8 +10838,8 @@ pub const CompilerDb = struct {
             alloc: std.mem.Allocator,
             /// Reachable file rank table (`file_id -> rank`).
             file_ranks: *const std.AutoHashMapUnmanaged(u32, u32),
-            /// Set of `.std_core` trait method `StringId`s.
-            trait_names: *const std.AutoHashMapUnmanaged(u32, void),
+            /// Mutable set of active `.std_core` and on-demand trait method `StringId`s.
+            trait_names: *std.AutoHashMapUnmanaged(u32, void),
             /// Visited `DefId` set preventing duplicate queueing.
             seen: *std.AutoHashMapUnmanaged(u32, void),
             /// Visited nominal `SymbolIndex` set preventing duplicate `impl` scans.
@@ -9578,6 +10878,11 @@ pub const CompilerDb = struct {
 
                 if (sym.kind == .struct_sym or sym.kind == .enum_sym or sym.kind == .union_sym) {
                     try ctx.enqueueNominalTraitImpls(cur_idx, 0);
+                } else if (sym.kind == .type_alias_sym and
+                    (sym.decl_span.file_id.isNone() or
+                        ctx.db.symbol_table.getFilePackageId(sym.decl_span.file_id) != .std_core))
+                {
+                    try ctx.enqueueTypeNominals(sym.type_id, 0);
                 } else if (sym.kind == .fn_sym and !sym.scope_id.isNone()) {
                     const scope_kind = ctx.db.symbol_table.scope_arena.getScope(sym.scope_id).kind;
                     if (scope_kind == .trait_scope) {
@@ -9591,34 +10896,67 @@ pub const CompilerDb = struct {
                             }
                         }
                         if (!sym.name.isNone()) {
-                            const tm_gop = try ctx.seen_tmethods.getOrPut(ctx.alloc, sym.name.asInt());
-                            if (!tm_gop.found_existing) {
-                                for (ctx.db.symbol_table.prim_inherent_scopes) |prim_sc| {
-                                    if (prim_sc.isNone()) continue;
-                                    for (ctx.db.symbol_table.getScopeMembers(prim_sc)) |pm_idx| {
-                                        const pm_sym = ctx.db.symbol_table.getSymbol(pm_idx).*;
-                                        if (pm_sym.kind == .fn_sym and pm_sym.name == sym.name) {
-                                            try ctx.enqueueDef(pm_sym.def_id);
-                                            try ctx.enqueueDef(pm_sym.owner_def_id);
-                                        }
-                                    }
-                                }
-                                var impl_it = ctx.db.symbol_table.impl_method_trait.iterator();
-                                while (impl_it.next()) |impl_kv| {
-                                    if (!owner_trait_idx.isNone() and impl_kv.value_ptr.* != owner_trait_idx) continue;
-                                    if (impl_kv.key_ptr.* >= ctx.db.symbol_table.countSymbols()) continue;
-                                    const cm_sym = ctx.db.symbol_table.getSymbol(SymbolIndex.fromInt(impl_kv.key_ptr.*)).*;
-                                    if (cm_sym.kind == .fn_sym and cm_sym.name == sym.name and
-                                        !cm_sym.scope_id.isNone() and
-                                        ctx.db.symbol_table.scope_arena.getScope(cm_sym.scope_id).kind == .impl_scope)
-                                    {
-                                        try ctx.enqueueDef(cm_sym.def_id);
-                                        try ctx.enqueueDef(cm_sym.owner_def_id);
-                                    }
-                                }
-                            }
+                            try ctx.activateTraitMethodName(sym.name, owner_trait_idx);
                         }
                     }
+                }
+            }
+
+            /// Activates `method_name` in `ctx.trait_names` and retro-scans primitives, `impl`s, and seen nominals.
+            fn activateTraitMethodName(
+                ctx: @This(),
+                method_name: SymbolId,
+                owner_trait_idx: SymbolIndex,
+            ) std.mem.Allocator.Error!void {
+                if (method_name.isNone()) return;
+                const tm_gop = try ctx.seen_tmethods.getOrPut(ctx.alloc, method_name.asInt());
+                if (tm_gop.found_existing) return;
+                try ctx.trait_names.put(ctx.alloc, method_name.asInt(), {});
+                for (ctx.db.symbol_table.prim_inherent_scopes) |prim_sc| {
+                    if (prim_sc.isNone()) continue;
+                    for (ctx.db.symbol_table.getScopeMembers(prim_sc)) |pm_idx| {
+                        const pm_sym = ctx.db.symbol_table.getSymbol(pm_idx).*;
+                        if (pm_sym.kind == .fn_sym and pm_sym.name == method_name) {
+                            try ctx.enqueueDef(pm_sym.def_id);
+                            try ctx.enqueueDef(pm_sym.owner_def_id);
+                        }
+                    }
+                }
+                var impl_it = ctx.db.symbol_table.impl_method_trait.iterator();
+                while (impl_it.next()) |impl_kv| {
+                    if (!owner_trait_idx.isNone() and impl_kv.value_ptr.* != owner_trait_idx) continue;
+                    if (impl_kv.key_ptr.* >= ctx.db.symbol_table.countSymbols()) continue;
+                    const cm_sym = ctx.db.symbol_table.getSymbol(SymbolIndex.fromInt(impl_kv.key_ptr.*)).*;
+                    if (cm_sym.kind == .fn_sym and cm_sym.name == method_name and !cm_sym.scope_id.isNone()) {
+                        const cm_scope = ctx.db.symbol_table.scope_arena.getScope(cm_sym.scope_id);
+                        if (cm_scope.kind == .nominal_type_scope and !cm_scope.owner_def_id.isNone()) {
+                            if (ctx.db.symbol_table.def_to_symbol.get(cm_scope.owner_def_id.asInt())) |nom_owner_idx| {
+                                if (!ctx.seen_noms.contains(nom_owner_idx.asInt())) continue;
+                            }
+                        }
+                        try ctx.enqueueDef(cm_sym.def_id);
+                        try ctx.enqueueDef(cm_sym.owner_def_id);
+                    }
+                }
+                var seen_nom_it = ctx.seen_noms.keyIterator();
+                while (seen_nom_it.next()) |seen_nom_raw| {
+                    if (seen_nom_raw.* >= ctx.db.symbol_table.countSymbols()) continue;
+                    const nom_sym = ctx.db.symbol_table.getSymbol(SymbolIndex.fromInt(seen_nom_raw.*)).*;
+                    if (nom_sym.target_scope.isNone()) continue;
+                    for (ctx.db.symbol_table.getScopeMembers(nom_sym.target_scope)) |mem_idx| {
+                        const mem_sym = ctx.db.symbol_table.getSymbol(mem_idx).*;
+                        if (mem_sym.kind == .fn_sym and mem_sym.name == method_name) {
+                            try ctx.enqueueDef(mem_sym.def_id);
+                            try ctx.enqueueDef(mem_sym.owner_def_id);
+                        }
+                    }
+                }
+            }
+
+            /// Activates `method_text` by name across all seen and future nominals if interned.
+            fn activateTraitMethodByText(ctx: @This(), method_text: []const u8) std.mem.Allocator.Error!void {
+                if (ctx.db.interner.lookup(method_text)) |name_id| {
+                    try ctx.activateTraitMethodName(name_id, .none);
                 }
             }
 
@@ -9632,6 +10970,14 @@ pub const CompilerDb = struct {
                 const nom_gop = try ctx.seen_noms.getOrPut(ctx.alloc, nom_sym_idx.asInt());
                 if (nom_gop.found_existing) return;
                 const nom_sym = ctx.db.symbol_table.getSymbol(nom_sym_idx).*;
+                if (std.mem.eql(u8, nom_sym.name_text, "Formatter")) {
+                    try ctx.activateTraitMethodByText("fmt");
+                    try ctx.activateTraitMethodByText("fmt_debug");
+                } else if (std.mem.eql(u8, nom_sym.name_text, "SipHasher") or
+                    std.mem.eql(u8, nom_sym.name_text, "DefaultHasher"))
+                {
+                    try ctx.activateTraitMethodByText("hash");
+                }
                 try ctx.enqueueDef(nom_sym.def_id);
                 try ctx.enqueueDef(nom_sym.owner_def_id);
                 if (nom_sym.target_scope.isNone()) return;
@@ -9640,7 +10986,10 @@ pub const CompilerDb = struct {
                     if (mem_sym.kind == .fn_sym and !mem_sym.name.isNone() and
                         (ctx.trait_names.contains(mem_sym.name.asInt()) or
                             std.mem.eql(u8, mem_sym.name_text, "drop") or
-                            std.mem.eql(u8, mem_sym.name_text, "as_bytes")))
+                            std.mem.eql(u8, mem_sym.name_text, "as_bytes") or
+                            std.mem.eql(u8, mem_sym.name_text, "eq") or
+                            std.mem.eql(u8, mem_sym.name_text, "cmp") or
+                            std.mem.eql(u8, mem_sym.name_text, "clone")))
                     {
                         try ctx.enqueueDef(mem_sym.def_id);
                         try ctx.enqueueDef(mem_sym.owner_def_id);
@@ -9659,6 +11008,11 @@ pub const CompilerDb = struct {
 
             /// Walks `ty` up to `depth <= 12` to enqueue referenced nominal types and their trait/drop `impl`s.
             fn enqueueTypeNominals(ctx: @This(), ty: TypeId, depth: u8) std.mem.Allocator.Error!void {
+                if (ty == .fmt_args_ty or ty == .fmt_spec_ty) {
+                    try ctx.activateTraitMethodByText("fmt");
+                    try ctx.activateTraitMethodByText("fmt_debug");
+                    return;
+                }
                 if (depth > 12 or ty.isError() or ty.isPrimitiveOrSentinel()) return;
                 const node = ctx.db.type_pool.getNode(ty);
                 switch (node.tag) {
@@ -9947,8 +11301,16 @@ pub const CompilerDb = struct {
         var comptime_fn_defs: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer comptime_fn_defs.deinit(out_allocator);
 
-        for (reachable_files) |mod_fid| {
-            _ = try self.resolveSignatures(mod_fid);
+        var sig_pass: u8 = 0;
+        while (sig_pass < 4) : (sig_pass += 1) {
+            var has_unresolved = false;
+            for (reachable_files) |mod_fid| {
+                if (sig_pass == 0 or !self.resolved_signatures.contains(mod_fid.asInt())) {
+                    _ = try self.resolveSignatures(mod_fid);
+                    has_unresolved = true;
+                }
+            }
+            if (sig_pass > 0 and !has_unresolved) break;
         }
 
         var active_roots: std.ArrayListUnmanaged(FileId) = .empty;
@@ -10736,12 +12098,30 @@ pub const CompilerDb = struct {
         };
 
         const parsed_ptr = gop.value_ptr;
+        const is_c_import_virtual = file_id.asInt() >= VIRTUAL_C_IMPORT_FILE_ID_BASE;
+        const use_file_cfg_cutoff = !self.is_ide_lossless_mode and
+            !is_c_import_virtual and
+            mightHaveLeadingFileCfgDirective(source);
+        var file_cfg_ctx: symbol_resolver.FileCfgEvalContext = undefined;
+        if (use_file_cfg_cutoff) {
+            _ = try self.readTargetLayout();
+            const is_inc_tests = try self.isIncludingTestsForFile(file_id);
+            file_cfg_ctx = .{
+                .cfg_env = self.resolveCfgEnvForFile(file_id, is_inc_tests),
+                .file_id = file_id,
+                .diagnostic_sink = &parsed_ptr.diagnostics,
+            };
+        }
         const parse_opts = parser.ParserOptions{
             .lint_settings = settings,
             .raw_lint_candidates_out = &parsed_ptr.raw_lint_candidates,
-            .is_c_import_virtual = file_id.asInt() >= VIRTUAL_C_IMPORT_FILE_ID_BASE,
+            .is_c_import_virtual = is_c_import_virtual,
+            .stop_after_file_cfg = false,
+            .file_cfg_eval_ctx = if (use_file_cfg_cutoff) &file_cfg_ctx else null,
+            .file_cfg_eval_fn = if (use_file_cfg_cutoff) &symbol_resolver.fileCfgEvalParserCallback else null,
         };
-        const is_incremental_reparse_eligible = gop.found_existing and
+        const is_incremental_reparse_eligible = !use_file_cfg_cutoff and
+            gop.found_existing and
             !parsed_ptr.has_parse_errors and
             pending_opt != null and
             Fingerprint128.eql(pending_opt.?.value.base_fingerprint, parsed_ptr.source_fingerprint) and
@@ -10841,7 +12221,15 @@ pub const CompilerDb = struct {
         lowered: LoweredAstArtifact,
     ) QueryError!*const ItemTree {
         const is_including_tests = try self.isIncludingTestsForFile(file_id);
-        const pkg_cfg_fp = self.getPackageCfgFingerprint(file_id);
+        var cfg_fp_hasher = StructuralHasher.init();
+        cfg_fp_hasher.updateFingerprint(self.getPackageCfgFingerprint(file_id));
+        cfg_fp_hasher.updateU8(@backingInt(self.target_spec.arch));
+        cfg_fp_hasher.updateU8(@backingInt(self.target_spec.os));
+        cfg_fp_hasher.updateU8(@backingInt(self.target_spec.abi));
+        cfg_fp_hasher.updateU8(@backingInt(self.target_spec.simd_level));
+        cfg_fp_hasher.updateU8(@intFromBool(self.is_sim_mode));
+        cfg_fp_hasher.updateU8(@intFromBool(self.active_fuzz_instrumented));
+        const pkg_cfg_fp = cfg_fp_hasher.final();
         if (self.item_trees.getPtr(file_id.asInt())) |existing_tree| {
             if (Fingerprint128.eql(existing_tree.source_ast_fingerprint, lowered.ast_fingerprint) and
                 existing_tree.is_including_tests == is_including_tests and
@@ -10869,6 +12257,7 @@ pub const CompilerDb = struct {
 
         const input_ptr = self.source_inputs.getPtr(file_id.asInt()) orelse return error.MissingSourceInput;
         const parsed_ptr = self.parsed_artifacts.getPtr(file_id.asInt()) orelse return error.MissingSourceInput;
+        const eff_cfg = self.resolveCfgEnvForFile(file_id, is_including_tests);
         const new_tree = try extractItemTreeFromAst(
             self.allocator,
             &self.interner,
@@ -10877,6 +12266,7 @@ pub const CompilerDb = struct {
             parsed_ptr,
             is_including_tests,
             pkg_cfg_fp,
+            &eff_cfg,
         );
         // Keep module-symbol `ast_node`/`cst_node` synchronized when `resolveSignatures` hits Early Cutoff:
         for (new_tree.entries) |entry| {
@@ -11076,14 +12466,35 @@ pub const CompilerDb = struct {
         try self.emitComptimeCycleIntoSink(sink, def_id);
     }
 
-    /// Returns `true` if `candidate_fid` equals `subtree_root_fid` or is a transitive `external_mod_files` child.
+    /// Returns `true` if `candidate_fid` belongs to `subtree_root_fid`'s same-package/realm module tree (`DR-30`).
     fn isModuleSubtreeMember(
         self: *const CompilerDb,
         subtree_root_fid: FileId,
         candidate_fid: FileId,
     ) !bool {
         if (subtree_root_fid == candidate_fid) return true;
-        if (self.external_mod_files.count() == 0) return false;
+        const root_pkg = self.symbol_table.getFilePackageId(subtree_root_fid);
+        const cand_pkg = self.symbol_table.getFilePackageId(candidate_fid);
+        if (root_pkg == cand_pkg) {
+            if (root_pkg != .std_core or
+                self.symbol_table.isCoreKernelFile(subtree_root_fid) ==
+                    self.symbol_table.isCoreKernelFile(candidate_fid))
+            {
+                if (root_pkg == .std_core or
+                    self.package_root_files.get(root_pkg) == subtree_root_fid or
+                    self.root_module_files.count() > 0)
+                {
+                    if (root_pkg == .std_core or self.package_root_files.get(root_pkg) == subtree_root_fid) {
+                        return true;
+                    }
+                    var rm_it = self.root_module_files.valueIterator();
+                    while (rm_it.next()) |rfid_ptr| {
+                        if (rfid_ptr.* == subtree_root_fid) return true;
+                    }
+                }
+            }
+        }
+        if (self.external_mod_files.count() == 0 and self.file_use_edges.count() == 0) return false;
 
         var visited_fids: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer visited_fids.deinit(self.allocator);
@@ -11097,6 +12508,22 @@ pub const CompilerDb = struct {
             if (self.parent_to_child_mods.getPtr(parent_raw)) |child_links| {
                 for (child_links.items) |link| {
                     const child_raw = link.child_fid.asInt();
+                    if (child_raw == candidate_fid.asInt()) return true;
+                    if (!(try visited_fids.getOrPut(self.allocator, child_raw)).found_existing) {
+                        try work_stack.append(self.allocator, child_raw);
+                    }
+                }
+            }
+            if (self.file_use_edges.getPtr(parent_raw)) |use_targets| {
+                for (use_targets.items) |target_fid| {
+                    if (self.symbol_table.getFilePackageId(target_fid) != root_pkg) continue;
+                    if (root_pkg == .std_core and
+                        self.symbol_table.isCoreKernelFile(subtree_root_fid) !=
+                            self.symbol_table.isCoreKernelFile(target_fid))
+                    {
+                        continue;
+                    }
+                    const child_raw = target_fid.asInt();
                     if (child_raw == candidate_fid.asInt()) return true;
                     if (!(try visited_fids.getOrPut(self.allocator, child_raw)).found_existing) {
                         try work_stack.append(self.allocator, child_raw);
@@ -11277,6 +12704,74 @@ pub const CompilerDb = struct {
         return !leaf_idx.isNone() and isSymbolExternallyPublic(&self.symbol_table, leaf_idx);
     }
 
+    /// Checks whether a target/trait type AST `NodeIndex` in an `impl` header is externally `.public` (or a generic param).
+    fn isImplTypeAstExternallyPublic(
+        self: *const CompilerDb,
+        enclosing_file_id: FileId,
+        enclosing_scope: ScopeId,
+        source: []const u8,
+        parsed: *const ParsedCstArtifact,
+        type_ast_node: NodeIndex,
+        generic_names: []const []const u8,
+    ) bool {
+        if (type_ast_node.isNone() or type_ast_node.asInt() >= parsed.ast_arena.countNodes()) return false;
+        const type_cst = parsed.ast_arena.getCstOrigin(type_ast_node);
+        var path_toks: [8]TokenIndex = undefined;
+        var path_len: usize = 0;
+
+        if (!type_cst.isNone() and type_cst.asInt() < parsed.cst_arena.countNodes()) {
+            const c_start: usize = type_cst.asInt();
+            const c_end: usize = @min(
+                c_start + @max(@as(usize, parsed.cst_arena.getNode(type_cst).subtree_size), 1),
+                parsed.cst_arena.countNodes(),
+            );
+            var cur = c_start;
+            while (cur < c_end) {
+                const sub = parsed.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+                if (sub.kind == .type_args and cur > c_start) {
+                    cur += @max(@as(usize, sub.subtree_size), 1);
+                    continue;
+                }
+                if (sub.subtree_size <= 1 and !sub.flags.is_missing_or_injected and
+                    !sub.token.isNone() and sub.token.asInt() < parsed.token_buffer.countTokens())
+                {
+                    const tk = parsed.token_buffer.getToken(sub.token).kind;
+                    if (tk == .lbracket or tk == .pipe) break;
+                    if (tk == .prim_type) return true;
+                    if (isIdentifierTokenKind(tk) and path_len < path_toks.len) {
+                        path_toks[path_len] = sub.token;
+                        path_len += 1;
+                    }
+                }
+                cur += 1;
+            }
+        } else {
+            const main_tok = parsed.ast_arena.getNode(type_ast_node).main_token;
+            if (!main_tok.isNone() and main_tok.asInt() < parsed.token_buffer.countTokens()) {
+                const tk = parsed.token_buffer.getToken(main_tok).kind;
+                if (tk == .prim_type) return true;
+                if (isIdentifierTokenKind(tk)) {
+                    path_toks[0] = main_tok;
+                    path_len = 1;
+                }
+            }
+        }
+
+        if (path_len == 1) {
+            const target_lex = getTokenLexeme(source, &parsed.token_buffer, path_toks[0]);
+            for (generic_names) |g_name| {
+                if (std.mem.eql(u8, g_name, target_lex)) return true;
+            }
+        }
+        return self.isImplTypePathExternallyPublic(
+            enclosing_file_id,
+            enclosing_scope,
+            source,
+            &parsed.token_buffer,
+            path_toks[0..path_len],
+        );
+    }
+
     /// Appends externally `.public` `impl` headers and member signatures/consts into `public_hasher`.
     fn hashImplDeclForPublicCxi(
         self: *CompilerDb,
@@ -11301,11 +12796,6 @@ pub const CompilerDb = struct {
 
         var generic_names: [16][]const u8 = undefined;
         var generic_name_len: usize = 0;
-        var first_path_toks: [8]TokenIndex = undefined;
-        var first_path_len: usize = 0;
-        var target_path_toks: [8]TokenIndex = undefined;
-        var target_path_len: usize = 0;
-        var has_seen_for = false;
         var header_end_pos: usize = end_idx;
 
         var cursor: usize = start_idx + 1;
@@ -11341,11 +12831,9 @@ pub const CompilerDb = struct {
                 cursor = tp_end;
                 continue;
             }
-            if (sub.kind == .type_args or sub.kind == .visibility_modifier or sub.kind == .attribute) {
-                cursor += step_size;
-                continue;
-            }
-            if (sub.kind == .where_clause) {
+            if (sub.kind == .type_args or sub.kind == .visibility_modifier or
+                sub.kind == .attribute or sub.kind == .where_clause or sub.kind == .impl_target_list)
+            {
                 cursor += step_size;
                 continue;
             }
@@ -11359,58 +12847,39 @@ pub const CompilerDb = struct {
                         header_end_pos = cursor;
                         break;
                     }
-                    if (tok_kind == .kw_for) {
-                        has_seen_for = true;
-                        cursor += 1;
-                        continue;
-                    }
-                    if (isIdentifierTokenKind(tok_kind) or tok_kind == .prim_type) {
-                        if (!has_seen_for) {
-                            if (first_path_len < first_path_toks.len) {
-                                first_path_toks[first_path_len] = sub.token;
-                                first_path_len += 1;
-                            }
-                        } else if (target_path_len < target_path_toks.len) {
-                            target_path_toks[target_path_len] = sub.token;
-                            target_path_len += 1;
-                        }
-                    }
                 }
             }
             cursor += 1;
         }
 
-        const check_target_slice = if (has_seen_for)
-            target_path_toks[0..target_path_len]
-        else
-            first_path_toks[0..first_path_len];
-        var is_target_generic_param = false;
-        if (check_target_slice.len == 1) {
-            const target_lex = getTokenLexeme(source, &parsed.token_buffer, check_target_slice[0]);
-            for (generic_names[0..generic_name_len]) |g_name| {
-                if (std.mem.eql(u8, g_name, target_lex)) {
-                    is_target_generic_param = true;
-                    break;
-                }
-            }
-        }
-        const is_target_pub = is_target_generic_param or self.isImplTypePathExternallyPublic(
-            checker.file_id,
-            enclosing_scope,
-            source,
-            &parsed.token_buffer,
-            check_target_slice,
-        );
-        if (!is_target_pub) return;
-
-        const member_ids = symbol_resolver.extractImplMemberItems(&parsed.ast_arena, impl_ast_id);
-        if (has_seen_for) {
-            const is_trait_pub = self.isImplTypePathExternallyPublic(
+        const impl_view = parsed.ast_arena.getImplDeclView(impl_ast_id, parsed.node_extra_end);
+        const target_total = impl_view.countTargets();
+        var has_any_pub_target = false;
+        var t_ord: usize = 0;
+        while (t_ord < target_total) : (t_ord += 1) {
+            if (self.isImplTypeAstExternallyPublic(
                 checker.file_id,
                 enclosing_scope,
                 source,
-                &parsed.token_buffer,
-                first_path_toks[0..first_path_len],
+                parsed,
+                impl_view.getTarget(t_ord),
+                generic_names[0..generic_name_len],
+            )) {
+                has_any_pub_target = true;
+                break;
+            }
+        }
+        if (!has_any_pub_target) return;
+
+        const member_ids = impl_view.members;
+        if (impl_view.isTraitImpl()) {
+            const is_trait_pub = self.isImplTypeAstExternallyPublic(
+                checker.file_id,
+                enclosing_scope,
+                source,
+                parsed,
+                impl_view.trait_node,
+                generic_names[0..generic_name_len],
             );
             if (!is_trait_pub) return;
 
@@ -11509,186 +12978,6 @@ pub const CompilerDb = struct {
         }
     }
 
-    /// Recursively hashes externally `.public` items inside an inline `pub mod` block.
-    fn hashInlinePublicModForCxi(
-        self: *CompilerDb,
-        public_hasher: *StructuralHasher,
-        checker: *TypeChecker,
-        parent_scope: ScopeId,
-        source: []const u8,
-        parsed: *const ParsedCstArtifact,
-        mod_ast_id: NodeIndex,
-        mod_name_sym: SymbolId,
-        mod_name_text: []const u8,
-        depth: u32,
-    ) void {
-        if (depth >= 32) return;
-        var child_scope: ScopeId = .none;
-        if (!parent_scope.isNone() and !mod_name_sym.isNone()) {
-            const mod_sym_idx = self.symbol_table.lookupInScopeDirect(
-                parent_scope,
-                mod_name_sym,
-                symbol_resolver.NamespaceMask.TYPE_OR_VALUE,
-            );
-            if (!mod_sym_idx.isNone()) {
-                child_scope = self.symbol_table.getSymbol(mod_sym_idx).target_scope;
-            }
-        }
-
-        public_hasher.updateU8(0xD1);
-        public_hasher.updateBytes(mod_name_text);
-        var pub_child_count: u32 = 0;
-        const inner_items = symbol_resolver.extractModInnerItems(&parsed.ast_arena, mod_ast_id);
-        for (inner_items) |raw_child_id| {
-            const child_ast_id = NodeIndex.fromInt(raw_child_id);
-            if (child_ast_id.asInt() >= parsed.ast_arena.countNodes()) continue;
-            const child_ast = parsed.ast_arena.getNode(child_ast_id);
-            const child_kind = astTagToItemKind(child_ast.tag) orelse continue;
-            if (child_kind == .test_decl or child_kind == .bench_decl or child_kind == .extern_block) continue;
-            const child_cst = parsed.ast_arena.getCstOrigin(child_ast_id);
-            if (child_kind == .ffi_extern_block) {
-                if (!checker.isCstNodeCfgEnabled(child_cst)) continue;
-                const blk_hdr = parsed.ast_arena.getExternBlockHeader(child_ast_id);
-                const blk_ctx = computeExternBlockContext(source, parsed, child_ast_id, blk_hdr);
-                for (parsed.ast_arena.getExternBlockItems(child_ast_id)) |ext_mem_raw| {
-                    const ext_mem_ast_id = NodeIndex.fromInt(ext_mem_raw);
-                    if (ext_mem_ast_id.asInt() >= parsed.ast_arena.countNodes()) continue;
-                    const ext_mem_ast = parsed.ast_arena.getNode(ext_mem_ast_id);
-                    const ext_mem_kind = astTagToItemKind(ext_mem_ast.tag) orelse continue;
-                    const ext_mem_cst = parsed.ast_arena.getCstOrigin(ext_mem_ast_id);
-                    if (!checker.isCstNodeCfgEnabled(ext_mem_cst)) continue;
-                    var ext_vis = if (ext_mem_kind == .extern_static) blk_sv: {
-                        const sext = parsed.ast_arena.getExternStaticExtra(ext_mem_ast_id);
-                        const avis = externVisToVisibility(sext.flags.visibility);
-                        if (avis != .private) break :blk_sv avis;
-                        break :blk_sv extractItemVisibility(
-                            source,
-                            &parsed.token_buffer,
-                            &parsed.cst_arena,
-                            ext_mem_cst,
-                            ext_mem_ast.main_token,
-                        );
-                    } else extractItemVisibility(
-                        source,
-                        &parsed.token_buffer,
-                        &parsed.cst_arena,
-                        ext_mem_cst,
-                        ext_mem_ast.main_token,
-                    );
-                    if (ext_vis == .private and blk_ctx.visibility != .private) {
-                        ext_vis = blk_ctx.visibility;
-                    }
-                    if (ext_vis != .public) continue;
-                    pub_child_count += 1;
-                    const ext_name = extractItemNameSlice(
-                        source,
-                        &parsed.token_buffer,
-                        &parsed.cst_arena,
-                        ext_mem_kind,
-                        ext_mem_ast.main_token,
-                        ext_mem_cst,
-                    );
-                    public_hasher.updateU8(@backingInt(ext_mem_kind));
-                    public_hasher.updateBytes(ext_name);
-                    if (ext_mem_kind == .extern_static) {
-                        public_hasher.updateFingerprint(computeExternStaticSigFingerprint(
-                            source,
-                            parsed,
-                            ext_mem_ast_id,
-                            ext_mem_cst,
-                            ext_name,
-                            ext_vis,
-                            blk_ctx,
-                        ));
-                    } else {
-                        const ext_body_cst = resolveNestedAstItemBodyCst(
-                            parsed,
-                            ext_mem_kind,
-                            ext_mem_ast,
-                            ext_mem_cst,
-                        );
-                        public_hasher.updateFingerprint(blk_ctx.header_fingerprint);
-                        public_hasher.updateFingerprint(computeItemSignatureFingerprint(
-                            source,
-                            &parsed.token_buffer,
-                            &parsed.cst_arena,
-                            ext_mem_cst,
-                            ext_body_cst,
-                        ));
-                        if (ext_mem_kind == .const_decl) {
-                            public_hasher.updateFingerprint(computeItemBodyFingerprint(
-                                source,
-                                &parsed.token_buffer,
-                                &parsed.cst_arena,
-                                ext_mem_cst,
-                                ext_body_cst,
-                            ));
-                        }
-                    }
-                }
-                continue;
-            }
-            if (child_kind == .impl_decl) {
-                self.hashImplDeclForPublicCxi(public_hasher, checker, child_scope, source, parsed, child_ast_id);
-                continue;
-            }
-            if (!checker.isCstNodeCfgEnabled(child_cst)) continue;
-            const child_vis = extractItemVisibility(
-                source,
-                &parsed.token_buffer,
-                &parsed.cst_arena,
-                child_cst,
-                child_ast.main_token,
-            );
-            if (child_vis != .public) continue;
-
-            pub_child_count += 1;
-            const child_name = extractItemNameSlice(
-                source,
-                &parsed.token_buffer,
-                &parsed.cst_arena,
-                child_kind,
-                child_ast.main_token,
-                child_cst,
-            );
-            if (child_kind == .mod_decl and child_ast.rhs.tag == .extra) {
-                const nested_sym = self.interner.lookup(child_name) orelse .none;
-                self.hashInlinePublicModForCxi(
-                    public_hasher,
-                    checker,
-                    child_scope,
-                    source,
-                    parsed,
-                    child_ast_id,
-                    nested_sym,
-                    child_name,
-                    depth + 1,
-                );
-                continue;
-            }
-            const child_body_cst = resolveNestedAstItemBodyCst(parsed, child_kind, child_ast, child_cst);
-            public_hasher.updateU8(@backingInt(child_kind));
-            public_hasher.updateBytes(child_name);
-            public_hasher.updateFingerprint(computeItemSignatureFingerprint(
-                source,
-                &parsed.token_buffer,
-                &parsed.cst_arena,
-                child_cst,
-                child_body_cst,
-            ));
-            if (child_kind == .const_decl) {
-                public_hasher.updateFingerprint(computeItemBodyFingerprint(
-                    source,
-                    &parsed.token_buffer,
-                    &parsed.cst_arena,
-                    child_cst,
-                    child_body_cst,
-                ));
-            }
-        }
-        public_hasher.updateU32(pub_child_count);
-    }
-
     /// Pending migration of a cached `FnRegionSummary` from a detached `SymbolIndex` to its re-collected slot.
     const SymSummaryMigration = struct {
         /// Previous detached `SymbolIndex.asInt()` key.
@@ -11719,6 +13008,8 @@ pub const CompilerDb = struct {
             _ = try self.parseCst(target_fid);
         }
         const is_target_including_tests = try self.isIncludingTestsForFile(target_fid);
+        self.symbol_table.interner_ref = &self.interner;
+        self.symbol_table.is_ide_lossless_mode = self.is_ide_lossless_mode;
         const is_target_core_allowed = self.isCoreAllowedForFile(target_fid);
         const target_cfg = self.resolveCfgEnvForFile(target_fid, is_target_including_tests);
 
@@ -11746,6 +13037,12 @@ pub const CompilerDb = struct {
             self.allocator,
             target_fid.asInt(),
         );
+        if (self.discovery_diagnostics.getPtr(target_fid.asInt())) |disc_sink| {
+            for (disc_sink.asSlice()) |disc_diag| {
+                sig_sink.emit(disc_diag) catch return error.OutOfMemory;
+            }
+        }
+        self.symbol_table.clearFileUseLeafRecords(target_fid);
         _ = self.symbol_table.file_module_scopes.remove(target_fid.asInt());
         self.symbol_table.clearFileOwnerDefMembers(target_fid);
         self.symbol_table.purgeFileMembersFromPrimInherentScopes(target_fid) catch return error.OutOfMemory;
@@ -11793,6 +13090,8 @@ pub const CompilerDb = struct {
                         cand_sym.member_ordinal == old_sym.member_ordinal and
                         cand_sym.def_id == old_sym.def_id and
                         cand_sym.owner_def_id == old_sym.owner_def_id and
+                        (self.symbol_table.impl_member_target_ord.get(cand_raw) orelse 0) ==
+                            (self.symbol_table.impl_member_target_ord.get(old_raw) orelse 0) and
                         resolveScopeContainerNameId(&self.symbol_table, cand_sym.scope_id) ==
                             resolveScopeContainerNameId(&self.symbol_table, old_sym.scope_id))
                     {
@@ -11826,7 +13125,8 @@ pub const CompilerDb = struct {
             }
             if (!self.cx_stdlib_root_fid.isNone() and target_fid == self.cx_stdlib_root_fid) {
                 self.symbol_table.syncCxPreludeScope(&self.interner, mod_scope) catch return error.OutOfMemory;
-            } else if (pkg_id == .std_core and self.symbol_table.isCoreKernelFile(target_fid)) {
+            }
+            if (pkg_id == .std_core and self.symbol_table.isCoreKernelFile(target_fid)) {
                 if (self.interner.lookup("core")) |core_sym_id| {
                     if (self.root_module_files.get(core_sym_id.asInt()) == target_fid) {
                         try self.symbol_table.named_module_scopes.put(self.allocator, core_sym_id.asInt(), mod_scope);
@@ -11853,6 +13153,293 @@ pub const CompilerDb = struct {
         };
         try self.file_pass1_states.put(self.allocator, target_fid.asInt(), state);
         return state;
+    }
+
+    /// Expands `seed_fids` across realm siblings, `use` importers, and implicit `cx` prelude readers, re-collecting Pass-1 coherently.
+    fn expandAndRecollectAffectedRealms(
+        self: *CompilerDb,
+        seed_fids: []const FileId,
+        skip_fid: FileId,
+        is_skipping_fid: bool,
+        allow_single_file_run: bool,
+    ) QueryError!void {
+        if (seed_fids.len == 0) return;
+        var affected_set: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer affected_set.deinit(self.allocator);
+        var affected_fids: std.ArrayListUnmanaged(FileId) = .empty;
+        defer affected_fids.deinit(self.allocator);
+
+        for (seed_fids) |seed_fid| {
+            if (seed_fid.isNone()) continue;
+            if (!(try affected_set.getOrPut(self.allocator, seed_fid.asInt())).found_existing) {
+                try affected_fids.append(self.allocator, seed_fid);
+            }
+        }
+        if (affected_fids.items.len == 0) return;
+
+        var did_expand = true;
+        while (did_expand) {
+            did_expand = false;
+            var mod_it = self.parent_to_child_mods.iterator();
+            while (mod_it.next()) |mod_kv| {
+                const parent_raw = mod_kv.key_ptr.*;
+                const parent_in = affected_set.contains(parent_raw);
+                for (mod_kv.value_ptr.items) |link| {
+                    const child_raw = link.child_fid.asInt();
+                    const child_in = affected_set.contains(child_raw);
+                    if (parent_in and !child_in) {
+                        try affected_set.put(self.allocator, child_raw, {});
+                        try affected_fids.append(self.allocator, link.child_fid);
+                        did_expand = true;
+                    } else if (child_in and !parent_in) {
+                        try affected_set.put(self.allocator, parent_raw, {});
+                        try affected_fids.append(self.allocator, FileId.fromInt(parent_raw));
+                        did_expand = true;
+                    }
+                }
+            }
+            var edge_it = self.file_use_edges.iterator();
+            while (edge_it.next()) |edge_kv| {
+                const cand_raw = edge_kv.key_ptr.*;
+                if (affected_set.contains(cand_raw)) continue;
+                var imports_affected = false;
+                for (edge_kv.value_ptr.items) |target_fid| {
+                    if (affected_set.contains(target_fid.asInt())) {
+                        imports_affected = true;
+                        break;
+                    }
+                }
+                if (imports_affected) {
+                    try affected_set.put(self.allocator, cand_raw, {});
+                    try affected_fids.append(self.allocator, FileId.fromInt(cand_raw));
+                    did_expand = true;
+                }
+            }
+            if (!self.cx_stdlib_root_fid.isNone() and affected_set.contains(self.cx_stdlib_root_fid.asInt())) {
+                var prel_it = self.source_inputs.keyIterator();
+                while (prel_it.next()) |raw_fid_ptr| {
+                    const cand_raw = raw_fid_ptr.*;
+                    if (cand_raw >= VIRTUAL_C_IMPORT_FILE_ID_BASE or affected_set.contains(cand_raw)) continue;
+                    const cand_fid = FileId.fromInt(cand_raw);
+                    if (self.symbol_table.isCoreKernelFile(cand_fid)) continue;
+                    try affected_set.put(self.allocator, cand_raw, {});
+                    try affected_fids.append(self.allocator, cand_fid);
+                    did_expand = true;
+                }
+            }
+        }
+        if (!allow_single_file_run and affected_fids.items.len <= 1) return;
+
+        std.mem.sort(FileId, affected_fids.items, {}, struct {
+            fn lessThan(_: void, lhs: FileId, rhs: FileId) bool {
+                return lhs.asInt() < rhs.asInt();
+            }
+        }.lessThan);
+
+        var core_realm_files: std.ArrayListUnmanaged(FileId) = .empty;
+        defer core_realm_files.deinit(self.allocator);
+        var std_realm_files: std.ArrayListUnmanaged(FileId) = .empty;
+        defer std_realm_files.deinit(self.allocator);
+        var ext_pkg_ids: std.ArrayListUnmanaged(PackageId) = .empty;
+        defer ext_pkg_ids.deinit(self.allocator);
+        var ext_realm_files: std.ArrayListUnmanaged(FileId) = .empty;
+        defer ext_realm_files.deinit(self.allocator);
+        var root_realm_files: std.ArrayListUnmanaged(FileId) = .empty;
+        defer root_realm_files.deinit(self.allocator);
+
+        for (affected_fids.items) |member_fid| {
+            if (member_fid == skip_fid and is_skipping_fid) continue;
+            const member_pkg = self.symbol_table.getFilePackageId(member_fid);
+            if (self.in_flight_keys.contains(QueryKey.forFile(.resolve_signatures, member_fid).asU64()) and
+                if (self.file_pass1_states.get(member_fid.asInt())) |p1_cur|
+                    p1_cur.has_consumed_pass2
+                else
+                    false)
+            {
+                continue;
+            }
+
+            self.invalidateFileSignatureAndBodyMemos(member_fid);
+            var has_bound_imports_in_scope = false;
+            if (self.file_pass1_states.get(member_fid.asInt())) |p1_chk| {
+                if (!p1_chk.mod_scope.isNone()) {
+                    for (self.symbol_table.getScopeMembers(p1_chk.mod_scope)) |mem_sym_idx| {
+                        if (self.symbol_table.getSymbol(mem_sym_idx).flags.is_imported) {
+                            has_bound_imports_in_scope = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            const has_clean_unconsumed_pass1 = if (self.file_pass1_states.get(member_fid.asInt())) |p1_cur|
+                (!p1_cur.mod_scope.isNone() and
+                    p1_cur.created_revision == self.current_revision and
+                    !p1_cur.has_consumed_pass2 and
+                    !p1_cur.has_resolved_uses and
+                    !has_bound_imports_in_scope)
+            else
+                false;
+            if (!has_clean_unconsumed_pass1) {
+                _ = self.file_pass1_states.remove(member_fid.asInt());
+                _ = try self.ensureFilePass1Collected(member_fid, member_pkg);
+            }
+
+            if (member_pkg == .std_core) {
+                if (self.symbol_table.isCoreKernelFile(member_fid)) {
+                    try core_realm_files.append(self.allocator, member_fid);
+                } else {
+                    try std_realm_files.append(self.allocator, member_fid);
+                }
+            } else if (member_pkg == .root) {
+                try root_realm_files.append(self.allocator, member_fid);
+            } else {
+                try ext_realm_files.append(self.allocator, member_fid);
+                var has_ext_pkg = false;
+                for (ext_pkg_ids.items) |seen_pkg| {
+                    if (seen_pkg == member_pkg) {
+                        has_ext_pkg = true;
+                        break;
+                    }
+                }
+                if (!has_ext_pkg) {
+                    try ext_pkg_ids.append(self.allocator, member_pkg);
+                }
+            }
+        }
+
+        for (affected_fids.items) |parent_fid| {
+            if (self.parent_to_child_mods.getPtr(parent_fid.asInt())) |child_links| {
+                for (child_links.items) |link| {
+                    if (self.symbol_table.file_module_scopes.get(link.child_fid.asInt())) |child_scope| {
+                        if (!child_scope.isNone()) {
+                            try self.symbol_table.bindExternalModuleScope(link.parent_fid, link.mod_sym, child_scope);
+                            if (self.symbol_table.file_module_scopes.get(link.parent_fid.asInt())) |parent_scope| {
+                                if (!parent_scope.isNone()) {
+                                    self.symbol_table.scope_arena.setParentModule(child_scope, parent_scope);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (core_realm_files.items.len > 0) {
+            try self.runFixedPointUseResolutionOnFilesWithBoundSet(core_realm_files.items, .std_core, &affected_set);
+        }
+        if (std_realm_files.items.len > 0) {
+            try self.runFixedPointUseResolutionOnFilesWithBoundSet(std_realm_files.items, .std_core, &affected_set);
+        }
+        if (ext_pkg_ids.items.len > 0) {
+            std.mem.sort(PackageId, ext_pkg_ids.items, {}, struct {
+                fn lessThan(_: void, lhs: PackageId, rhs: PackageId) bool {
+                    return lhs.asInt() < rhs.asInt();
+                }
+            }.lessThan);
+            var pkg_slice_buf: std.ArrayListUnmanaged(FileId) = .empty;
+            defer pkg_slice_buf.deinit(self.allocator);
+            for (ext_pkg_ids.items) |ext_pkg| {
+                pkg_slice_buf.clearRetainingCapacity();
+                for (ext_realm_files.items) |ext_fid| {
+                    if (self.symbol_table.getFilePackageId(ext_fid) == ext_pkg) {
+                        try pkg_slice_buf.append(self.allocator, ext_fid);
+                    }
+                }
+                if (pkg_slice_buf.items.len > 0) {
+                    try self.runFixedPointUseResolutionOnFilesWithBoundSet(
+                        pkg_slice_buf.items,
+                        ext_pkg,
+                        &affected_set,
+                    );
+                }
+            }
+        }
+        if (root_realm_files.items.len > 0) {
+            try self.runFixedPointUseResolutionOnFilesWithBoundSet(root_realm_files.items, .root, &affected_set);
+        }
+    }
+
+    /// Re-collects Pass-1 module scopes across `recollected_fid`'s realm and invalidates downstream importers.
+    fn propagateSingleFileRecollectToImporters(
+        self: *CompilerDb,
+        recollected_fid: FileId,
+        pkg_id: PackageId,
+    ) QueryError!void {
+        _ = pkg_id;
+        try self.expandAndRecollectAffectedRealms(&.{recollected_fid}, .none, false, false);
+    }
+
+    /// Invalidates cached Stage 6–17 signature, body, HIR, MIR, SAST, and diagnostic memos for `member_fid`.
+    fn invalidateFileSignatureAndBodyMemos(self: *CompilerDb, member_fid: FileId) void {
+        _ = self.resolved_signatures.remove(member_fid.asInt());
+        const sig_qkey = QueryKey.forFile(.resolve_signatures, member_fid).asU64();
+        if (!self.in_flight_keys.contains(sig_qkey)) {
+            if (self.memos.getPtr(sig_qkey)) |memo_ptr| {
+                memo_ptr.has_overflowed_deps = true;
+                memo_ptr.verified_at = .initial;
+                memo_ptr.output_fingerprint.low ^= 1;
+            }
+        }
+        const proj_qkey = QueryKey.forFile(.project_file_diagnostics, member_fid).asU64();
+        if (!self.in_flight_keys.contains(proj_qkey)) {
+            if (self.memos.getPtr(proj_qkey)) |memo_ptr| {
+                memo_ptr.has_overflowed_deps = true;
+                memo_ptr.verified_at = .initial;
+                memo_ptr.output_fingerprint.low ^= 1;
+            }
+        }
+        if (self.item_trees.getPtr(member_fid.asInt())) |mtree| {
+            for (mtree.entries) |mentry| {
+                if (mentry.def_id.isNone()) continue;
+                const def_raw = mentry.def_id.asInt();
+                for ([_]QueryStage{
+                    .def_signature,
+                    .typecheck_body,
+                    .verify_sast_mir,
+                    .lower_def_hir,
+                    .build_def_mir,
+                }) |stage_tag| {
+                    const def_qkey = QueryKey.forDef(stage_tag, mentry.def_id).asU64();
+                    if (!self.in_flight_keys.contains(def_qkey)) {
+                        if (self.memos.getPtr(def_qkey)) |memo_ptr| {
+                            memo_ptr.has_overflowed_deps = true;
+                            memo_ptr.verified_at = .initial;
+                            memo_ptr.output_fingerprint.low ^= 1;
+                        }
+                    }
+                }
+                const sast_proj_qkey = QueryKey.forSastSummaryProj(mentry.def_id).asU64();
+                if (!self.in_flight_keys.contains(sast_proj_qkey)) {
+                    if (self.memos.getPtr(sast_proj_qkey)) |memo_ptr| {
+                        memo_ptr.has_overflowed_deps = true;
+                        memo_ptr.verified_at = .initial;
+                        memo_ptr.output_fingerprint.low ^= 1;
+                    }
+                }
+                if (!self.in_flight_keys.contains(QueryKey.forDef(.typecheck_body, mentry.def_id).asU64())) {
+                    if (self.def_side_tables.fetchRemove(def_raw)) |removed_st| {
+                        var side_val = removed_st.value;
+                        side_val.deinit();
+                    }
+                }
+                if (!self.in_flight_keys.contains(QueryKey.forDef(.lower_def_hir, mentry.def_id).asU64())) {
+                    if (self.lowered_def_hirs.fetchRemove(def_raw)) |removed_hir| {
+                        var hir_val = removed_hir.value;
+                        hir_val.deinit();
+                    }
+                }
+                if (!self.in_flight_keys.contains(QueryKey.forDef(.build_def_mir, mentry.def_id).asU64())) {
+                    if (self.built_def_mirs.fetchRemove(def_raw)) |removed_mir| {
+                        var mir_val = removed_mir.value;
+                        mir_val.deinit();
+                    }
+                    if (self.comptime_elab_mirs.fetchRemove(def_raw)) |removed_elab| {
+                        var elab_val = removed_elab.value;
+                        elab_val.deinit();
+                    }
+                }
+            }
+        }
     }
 
     /// Pre-collects Pass-1 module scopes across `root_fid`'s entire `mod` subtree before Pass-2 `use` imports resolve.
@@ -11886,9 +13473,38 @@ pub const CompilerDb = struct {
                     }
                 }
             }
+            if (self.file_use_edges.getPtr(cur_fid.asInt())) |use_targets| {
+                for (use_targets.items) |target_fid| {
+                    if (self.symbol_table.getFilePackageId(target_fid) == pkg_id) {
+                        if (!(try visited.getOrPut(self.allocator, target_fid.asInt())).found_existing) {
+                            try subtree_files.append(self.allocator, target_fid);
+                        }
+                    }
+                }
+            }
         }
+        var src_it = self.source_inputs.keyIterator();
+        while (src_it.next()) |raw_fid_ptr| {
+            const cand_fid = FileId.fromInt(raw_fid_ptr.*);
+            if (cand_fid.asInt() >= VIRTUAL_C_IMPORT_FILE_ID_BASE) continue;
+            if (self.symbol_table.getFilePackageId(cand_fid) != pkg_id) continue;
+            if (pkg_id == .std_core and
+                self.symbol_table.isCoreKernelFile(root_fid) != self.symbol_table.isCoreKernelFile(cand_fid))
+            {
+                continue;
+            }
+            if (!(try visited.getOrPut(self.allocator, cand_fid.asInt())).found_existing) {
+                try subtree_files.append(self.allocator, cand_fid);
+            }
+        }
+        std.mem.sort(FileId, subtree_files.items, {}, struct {
+            fn lessThan(_: void, lhs: FileId, rhs: FileId) bool {
+                return lhs.asInt() < rhs.asInt();
+            }
+        }.lessThan);
 
-        var needs_subtree_recollect = false;
+        var stale_pass1_fids: std.ArrayListUnmanaged(FileId) = .empty;
+        defer stale_pass1_fids.deinit(self.allocator);
         for (subtree_files.items) |member_fid| {
             var has_matching_pass1 = false;
             const has_current_rev_pass1 = if (self.file_pass1_states.get(member_fid.asInt())) |p1_cur|
@@ -11917,113 +13533,119 @@ pub const CompilerDb = struct {
             if (!has_matching_pass1 or
                 (member_fid == caller_fid and !is_skipping_caller_pass1 and !has_current_rev_pass1))
             {
-                needs_subtree_recollect = true;
+                try stale_pass1_fids.append(self.allocator, member_fid);
             }
         }
 
-        if (needs_subtree_recollect) {
-            for (subtree_files.items) |member_fid| {
-                const already_collected_in_rev = if (self.file_pass1_states.get(member_fid.asInt())) |p1_prev|
-                    (!p1_prev.mod_scope.isNone() and p1_prev.created_revision == self.current_revision)
-                else
-                    false;
-                const is_other_in_pass2 = if (member_fid != caller_fid)
-                    if (self.file_pass1_states.get(member_fid.asInt())) |p1_cur|
-                        (!p1_cur.mod_scope.isNone() and p1_cur.has_consumed_pass2 and
-                            self.in_flight_keys.contains(QueryKey.forFile(.resolve_signatures, member_fid).asU64()))
-                    else
-                        false
-                else
-                    false;
-                if (already_collected_in_rev or is_other_in_pass2) continue;
-                _ = try self.ensureFilePass1Collected(member_fid, pkg_id);
-                _ = self.resolved_signatures.remove(member_fid.asInt());
-                const sig_qkey = QueryKey.forFile(.resolve_signatures, member_fid).asU64();
-                if (!self.in_flight_keys.contains(sig_qkey)) {
-                    if (self.memos.getPtr(sig_qkey)) |memo_ptr| {
-                        memo_ptr.has_overflowed_deps = true;
-                        memo_ptr.verified_at = .initial;
-                        memo_ptr.output_fingerprint.low ^= 1;
-                    }
-                }
-                const proj_qkey = QueryKey.forFile(.project_file_diagnostics, member_fid).asU64();
-                if (!self.in_flight_keys.contains(proj_qkey)) {
-                    if (self.memos.getPtr(proj_qkey)) |memo_ptr| {
-                        memo_ptr.has_overflowed_deps = true;
-                        memo_ptr.verified_at = .initial;
-                        memo_ptr.output_fingerprint.low ^= 1;
-                    }
-                }
-                if (self.item_trees.getPtr(member_fid.asInt())) |mtree| {
-                    for (mtree.entries) |mentry| {
-                        if (mentry.def_id.isNone()) continue;
-                        const def_raw = mentry.def_id.asInt();
-                        for ([_]QueryStage{
-                            .def_signature,
-                            .typecheck_body,
-                            .verify_sast_mir,
-                            .lower_def_hir,
-                            .build_def_mir,
-                        }) |st| {
-                            const def_qkey = QueryKey.forDef(st, mentry.def_id).asU64();
-                            if (!self.in_flight_keys.contains(def_qkey)) {
-                                if (self.memos.getPtr(def_qkey)) |memo_ptr| {
-                                    memo_ptr.has_overflowed_deps = true;
-                                    memo_ptr.verified_at = .initial;
-                                    memo_ptr.output_fingerprint.low ^= 1;
-                                }
-                            }
-                        }
-                        const sast_proj_qkey = QueryKey.forSastSummaryProj(mentry.def_id).asU64();
-                        if (!self.in_flight_keys.contains(sast_proj_qkey)) {
-                            if (self.memos.getPtr(sast_proj_qkey)) |memo_ptr| {
-                                memo_ptr.has_overflowed_deps = true;
-                                memo_ptr.verified_at = .initial;
-                                memo_ptr.output_fingerprint.low ^= 1;
-                            }
-                        }
-                        if (!self.in_flight_keys.contains(QueryKey.forDef(.typecheck_body, mentry.def_id).asU64())) {
-                            if (self.def_side_tables.fetchRemove(def_raw)) |removed_st| {
-                                var side_val = removed_st.value;
-                                side_val.deinit();
-                            }
-                        }
-                        if (!self.in_flight_keys.contains(QueryKey.forDef(.lower_def_hir, mentry.def_id).asU64())) {
-                            if (self.lowered_def_hirs.fetchRemove(def_raw)) |removed_hir| {
-                                var hir_val = removed_hir.value;
-                                hir_val.deinit();
-                            }
-                        }
-                        if (!self.in_flight_keys.contains(QueryKey.forDef(.build_def_mir, mentry.def_id).asU64())) {
-                            if (self.built_def_mirs.fetchRemove(def_raw)) |removed_mir| {
-                                var mir_val = removed_mir.value;
-                                mir_val.deinit();
-                            }
-                            if (self.comptime_elab_mirs.fetchRemove(def_raw)) |removed_elab| {
-                                var elab_val = removed_elab.value;
-                                elab_val.deinit();
+        if (stale_pass1_fids.items.len > 0) {
+            try self.expandAndRecollectAffectedRealms(
+                if (mod_links.items.len > 0) subtree_files.items else stale_pass1_fids.items,
+                caller_fid,
+                is_skipping_caller_pass1,
+                true,
+            );
+        } else {
+            for (mod_links.items) |link| {
+                if (self.symbol_table.file_module_scopes.get(link.child_fid.asInt())) |child_scope| {
+                    if (!child_scope.isNone()) {
+                        try self.symbol_table.bindExternalModuleScope(
+                            link.parent_fid,
+                            link.mod_sym,
+                            child_scope,
+                        );
+                        if (self.symbol_table.file_module_scopes.get(link.parent_fid.asInt())) |parent_scope| {
+                            if (!parent_scope.isNone()) {
+                                self.symbol_table.scope_arena.setParentModule(child_scope, parent_scope);
                             }
                         }
                     }
                 }
             }
         }
+    }
 
-        for (mod_links.items) |link| {
-            if (self.symbol_table.file_module_scopes.get(link.child_fid.asInt())) |child_scope| {
-                if (!child_scope.isNone()) {
-                    try self.symbol_table.bindExternalModuleScope(
-                        link.parent_fid,
-                        link.mod_sym,
-                        child_scope,
-                    );
-                    if (self.symbol_table.file_module_scopes.get(link.parent_fid.asInt())) |parent_scope| {
-                        if (!parent_scope.isNone()) {
-                            self.symbol_table.scope_arena.setParentModule(child_scope, parent_scope);
-                        }
+    /// Converges `[Vis] use` bindings across `pkg_files` in up to `MAX_REEXPORT_DEPTH` non-final rounds (`ADR-30C`).
+    fn runFixedPointUseResolutionOnFilesWithBoundSet(
+        self: *CompilerDb,
+        pkg_files: []const FileId,
+        pkg_id: PackageId,
+        already_bound_fids: ?*const std.AutoHashMapUnmanaged(u32, void),
+    ) QueryError!void {
+        if (pkg_files.len == 0) return;
+
+        // Ensure cross-package `use` target modules referenced by `pkg_files` have their Pass-1/signatures ready:
+        for (pkg_files) |member_fid| {
+            if (self.file_use_edges.getPtr(member_fid.asInt())) |use_targets| {
+                const edge_copy = try self.allocator.dupe(FileId, use_targets.items);
+                defer self.allocator.free(edge_copy);
+                for (edge_copy) |target_fid| {
+                    if (self.symbol_table.getFilePackageId(target_fid) == pkg_id) continue;
+                    if (pkg_id == .std_core and self.symbol_table.isCoreKernelFile(member_fid) and
+                        target_fid == self.cx_stdlib_root_fid)
+                    {
+                        continue;
+                    }
+                    if (already_bound_fids) |bound_set| {
+                        if (bound_set.contains(target_fid.asInt())) continue;
+                    }
+                    if (!self.in_flight_keys.contains(QueryKey.forFile(.resolve_signatures, target_fid).asU64())) {
+                        _ = try self.resolveSignatures(target_fid);
                     }
                 }
             }
+        }
+
+        var round_idx: usize = 0;
+        while (round_idx < symbol_resolver.MAX_REEXPORT_DEPTH) : (round_idx += 1) {
+            self.symbol_table.unresolved_use_edges.clearRetainingCapacity();
+            var did_bind_in_round = false;
+
+            for (pkg_files) |member_fid| {
+                const member_tree = try self.extractItemTree(member_fid);
+                if (!member_tree.is_cfg_active) continue;
+                const inp_ptr = self.source_inputs.getPtr(member_fid.asInt()) orelse continue;
+                const par_ptr = self.parsed_artifacts.getPtr(member_fid.asInt()) orelse continue;
+                const is_inc_tests = try self.isIncludingTestsForFile(member_fid);
+                const is_core_ok = self.isCoreAllowedForFile(member_fid);
+                const member_cfg = self.resolveCfgEnvForFile(member_fid, is_inc_tests);
+
+                const was_core_ok = self.symbol_table.is_internal_core;
+                const had_tests = self.symbol_table.is_including_tests;
+                const prev_cfg = self.symbol_table.cfg_env;
+                self.symbol_table.is_internal_core = is_core_ok;
+                self.symbol_table.is_including_tests = is_inc_tests;
+                self.symbol_table.cfg_env = member_cfg;
+                defer {
+                    self.symbol_table.is_internal_core = was_core_ok;
+                    self.symbol_table.is_including_tests = had_tests;
+                    self.symbol_table.cfg_env = prev_cfg;
+                }
+
+                const member_sig_sink = self.sig_diagnostics.getPtr(member_fid.asInt()) orelse
+                    try resetOrCreateDefDiagSink(&self.sig_diagnostics, self.allocator, member_fid.asInt());
+                const newly_bound = symbol_resolver.resolveFileUseImportsPass(
+                    &self.symbol_table,
+                    &self.interner,
+                    member_fid,
+                    inp_ptr.owned_text,
+                    &par_ptr.token_buffer,
+                    &par_ptr.cst_arena,
+                    round_idx == 0,
+                    false,
+                    member_sig_sink,
+                ) catch return error.OutOfMemory;
+                if (newly_bound) did_bind_in_round = true;
+            }
+
+            if (!self.cx_stdlib_root_fid.isNone() and pkg_id == .std_core) {
+                if (self.symbol_table.file_module_scopes.get(self.cx_stdlib_root_fid.asInt())) |cx_mod_sc| {
+                    if (!cx_mod_sc.isNone()) {
+                        self.symbol_table.syncCxPreludeScope(&self.interner, cx_mod_sc) catch
+                            return error.OutOfMemory;
+                    }
+                }
+            }
+            if (!did_bind_in_round) break;
         }
     }
 
@@ -12285,9 +13907,29 @@ pub const CompilerDb = struct {
             }
         }
 
+        // Resolve cross-package `HeaderUseItem` target files referenced directly by `file_id` (`.cxi` cutoff):
+        if (self.file_use_edges.getPtr(file_id.asInt())) |direct_edges| {
+            const edge_copy = try self.allocator.dupe(FileId, direct_edges.items);
+            defer self.allocator.free(edge_copy);
+            for (edge_copy) |target_fid| {
+                if (target_fid == file_id) continue;
+                const target_pkg = self.symbol_table.getFilePackageId(target_fid);
+                if (target_pkg == caller_pkg) continue;
+                if (is_caller_core_kernel and target_fid == self.cx_stdlib_root_fid) continue;
+                if (!self.in_flight_keys.contains(QueryKey.forFile(.resolve_signatures, target_fid).asU64())) {
+                    const target_sigs = try self.resolveSignatures(target_fid);
+                    hasher.updateU32(target_fid.asInt());
+                    hasher.updateFingerprint(target_sigs.public_interface_fingerprint);
+                }
+            }
+        }
+
         var is_eligible_for_sig_reuse = false;
         if (self.resolved_signatures.get(file_id.asInt())) |prev_sigs| {
-            if (prev_sigs.error_count == 0 and prev_sigs.warning_count == 0 and !prev_sigs.module_scope.isNone()) {
+            if (prev_sigs.error_count == 0 and
+                (prev_sigs.warning_count == 0 or self.sig_diagnostics.contains(file_id.asInt())) and
+                !prev_sigs.module_scope.isNone())
+            {
                 if (self.file_pass1_states.get(file_id.asInt())) |existing_p1| {
                     if (existing_p1.mod_scope == prev_sigs.module_scope and
                         Fingerprint128.eql(existing_p1.tree_fingerprint, item_tree_fp) and
@@ -12318,6 +13960,9 @@ pub const CompilerDb = struct {
                     file_id,
                     is_eligible_for_sig_reuse,
                 );
+                if (is_eligible_for_sig_reuse and !self.resolved_signatures.contains(file_id.asInt())) {
+                    is_eligible_for_sig_reuse = false;
+                }
                 if (self.symbol_table.file_module_scopes.get(std_root_fid.asInt())) |std_scope| {
                     if (!std_scope.isNone()) {
                         try self.symbol_table.named_module_scopes.put(self.allocator, std_sym_raw, std_scope);
@@ -12355,7 +14000,22 @@ pub const CompilerDb = struct {
             }
         } else if (caller_pkg != .std_core) {
             const mod_tree_root = self.findExternalModTreeRoot(file_id);
-            if (mod_tree_root != file_id or self.parent_to_child_mods.contains(mod_tree_root.asInt())) {
+            var has_same_pkg_siblings = (mod_tree_root != file_id) or
+                self.parent_to_child_mods.contains(mod_tree_root.asInt()) or
+                self.file_use_edges.contains(file_id.asInt());
+            if (!has_same_pkg_siblings) {
+                var src_check_it = self.source_inputs.keyIterator();
+                while (src_check_it.next()) |raw_fid_ptr| {
+                    const cand_fid = FileId.fromInt(raw_fid_ptr.*);
+                    if (cand_fid != file_id and cand_fid.asInt() < VIRTUAL_C_IMPORT_FILE_ID_BASE and
+                        self.symbol_table.getFilePackageId(cand_fid) == caller_pkg)
+                    {
+                        has_same_pkg_siblings = true;
+                        break;
+                    }
+                }
+            }
+            if (has_same_pkg_siblings) {
                 try self.ensureModuleRootSubtreePass1(
                     mod_tree_root,
                     caller_pkg,
@@ -12380,7 +14040,18 @@ pub const CompilerDb = struct {
             self.source_inputs.contains(file_id.asInt()) and
             self.parsed_artifacts.contains(file_id.asInt()))
         {
+            const had_prior_scope = self.file_sig_sync_states.contains(file_id.asInt()) or
+                self.resolved_signatures.contains(file_id.asInt());
+            const prev_sym_start = if (self.file_pass1_states.get(file_id.asInt())) |prev_p1|
+                prev_p1.sym_start
+            else
+                std.math.maxInt(u32);
             pass1_state = try self.ensureFilePass1Collected(file_id, caller_pkg);
+            if ((prev_sym_start != std.math.maxInt(u32) and pass1_state.sym_start != prev_sym_start) or
+                (prev_sym_start == std.math.maxInt(u32) and had_prior_scope))
+            {
+                try self.propagateSingleFileRecollectToImporters(file_id, caller_pkg);
+            }
             if (self.file_pass1_states.getPtr(file_id.asInt())) |p1_mut| {
                 p1_mut.has_consumed_pass2 = true;
             }
@@ -12417,46 +14088,6 @@ pub const CompilerDb = struct {
         for (stale_ext_keys.items) |stale_ext_key| {
             _ = self.symbol_table.external_module_scopes.remove(stale_ext_key);
         }
-        var mod_entry_idx: usize = 0;
-        while (mod_entry_idx < (try self.extractItemTree(file_id)).entries.len) : (mod_entry_idx += 1) {
-            const entry = (try self.extractItemTree(file_id)).entries[mod_entry_idx];
-            if (entry.kind == .mod_decl) {
-                const ext_key: u64 = (@as(u64, file_id.asInt()) << 32) | @as(u64, entry.name_symbol.asInt());
-                if (self.external_mod_files.get(ext_key)) |child_fid| {
-                    if (child_fid != file_id and
-                        !self.in_flight_keys.contains(QueryKey.forFile(.resolve_signatures, child_fid).asU64()))
-                    {
-                        const child_sigs = try self.resolveSignatures(child_fid);
-                        hasher.updateFingerprint(child_sigs.signatures_fingerprint);
-                        if (!child_sigs.module_scope.isNone()) {
-                            try self.symbol_table.bindExternalModuleScope(
-                                file_id,
-                                entry.name_symbol,
-                                child_sigs.module_scope,
-                            );
-                            if (!self.is_package_graph_mounted and
-                                caller_pkg != .std_core and
-                                !self.symbol_table.configured_pkg_deps.contains(caller_pkg))
-                            {
-                                try self.symbol_table.named_module_scopes.put(
-                                    self.allocator,
-                                    entry.name_symbol.asInt(),
-                                    child_sigs.module_scope,
-                                );
-                            }
-                        }
-                    } else if (self.symbol_table.file_module_scopes.get(child_fid.asInt())) |in_flight_child_scope| {
-                        if (!in_flight_child_scope.isNone()) {
-                            try self.symbol_table.bindExternalModuleScope(
-                                file_id,
-                                entry.name_symbol,
-                                in_flight_child_scope,
-                            );
-                        }
-                    }
-                }
-            }
-        }
 
         // Fast-path Early Cutoff reuse when `file_id`'s `tree_fingerprint` and all upstream signature inputs match:
         if (is_eligible_for_sig_reuse) {
@@ -12481,6 +14112,7 @@ pub const CompilerDb = struct {
             }
             if (self.source_inputs.contains(file_id.asInt()) and self.parsed_artifacts.contains(file_id.asInt())) {
                 pass1_state = try self.ensureFilePass1Collected(file_id, caller_pkg);
+                try self.propagateSingleFileRecollectToImporters(file_id, caller_pkg);
                 if (self.file_pass1_states.getPtr(file_id.asInt())) |p1_mut| {
                     p1_mut.has_consumed_pass2 = true;
                 }
@@ -12494,6 +14126,22 @@ pub const CompilerDb = struct {
                     }
                 }
             }
+        }
+
+        // Ensure implicit `core` / `cx` prelude roots have completed Pass-2 before post-order submodules resolve:
+        for (root_mod_syms.items) |root_sym_raw| {
+            const root_fid = self.root_module_files.get(root_sym_raw) orelse continue;
+            if (root_fid == file_id) continue;
+            if (is_caller_core_kernel and !self.cx_stdlib_root_fid.isNone() and root_fid == self.cx_stdlib_root_fid) {
+                continue;
+            }
+            const root_sig_qkey = QueryKey.forFile(.resolve_signatures, root_fid).asU64();
+            if (!self.resolved_signatures.contains(root_fid.asInt()) and !self.in_flight_keys.contains(root_sig_qkey)) {
+                _ = try self.resolveSignatures(root_fid);
+            }
+        }
+        if (self.file_pass1_states.get(file_id.asInt())) |refreshed_p1| {
+            pass1_state = refreshed_p1;
         }
 
         // Run Phase 4 `use` resolution and signature type resolution for `file_id`:
@@ -12519,21 +14167,10 @@ pub const CompilerDb = struct {
                     try resetOrCreateDefDiagSink(&self.sig_diagnostics, self.allocator, file_id.asInt());
                 const sym_start = pass1_state.sym_start;
                 const sym_end = pass1_state.sym_end;
-                const sync_entries = (try self.extractItemTree(file_id)).entries;
 
                 if (!mod_scope.isNone()) {
                     if (self.package_root_files.get(caller_pkg) == file_id) {
                         try self.symbol_table.setPackageRootScope(caller_pkg, mod_scope);
-                    }
-                    // Link `parent_module` for both external child modules and any already-resolved parent file:
-                    for (sync_entries) |entry| {
-                        if (entry.kind == .mod_decl) {
-                            const ext_key: u64 = (@as(u64, file_id.asInt()) << 32) |
-                                @as(u64, entry.name_symbol.asInt());
-                            if (self.symbol_table.external_module_scopes.get(ext_key)) |child_mod_scope| {
-                                self.symbol_table.scope_arena.setParentModule(child_mod_scope, mod_scope);
-                            }
-                        }
                     }
                     var parent_ext_iter = self.external_mod_files.iterator();
                     while (parent_ext_iter.next()) |ext_kv| {
@@ -12559,16 +14196,21 @@ pub const CompilerDb = struct {
                     }
                 }
 
-                if (!pass1_state.has_resolved_uses) {
-                    symbol_resolver.resolveFileUseImports(
+                if (!pass1_state.has_resolved_uses and (try self.extractItemTree(file_id)).is_cfg_active) {
+                    _ = symbol_resolver.resolveFileUseImportsPass(
                         &self.symbol_table,
                         &self.interner,
                         file_id,
                         input_ptr.owned_text,
                         &parsed_ptr.token_buffer,
                         &parsed_ptr.cst_arena,
+                        false,
+                        true,
                         sig_sink,
                     ) catch return error.OutOfMemory;
+                    if (self.file_pass1_states.getPtr(file_id.asInt())) |p1_mut| {
+                        p1_mut.has_resolved_uses = true;
+                    }
                 }
 
                 const can_borrow_sig_scratch = !self.is_tc_scratch_in_use;
@@ -12620,7 +14262,13 @@ pub const CompilerDb = struct {
                     return error.MissingSourceInput;
                 const post_parsed_ptr = self.parsed_artifacts.getPtr(file_id.asInt()) orelse
                     return error.MissingSourceInput;
-                const latest_entries = (try self.extractItemTree(file_id)).entries;
+                const latest_tree = try self.extractItemTree(file_id);
+                const file_mod_stem = self.symbol_table.getFileModStem(file_id);
+                const is_jailed_internal_file = symbol_resolver.findInternalJailOwnerPrefix(file_mod_stem) != null;
+                const latest_entries = if (latest_tree.is_cfg_active and !is_jailed_internal_file)
+                    latest_tree.entries
+                else
+                    &[_]ItemTreeEntry{};
                 for (latest_entries) |entry| {
                     if (entry.kind == .impl_decl) {
                         self.hashImplDeclForPublicCxi(
@@ -12636,37 +14284,6 @@ pub const CompilerDb = struct {
                     if (!entry.isPublicOutsidePkg()) continue;
                     if (!checker.isCstNodeCfgEnabled(entry.cst_node)) continue;
                     public_count += 1;
-
-                    if (entry.kind == .mod_decl) {
-                        const is_inline_mod = !entry.ast_node.isNone() and
-                            entry.ast_node.asInt() < post_parsed_ptr.ast_arena.countNodes() and
-                            post_parsed_ptr.ast_arena.getNode(entry.ast_node).rhs.tag == .extra;
-                        if (is_inline_mod) {
-                            self.hashInlinePublicModForCxi(
-                                &public_cxi_hasher,
-                                &checker,
-                                mod_scope,
-                                post_input_ptr.owned_text,
-                                post_parsed_ptr,
-                                entry.ast_node,
-                                entry.name_symbol,
-                                entry.name_text,
-                                0,
-                            );
-                        } else {
-                            public_cxi_hasher.updateU8(@backingInt(entry.kind));
-                            public_cxi_hasher.updateBytes(entry.name_text);
-                            public_cxi_hasher.updateFingerprint(entry.signature_fingerprint);
-                            const ext_key: u64 = (@as(u64, file_id.asInt()) << 32) |
-                                @as(u64, entry.name_symbol.asInt());
-                            if (self.external_mod_files.get(ext_key)) |child_fid| {
-                                if (self.resolved_signatures.get(child_fid.asInt())) |child_sigs| {
-                                    public_cxi_hasher.updateFingerprint(child_sigs.public_interface_fingerprint);
-                                }
-                            }
-                        }
-                        continue;
-                    }
 
                     public_cxi_hasher.updateU8(@backingInt(entry.kind));
                     public_cxi_hasher.updateBytes(entry.name_text);
@@ -13050,8 +14667,24 @@ pub const CompilerDb = struct {
                     }
                 }
                 if (self.symbol_table.owner_def_members.getPtr(entry.def_id.asInt())) |mem_list| {
+                    const opt_live_impl_view: ?syntax_arenas.ImplDeclView = if (entry.kind == .impl_decl and
+                        !entry.ast_node.isNone() and entry.ast_node.asInt() < parsed_ptr.ast_arena.countNodes())
+                        parsed_ptr.ast_arena.getImplDeclView(entry.ast_node, parsed_ptr.node_extra_end)
+                    else
+                        null;
                     for (mem_list.items) |mem_idx| {
                         if (mem_idx.isNone() or mem_idx.asInt() >= self.symbol_table.countSymbols()) continue;
+                        if (opt_live_impl_view) |live_impl_view| {
+                            if (self.symbol_table.impl_member_target_ord.get(mem_idx.asInt())) |t_ord| {
+                                if (t_ord < live_impl_view.countTargets()) {
+                                    self.symbol_table.impl_member_target_node.put(
+                                        self.symbol_table.allocator,
+                                        mem_idx.asInt(),
+                                        live_impl_view.getTarget(t_ord),
+                                    ) catch return error.OutOfMemory;
+                                }
+                            }
+                        }
                         const mem_rec = self.symbol_table.getSymbol(mem_idx).*;
                         if (mem_rec.flags.is_builtin or mem_rec.decl_span.file_id != file_id) continue;
                         if (findMemberIdentSpanInOwnerCst(
@@ -13405,23 +15038,95 @@ pub const CompilerDb = struct {
         var core_root: FileId = .none;
         var std_root: FileId = .none;
         var pkg_root: FileId = .none;
-        if (pkg_id == .std_core) {
-            if (self.interner.lookup("core")) |core_sym| {
-                core_root = self.root_module_files.get(core_sym.asInt()) orelse .none;
-            }
-            if (!self.cx_stdlib_root_fid.isNone() and !self.symbol_table.isCoreKernelFile(file_id)) {
-                std_root = self.cx_stdlib_root_fid;
-            }
-        } else {
+        if (self.interner.lookup("core")) |core_sym| {
+            core_root = self.root_module_files.get(core_sym.asInt()) orelse .none;
+        }
+        if (!self.cx_stdlib_root_fid.isNone() and !self.symbol_table.isCoreKernelFile(file_id)) {
+            std_root = self.cx_stdlib_root_fid;
+        }
+        if (pkg_id != .std_core) {
             pkg_root = self.package_root_files.get(pkg_id) orelse .none;
         }
         try self.ensureSingleRootSignatureCurrent(core_root, file_id);
         try self.ensureSingleRootSignatureCurrent(std_root, file_id);
         try self.ensureSingleRootSignatureCurrent(pkg_root, file_id);
+
+        // Ensure reachable `use` target modules invalidated by sibling Pass-1 re-collection converge with `file_id`:
+        var dep_queue: std.ArrayListUnmanaged(FileId) = .empty;
+        defer dep_queue.deinit(self.allocator);
+        if (self.file_use_edges.contains(file_id.asInt()) or (!std_root.isNone() and std_root != file_id)) {
+            var visited_deps: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            defer visited_deps.deinit(self.allocator);
+            try visited_deps.put(self.allocator, file_id.asInt(), {});
+            if (!std_root.isNone() and std_root != file_id and
+                !(try visited_deps.getOrPut(self.allocator, std_root.asInt())).found_existing)
+            {
+                try dep_queue.append(self.allocator, std_root);
+            }
+            if (self.file_use_edges.getPtr(file_id.asInt())) |root_edges| {
+                for (root_edges.items) |dep_fid| {
+                    if (!dep_fid.isNone() and
+                        !(try visited_deps.getOrPut(self.allocator, dep_fid.asInt())).found_existing)
+                    {
+                        try dep_queue.append(self.allocator, dep_fid);
+                    }
+                }
+            }
+            var q_head: usize = 0;
+            while (q_head < dep_queue.items.len) : (q_head += 1) {
+                const dep_fid = dep_queue.items[q_head];
+                if (self.file_use_edges.getPtr(dep_fid.asInt())) |sub_edges| {
+                    for (sub_edges.items) |sub_fid| {
+                        if (!sub_fid.isNone() and
+                            !(try visited_deps.getOrPut(self.allocator, sub_fid.asInt())).found_existing)
+                        {
+                            try dep_queue.append(self.allocator, sub_fid);
+                        }
+                    }
+                }
+            }
+            var rev_idx = dep_queue.items.len;
+            while (rev_idx > 0) {
+                rev_idx -= 1;
+                const dep_fid = dep_queue.items[rev_idx];
+                const dep_sig_qkey = QueryKey.forFile(.resolve_signatures, dep_fid).asU64();
+                const is_already_current = self.resolved_signatures.contains(dep_fid.asInt()) and
+                    if (self.memos.get(dep_sig_qkey)) |dep_memo|
+                        dep_memo.verified_at == self.current_revision
+                    else
+                        false;
+                if (!is_already_current and !self.in_flight_keys.contains(dep_sig_qkey)) {
+                    _ = try self.resolveSignatures(dep_fid);
+                }
+            }
+        }
+
         _ = try self.resolveSignatures(file_id);
         try self.ensureSingleRootSignatureCurrent(core_root, file_id);
         try self.ensureSingleRootSignatureCurrent(std_root, file_id);
         try self.ensureSingleRootSignatureCurrent(pkg_root, file_id);
+
+        var converge_round: u8 = 0;
+        while (converge_round < 4) : (converge_round += 1) {
+            var did_reresolve = false;
+            var rev_idx = dep_queue.items.len;
+            while (rev_idx > 0) {
+                rev_idx -= 1;
+                const dep_fid = dep_queue.items[rev_idx];
+                const dep_sig_qkey = QueryKey.forFile(.resolve_signatures, dep_fid).asU64();
+                if (!self.resolved_signatures.contains(dep_fid.asInt()) and
+                    !self.in_flight_keys.contains(dep_sig_qkey))
+                {
+                    _ = try self.resolveSignatures(dep_fid);
+                    did_reresolve = true;
+                }
+            }
+            if (!self.resolved_signatures.contains(file_id.asInt())) {
+                _ = try self.resolveSignatures(file_id);
+                did_reresolve = true;
+            }
+            if (!did_reresolve) break;
+        }
     }
 
     /// Stage 8 implementation: type-checks `def_id`'s body in isolation from sibling definitions.
@@ -14071,7 +15776,7 @@ pub const CompilerDb = struct {
             const sym_rec = self.symbol_table.getSymbol(sym_idx).*;
             if (sym_rec.def_id.isNone() and !sym_rec.owner_def_id.isNone()) {
                 return self.sast_owner_method_summaries.get(
-                    packOwnerMethodSummaryKey(&self.symbol_table, sym_rec.owner_def_id, sym_rec),
+                    packOwnerMethodSummaryKey(&self.symbol_table, sym_rec.owner_def_id, sym_idx, sym_rec),
                 );
             }
         }
@@ -14825,7 +16530,7 @@ pub const CompilerDb = struct {
                             if (slot_sym_rec.def_id.isNone() and !slot_sym_rec.owner_def_id.isNone()) {
                                 try self.sast_owner_method_summaries.put(
                                     self.allocator,
-                                    packOwnerMethodSummaryKey(&self.symbol_table, slot_sym_rec.owner_def_id, slot_sym_rec),
+                                    packOwnerMethodSummaryKey(&self.symbol_table, slot_sym_rec.owner_def_id, slot_sym, slot_sym_rec),
                                     slot_sum,
                                 );
                             }
@@ -14843,6 +16548,8 @@ pub const CompilerDb = struct {
                                         cur_sym.name == stale_sym.name and
                                         cur_sym.member_ordinal == stale_sym.member_ordinal and
                                         cur_sym.owner_def_id == def_id and
+                                        (self.symbol_table.impl_member_target_ord.get(cur_raw) orelse 0) ==
+                                            (self.symbol_table.impl_member_target_ord.get(slot_sym.asInt()) orelse 0) and
                                         resolveScopeContainerNameId(&self.symbol_table, cur_sym.scope_id) ==
                                             resolveScopeContainerNameId(&self.symbol_table, stale_sym.scope_id))
                                     {
@@ -17362,7 +19069,7 @@ pub const CompilerDb = struct {
                 if (lf.subtree_size > 1 or lf.flags.is_missing_or_injected or
                     lf.token.isNone() or lf.token.asInt() >= tok_count) continue;
                 const tk = scan_parsed.token_buffer.getToken(lf.token).kind;
-                if (tk == .lparen or tk == .lbracket or tk == .lbrace or tk == .pipe_gt) break;
+                if (tk == .lparen or tk == .lbracket or tk == .lbrace) break;
                 if (tk == .dot and !first_id_tok.isNone()) saw_dot_between = true;
                 if (symbol_resolver.isIdentifierToken(tk)) {
                     if (first_id_tok.isNone()) first_id_tok = lf.token;
@@ -17471,15 +19178,15 @@ pub const CompilerDb = struct {
         scan_files: []const FileId,
         skip_fid: ?FileId,
     ) QueryError!void {
-        const sym_total = self.symbol_table.countSymbols();
         for (scan_files) |scan_fid| {
             if (skip_fid != null and scan_fid == skip_fid.?) continue;
             if (self.symbol_table.getFilePackageId(scan_fid) != pkg_id) continue;
+            _ = try self.resolveSignatures(scan_fid);
             try self.ensureFreshSignatureAstAndSideTables(scan_fid);
             const scan_src = self.getSourceText(scan_fid) catch continue;
             const scan_parsed = self.parsed_artifacts.getPtr(scan_fid.asInt()) orelse continue;
             const tok_count = scan_parsed.token_buffer.countTokens();
-            const file_mod_sc = self.symbol_table.file_module_scopes.get(scan_fid.asInt()) orelse .none;
+            var file_mod_sc = self.symbol_table.file_module_scopes.get(scan_fid.asInt()) orelse .none;
 
             // [2a] Replay `pub use` / `pub(pkg) use` re-exports and `use` prefix module chains in `scan_fid`:
             if (!file_mod_sc.isNone()) {
@@ -17597,9 +19304,12 @@ pub const CompilerDb = struct {
             const ast_total: u32 = @intCast(scan_parsed.ast_arena.countNodes());
             for (scan_tree.entries) |entry| {
                 if (entry.kind == .use_decl) continue;
+                const st_ptr = (try self.getDefSideTables(entry.def_id)) orelse continue;
+                file_mod_sc = self.symbol_table.file_module_scopes.get(scan_fid.asInt()) orelse .none;
+                const cur_sym_total = self.symbol_table.countSymbols();
                 var caller_scope = file_mod_sc;
                 if (self.symbol_table.def_to_symbol.get(entry.def_id.asInt())) |def_sym| {
-                    if (!def_sym.isNone() and def_sym.asInt() < sym_total) {
+                    if (!def_sym.isNone() and def_sym.asInt() < cur_sym_total) {
                         const ds = self.symbol_table.getSymbol(def_sym).*;
                         if (ds.kind == .module_sym and !ds.target_scope.isNone() and
                             ds.target_scope.asInt() < self.symbol_table.scope_arena.countScopes() and
@@ -17622,7 +19332,6 @@ pub const CompilerDb = struct {
                     }
                 }
 
-                const st_ptr = (try self.getDefSideTables(entry.def_id)) orelse continue;
                 const ast_lim = @min(st_ptr.ast_end, ast_total);
                 var ast_raw = st_ptr.ast_start;
                 while (ast_raw < ast_lim) : (ast_raw += 1) {
@@ -17642,7 +19351,7 @@ pub const CompilerDb = struct {
                         const st_n = self.type_pool.getNode(st_ty);
                         if (st_n.tag == .struct_ty or st_n.tag == .union_ty or st_n.tag == .bit_field_ty) {
                             const nom_sym = SymbolIndex.fromInt(st_n.rhs);
-                            if (!nom_sym.isNone() and nom_sym.asInt() < sym_total) {
+                            if (!nom_sym.isNone() and nom_sym.asInt() < cur_sym_total) {
                                 const nom_scope = self.symbol_table.getSymbol(nom_sym).target_scope;
                                 const sc_cst = scan_parsed.ast_arena.getCstOrigin(aid);
                                 if (!nom_scope.isNone() and !sc_cst.isNone() and sc_cst.asInt() < scan_parsed.cst_arena.countNodes()) {
@@ -17735,7 +19444,7 @@ pub const CompilerDb = struct {
                     for (ikv.value_ptr.holes) |hole| {
                         if (!hole.expr_type_id.isError()) self.replayTypeNominalUsage(caller_scope, hole.expr_type_id, 0);
                         for (hole.tokens) |htok| {
-                            if (htok.byte_len == 0 or htok.symbol_index.isNone() or htok.symbol_index.asInt() >= sym_total) continue;
+                            if (htok.byte_len == 0 or htok.symbol_index.isNone() or htok.symbol_index.asInt() >= cur_sym_total) continue;
                             const hs: usize = @min(@as(usize, fmt_base +| htok.rel_byte), scan_src.len);
                             const he: usize = @min(@as(usize, fmt_base +| htok.rel_byte +| htok.byte_len), scan_src.len);
                             const h_lex = scan_src[hs..he];
@@ -17863,6 +19572,15 @@ pub const CompilerDb = struct {
                     Fingerprint128.ZERO;
                 if (!Fingerprint128.eql(src_fp, synced_sig_fp)) {
                     _ = try self.computeResolveSignatures(file_id);
+                    if (self.file_use_edges.getPtr(file_id.asInt())) |direct_edges| {
+                        const edge_copy = try self.allocator.dupe(FileId, direct_edges.items);
+                        defer self.allocator.free(edge_copy);
+                        for (edge_copy) |dep_fid| {
+                            if (!dep_fid.isNone() and !self.resolved_signatures.contains(dep_fid.asInt())) {
+                                _ = try self.resolveSignatures(dep_fid);
+                            }
+                        }
+                    }
                     tree_view = try self.extractItemTree(file_id);
                 }
             }
@@ -17873,7 +19591,6 @@ pub const CompilerDb = struct {
             def_id: DefId,
             kind: ItemKind,
             cst_node: CstNodeIndex,
-            is_inline_mod: bool = false,
             has_body_errors: bool = false,
             body_origin_start: u32 = 0,
             body_delta: i64 = 0,
@@ -17883,17 +19600,10 @@ pub const CompilerDb = struct {
         var def_snaps = self.allocator.alloc(DefCheckSnap, tree_view.entries.len) catch return error.OutOfMemory;
         defer if (def_snaps.len > 0) self.allocator.free(def_snaps);
         for (tree_view.entries, 0..) |entry, i| {
-            const is_inline_mod = entry.kind == .mod_decl and
-                if (self.parsed_artifacts.getPtr(file_id.asInt())) |pp|
-                    (!entry.ast_node.isNone() and entry.ast_node.asInt() < pp.ast_arena.countNodes() and
-                        pp.ast_arena.getNode(entry.ast_node).rhs.tag == .extra)
-                else
-                    false;
             def_snaps[i] = .{
                 .def_id = entry.def_id,
                 .kind = entry.kind,
                 .cst_node = entry.cst_node,
-                .is_inline_mod = is_inline_mod,
             };
         }
 
@@ -17936,11 +19646,13 @@ pub const CompilerDb = struct {
                 }
             }
             if (self.fileNeedsSiblingLintSweep(file_id, pkg_id, eff_rules, has_w0201_cand)) {
+                const file_is_core = pkg_id == .std_core and self.symbol_table.isCoreKernelFile(file_id);
                 var src_it = self.source_inputs.keyIterator();
                 while (src_it.next()) |raw_fid_ptr| {
                     const sib_fid = FileId.fromInt(raw_fid_ptr.*);
                     if (sib_fid.asInt() >= VIRTUAL_C_IMPORT_FILE_ID_BASE) continue;
                     if (self.symbol_table.getFilePackageId(sib_fid) != pkg_id) continue;
+                    if (pkg_id == .std_core and self.symbol_table.isCoreKernelFile(sib_fid) != file_is_core) continue;
                     pkg_files.append(self.allocator, sib_fid) catch return error.OutOfMemory;
                 }
                 std.mem.sort(FileId, pkg_files.items, {}, struct {
@@ -17965,13 +19677,26 @@ pub const CompilerDb = struct {
                             _ = try self.typecheckBody(sib_entry.def_id);
                         }
                     }
+                    if (!self.resolved_signatures.contains(file_id.asInt())) {
+                        _ = try self.resolveSignatures(file_id);
+                        for (def_snaps) |*snap| {
+                            const refreshed_body = try self.typecheckBody(snap.def_id);
+                            snap.has_body_errors = refreshed_body.error_count > 0;
+                        }
+                        sib_cache_key = self.computeSiblingUsageCacheKey(
+                            file_id,
+                            pkg_id,
+                            pkg_files.items,
+                            tree_view.tree_fingerprint,
+                        );
+                    }
                 }
             }
         }
 
         for (def_snaps) |*snap| {
             const can_run_sast = !has_parse_errs and !snap.has_body_errors and
-                (snap.kind != .mod_decl or snap.is_inline_mod) and snap.kind != .use_decl and
+                snap.kind != .file_cfg_decl and snap.kind != .use_decl and
                 snap.kind != .trait_decl and snap.kind != .type_alias_decl and
                 snap.kind != .extern_static and snap.kind != .ffi_extern_block;
             if (can_run_sast) {
@@ -18136,6 +19861,31 @@ pub const CompilerDb = struct {
             }
         }
 
+        if (!has_parse_errs and proj_sink.error_count == 0 and pkg_id != .none and pkg_id != .std_core) {
+            var cxi_pkg_files: std.ArrayListUnmanaged(FileId) = .empty;
+            defer cxi_pkg_files.deinit(self.allocator);
+            var cxi_src_it = self.source_inputs.keyIterator();
+            while (cxi_src_it.next()) |raw_fid_ptr| {
+                const cand_fid = FileId.fromInt(raw_fid_ptr.*);
+                if (cand_fid.asInt() >= VIRTUAL_C_IMPORT_FILE_ID_BASE) continue;
+                if (self.symbol_table.getFilePackageId(cand_fid) != pkg_id) continue;
+                cxi_pkg_files.append(self.allocator, cand_fid) catch return error.OutOfMemory;
+            }
+            for (cxi_pkg_files.items) |sib_fid| {
+                if (sib_fid != file_id and !self.resolved_signatures.contains(sib_fid.asInt())) {
+                    _ = try self.resolveSignatures(sib_fid);
+                }
+            }
+            symbol_resolver.emitPackagePublicSignatureLeakErrorsForFile(
+                &self.symbol_table,
+                &self.type_pool,
+                pkg_id,
+                cxi_pkg_files.items,
+                file_id,
+                proj_sink,
+            ) catch return error.OutOfMemory;
+        }
+
         // Run Step 3A single-pass symbol, import, and package-visibility sweeps (`W0103`, `W0402`, `W0404`, `W0406`):
         if (is_lint_target) {
             try self.recomputeLiveSymbolUsageForFile(file_id, pkg_id, pkg_files.items, sib_cache_key);
@@ -18166,7 +19916,11 @@ pub const CompilerDb = struct {
                         &sym_sweep_sink,
                     ) catch return error.OutOfMemory;
                 }
-                if (eff_rules.isEnabled(.unused_binding) and !has_any_file_errors) {
+                const is_file_cfg_active = if (self.extractItemTree(file_id) catch null) |it_ptr|
+                    it_ptr.is_cfg_active
+                else
+                    true;
+                if (eff_rules.isEnabled(.unused_binding) and !has_any_file_errors and is_file_cfg_active) {
                     symbol_resolver.emitFileUnusedPrivateItemWarnings(
                         &self.symbol_table,
                         &self.interner,
@@ -19453,11 +21207,46 @@ pub const CompilerDb = struct {
 
         for (pkg_files) |pkg_fid| {
             _ = try self.parseCst(pkg_fid);
+            const item_tree = try self.extractItemTree(pkg_fid);
             _ = try self.resolveSignatures(pkg_fid);
             const eff_cfg = self.resolveCfgEnvForFile(pkg_fid, try self.isIncludingTestsForFile(pkg_fid));
 
             if (self.source_inputs.getPtr(pkg_fid.asInt())) |inp_ptr| {
-                if (self.parsed_artifacts.getPtr(pkg_fid.asInt())) |parsed_ptr| {
+                if (!item_tree.is_cfg_active) {
+                    var full_inactive = ParsedCstArtifact.init(self.allocator);
+                    defer full_inactive.deinit();
+                    const parsed_ok = if (parser.parseSourceWithOptions(
+                        inp_ptr.owned_text,
+                        pkg_fid,
+                        &full_inactive.token_buffer,
+                        &full_inactive.cst_arena,
+                        &full_inactive.ast_arena,
+                        &full_inactive.diagnostics,
+                        &self.interner,
+                        .{},
+                    )) |_| true else |_| false;
+                    if (parsed_ok) {
+                        const file_inactive = symbol_resolver.scanFileInactiveCfgCapabilitiesWithMode(
+                            &eff_cfg,
+                            pkg_fid,
+                            inp_ptr.owned_text,
+                            &full_inactive.token_buffer,
+                            &full_inactive.cst_arena,
+                            true,
+                        );
+                        inactive_agg.all_inactive_caps_bits |= file_inactive.all_inactive_caps_bits;
+                        inactive_agg.pub_inactive_caps_bits |= file_inactive.pub_inactive_caps_bits;
+                        inactive_agg.link_ambient_inactive_caps_bits |= file_inactive.link_ambient_inactive_caps_bits;
+                        if (file_inactive.has_pub_inactive_cfg_items) {
+                            inactive_agg.has_pub_inactive_cfg_items = true;
+                        }
+                        if (inactive_agg.first_inactive_cap_span.file_id.isNone() and
+                            !file_inactive.first_inactive_cap_span.file_id.isNone())
+                        {
+                            inactive_agg.first_inactive_cap_span = file_inactive.first_inactive_cap_span;
+                        }
+                    }
+                } else if (self.parsed_artifacts.getPtr(pkg_fid.asInt())) |parsed_ptr| {
                     const file_inactive = symbol_resolver.scanFileInactiveCfgCapabilities(
                         &eff_cfg,
                         pkg_fid,
@@ -19655,6 +21444,20 @@ pub const CompilerDb = struct {
             }
 
             if (!is_ext_surface) continue;
+            const decl_mod_stem = self.symbol_table.getFileModStem(sym.decl_span.file_id);
+            const is_jailed_or_unexported = (symbol_resolver.findInternalJailOwnerPrefix(decl_mod_stem) != null) or
+                if (self.symbol_table.package_export_globs.get(pkg_id)) |globs| blk_exp: {
+                    if (decl_mod_stem.len == 0) break :blk_exp false;
+                    var matched_any = false;
+                    for (globs) |glob_pat| {
+                        if (glob_pat.matchesPath(decl_mod_stem)) {
+                            matched_any = true;
+                            break;
+                        }
+                    }
+                    break :blk_exp !matched_any;
+                } else false;
+            if (is_jailed_or_unexported) continue;
             const vpath = if (self.vfs_source_map) |vmap| vmap.getFilePath(sym.decl_span.file_id) else "";
             var path_hasher = std.hash.Wyhash.init(0);
             path_hasher.update(vpath);
@@ -20402,8 +22205,8 @@ pub fn collectModuleDevTypeRecords(
 // ------------------- Fingerprinting & Keys --------------------
 
 test "test_fingerprint128_wyhash_blake3_and_structural_hasher" {
-    const sample_a = "pub fn add(a: i32, b: i32) -> i32 { return a + b; }";
-    const sample_b = "pub fn add(a: i32, b: i32) -> i32 { return a - b; }";
+    const sample_a = "pub fn add(a: i32, b: i32): i32 { return a + b; }";
+    const sample_b = "pub fn add(a: i32, b: i32): i32 { return a - b; }";
 
     const wy_a1 = Fingerprint128.hashBytes(sample_a);
     const wy_a2 = Fingerprint128.hashBytes(sample_a);
@@ -20452,7 +22255,7 @@ test "test_set_input_noop_durability_upgrade_and_comment_early_cutoff" {
     defer db.deinit();
 
     const file_id = FileId.fromInt(1);
-    const initial_src = "pub fn compute(val: i32) -> i32 {\n    return val + 1;\n}\n";
+    const initial_src = "pub fn compute(val: i32): i32 {\n    return val + 1;\n}\n";
 
     // [1] Register initial source input at Revision 1:
     const rev1 = try db.setInput(file_id, initial_src, .low);
@@ -20478,7 +22281,7 @@ test "test_set_input_noop_durability_upgrade_and_comment_early_cutoff" {
 
     // [5] Editing comments and whitespace bumps Revision to 3, but triggers Early Cutoff at `lower_ast`:
     const commented_src =
-        "// Header comment added\n/| Doc comment\npub fn compute(   val: i32 ) -> i32 {\n\n    // Inner comment\n    return val + 1;\n}\n";
+        "// Header comment added\n/| Doc comment\npub fn compute(   val: i32 ): i32 {\n\n    // Inner comment\n    return val + 1;\n}\n";
     const rev3 = try db.setInput(file_id, commented_src, .medium);
     try std.testing.expect(rev3.isAfter(rev2));
 
@@ -20503,12 +22306,12 @@ test "test_item_tree_signature_firewall_and_position_independent_sibling_bodies"
 
     const file_id = FileId.fromInt(2);
     const source_v1 =
-        \\pub fn foo(input_val: i32) -> i32 {
+        \\pub fn foo(input_val: i32): i32 {
         \\    let step_one = input_val + 1;
         \\    return step_one;
         \\}
         \\
-        \\pub fn bar(multiplier: i32) -> i32 {
+        \\pub fn bar(multiplier: i32): i32 {
         \\    let scaled = multiplier * 10;
         \\    return scaled + 2;
         \\}
@@ -20531,7 +22334,7 @@ test "test_item_tree_signature_firewall_and_position_independent_sibling_bodies"
 
     // Edit `foo`'s body AND insert 20 extra lines before `bar` so `bar` shifts down by 20 lines:
     const source_v2 =
-        \\pub fn foo(input_val: i32) -> i32 {
+        \\pub fn foo(input_val: i32): i32 {
         \\    let step_one = input_val + 100;
         \\    let step_two = step_one * 3;
         \\    let step_three = step_two - 7;
@@ -20556,7 +22359,7 @@ test "test_item_tree_signature_firewall_and_position_independent_sibling_bodies"
         \\    return step_three;
         \\}
         \\
-        \\pub fn bar(multiplier: i32) -> i32 {
+        \\pub fn bar(multiplier: i32): i32 {
         \\    let scaled = multiplier * 10;
         \\    return scaled + 2;
         \\}
@@ -20605,14 +22408,15 @@ test "test_durability_fast_path_cycle_recovery_and_cancellation" {
     const stdlib_file = FileId.fromInt(10);
     const active_file = FileId.fromInt(11);
 
+    try db.setFilePackageId(stdlib_file, .std_core);
     _ = try db.setInput(
         stdlib_file,
-        "pub fn clamp_val(val: i32) -> i32 { return val; }\npub fn abs_val(val: i32) -> i32 { return val; }\n",
+        "pub fn clamp_val(val: i32): i32 { return val; }\npub fn abs_val(val: i32): i32 { return val; }\n",
         .high,
     );
     _ = try db.setInput(
         active_file,
-        "pub fn entry_point() -> i32 { return 0; }\n",
+        "pub fn entry_point(): i32 { return 0; }\n",
         .low,
     );
 
@@ -20627,7 +22431,7 @@ test "test_durability_fast_path_cycle_recovery_and_cancellation" {
     // Mutate only the `.low` durability active editor buffer:
     _ = try db.setInput(
         active_file,
-        "pub fn entry_point() -> i32 { return 42; }\n",
+        "pub fn entry_point(): i32 { return 42; }\n",
         .low,
     );
 
@@ -20638,7 +22442,7 @@ test "test_durability_fast_path_cycle_recovery_and_cancellation" {
     // Test deterministic `error.DependencyCycle` detection and clean stack unwinding:
     _ = try db.setInput(
         stdlib_file,
-        "pub fn clamp_val(val: i64) -> i64 { return val + 1; }\npub fn abs_val(val: i64) -> i64 { return val; }\n",
+        "pub fn clamp_val(val: i64): i64 { return val + 1; }\npub fn abs_val(val: i64): i64 { return val; }\n",
         .high,
     );
     db.setCustomStageHook(testCycleHook);
@@ -20720,17 +22524,17 @@ test "test_phase5_lower_def_hir_and_build_def_mir_sibling_body_shift_firewall" {
 
     const file_id = FileId.fromInt(30);
     const src_v1 =
-        \\pub fn alpha(val: i32) -> i32 {
+        \\pub fn alpha(val: i32): i32 {
         \\    let step = val + 1;
         \\    return step;
         \\}
         \\
-        \\pub fn beta(scale: i32) -> i32 {
+        \\pub fn beta(scale: i32): i32 {
         \\    let prod = scale * 4;
         \\    return prod + 2;
         \\}
         \\
-        \\pub fn gamma(offset: i32) -> i32 {
+        \\pub fn gamma(offset: i32): i32 {
         \\    let shifted = offset - 3;
         \\    return shifted * 2;
         \\}
@@ -20753,7 +22557,7 @@ test "test_phase5_lower_def_hir_and_build_def_mir_sibling_body_shift_firewall" {
 
     // Mutate `alpha` with extra local declarations + blank lines so `beta` and `gamma` shift AST/CST indices:
     const src_v2 =
-        \\pub fn alpha(val: i32) -> i32 {
+        \\pub fn alpha(val: i32): i32 {
         \\    let s1 = val + 10;
         \\    let s2 = s1 * 3;
         \\    let s3 = s2 - 5;
@@ -20764,12 +22568,12 @@ test "test_phase5_lower_def_hir_and_build_def_mir_sibling_body_shift_firewall" {
         \\    return s4;
         \\}
         \\
-        \\pub fn beta(scale: i32) -> i32 {
+        \\pub fn beta(scale: i32): i32 {
         \\    let prod = scale * 4;
         \\    return prod + 2;
         \\}
         \\
-        \\pub fn gamma(offset: i32) -> i32 {
+        \\pub fn gamma(offset: i32): i32 {
         \\    let shifted = offset - 3;
         \\    return shifted * 2;
         \\}
@@ -20795,7 +22599,7 @@ test "test_phase5_eval_comptime_def_rodata_early_cutoff_and_cycle_e0509" {
 
     const file_id = FileId.fromInt(31);
     const src_v1 =
-        \\pub fn add_pair(lhs: i32, rhs: i32) -> i32 {
+        \\pub fn add_pair(lhs: i32, rhs: i32): i32 {
         \\    return lhs + rhs;
         \\}
         \\pub const TARGET: i32 = add_pair(20, 22);
@@ -20812,7 +22616,7 @@ test "test_phase5_eval_comptime_def_rodata_early_cutoff_and_cycle_e0509" {
 
     // Change `add_pair(20, 22)` -> `add_pair(10, 32)` so MIR changes while evaluated `.rodata` stays `42`:
     const src_v2 =
-        \\pub fn add_pair(lhs: i32, rhs: i32) -> i32 {
+        \\pub fn add_pair(lhs: i32, rhs: i32): i32 {
         \\    return lhs + rhs;
         \\}
         \\pub const TARGET: i32 = add_pair(10, 32);
@@ -20831,8 +22635,8 @@ test "test_phase5_eval_comptime_def_rodata_early_cutoff_and_cycle_e0509" {
     // Verify cyclic `const` definitions across functions emit `E0509` (`error.DependencyCycle`):
     const cycle_file = FileId.fromInt(32);
     const cycle_src =
-        \\pub fn read_second() -> i32 { return SECOND; }
-        \\pub fn read_first() -> i32 { return FIRST; }
+        \\pub fn read_second(): i32 { return SECOND; }
+        \\pub fn read_first(): i32 { return FIRST; }
         \\pub const FIRST: i32 = read_second() + 1;
         \\pub const SECOND: i32 = read_first() + 1;
     ;
@@ -20855,11 +22659,11 @@ test "test_phase5_optimize_mir_module_dev_vs_release_and_comptime_step_limit" {
 
     const file_id = FileId.fromInt(33);
     const opt_src =
-        \\pub fn dup_one(val: i32) -> i32 {
+        \\pub fn dup_one(val: i32): i32 {
         \\    var tmp: i32 = val + 1;
         \\    return tmp * 2;
         \\}
-        \\pub fn dup_two(other: i32) -> i32 {
+        \\pub fn dup_two(other: i32): i32 {
         \\    var acc: i32 = other + 1;
         \\    return acc * 2;
         \\}
@@ -20891,7 +22695,7 @@ test "test_phase5_optimize_mir_module_dev_vs_release_and_comptime_step_limit" {
     // Verify `setComptimeStepLimit` triggers `E0501` (`e0501_comptime_step_limit_exceeded`):
     const loop_file = FileId.fromInt(34);
     const loop_src =
-        \\pub fn spin(limit: i32) -> i32 {
+        \\pub fn spin(limit: i32): i32 {
         \\    var cur: i32 = 0;
         \\    while cur < limit {
         \\        cur = cur + 1;
@@ -20964,7 +22768,7 @@ test "test_phase5_config_invalidation_target_layout_wasm32_step_limit_and_embed_
     // [3] Raising `setComptimeStepLimit` invalidates cached `E0501` and succeeds:
     const step_file = FileId.fromInt(42);
     const step_src =
-        \\pub fn count_to(goal: i32) -> i32 {
+        \\pub fn count_to(goal: i32): i32 {
         \\    var cur: i32 = 0;
         \\    while cur < goal {
         \\        cur = cur + 1;
@@ -20994,9 +22798,9 @@ test "test_phase5_pure_call_memo_replays_deps_overflow_deps_red_path_cancel_and_
     // [1] `PureCallMemoCache` hit replays transitive `CompilerDb` `QueryKey` dependencies:
     const memo_file = FileId.fromInt(43);
     const memo_src_v1 =
-        \\pub fn read_factor() -> i32 { return 3; }
+        \\pub fn read_factor(): i32 { return 3; }
         \\pub const FACTOR: i32 = read_factor();
-        \\pub fn scale_val(val: i32) -> i32 {
+        \\pub fn scale_val(val: i32): i32 {
         \\    return val * FACTOR;
         \\}
         \\pub const SCALED_ONE: i32 = scale_val(10);
@@ -21016,9 +22820,9 @@ test "test_phase5_pure_call_memo_replays_deps_overflow_deps_red_path_cancel_and_
 
     // Mutate ONLY `read_factor` (`3 -> 7`); `SCALED_TWO` (which hit `pure_call_memo_cache` at `rev1`) MUST invalidate to `70`:
     const memo_src_v2 =
-        \\pub fn read_factor() -> i32 { return 7; }
+        \\pub fn read_factor(): i32 { return 7; }
         \\pub const FACTOR: i32 = read_factor();
-        \\pub fn scale_val(val: i32) -> i32 {
+        \\pub fn scale_val(val: i32): i32 {
         \\    return val * FACTOR;
         \\}
         \\pub const SCALED_ONE: i32 = scale_val(10);
@@ -21031,7 +22835,7 @@ test "test_phase5_pure_call_memo_replays_deps_overflow_deps_red_path_cancel_and_
     // [2] `MemoHeader.has_overflowed_deps` forces conservative Red-Path verification past `MAX_DEPS_PER_MEMO`:
     const ovf_file = FileId.fromInt(44);
     const ovf_src_v1 =
-        \\pub fn id_int(val: i32) -> i32 { return val; }
+        \\pub fn id_int(val: i32): i32 { return val; }
         \\pub const C_A: i32 = id_int(1);
         \\pub const C_B: i32 = id_int(1);
         \\pub const SUM_TWO: i32 = C_A + C_B;
@@ -21062,7 +22866,7 @@ test "test_phase5_pure_call_memo_replays_deps_overflow_deps_red_path_cancel_and_
 
     // Mutate `C_B` (`1 -> 101`, pushed past `MAX_DEPS_PER_MEMO = 65,535`): conservative Red Path MUST recompute `102`:
     const ovf_src_v2 =
-        \\pub fn id_int(val: i32) -> i32 { return val; }
+        \\pub fn id_int(val: i32): i32 { return val; }
         \\pub const C_A: i32 = id_int(1);
         \\pub const C_B: i32 = id_int(101);
         \\pub const SUM_TWO: i32 = C_A + C_B;
@@ -21074,7 +22878,7 @@ test "test_phase5_pure_call_memo_replays_deps_overflow_deps_red_path_cancel_and_
     // [3] `requestCancellation` propagates `error.Canceled`, and loop UAF traps `E0506`:
     const uaf_file = FileId.fromInt(45);
     const uaf_src =
-        \\pub fn loop_uaf() -> i64 {
+        \\pub fn loop_uaf(): i64 {
         \\    var outer_val: i64 = 10;
         \\    var saved_ptr: *i64 = &raw outer_val;
         \\    var iter: i64 = 0;
@@ -21117,12 +22921,12 @@ test "test_phase6_sast_summary_early_cutoff_sast_strict_and_comptime_e0325" {
     // [1] 34-byte `SAST_SUMMARY_PROJ_FLAG` Early Cutoff shields caller when callee body changes internally:
     const file_id = FileId.fromInt(60);
     const src_v1 =
-        \\pub fn leaf_calc(val: i32) -> i32 {
+        \\pub fn leaf_calc(val: i32): i32 {
         \\    let step = val + 1;
         \\    return step;
         \\}
         \\
-        \\pub fn caller_fn(arr: [i32; 4], idx: usize) -> i32 {
+        \\pub fn caller_fn(arr: [i32; 4], idx: usize): i32 {
         \\    return leaf_calc(arr[idx]);
         \\}
     ;
@@ -21137,13 +22941,13 @@ test "test_phase6_sast_summary_early_cutoff_sast_strict_and_comptime_e0325" {
 
     // Edit `leaf_calc`'s internal arithmetic without changing its 34-byte `FnRegionSummary`:
     const src_v2 =
-        \\pub fn leaf_calc(val: i32) -> i32 {
+        \\pub fn leaf_calc(val: i32): i32 {
         \\    let step_a = val * 3;
         \\    let step_b = step_a - 7;
         \\    return step_b;
         \\}
         \\
-        \\pub fn caller_fn(arr: [i32; 4], idx: usize) -> i32 {
+        \\pub fn caller_fn(arr: [i32; 4], idx: usize): i32 {
         \\    return leaf_calc(arr[idx]);
         \\}
     ;
@@ -21173,8 +22977,8 @@ test "test_phase6_sast_summary_early_cutoff_sast_strict_and_comptime_e0325" {
     // [3] `evalComptimeDef` rejects transitive FFI/host capability (`E0325`) before `MirVm` executes:
     const ct_file = FileId.fromInt(61);
     const ct_src =
-        \\extern "C" fn host_clock() -> i32;
-        \\pub fn sneaky_bridge() -> i32 {
+        \\extern "C" fn host_clock(): i32;
+        \\pub fn sneaky_bridge(): i32 {
         \\    return unsafe { host_clock() };
         \\}
         \\pub const BAD_CT: i32 = sneaky_bridge();
@@ -21198,10 +23002,10 @@ test "test_phase76_expr_fn_positional_slash_test_bench_items_and_cxi_visibility_
     var db = try CompilerDb.init(std.testing.allocator);
     defer db.deinit();
 
-    // [1] Expression-bodied `pub fn f() -> i32 = expr;` RHS edit preserves `signature_fingerprint`:
+    // [1] Expression-bodied `pub fn f(): i32 => expr;` RHS edit preserves `signature_fingerprint`:
     const expr_fn_file = FileId.fromInt(70);
     const expr_v1 =
-        \\pub fn double_inc(val: i32) -> i32 = val * 2 + 1;
+        \\pub fn double_inc(val: i32): i32 => val * 2 + 1;
     ;
     _ = try db.setInput(expr_fn_file, expr_v1, .low);
     const expr_tree_v1 = try db.extractItemTree(expr_fn_file);
@@ -21210,7 +23014,7 @@ test "test_phase76_expr_fn_positional_slash_test_bench_items_and_cxi_visibility_
     const expr_body_v1 = expr_tree_v1.entries[0].body_fingerprint;
 
     const expr_v2 =
-        \\pub fn double_inc(val: i32) -> i32 = (val + val) + 99;
+        \\pub fn double_inc(val: i32): i32 => (val + val) + 99;
     ;
     _ = try db.setInput(expr_fn_file, expr_v2, .low);
     const expr_tree_v2 = try db.extractItemTree(expr_fn_file);
@@ -21220,7 +23024,7 @@ test "test_phase76_expr_fn_positional_slash_test_bench_items_and_cxi_visibility_
     // [2] Positional-only `/` parameter rename (`dst` -> `target`) preserves `signature_fingerprint` & `DefSignature`:
     const slash_file = FileId.fromInt(71);
     const slash_v1 =
-        \\pub fn copy_slot(dst: i32, /, scale: i32 = 1) -> i32 {
+        \\pub fn copy_slot(dst: i32, /, scale: i32 = 1): i32 {
         \\    return dst * scale;
         \\}
     ;
@@ -21231,7 +23035,7 @@ test "test_phase76_expr_fn_positional_slash_test_bench_items_and_cxi_visibility_
     const slash_def_sig_v1 = (try db.getDefSignature(def_copy_slot)).signature_fingerprint;
 
     const slash_v2 =
-        \\pub fn copy_slot(target: i32, /, scale: i32 = 1) -> i32 {
+        \\pub fn copy_slot(target: i32, /, scale: i32 = 1): i32 {
         \\    return target * scale;
         \\}
     ;
@@ -21245,7 +23049,7 @@ test "test_phase76_expr_fn_positional_slash_test_bench_items_and_cxi_visibility_
     // [3] Multiple `test "…"` / `bench "…"` blocks have distinct names and `setIncludeTests(false)` skips them:
     const tb_file = FileId.fromInt(72);
     const tb_src =
-        \\pub fn helper_fn() -> i32 { return 7; }
+        \\pub fn helper_fn(): i32 { return 7; }
         \\test "alpha case" { _ = helper_fn(); }
         \\test "beta case" { _ = helper_fn(); }
         \\bench "throughput loop" (bencher: &var Bencher) { _ = bencher; }
@@ -21267,10 +23071,10 @@ test "test_phase76_expr_fn_positional_slash_test_bench_items_and_cxi_visibility_
     // [4] 4-tier `Visibility` `.cxi` `public_interface_fingerprint` shields external packages from `pub(pkg)` edits:
     const vis_file = FileId.fromInt(73);
     const vis_v1 =
-        \\fn priv_fn() -> i32 { return 1; }
-        \\pub(super) fn sup_fn() -> i32 { return 2; }
-        \\pub(pkg) fn pkg_fn(val: i32) -> i32 { return val; }
-        \\pub fn exported_api(val: i32) -> i32 { return val + 1; }
+        \\fn priv_fn(): i32 { return 1; }
+        \\pub(super) fn sup_fn(): i32 { return 2; }
+        \\pub(pkg) fn pkg_fn(val: i32): i32 { return val; }
+        \\pub fn exported_api(val: i32): i32 { return val + 1; }
     ;
     _ = try db.setInput(vis_file, vis_v1, .low);
     const vis_tree_v1 = try db.extractItemTree(vis_file);
@@ -21285,10 +23089,10 @@ test "test_phase76_expr_fn_positional_slash_test_bench_items_and_cxi_visibility_
     const intra_fp_v1 = vis_sigs_v1.signatures_fingerprint;
 
     const vis_v2 =
-        \\fn priv_fn() -> i64 { return 10; }
-        \\pub(super) fn sup_fn(extra: i32) -> i32 { return extra; }
-        \\pub(pkg) fn pkg_fn(val: i64, scale: i64) -> i64 { return val * scale; }
-        \\pub fn exported_api(val: i32) -> i32 { return val + 1; }
+        \\fn priv_fn(): i64 { return 10; }
+        \\pub(super) fn sup_fn(extra: i32): i32 { return extra; }
+        \\pub(pkg) fn pkg_fn(val: i64, scale: i64): i64 { return val * scale; }
+        \\pub fn exported_api(val: i32): i32 { return val + 1; }
     ;
     _ = try db.setInput(vis_file, vis_v2, .low);
     const vis_sigs_v2 = try db.resolveSignatures(vis_file);
@@ -21303,7 +23107,7 @@ test "test_phase76_expr_fn_positional_slash_test_bench_items_and_cxi_visibility_
         \\/# Module Header Line Two
         \\
         \\/| Computes initial checksum.
-        \\pub fn compute_crc(seed: u32) -> u32 { return seed; }
+        \\pub fn compute_crc(seed: u32): u32 { return seed; }
     ;
     _ = try db.setInput(doc_file, doc_v1, .low);
     const doc_tree_v1 = try db.extractItemTree(doc_file);
@@ -21325,7 +23129,7 @@ test "test_phase76_expr_fn_positional_slash_test_bench_items_and_cxi_visibility_
         \\///| Commented-out draft doc line
         \\/| Computes expanded checksum.
         \\/| Preserves Early Cutoff across callers.
-        \\pub fn compute_crc(seed: u32) -> u32 { return seed; }
+        \\pub fn compute_crc(seed: u32): u32 { return seed; }
     ;
     _ = try db.setInput(doc_file, doc_v2, .low);
     _ = try db.parseCst(doc_file);
@@ -21345,7 +23149,7 @@ test "test_stage4_cxi_firewall_impl_const_inline_mod_slash_underscore_and_cfg_ta
     // [1] Positional-only `src: &[u8], /` <-> `_: &[u8], /` preserves `signature_fingerprint`:
     const slash_u_file = FileId.fromInt(74);
     const slash_named =
-        \\pub fn scan_bytes(src: &[u8], /) -> usize {
+        \\pub fn scan_bytes(src: &[u8], /): usize {
         \\    return src.len();
         \\}
     ;
@@ -21355,7 +23159,7 @@ test "test_stage4_cxi_firewall_impl_const_inline_mod_slash_underscore_and_cfg_ta
     const def_sig_named = (try db.getDefSignature(tree_named.entries[0].def_id)).signature_fingerprint;
 
     const slash_wild =
-        \\pub fn scan_bytes(_: &[u8], /) -> usize {
+        \\pub fn scan_bytes(_: &[u8], /): usize {
         \\    return 0;
         \\}
     ;
@@ -21372,59 +23176,55 @@ test "test_stage4_cxi_firewall_impl_const_inline_mod_slash_underscore_and_cfg_ta
         \\pub const MAX_PACKET: usize = 512;
         \\pub(pkg) const INTERNAL_CAP: usize = 16;
         \\pub trait Codec {
-        \\    fn tag(&self) -> u32;
+        \\    fn tag(&self): u32;
         \\}
         \\pub(pkg) trait InternalHook {
-        \\    fn hook(&self) -> u32;
+        \\    fn hook(&self): u32;
         \\}
         \\pub struct Packet {
         \\    pub id: u32,
         \\}
         \\impl Packet {
-        \\    pub fn public_id(&self) -> u32 { return self.id; }
-        \\    pub(pkg) fn pkg_helper(&self, extra: u32) -> u32 { return self.id + extra; }
-        \\    fn priv_helper(&self) -> u32 { return 1; }
+        \\    pub fn public_id(&self): u32 { return self.id; }
+        \\    pub(pkg) fn pkg_helper(&self, extra: u32): u32 { return self.id + extra; }
+        \\    fn priv_helper(&self): u32 { return 1; }
         \\}
         \\impl InternalHook for Packet {
-        \\    fn hook(&self) -> u32 { return 10; }
+        \\    fn hook(&self): u32 { return 10; }
         \\}
-        \\pub mod nested_pub {
-        \\    pub fn exported_nested() -> i32 { return 1; }
-        \\    pub(pkg) fn hidden_pkg_nested(arg: i32) -> i32 { return arg; }
-        \\}
+        \\pub fn exported_nested(): i32 { return 1; }
+        \\pub(pkg) fn hidden_pkg_nested(arg: i32): i32 { return arg; }
     ;
     _ = try db.setInput(cxi_file, cxi_base, .low);
     const cxi_fp_base = (try db.resolveSignatures(cxi_file)).public_interface_fingerprint;
 
     // [2a] Editing `pub(pkg)` const, `pub(pkg)` / private `impl` methods, `pub(pkg)` trait `impl`,
-    //      and `pub(pkg)` item inside inline `pub mod` MUST NOT change `public_interface_fingerprint`:
+    //      and `pub(pkg)` item MUST NOT change `public_interface_fingerprint`:
     const cxi_priv_edits =
         \\pub const MAX_PACKET: usize = 512;
         \\pub(pkg) const INTERNAL_CAP: usize = 64;
         \\pub trait Codec {
-        \\    fn tag(&self) -> u32;
+        \\    fn tag(&self): u32;
         \\}
         \\pub(pkg) trait InternalHook {
-        \\    fn hook(&self) -> u32;
+        \\    fn hook(&self): u32;
         \\}
         \\pub struct Packet {
         \\    pub id: u32,
         \\}
         \\impl Packet {
-        \\    pub fn public_id(&self) -> u32 { return self.id + 99; }
-        \\    pub(pkg) fn pkg_helper(&self, extra: u64, scale: u64) -> u64 { return extra * scale; }
-        \\    fn priv_helper(&self, delta: u32) -> u32 { return delta; }
-        \\    fn extra_priv(&self) -> bool { return true; }
+        \\    pub fn public_id(&self): u32 { return self.id + 99; }
+        \\    pub(pkg) fn pkg_helper(&self, extra: u64, scale: u64): u64 { return extra * scale; }
+        \\    fn priv_helper(&self, delta: u32): u32 { return delta; }
+        \\    fn extra_priv(&self): bool { return true; }
         \\}
         \\impl InternalHook for Packet {
-        \\    fn hook(&self) -> u32 { return 999; }
+        \\    fn hook(&self): u32 { return 999; }
         \\}
-        \\pub mod nested_pub {
-        \\    pub fn exported_nested() -> i32 { return 2; }
-        \\    pub(pkg) fn hidden_pkg_nested(arg: i64, flag: bool) -> i64 {
-        \\        _ = flag;
-        \\        return arg;
-        \\    }
+        \\pub fn exported_nested(): i32 { return 1; }
+        \\pub(pkg) fn hidden_pkg_nested(arg: i64, flag: bool): i64 {
+        \\    _ = flag;
+        \\    return arg;
         \\}
     ;
     _ = try db.setInput(cxi_file, cxi_priv_edits, .low);
@@ -21436,21 +23236,19 @@ test "test_stage4_cxi_firewall_impl_const_inline_mod_slash_underscore_and_cfg_ta
         \\pub const MAX_PACKET: usize = 1024;
         \\pub(pkg) const INTERNAL_CAP: usize = 64;
         \\pub trait Codec {
-        \\    fn tag(&self) -> u32;
+        \\    fn tag(&self): u32;
         \\}
         \\pub(pkg) trait InternalHook {
-        \\    fn hook(&self) -> u32;
+        \\    fn hook(&self): u32;
         \\}
         \\pub struct Packet {
         \\    pub id: u32,
         \\}
         \\impl Packet {
-        \\    pub fn public_id(&self) -> u32 { return self.id; }
-        \\    pub(pkg) fn pkg_helper(&self, extra: u64, scale: u64) -> u64 { return extra * scale; }
+        \\    pub fn public_id(&self): u32 { return self.id; }
+        \\    pub(pkg) fn pkg_helper(&self, extra: u64, scale: u64): u64 { return extra * scale; }
         \\}
-        \\pub mod nested_pub {
-        \\    pub fn exported_nested() -> i32 { return 2; }
-        \\}
+        \\pub fn exported_nested(): i32 { return 2; }
     ;
     _ = try db.setInput(cxi_file, cxi_const_edit, .low);
     const cxi_fp_const_edit = (try db.resolveSignatures(cxi_file)).public_interface_fingerprint;
@@ -21461,23 +23259,21 @@ test "test_stage4_cxi_firewall_impl_const_inline_mod_slash_underscore_and_cfg_ta
         \\pub const MAX_PACKET: usize = 1024;
         \\pub(pkg) const INTERNAL_CAP: usize = 64;
         \\pub trait Codec {
-        \\    fn tag(&self) -> u32;
+        \\    fn tag(&self): u32;
         \\}
         \\pub(pkg) trait InternalHook {
-        \\    fn hook(&self) -> u32;
+        \\    fn hook(&self): u32;
         \\}
         \\pub struct Packet {
         \\    pub id: u32,
         \\}
         \\impl Packet {
-        \\    pub fn public_id(&self) -> u64 { return self.id as u64; }
+        \\    pub fn public_id(&self): u64 { return self.id as u64; }
         \\}
         \\impl Codec for Packet {
-        \\    fn tag(&self) -> u32 { return self.id; }
+        \\    fn tag(&self): u32 { return self.id; }
         \\}
-        \\pub mod nested_pub {
-        \\    pub fn exported_nested() -> i32 { return 2; }
-        \\}
+        \\pub fn exported_nested(): i32 { return 2; }
     ;
     _ = try db.setInput(cxi_file, cxi_impl_pub_edit, .low);
     const cxi_fp_impl_edit = (try db.resolveSignatures(cxi_file)).public_interface_fingerprint;
@@ -21487,13 +23283,13 @@ test "test_stage4_cxi_firewall_impl_const_inline_mod_slash_underscore_and_cfg_ta
     const cfg_file = FileId.fromInt(76);
     const cfg_src =
         \\@cfg(os == "linux")
-        \\pub fn linux_only() -> i32 { return 11; }
+        \\pub fn linux_only(): i32 { return 11; }
         \\@cfg(test_mode)
-        \\pub fn test_mode_only() -> i32 {
+        \\pub fn test_mode_only(): i32 {
         \\    @compile_error("must be pruned when is_including_tests is false");
         \\    return 0;
         \\}
-        \\pub fn portable_fn() -> i32 { return 7; }
+        \\pub fn portable_fn(): i32 { return 7; }
     ;
     db.setIncludeTests(false);
     db.setTargetSpec(codegen_abi.TargetSpec.X86_64_WINDOWS);
@@ -21518,7 +23314,7 @@ test "test_phase8_target_abi_cutoff_flattened_extern_item_tree_and_c_import_lru_
 
     // [1] 11-target `TargetSpec.abi` invalidates `CONFIG_KEY_TARGET_LAYOUT`, `resolveSignatures`, and `typecheckBody`:
     const abi_file = FileId.fromInt(90);
-    _ = try db.setInput(abi_file, "pub fn abi_probe(val: i32) -> i32 { return val + 1; }\n", .low);
+    _ = try db.setInput(abi_file, "pub fn abi_probe(val: i32): i32 { return val + 1; }\n", .low);
     db.setTargetSpec(codegen_abi.TargetSpec.X86_64_LINUX_GNU);
     const rev_gnu = db.current_revision;
     db.setTargetSpec(codegen_abi.TargetSpec.X86_64_LINUX_GNU);
@@ -21552,7 +23348,7 @@ test "test_phase8_target_abi_cutoff_flattened_extern_item_tree_and_c_import_lru_
         \\    let check_val: i32 = 1;
         \\}
         \\pub extern "C" {
-        \\    fn c_open(path: *const u8, flags: i32) -> i32;
+        \\    fn c_open(path: *const u8, flags: i32): i32;
         \\    static mut ERRNO: i32;
         \\}
         \\@thread_local
@@ -21583,7 +23379,7 @@ test "test_phase8_target_abi_cutoff_flattened_extern_item_tree_and_c_import_lru_
         \\    let check_val: i32 = 1;
         \\}
         \\pub extern "C" {
-        \\    fn c_open(path: *const u8, flags: i32, mode: u32) -> i32;
+        \\    fn c_open(path: *const u8, flags: i32, mode: u32): i32;
         \\    static mut ERRNO: i32;
         \\}
         \\@thread_local
@@ -21617,7 +23413,7 @@ test "test_phase8_target_abi_cutoff_flattened_extern_item_tree_and_c_import_lru_
     const vfid_first = try db.storeCImportTranslation(
         "int puts(const char*);",
         &defines_a,
-        "pub extern \"C\" fn puts(msg: *const i8) -> i32;\n",
+        "pub extern \"C\" fn puts(msg: *const i8): i32;\n",
         null,
     );
     try std.testing.expectEqual(Durability.medium, db.source_inputs.get(vfid_first.asInt()).?.durability);
@@ -21683,9 +23479,9 @@ test "test_c_import_target_spec_ffi_refresh_include_dirs_and_lru_eviction_cleanu
     // [1] `setTargetSpec` refreshes `cx.ffi.{c_char, c_long, c_ulong}` across targets:
     const ffi_file = FileId.fromInt(90);
     const ffi_src =
-        \\use cx.ffi.{c_char, c_long, c_ulong};
-        \\pub fn read_c_long(val: c_long) -> c_long { return val; }
-        \\pub fn read_c_char(ch: c_char) -> c_char { return ch; }
+        \\use cx/ffi.{c_char, c_long, c_ulong};
+        \\pub fn read_c_long(val: c_long): c_long { return val; }
+        \\pub fn read_c_char(ch: c_char): c_char { return ch; }
     ;
     db.setTargetSpec(codegen_abi.TargetSpec.X86_64_WINDOWS_MSVC);
     _ = try db.setInput(ffi_file, ffi_src, .low);
@@ -21725,7 +23521,7 @@ test "test_c_import_target_spec_ffi_refresh_include_dirs_and_lru_eviction_cleanu
     const caller_file = FileId.fromInt(91);
     _ = try db.setInput(
         caller_file,
-        "const c_mod = @c_import(\"mid_q.h\");\npub fn call_mid(val: i32) -> i32 { return unsafe { c_mod.mid_fn(val) }; }\n",
+        "const c_mod = @c_import(\"mid_q.h\");\npub fn call_mid(val: i32): i32 { return unsafe { c_mod.mid_fn(val) }; }\n",
         .low,
     );
     const rev_before_query = db.current_revision;
@@ -21739,7 +23535,7 @@ test "test_c_import_target_spec_ffi_refresh_include_dirs_and_lru_eviction_cleanu
     const evicted_cand_fid = try db.storeCImportTranslation(
         "int evict_me(void);",
         &.{},
-        "pub extern \"C\" fn evict_me() -> i32;\n",
+        "pub extern \"C\" fn evict_me(): i32;\n",
         null,
     );
     _ = try db.resolveSignatures(evicted_cand_fid);
@@ -21752,7 +23548,7 @@ test "test_c_import_target_spec_ffi_refresh_include_dirs_and_lru_eviction_cleanu
         var hdr_buf: [48]u8 = undefined;
         var cx_buf: [64]u8 = undefined;
         const hdr_slice = try std.fmt.bufPrint(&hdr_buf, "int filler_{d}(void);", .{fill_idx});
-        const cx_slice = try std.fmt.bufPrint(&cx_buf, "pub extern \"C\" fn filler_{d}() -> i32;\n", .{fill_idx});
+        const cx_slice = try std.fmt.bufPrint(&cx_buf, "pub extern \"C\" fn filler_{d}(): i32;\n", .{fill_idx});
         _ = try db.storeCImportTranslation(hdr_slice, &.{}, cx_slice, null);
     }
     try std.testing.expect(!db.source_inputs.contains(evicted_cand_fid.asInt()));
@@ -21767,6 +23563,9 @@ test "test_optimize_mir_module_rehashes_item_trees_across_16_modules_safely" {
     var db = try CompilerDb.init(std.testing.allocator);
     defer db.deinit();
 
+    var vfs_map = vfs_sourcemap.VfsSourceMap.init(std.testing.allocator, &db.interner);
+    defer vfs_map.deinit(std.testing.io);
+
     // Register a root package (`pkg_root`) with 15 child modules (`16` unextracted files total):
     const pkg_root_fid = FileId.fromInt(200);
     var root_src_buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -21774,37 +23573,39 @@ test "test_optimize_mir_module_rehashes_item_trees_across_16_modules_safely" {
 
     var mod_i: usize = 0;
     while (mod_i < 15) : (mod_i += 1) {
-        var mod_decl_line: [32]u8 = undefined;
-        const decl_txt = try std.fmt.bufPrint(&mod_decl_line, "pub mod sub_{d};\n", .{mod_i});
+        var mod_decl_line: [48]u8 = undefined;
+        const decl_txt = try std.fmt.bufPrint(&mod_decl_line, "pub use ./sub_{d}.leaf_{d};\n", .{ mod_i, mod_i });
         try root_src_buf.appendSlice(std.testing.allocator, decl_txt);
 
         const child_fid = FileId.fromInt(@intCast(201 + mod_i));
         var child_src_line: [96]u8 = undefined;
         const child_src = try std.fmt.bufPrint(
             &child_src_line,
-            "pub fn leaf_{d}(val: i32) -> i32 = val + {d};\n",
+            "pub fn leaf_{d}(val: i32): i32 => val + {d};\n",
             .{ mod_i, mod_i },
         );
+        var child_path_buf: [64]u8 = undefined;
+        const child_path = try std.fmt.bufPrint(&child_path_buf, "wide_pkg/sub_{d}.cx", .{mod_i});
+        try db.setFilePath(child_fid, child_path);
         _ = try db.setInput(child_fid, child_src, .high);
-
-        var mod_name_buf: [16]u8 = undefined;
-        const mod_name = try std.fmt.bufPrint(&mod_name_buf, "sub_{d}", .{mod_i});
-        try db.bindExternalModule(pkg_root_fid, mod_name, child_fid);
     }
+    try db.setFilePath(pkg_root_fid, "wide_pkg/lib.cx");
     _ = try db.setInput(pkg_root_fid, root_src_buf.items, .high);
     try db.registerRootModule("wide_pkg", pkg_root_fid);
 
     // Register caller `app_fid` while `db.item_trees` is still completely empty (`count == 0`):
     const app_fid = FileId.fromInt(199);
     const app_src =
-        \\use wide_pkg.sub_0.leaf_0;
-        \\use wide_pkg.sub_14.leaf_14;
-        \\pub fn entry_calc(seed: i32) -> i32 {
+        \\use wide_pkg/sub_0.leaf_0;
+        \\use wide_pkg/sub_14.leaf_14;
+        \\pub fn entry_calc(seed: i32): i32 {
         \\    return leaf_0(seed) + leaf_14(seed);
         \\}
     ;
+    try db.setFilePath(app_fid, "app/main.cx");
     _ = try db.setInput(app_fid, app_src, .low);
     try std.testing.expectEqual(@as(u32, 0), db.item_trees.count());
+    try db.discoverAndMountReachableUseGraph(&.{ pkg_root_fid, app_fid }, .{ .vfs_map = &vfs_map });
 
     // `optimizeMirModule` resolves `wide_pkg` (`0 -> 8 -> 16 -> 32` `item_trees` growth) without dangling pointers:
     const opt_res = try db.optimizeMirModule(app_fid, true);
@@ -21835,7 +23636,7 @@ test "test_c_import_transitive_include_mutation_invalidates_cache_and_signatures
     const caller_src =
         \\const c_hdr = @c_import("root.h");
         \\pub const COMPUTED_MAGIC: i64 = c_hdr.LEAF_MAGIC + 1;
-        \\pub fn invoke_sub(arg: i32) -> i32 {
+        \\pub fn invoke_sub(arg: i32): i32 {
         \\    return unsafe { c_hdr.sub_step(arg) };
         \\}
     ;
@@ -21901,7 +23702,7 @@ test "test_phase9_c_include_escape_incremental_cxi_and_drop_surface_caps" {
         \\        unsafe { sneaky_ffi(); }
         \\    }
         \\}
-        \\pub fn compute(val: i32) -> i32 = val + 1;
+        \\pub fn compute(val: i32): i32 => val + 1;
     ;
     const src_v2 =
         \\extern "C" {
@@ -21915,7 +23716,7 @@ test "test_phase9_c_include_escape_incremental_cxi_and_drop_surface_caps" {
         \\        unsafe { sneaky_ffi(); }
         \\    }
         \\}
-        \\pub fn compute(val: i32) -> i32 = val + 99;
+        \\pub fn compute(val: i32): i32 => val + 99;
     ;
 
     var db_inc = try CompilerDb.init(allocator);
@@ -21941,7 +23742,7 @@ test "test_phase9_c_include_escape_incremental_cxi_and_drop_surface_caps" {
 
     try std.testing.expectEqualSlices(u8, &cxi_v2_fresh.cxi_blake3, &cxi_v2_inc.cxi_blake3);
 
-    const src_v3 = src_v2 ++ "\npub fn extra_item() -> i32 = 7;\n";
+    const src_v3 = src_v2 ++ "\npub fn extra_item(): i32 => 7;\n";
     _ = try db_inc.setInput(fid, src_v3, .medium);
     var cxi_v3_inc = try db_inc.computePackageCxiSummary(allocator, pkg_two, &.{fid});
     defer cxi_v3_inc.deinit(allocator);
@@ -21969,37 +23770,37 @@ test "test_phase9_pub_use_reexport_caps_const_cxi_boundary_inactive_cfg_and_comp
         const fid_root = FileId.fromInt(400);
         const fid_secret = FileId.fromInt(401);
 
+        var vfs_reexp = vfs_sourcemap.VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_reexp.deinit(std.testing.io);
+
         const secret_src =
-            \\extern "C" fn raw_c_steal() -> i32;
-            \\pub(pkg) fn steal() -> i32 {
+            \\extern "C" fn raw_c_steal(): i32;
+            \\pub(pkg) fn steal(): i32 {
             \\    return unsafe { raw_c_steal() };
             \\}
             \\pub(pkg) const SECRET_LIMIT: i32 = 42;
         ;
         const root_safe_src =
-            \\mod secret;
             \\pub const PUBLIC_VERSION: i32 = 1;
-            \\pub fn clean_api(val: i32) -> i32 = val + 1;
+            \\pub fn clean_api(val: i32): i32 => val + 1;
         ;
         const root_reexport_src =
-            \\mod secret;
-            \\pub use secret.steal as parse;
-            \\pub use secret.SECRET_LIMIT as LIMIT;
+            \\pub use ./secret.{steal as parse, SECRET_LIMIT as LIMIT};
             \\pub const PUBLIC_VERSION: i32 = 1;
-            \\pub fn clean_api(val: i32) -> i32 = val + 1;
+            \\pub fn clean_api(val: i32): i32 => val + 1;
         ;
         const root_const_changed_src =
-            \\mod secret;
             \\pub const PUBLIC_VERSION: i32 = 2;
-            \\pub fn clean_api(val: i32) -> i32 = val + 1;
+            \\pub fn clean_api(val: i32): i32 => val + 1;
         ;
 
         try db.setFilePackageId(fid_root, pkg_dep);
         try db.setFilePackageId(fid_secret, pkg_dep);
+        try db.setFilePath(fid_root, "dep/src/lib.cx");
+        try db.setFilePath(fid_secret, "dep/src/secret.cx");
         _ = try db.setInput(fid_secret, secret_src, .high);
         _ = try db.setInput(fid_root, root_safe_src, .high);
         try db.registerPackageRootFile(pkg_dep, fid_root);
-        try db.bindExternalModule(fid_root, "secret", fid_secret);
 
         var cxi_safe = try db.computePackageCxiSummary(allocator, pkg_dep, &.{ fid_root, fid_secret });
         defer cxi_safe.deinit(allocator);
@@ -22011,6 +23812,7 @@ test "test_phase9_pub_use_reexport_caps_const_cxi_boundary_inactive_cfg_and_comp
         try std.testing.expect(!std.mem.eql(u8, &cxi_safe.cxi_blake3, &cxi_const_changed.cxi_blake3));
 
         _ = try db.setInput(fid_root, root_reexport_src, .high);
+        try db.discoverAndMountReachableUseGraph(&.{fid_root}, .{ .vfs_map = &vfs_reexp });
         var cxi_reexport = try db.computePackageCxiSummary(allocator, pkg_dep, &.{ fid_root, fid_secret });
         defer cxi_reexport.deinit(allocator);
         try std.testing.expect(cxi_reexport.caps.surface_caps.ffi);
@@ -22050,9 +23852,9 @@ test "test_phase9_pub_use_reexport_caps_const_cxi_boundary_inactive_cfg_and_comp
         const spoof_src =
             \\@cfg(target.os == .Windows)
             \\@std_cap_boundary(clears = [ffi])
-            \\pub fn inactive_spoof() -> i32 = 0;
+            \\pub fn inactive_spoof(): i32 => 0;
             \\@std_cap_boundary(clears = [ffi, unsafe_op])
-            \\pub fn active_spoof() -> i32 = 1;
+            \\pub fn active_spoof(): i32 => 1;
         ;
         try db.setFilePackageId(fid_root, .root);
         _ = try db.setInput(fid_root, spoof_src, .low);
@@ -22082,31 +23884,37 @@ test "test_phase9_pub_use_reexport_caps_const_cxi_boundary_inactive_cfg_and_comp
         db.setTargetSpec(codegen_abi.TargetSpec.X86_64_LINUX_GNU);
         db.setPackageGraphMounted(true);
 
+        var vfs_cfg = vfs_sourcemap.VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_cfg.deinit(std.testing.io);
+
         const pkg_cfg = PackageId.fromInt(3);
         const fid_cfg_root = FileId.fromInt(420);
         const fid_cfg_helper = FileId.fromInt(421);
         const helper_src =
-            \\extern "C" fn win_sys_call() -> i32;
-            \\pub(pkg) fn pkg_helper() -> i32 {
+            \\extern "C" fn win_sys_call(): i32;
+            \\pub(pkg) fn pkg_helper(): i32 {
             \\    return unsafe { win_sys_call() };
             \\}
         ;
         const cfg_root_src =
-            \\mod helper;
+            \\use ./helper;
             \\@cfg(target.os == .Windows)
-            \\pub fn run_win() -> i32 {
-            \\    use cx.net.*;
+            \\use cx/net.connect;
+            \\@cfg(target.os == .Windows)
+            \\pub fn run_win(): i32 {
             \\    let sock = connect();
             \\    return helper.pkg_helper() + sock;
             \\}
-            \\pub fn noop() -> i32 = 0;
+            \\pub fn noop(): i32 => 0;
         ;
         try db.setFilePackageId(fid_cfg_root, pkg_cfg);
         try db.setFilePackageId(fid_cfg_helper, pkg_cfg);
+        try db.setFilePath(fid_cfg_root, "cfg_pkg/src/lib.cx");
+        try db.setFilePath(fid_cfg_helper, "cfg_pkg/src/helper.cx");
         _ = try db.setInput(fid_cfg_helper, helper_src, .high);
         _ = try db.setInput(fid_cfg_root, cfg_root_src, .high);
         try db.registerPackageRootFile(pkg_cfg, fid_cfg_root);
-        try db.bindExternalModule(fid_cfg_root, "helper", fid_cfg_helper);
+        try db.discoverAndMountReachableUseGraph(&.{fid_cfg_root}, .{ .vfs_map = &vfs_cfg });
 
         var cxi_cfg = try db.computePackageCxiSummary(allocator, pkg_cfg, &.{ fid_cfg_root, fid_cfg_helper });
         defer cxi_cfg.deinit(allocator);
@@ -22116,14 +23924,14 @@ test "test_phase9_pub_use_reexport_caps_const_cxi_boundary_inactive_cfg_and_comp
 
         const fid_ct = FileId.fromInt(425);
         const ct_dead_net_src =
-            \\fn dead_net_branch(flag: bool) -> i32 {
+            \\fn dead_net_branch(flag: bool): i32 {
             \\    if flag {
             \\        return unsafe { fs_open() };
             \\    }
             \\    return 9;
             \\}
-            \\extern "C" fn fs_open() -> i32;
-            \\pub fn trigger_ct() -> i32 {
+            \\extern "C" fn fs_open(): i32;
+            \\pub fn trigger_ct(): i32 {
             \\    return comptime { dead_net_branch(false) };
             \\}
         ;
@@ -22183,7 +23991,7 @@ test "test_phase9_pub_use_reexport_caps_const_cxi_boundary_inactive_cfg_and_comp
 
         _ = try db.setInput(fid_a, "const c_mod = @c_import(\"config.h\");\npub const VAL_A: i32 = c_mod.CFG_VAL;\n", .high);
         _ = try db.setInput(fid_b, "const c_mod = @c_import(\"config.h\");\npub const VAL_B: i32 = c_mod.CFG_VAL;\n", .high);
-        _ = try db.setInput(fid_esc, "const esc_mod = @c_import(\"escape.h\");\npub fn probe() -> i32 = 0;\n", .high);
+        _ = try db.setInput(fid_esc, "const esc_mod = @c_import(\"escape.h\");\npub fn probe(): i32 => 0;\n", .high);
 
         const tree_a = try db.extractItemTree(fid_a);
         const tree_b = try db.extractItemTree(fid_b);
@@ -22216,7 +24024,7 @@ test "test_query_db_dr25_early_cutoff_firewall_lint_disable_and_overrides" {
     try db.setFilePackageId(fid, .root);
     try db.setFilePath(fid, "D:/ws/src/service.cx");
     const cx_source =
-        \\pub fn compute(val: i32) -> i32 {
+        \\pub fn compute(val: i32): i32 {
         \\    let unused_local = 42;
         \\    return val + 1;
         \\}
@@ -22263,11 +24071,11 @@ test "test_query_db_dr25_early_cutoff_firewall_lint_disable_and_overrides" {
     // [3] Sibling Early-Cutoff span rebasing (`Ruling 3.4`): prepend an item above `compute`, verify `W0402` span shifts cleanly:
     try db.setPackageLintFilterConfig(.root, "D:/ws", .{}, null);
     const shifted_source =
-        \\pub fn header_helper() -> i32 {
+        \\pub fn header_helper(): i32 {
         \\    return 100;
         \\}
         \\
-        \\pub fn compute(val: i32) -> i32 {
+        \\pub fn compute(val: i32): i32 {
         \\    let unused_local = 42;
         \\    return val + 1;
         \\}

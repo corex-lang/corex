@@ -2,8 +2,8 @@
 //!
 //! Benchmarks full CST + AST construction throughput across a pre-tokenized 64 KiB (`2,048` LOC)
 //! `.cx` module (reusing `LosslessCstArena` and `AstArena` capacity), end-to-end `parseSource`
-//! (lexing + CST + AST lowering on 64 KiB), dense 15-tier Pratt expression parsing across 4,096
-//! complex expressions (`|>`, `catch`, `as`, generic calls, postfix chains, and view blocks), and
+//! (lexing + CST + AST lowering on 64 KiB), dense 14-tier Pratt expression parsing across 4,096
+//! complex expressions (`catch`, `orelse`, `as`, generic calls, postfix chains, and view blocks), and
 //! single-function incremental re-parsing (`reparseIncremental`) inside a 128-function module.
 //!
 //! Executed via `zig build bench` or `zig build bench-phase2`, enforcing 5 warmup iterations and
@@ -49,7 +49,7 @@ const IncrementalBenchState = struct {
 /// Representative 16-line `.cx` function block repeated 128 times to form a 64 KiB (`2,048` LOC) module.
 const SYNTHETIC_BLOCK_16_LOC =
     "/| Computes bounded checksum across a borrowed slice of packet frames.\n" ++
-    "pub fn compute_frame_checksum(frames: &[PacketFrame], seed_val: u64, /) -> u64!FrameError {\n" ++
+    "pub fn compute_frame_checksum(frames: &[PacketFrame], seed_val: u64, /): u64!FrameError {\n" ++
     "    let prime_factor: u64 = 0x9E37_79B9_7F4A_7C15_u64;\n" ++
     "    var acc_hash: u64 = seed_val +% 1_000_000;\n" ++
     "    for idx in 0..frames.len() {\n" ++
@@ -78,7 +78,7 @@ const SYNTHETIC_MODULE_64K: [SYNTHETIC_BLOCK_16_LOC.len * 128]u8 = blk: {
 const MID_FUNCTION_EDIT_START: u32 = @intCast(
     64 * SYNTHETIC_BLOCK_16_LOC.len +
         ("/| Computes bounded checksum across a borrowed slice of packet frames.\n" ++
-            "pub fn compute_frame_checksum(frames: &[PacketFrame], seed_val: u64, /) -> u64!FrameError {\n" ++
+            "pub fn compute_frame_checksum(frames: &[PacketFrame], seed_val: u64, /): u64!FrameError {\n" ++
             "    let prime_factor: u64 = 0x9E37_79B9_7F4A_7C15_u64;\n" ++
             "    var acc_hash: u64 = seed_val +% ").len,
 );
@@ -92,23 +92,23 @@ const SYNTHETIC_MODULE_64K_EDITED: [SYNTHETIC_MODULE_64K.len]u8 = blk: {
 };
 /// Function block containing 16 multi-tier Pratt expressions repeated 256 times (`4,096` expressions).
 const PRATT_EXPR_CHUNK_16 =
-    "pub fn eval_pratt_chunk(x: i64, y: i64, ptr: *i64) -> i64 {\n" ++
-    "    let e01 = (x +% y *% 3) << 2 ^ (x -| y *| 5) & 0xFF;\n" ++
-    "    let e02 = x |> transform(y) |> finalize[i64]() catch 0;\n" ++
+    "pub fn eval_pratt_chunk(x: i64, y: i64, ptr: *i64): i64 {\n" ++
+    "    var e01 = (x +% y *% 3) << 2 ^ (x -| y *| 5) & 0xFF;\n" ++
+    "    let e02 = finalize[i64](transform(x, y)) catch 0;\n" ++
     "    let e03 = not (x < y) and (y >= 0 or x != -1);\n" ++
     "    let e04 = -x + ~y - (ptr.* as i64) + (&x).abs();\n" ++
     "    let e05 = alloc[u64](16)[0, 1] as i64 +% (x / 2 % 7);\n" ++
-    "    let e06 = try_fetch(x)? |> decode() catch |err| { 0 };\n" ++
+    "    let e06 = decode(try_fetch(x)?) catch |err| { 0 };\n" ++
     "    let e07 = Card(padding: 8) { Text(val: x); };\n" ++
-    "    let e08 = ((x + 1) * (y - 2)) |> clamp(0, 100) catch 42;\n" ++
+    "    let e08 = clamp((x + 1) * (y - 2), 0, 100) orelse 42;\n" ++
     "    let e09 = (x | y) & (x ^ 0xDEAD_BEEF_i64) >> 4;\n" ++
     "    let e10 = state.metrics[0].count.max[i64](y) + (&raw x as usize as i64);\n" ++
     "    let e11 = if x > 0 => x +% 10 else y -% 10;\n" ++
-    "    let e12 = future_val.await? |> normalize() catch -1;\n" ++
-    "    let e13 = (x +| y) * (x -| 1) + (y *% 9);\n" ++
-    "    let e14 = Row(gap: 4) { Badge(id: x); };\n" ++
-    "    let e15 = (e01 + e02 + e04 + e05) |> sum_all(e08, e09);\n" ++
-    "    return e15 + e10 + e11 + e13;\n" ++
+    "    let e12 = future_val.await?.normalize() catch -1;\n" ++
+    "    e01 +%= (x +| y) * (x -| 1) + (y *% 9);\n" ++
+    "    var e14 = Row(gap: 4) { Badge(id: x); }.measure() orelse 0;\n" ++
+    "    e14 +|= sum_all(e01 + e02 + e04 + e05, e08, e09);\n" ++
+    "    return e01 + e10 + e11 + e14;\n" ++
     "}\n";
 /// Complete Pratt expression benchmark source (`256` functions * `16` complex expressions = `4,096` expressions).
 const PRATT_EXPR_MODULE_4096: [PRATT_EXPR_CHUNK_16.len * 256]u8 = blk: {
@@ -270,7 +270,7 @@ fn benchParseSourceEndToEnd64k(allocator: std.mem.Allocator) !usize {
         arenas.ast.countNodes() * @sizeOf(syntax.AstNode);
 }
 
-/// Benchmarks 15-tier Pratt expression parsing across 4,096 complex expressions (`|>`, `catch`, generics, views).
+/// Benchmarks 14-tier Pratt expression parsing across 4,096 complex expressions (`catch`, `orelse`, generics, views).
 fn benchPrattExpressions4096(allocator: std.mem.Allocator) !usize {
     const arenas = try getOrInitReusableSyntaxArenas(allocator);
 

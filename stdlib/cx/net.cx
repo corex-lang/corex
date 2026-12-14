@@ -9,7 +9,7 @@
 /# through `context.reactor` (`SIM_OP_NET_*`) first for deterministic `corex test --sim` execution,
 /# while `TlsClientStream` stays `<= 192 B` (`E0317`-safe) with `@secret` auto-zeroizing traffic keys.
 
-use core.async.{
+use core/async.{
     IoSubmission,
     Reactor,
     ReactorCtx,
@@ -27,10 +27,11 @@ use core.async.{
     SIM_OP_WRITE,
     SIM_UNHANDLED_SENTINEL,
 };
-use core.sys;
-use cx.async.{sleep, yield_now};
-use cx.col.{Map, Vec};
-use cx.crypto.{
+use core/sys;
+
+use ./async.{sleep, yield_now};
+use ./col.{Map, Vec};
+use ./crypto.{
     Digest256,
     Key128,
     Key32,
@@ -38,23 +39,23 @@ use cx.crypto.{
     P256Secret,
     Tag128,
     X25519Secret,
-    aes128_gcm,
-    chacha20_poly1305,
     constant_time_eq,
-    csprng,
-    ed25519,
-    p256,
-    sha256,
-    tls_sig,
-    wyhash,
-    x25519,
     zeroize,
 };
-use cx.env;
-use cx.fs;
-use cx.io.{ErrDomain, IoError, IoErrorBits, IoErrorKind, IoOp};
-use cx.path.Path;
-use cx.time.{Duration, Instant, SystemTime};
+use ./crypto/aes128_gcm;
+use ./crypto/chacha20_poly1305;
+use ./crypto/csprng;
+use ./crypto/ed25519;
+use ./crypto/p256;
+use ./crypto/sha256;
+use ./crypto/tls_sig;
+use ./crypto/wyhash;
+use ./crypto/x25519;
+use ./env;
+use ./fs;
+use ./io.{ErrDomain, IoError, IoErrorBits, IoErrorKind, IoOp};
+use ./path.Path;
+use ./time.{Duration, Instant, SystemTime};
 
 // ---------------------------------------- TYPES ----------------------------------------
 // -------------------- Address & DNS Types ---------------------
@@ -68,7 +69,7 @@ struct NetReactorSlots {
     /| Unused PRNG byte-fill slot (`word 2`: `fill_rng`).
     fill_rng: usize,
     /| Optional simulated I/O and network submission callback (`word 3`: `submit_io`).
-    submit_io: (extern "C" fn(*mut opaque, *IoSubmission) -> i64)?,
+    submit_io: (extern "C" fn(*mut opaque, *IoSubmission): i64)?,
 }
 
 /| Failure taxonomy for zero-allocation IPv4, IPv6, and socket address parsing (`STD-03` §2.4).
@@ -95,7 +96,7 @@ pub enum AddrParseError: u8 {
 /| 32-bit IPv4 network address in network (big-endian) byte order (`4 B`, `STD-03` §2.4).
 @repr(C) @derive(Copy, Equatable, Comparable, Hash, Debug)
 pub struct Ipv4Addr {
-    /| Four big-endian IPv4 address octets (`a.b.c.d` -> `[a, b, c, d]`).
+    /| Four big-endian IPv4 address octets (`a.b.c.d` → `[a, b, c, d]`).
     pub octets: [u8; 4],
 }
 
@@ -700,7 +701,7 @@ const APPLE_KEYCHAIN_X509_TABLE_ID: u32 = 0x8000_8000;
 // ---------------- Address & Byte Slice Helpers ----------------
 /| Bounds-checked byte read returning `slice[idx]` when `idx < slice.len()`, or `0` otherwise.
 @std_cap_boundary(clears: [unsafe_op])
-fn byte_at(slice: &[u8], idx: usize, /) -> u8 {
+fn byte_at(slice: &[u8], idx: usize, /): u8 {
     if idx < slice.len() {
         return unsafe {
             slice.as_ptr().add(idx).read()
@@ -721,7 +722,7 @@ fn write_byte_at(slice: &mut [u8], idx: usize, val: u8, /) {
 
 /| Bounds-checked `u16` read returning `slice[idx]` when `idx < slice.len()`, or `0` otherwise.
 @std_cap_boundary(clears: [unsafe_op])
-fn u16_at(slice: &[u16], idx: usize, /) -> u16 {
+fn u16_at(slice: &[u16], idx: usize, /): u16 {
     if idx < slice.len() {
         return unsafe {
             slice.as_ptr().add(idx).read()
@@ -742,7 +743,7 @@ fn write_u16_at(slice: &mut [u16], idx: usize, val: u16, /) {
 
 /| Bounds-checked `CertSliceRange` read returning `.Some(slice[idx])` when `idx < slice.len()`.
 @std_cap_boundary(clears: [unsafe_op])
-fn cert_range_at(slice: &[CertSliceRange], idx: usize, /) -> CertSliceRange? {
+fn cert_range_at(slice: &[CertSliceRange], idx: usize, /): CertSliceRange? {
     if idx < slice.len() {
         return .Some(
             unsafe {
@@ -755,7 +756,7 @@ fn cert_range_at(slice: &[CertSliceRange], idx: usize, /) -> CertSliceRange? {
 
 /| Reinterprets an ASCII-validated byte subslice `bytes[start..end]` as `str` (`@no_alloc @no_panic`).
 @std_cap_boundary(clears: [unsafe_op])
-fn ascii_subslice_as_str(bytes: &[u8], start: usize, end: usize, /) -> str {
+fn ascii_subslice_as_str(bytes: &[u8], start: usize, end: usize, /): str {
     if start >= end or end > bytes.len() {
         return "";
     }
@@ -770,7 +771,7 @@ fn ascii_subslice_as_str(bytes: &[u8], start: usize, end: usize, /) -> str {
 
 /| Safe byte-slice projection `bytes[start..end]` returning an empty `&[u8]` when out of bounds.
 @std_cap_boundary(clears: [unsafe_op])
-fn subslice_bytes(bytes: &[u8], start: usize, end: usize, /) -> &[u8] {
+fn subslice_bytes(bytes: &[u8], start: usize, end: usize, /): &[u8] {
     if start >= end or end > bytes.len() {
         return unsafe {
             @slice_from_raw_parts(1_usize as *u8, 0_usize)
@@ -783,7 +784,7 @@ fn subslice_bytes(bytes: &[u8], start: usize, end: usize, /) -> &[u8] {
 
 /| Safe mutable byte-slice projection `bytes[start..end]` returning an empty `&mut [u8]` when out of bounds.
 @std_cap_boundary(clears: [unsafe_op])
-fn subslice_bytes_mut(bytes: &mut [u8], start: usize, end: usize, /) -> &mut [u8] {
+fn subslice_bytes_mut(bytes: &mut [u8], start: usize, end: usize, /): &mut [u8] {
     if start >= end or end > bytes.len() {
         return unsafe {
             @slice_from_raw_parts_mut(1_usize as *mut u8, 0_usize)
@@ -795,12 +796,12 @@ fn subslice_bytes_mut(bytes: &mut [u8], start: usize, end: usize, /) -> &mut [u8
 }
 
 /| Swaps the two bytes of `val` between host and big-endian network order.
-fn bswap16(val: u16, /) -> u16 {
+fn bswap16(val: u16, /): u16 {
     (val >> 8_u16) | (val << 8_u16)
 }
 
 /| Swaps the four bytes of `val` between host and big-endian network order.
-fn bswap32(val: u32, /) -> u32 {
+fn bswap32(val: u32, /): u32 {
     ((val >> 24_u32) & 0x0000_00FF_u32)
         | ((val >> 8_u32) & 0x0000_FF00_u32)
         | ((val << 8_u32) & 0x00FF_0000_u32)
@@ -808,7 +809,7 @@ fn bswap32(val: u32, /) -> u32 {
 }
 
 /| Compares two byte slices for exact byte-wise equality (`&[u8; N]`-coercion friendly).
-fn is_bytes_eq(lhs: &[u8], rhs: &[u8], /) -> bool {
+fn is_bytes_eq(lhs: &[u8], rhs: &[u8], /): bool {
     if lhs.len() != rhs.len() {
         return false;
     }
@@ -846,12 +847,12 @@ fn zeroize_key16(key16: &mut Key128, /) {
 }
 
 /| Converts an uppercase ASCII letter `b'A'..=b'Z'` to lowercase; returns all other bytes unchanged.
-fn ascii_to_lower(byte_val: u8, /) -> u8 {
+fn ascii_to_lower(byte_val: u8, /): u8 {
     if byte_val >= b'A' and byte_val <= b'Z' => byte_val +% 32_u8 else byte_val
 }
 
 /| Compares two byte slices for ASCII case-insensitive equality in $O(n)$ without allocations.
-fn is_ascii_eq_ignore_case(lhs: &[u8], rhs: &[u8], /) -> bool {
+fn is_ascii_eq_ignore_case(lhs: &[u8], rhs: &[u8], /): bool {
     if lhs.len() != rhs.len() {
         return false;
     }
@@ -866,7 +867,7 @@ fn is_ascii_eq_ignore_case(lhs: &[u8], rhs: &[u8], /) -> bool {
 }
 
 /| Decodes a single hexadecimal digit byte into `0..=15`, or returns `.None`.
-fn decode_hex_nibble(byte_val: u8, /) -> u16? {
+fn decode_hex_nibble(byte_val: u8, /): u16? {
     match byte_val {
         b'0'..=b'9' => .Some((byte_val -% b'0') as u16),
         b'a'..=b'f' => .Some(((byte_val -% b'a') +% 10_u8) as u16),
@@ -876,7 +877,7 @@ fn decode_hex_nibble(byte_val: u8, /) -> u16? {
 }
 
 /| Parses an unsigned 16-bit decimal port from non-empty `port_bytes`.
-fn parse_port_bytes(port_bytes: &[u8], /) -> u16!AddrParseError {
+fn parse_port_bytes(port_bytes: &[u8], /): u16!AddrParseError {
     if port_bytes.is_empty() {
         return .Err(.MissingPort);
     }
@@ -891,13 +892,13 @@ fn parse_port_bytes(port_bytes: &[u8], /) -> u16!AddrParseError {
         if acc > 65_535_u32 {
             return .Err(.PortOverflow);
         }
-        i = i +% 1_usize;
+        i +%= 1_usize;
     }
     .Ok(acc as u16)
 }
 
 /| Writes decimal `val` (`0..=65_535`) into `out[pos..]`, returning the updated write cursor.
-fn append_u16_dec(out: &mut [u8], var pos: usize, val: u16, /) -> usize {
+fn append_u16_dec(out: &mut [u8], var pos: usize, val: u16, /): usize {
     if val == 0_u16 {
         if pos < out.len() {
             write_byte_at(out, pos, b'0');
@@ -924,7 +925,7 @@ fn append_u16_dec(out: &mut [u8], var pos: usize, val: u16, /) -> usize {
 }
 
 /| Writes lowercase hex `val` (`0..=0xFFFF`, minimal non-zero digits) into `out[pos..]`.
-fn append_u16_hex(out: &mut [u8], var pos: usize, val: u16, /) -> usize {
+fn append_u16_hex(out: &mut [u8], var pos: usize, val: u16, /): usize {
     let hex_chars: [u8; 16] = [
         b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',
         b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f',
@@ -954,7 +955,7 @@ fn append_u16_hex(out: &mut [u8], var pos: usize, val: u16, /) -> usize {
 }
 
 /| Formats `Ipv4Addr` into `out[pos..]`, returning the updated write cursor.
-fn format_ipv4_into(out: &mut [u8], var pos: usize, addr: Ipv4Addr, /) -> usize {
+fn format_ipv4_into(out: &mut [u8], var pos: usize, addr: Ipv4Addr, /): usize {
     var i: usize = 0;
     while i < 4_usize {
         if i > 0_usize and pos < out.len() {
@@ -968,7 +969,7 @@ fn format_ipv4_into(out: &mut [u8], var pos: usize, addr: Ipv4Addr, /) -> usize 
 }
 
 /| Formats `Ipv6Addr` per RFC 5952 (longest `>= 2` zero-run compressed as `::`) into `out[pos..]`.
-fn format_ipv6_into(out: &mut [u8], var pos: usize, addr: &Ipv6Addr, /) -> usize {
+fn format_ipv6_into(out: &mut [u8], var pos: usize, addr: &Ipv6Addr, /): usize {
     var best_start: usize = 8;
     var best_len: usize = 0;
     var cur_start: usize = 0;
@@ -1027,7 +1028,7 @@ fn make_net_io_error(
     kind: IoErrorKind,
     op: IoOp,
     /,
-) -> IoError {
+): IoError {
     let bits = IoErrorBits {
         tag: NET_IO_ERR_TAG,
         domain: match domain {
@@ -1077,13 +1078,13 @@ fn make_net_io_error(
 
 // ---------------- Reactor & OS Socket Backends ----------------
 /| Extracts the active `NetReactorSlots` pointer from `context.reactor` (`null` when unset).
-fn active_net_reactor_slots() -> *NetReactorSlots {
+fn active_net_reactor_slots(): *NetReactorSlots {
     let reactor_handle: Reactor = context.reactor;
     reactor_handle.vtable as *NetReactorSlots
 }
 
 /| Extracts the active mutable reactor state pointer from `context.reactor_ctx`.
-fn active_net_reactor_ctx() -> *mut opaque {
+fn active_net_reactor_ctx(): *mut opaque {
     let reactor_ctx: ReactorCtx = context.reactor_ctx;
     reactor_ctx.state
 }
@@ -1099,7 +1100,7 @@ fn submit_reactor_net_op(
     buf_len: u32,
     slot_index: u32,
     /,
-) -> i64 {
+): i64 {
     let slots_ptr: *NetReactorSlots = active_net_reactor_slots();
     if slots_ptr.is_null() {
         return SIM_UNHANDLED_SENTINEL;
@@ -1126,23 +1127,23 @@ fn submit_reactor_net_op(
 }
 
 /| Returns `true` when `raw_handle` encodes a virtual `SimReactor` descriptor.
-fn is_sim_handle(raw_handle: i64, /) -> bool {
+fn is_sim_handle(raw_handle: i64, /): bool {
     raw_handle >= 0_i64 and (raw_handle & SIM_HANDLE_TAG) != 0_i64
 }
 
 /| Extracts the 31-bit virtual `SimReactor` descriptor index from `raw_handle`.
-fn unpack_sim_fd(raw_handle: i64, /) -> i32 {
+fn unpack_sim_fd(raw_handle: i64, /): i32 {
     (raw_handle & SIM_HANDLE_MASK) as i32
 }
 
 /| Maps a negative `SimReactor` status (`-errno`) into an `IoError` in `ErrDomain.SimFault`.
-fn map_sim_rc_error(sim_rc: i64, op: IoOp, /) -> IoError {
+fn map_sim_rc_error(sim_rc: i64, op: IoOp, /): IoError {
     let pos_code = (if sim_rc == i64.MIN => 22_i64 else 0_i64 -% sim_rc) as i32;
     IoError.from_raw_os(pos_code, domain: .SimFault, op: op)
 }
 
 /| Computes a short cooperative poll sleep (`1 ms..4 ms` clamped to `deadline`) when `WouldBlock` occurs.
-fn next_poll_backoff(spin_step: u32, deadline: Instant?, /) -> Duration {
+fn next_poll_backoff(spin_step: u32, deadline: Instant?, /): Duration {
     let base_ns: u64 = if spin_step < 2_u32 => 250_000_u64
         else if spin_step < 8_u32 => 1_000_000_u64
         else 4_000_000_u64;
@@ -1158,7 +1159,7 @@ fn next_poll_backoff(spin_step: u32, deadline: Instant?, /) -> Duration {
 
 /| Reads thread-local `errno` on Linux (`EINVAL` fallback if null).
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn linux_net_errno() -> i32 {
+fn linux_net_errno(): i32 {
     let ptr: *mut i32 = unsafe {
         sys.linux.linux_errno_location()
     };
@@ -1172,7 +1173,7 @@ fn linux_net_errno() -> i32 {
 
 /| Maps Linux socket `errno` into an `IoError` preserving exact socket classifications.
 @cfg(target.os == "linux")
-fn linux_net_error(err_no: i32, op: IoOp, /) -> IoError {
+fn linux_net_error(err_no: i32, op: IoOp, /): IoError {
     let kind: IoErrorKind = match err_no {
         sys.linux.EAGAIN => .WouldBlock,
         sys.linux.EINTR => .Interrupted,
@@ -1195,7 +1196,7 @@ fn linux_encode_sockaddr(
     addr: &SocketAddr,
     storage_out: &mut sys.linux.PosixSockaddrStorage,
     /,
-) -> u32 {
+): u32 {
     match addr.* {
         .V4(v4) => {
             let sin = sys.linux.PosixSockaddrIn {
@@ -1239,7 +1240,7 @@ fn linux_decode_sockaddr(
     storage: &sys.linux.PosixSockaddrStorage,
     addr_len: u32,
     /,
-) -> SocketAddr!IoError {
+): SocketAddr!IoError {
     let family = storage.ss_family as i32;
     if family == sys.linux.AF_INET and (addr_len as usize) >= @size_of[sys.linux.PosixSockaddrIn]() {
         let sin: sys.linux.PosixSockaddrIn = unsafe {
@@ -1282,7 +1283,7 @@ fn linux_decode_sockaddr(
 
 /| Reads thread-local `errno` on macOS (`EINVAL` fallback if null).
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn darwin_net_errno() -> i32 {
+fn darwin_net_errno(): i32 {
     let ptr: *mut i32 = unsafe {
         sys.macos.darwin_errno_location()
     };
@@ -1296,7 +1297,7 @@ fn darwin_net_errno() -> i32 {
 
 /| Maps Darwin socket `errno` into an `IoError`.
 @cfg(target.os == "macos")
-fn darwin_net_error(err_no: i32, op: IoOp, /) -> IoError {
+fn darwin_net_error(err_no: i32, op: IoOp, /): IoError {
     let kind: IoErrorKind = match err_no {
         sys.macos.EAGAIN => .WouldBlock,
         sys.macos.EINTR => .Interrupted,
@@ -1319,7 +1320,7 @@ fn darwin_encode_sockaddr(
     addr: &SocketAddr,
     storage_out: &mut sys.macos.DarwinSockaddrStorage,
     /,
-) -> u32 {
+): u32 {
     match addr.* {
         .V4(v4) => {
             let sin = sys.macos.DarwinSockaddrIn {
@@ -1365,7 +1366,7 @@ fn darwin_decode_sockaddr(
     storage: &sys.macos.DarwinSockaddrStorage,
     addr_len: u32,
     /,
-) -> SocketAddr!IoError {
+): SocketAddr!IoError {
     let family = storage.ss_family as i32;
     if family == sys.macos.AF_INET and (addr_len as usize) >= @size_of[sys.macos.DarwinSockaddrIn]() {
         let sin: sys.macos.DarwinSockaddrIn = unsafe {
@@ -1408,7 +1409,7 @@ fn darwin_decode_sockaddr(
 
 /| Maps a Winsock2 `WSA*` error code into `IoError` preserving `ErrDomain.Win32Error`.
 @cfg(target.os == "windows")
-fn win32_net_error(wsa_code: i32, op: IoOp, /) -> IoError {
+fn win32_net_error(wsa_code: i32, op: IoOp, /): IoError {
     let kind: IoErrorKind = match wsa_code {
         sys.windows.WSAEWOULDBLOCK => .WouldBlock,
         sys.windows.WSAEINTR => .Interrupted,
@@ -1426,7 +1427,7 @@ fn win32_net_error(wsa_code: i32, op: IoOp, /) -> IoError {
 
 /| Opens a Winsock2 non-blocking, non-inheritable socket with zero-global `H-04` lazy `WSAStartup`.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn win32_open_nonblocking_socket(af_family: i32, sock_type: i32, protocol: i32, /) -> usize!IoError {
+fn win32_open_nonblocking_socket(af_family: i32, sock_type: i32, protocol: i32, /): usize!IoError {
     let sock_flags: u32 = sys.windows.WSA_FLAG_OVERLAPPED | sys.windows.WSA_FLAG_NO_HANDLE_INHERIT;
     var sock: usize = unsafe {
         sys.windows.win32_wsa_socket_w(
@@ -1512,7 +1513,7 @@ fn win32_encode_sockaddr(
     addr: &SocketAddr,
     storage_out: &mut sys.windows.Win32SockaddrStorage,
     /,
-) -> i32 {
+): i32 {
     match addr.* {
         .V4(v4) => {
             let sin = sys.windows.Win32SockaddrIn {
@@ -1556,7 +1557,7 @@ fn win32_decode_sockaddr(
     storage: &sys.windows.Win32SockaddrStorage,
     addr_len: i32,
     /,
-) -> SocketAddr!IoError {
+): SocketAddr!IoError {
     let family = storage.ss_family as i32;
     if family == sys.windows.AF_INET
         and addr_len >= (@size_of[sys.windows.Win32SockaddrIn]() as i32) {
@@ -1657,7 +1658,7 @@ fn net_close_raw_handle(raw_handle: i64, /) {
 
 /| Starts a non-blocking TCP `connect` attempt, returning `(raw_handle, ConnectStartState)`.
 @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
-fn net_tcp_connect_start(addr: &SocketAddr, /) -> (i64, ConnectStartState)!IoError {
+fn net_tcp_connect_start(addr: &SocketAddr, /): (i64, ConnectStartState)!IoError {
     let sim_sock: i64 = submit_reactor_net_op(
         SIM_OP_NET_SOCKET,
         1_u8,
@@ -1815,7 +1816,7 @@ fn net_tcp_connect_start(addr: &SocketAddr, /) -> (i64, ConnectStartState)!IoErr
 
 /| Non-blocking (`timeout = 0`) readiness check for an in-flight `connect` (`true` = connected, `false` = pending).
 @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
-fn net_tcp_poll_connect_ready(raw_handle: i64, /) -> bool!IoError {
+fn net_tcp_poll_connect_ready(raw_handle: i64, /): bool!IoError {
     if is_sim_handle(raw_handle) {
         return .Ok(true);
     }
@@ -1962,7 +1963,7 @@ fn net_tcp_poll_connect_ready(raw_handle: i64, /) -> bool!IoError {
 
 /| Sets `TCP_NODELAY` on `raw_handle`.
 @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
-fn net_set_tcp_nodelay(raw_handle: i64, enabled: bool, /) -> unit!IoError {
+fn net_set_tcp_nodelay(raw_handle: i64, enabled: bool, /): unit!IoError {
     if is_sim_handle(raw_handle) {
         let sim_rc: i64 = submit_reactor_net_op(
             SIM_OP_NET_SOCKOPT,
@@ -2049,7 +2050,7 @@ fn net_set_tcp_nodelay(raw_handle: i64, enabled: bool, /) -> unit!IoError {
 
 /| Attempts a single non-blocking stream `recv` (`WouldBlock` when not yet readable).
 @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
-fn net_tcp_try_read(raw_handle: i64, buf: &mut [u8], /) -> usize!IoError {
+fn net_tcp_try_read(raw_handle: i64, buf: &mut [u8], /): usize!IoError {
     if buf.is_empty() {
         return .Ok(0_usize);
     }
@@ -2152,7 +2153,7 @@ fn net_tcp_try_read(raw_handle: i64, buf: &mut [u8], /) -> usize!IoError {
 
 /| Attempts a single non-blocking stream `send` (`WouldBlock` when send buffer is full).
 @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
-fn net_tcp_try_write(raw_handle: i64, buf: &[u8], /) -> usize!IoError {
+fn net_tcp_try_write(raw_handle: i64, buf: &[u8], /): usize!IoError {
     if buf.is_empty() {
         return .Ok(0_usize);
     }
@@ -2257,7 +2258,7 @@ async fn net_tcp_read_deadline(
     buf: &mut [u8],
     deadline: Instant?,
     /,
-) -> usize!IoError {
+): usize!IoError {
     if buf.is_empty() {
         return .Ok(0_usize);
     }
@@ -2286,7 +2287,7 @@ async fn net_tcp_read_deadline(
         } else {
             sleep(next_poll_backoff(spin_step, deadline)).await;
         }
-        spin_step = spin_step +| 1_u32;
+        spin_step +|= 1_u32;
     }
 }
 
@@ -2296,7 +2297,7 @@ async fn net_tcp_read_exact_deadline(
     buf: &mut [u8],
     deadline: Instant?,
     /,
-) -> unit!IoError {
+): unit!IoError {
     var filled: usize = 0;
     let target_len: usize = buf.len();
     while filled < target_len {
@@ -2319,7 +2320,7 @@ async fn net_tcp_write_deadline(
     buf: &[u8],
     deadline: Instant?,
     /,
-) -> usize!IoError {
+): usize!IoError {
     if buf.is_empty() {
         return .Ok(0_usize);
     }
@@ -2348,7 +2349,7 @@ async fn net_tcp_write_deadline(
         } else {
             sleep(next_poll_backoff(spin_step, deadline)).await;
         }
-        spin_step = spin_step +| 1_u32;
+        spin_step +|= 1_u32;
     }
 }
 
@@ -2358,7 +2359,7 @@ async fn net_tcp_write_all_deadline(
     buf: &[u8],
     deadline: Instant?,
     /,
-) -> unit!IoError {
+): unit!IoError {
     var written: usize = 0;
     let total_len: usize = buf.len();
     while written < total_len {
@@ -2377,7 +2378,7 @@ async fn net_tcp_write_all_deadline(
 
 /| Linux helper querying local (`is_peer == false`) or peer (`is_peer == true`) `SocketAddr`.
 @cfg(target.os == "linux") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
-fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /) -> SocketAddr!IoError {
+fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
     var storage = @default_init[sys.linux.PosixSockaddrStorage]();
     var addr_len = @size_of[sys.linux.PosixSockaddrStorage]() as u32;
     let rc: i32 = if is_peer {
@@ -2405,7 +2406,7 @@ fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /) -> SocketAddr!IoError {
 
 /| macOS helper querying local (`is_peer == false`) or peer (`is_peer == true`) `SocketAddr`.
 @cfg(target.os == "macos") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
-fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /) -> SocketAddr!IoError {
+fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
     var storage = @default_init[sys.macos.DarwinSockaddrStorage]();
     var addr_len = @size_of[sys.macos.DarwinSockaddrStorage]() as u32;
     let rc: i32 = if is_peer {
@@ -2433,7 +2434,7 @@ fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /) -> SocketAddr!IoError {
 
 /| Windows helper querying local (`is_peer == false`) or peer (`is_peer == true`) `SocketAddr`.
 @cfg(target.os == "windows") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
-fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /) -> SocketAddr!IoError {
+fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
     var storage = @default_init[sys.windows.Win32SockaddrStorage]();
     var addr_len = @size_of[sys.windows.Win32SockaddrStorage]() as i32;
     let rc: i32 = if is_peer {
@@ -2464,13 +2465,13 @@ fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /) -> SocketAddr!IoError {
 
 /| Stub `os_query_sockaddr` returning `.Unsupported` on WASI and freestanding targets.
 @cfg(target.os == "wasi" or target.os == "freestanding") @std_cap_boundary(emits: [net])
-fn os_query_sockaddr(_raw_handle: i64, _is_peer: bool, /) -> SocketAddr!IoError {
+fn os_query_sockaddr(_raw_handle: i64, _is_peer: bool, /): SocketAddr!IoError {
     .Err(IoError.from_kind(.Unsupported, op: .Stat))
 }
 
 /| Queries bound local (`is_peer == false`) or connected peer (`is_peer == true`) `SocketAddr`.
 @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
-fn net_query_sockaddr(raw_handle: i64, is_peer: bool, /) -> SocketAddr!IoError {
+fn net_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
     if is_sim_handle(raw_handle) {
         return .Ok(.V4(SocketAddrV4.new(Ipv4Addr.LOCALHOST, 0_u16)));
     }
@@ -2479,7 +2480,7 @@ fn net_query_sockaddr(raw_handle: i64, is_peer: bool, /) -> SocketAddr!IoError {
 
 /| Non-blocking 1-byte `MSG_PEEK` liveness probe (`true` when peer closed or reset the socket).
 @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
-fn is_raw_tcp_peer_closed(raw_handle: i64, /) -> bool {
+fn is_raw_tcp_peer_closed(raw_handle: i64, /): bool {
     if raw_handle == INVALID_RAW_HANDLE {
         return true;
     }
@@ -2602,7 +2603,7 @@ fn net_tcp_bind_listen(
     dual_stack: bool,
     backlog: u32,
     /,
-) -> i64!IoError {
+): i64!IoError {
     let sim_sock: i64 = submit_reactor_net_op(
         SIM_OP_NET_SOCKET,
         1_u8,
@@ -2656,7 +2657,7 @@ fn os_tcp_bind_listen(
     dual_stack: bool,
     backlog: u32,
     /,
-) -> i64!IoError {
+): i64!IoError {
     let is_v6: bool = addr.ip().is_ipv6();
     let sock_fd: i32 = unsafe {
         sys.linux.linux_socket(
@@ -2728,7 +2729,7 @@ fn os_tcp_bind_listen(
     dual_stack: bool,
     backlog: u32,
     /,
-) -> i64!IoError {
+): i64!IoError {
     let is_v6: bool = addr.ip().is_ipv6();
     let sock_fd: i32 = unsafe {
         sys.macos.darwin_socket(
@@ -2816,7 +2817,7 @@ fn os_tcp_bind_listen(
     dual_stack: bool,
     backlog: u32,
     /,
-) -> i64!IoError {
+): i64!IoError {
     let is_v6: bool = addr.ip().is_ipv6();
     let sock: usize = win32_open_nonblocking_socket(
         if is_v6 => sys.windows.AF_INET6 else sys.windows.AF_INET,
@@ -2887,13 +2888,13 @@ fn os_tcp_bind_listen(
     _dual_stack: bool,
     _backlog: u32,
     /,
-) -> i64!IoError {
+): i64!IoError {
     .Err(IoError.from_kind(.Unsupported, op: .Open))
 }
 
 /| Attempts a single non-blocking `accept` on `listen_handle`.
 @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
-fn net_tcp_try_accept(listen_handle: i64, /) -> (i64, SocketAddr)!IoError {
+fn net_tcp_try_accept(listen_handle: i64, /): (i64, SocketAddr)!IoError {
     if is_sim_handle(listen_handle) {
         let sim_rc: i64 = submit_reactor_net_op(
             SIM_OP_ACCEPT,
@@ -3047,7 +3048,7 @@ fn net_tcp_try_accept(listen_handle: i64, /) -> (i64, SocketAddr)!IoError {
 
 /| Binds a non-blocking UDP datagram socket across `SimReactor` and host OSes.
 @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
-fn net_udp_bind(addr: &SocketAddr, dual_stack: bool, /) -> i64!IoError {
+fn net_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
     let sim_sock: i64 = submit_reactor_net_op(
         SIM_OP_NET_SOCKET,
         2_u8,
@@ -3082,7 +3083,7 @@ fn net_udp_bind(addr: &SocketAddr, dual_stack: bool, /) -> i64!IoError {
 
 /| Linux UDP datagram socket creation and `bind`.
 @cfg(target.os == "linux") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
-fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /) -> i64!IoError {
+fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
     let is_v6: bool = addr.ip().is_ipv6();
     let sock_fd: i32 = unsafe {
         sys.linux.linux_socket(
@@ -3123,7 +3124,7 @@ fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /) -> i64!IoError {
 
 /| macOS UDP datagram socket creation and `bind`.
 @cfg(target.os == "macos") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
-fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /) -> i64!IoError {
+fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
     let is_v6: bool = addr.ip().is_ipv6();
     let sock_fd: i32 = unsafe {
         sys.macos.darwin_socket(
@@ -3183,7 +3184,7 @@ fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /) -> i64!IoError {
 
 /| Windows UDP datagram socket creation and `bind`.
 @cfg(target.os == "windows") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
-fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /) -> i64!IoError {
+fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
     let is_v6: bool = addr.ip().is_ipv6();
     let sock: usize = win32_open_nonblocking_socket(
         if is_v6 => sys.windows.AF_INET6 else sys.windows.AF_INET,
@@ -3221,13 +3222,13 @@ fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /) -> i64!IoError {
 
 /| Stub `os_udp_bind` returning `.Unsupported` on WASI and freestanding targets.
 @cfg(target.os == "wasi" or target.os == "freestanding") @std_cap_boundary(emits: [net])
-fn os_udp_bind(_addr: &SocketAddr, _dual_stack: bool, /) -> i64!IoError {
+fn os_udp_bind(_addr: &SocketAddr, _dual_stack: bool, /): i64!IoError {
     .Err(IoError.from_kind(.Unsupported, op: .Open))
 }
 
 /| Attempts a single non-blocking UDP `sendto`.
 @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
-fn net_udp_try_send_to(raw_handle: i64, buf: &[u8], target: &SocketAddr, /) -> usize!IoError {
+fn net_udp_try_send_to(raw_handle: i64, buf: &[u8], target: &SocketAddr, /): usize!IoError {
     if is_sim_handle(raw_handle) {
         let clamped_len: u32 = if buf.len() > (u32.MAX as usize) => u32.MAX else buf.len() as u32;
         let sim_rc: i64 = submit_reactor_net_op(
@@ -3325,7 +3326,7 @@ fn net_udp_try_send_to(raw_handle: i64, buf: &[u8], target: &SocketAddr, /) -> u
 
 /| Attempts a single non-blocking UDP `recvfrom`.
 @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
-fn net_udp_try_recv_from(raw_handle: i64, buf: &mut [u8], /) -> (usize, SocketAddr)!IoError {
+fn net_udp_try_recv_from(raw_handle: i64, buf: &mut [u8], /): (usize, SocketAddr)!IoError {
     if is_sim_handle(raw_handle) {
         let clamped_len: u32 = if buf.len() > (u32.MAX as usize) => u32.MAX else buf.len() as u32;
         let sim_rc: i64 = submit_reactor_net_op(
@@ -3443,7 +3444,7 @@ fn push_unique_resolved(resolved: &mut ResolvedAddrs, candidate: SocketAddr, /) 
 }
 
 /| Strips optional `[` … `]` brackets and a single trailing DNS root dot `.` from `host`.
-fn normalize_lookup_host(host: str, /) -> str {
+fn normalize_lookup_host(host: str, /): str {
     let raw: &[u8] = host.as_bytes();
     if raw.len() >= 2_usize
         and byte_at(raw, 0_usize) == b'['
@@ -3458,7 +3459,7 @@ fn normalize_lookup_host(host: str, /) -> str {
 
 /| Reads a bounded configuration `Path` (`<= 64 KiB`, e.g., `/etc/hosts` or `/etc/resolv.conf`) under `net` cap.
 @std_cap_boundary(emits: [net], clears: [fs, ffi, unsafe_op, blocking_sync])
-fn read_net_config_path(file_path: Path, /) -> Vec[u8]? {
+fn read_net_config_path(file_path: Path, /): Vec[u8]? {
     if fs.read_to_bytes(file_path, max_bytes: 65_536_usize) is .Ok(content) {
         return .Some(own content);
     }
@@ -3466,13 +3467,13 @@ fn read_net_config_path(file_path: Path, /) -> Vec[u8]? {
 }
 
 /| Reads a bounded configuration file (`<= 64 KiB`) by UTF-8 `file_path` under `net` cap.
-fn read_net_config_bytes(file_path: str, /) -> Vec[u8]? {
+fn read_net_config_bytes(file_path: str, /): Vec[u8]? {
     read_net_config_path(Path.new(file_path))
 }
 
 /| Queries `SystemRoot` on Windows (`C:\Windows` fallback) and reads `…\System32\drivers\etc\hosts`.
 @cfg(target.os == "windows") @std_cap_boundary(emits: [net], clears: [env, fs, ffi, unsafe_op])
-fn load_platform_hosts_bytes() -> Vec[u8]? {
+fn load_platform_hosts_bytes(): Vec[u8]? {
     if env.get_var_os("SystemRoot") is .Some(var sys_root_pb) {
         sys_root_pb.push("System32\\drivers\\etc\\hosts");
         if read_net_config_path(sys_root_pb.as_path()) is .Some(found_bytes) {
@@ -3483,8 +3484,8 @@ fn load_platform_hosts_bytes() -> Vec[u8]? {
 }
 
 /| Reads `/etc/hosts` on POSIX and WASI targets when present.
-@cfg(not (target.os == "windows"))
-fn load_platform_hosts_bytes() -> Vec[u8]? {
+@cfg(target.os != "windows")
+fn load_platform_hosts_bytes(): Vec[u8]? {
     read_net_config_bytes("/etc/hosts")
 }
 
@@ -3561,15 +3562,15 @@ fn extract_hosts_file_matches(
 
 /| Returns fallback nameservers on Windows (`1.1.1.1:53` and `8.8.8.8:53`).
 @cfg(target.os == "windows")
-fn load_nameservers(out_servers: &mut [SocketAddr; 4], /) -> usize {
+fn load_nameservers(out_servers: &mut [SocketAddr; 4], /): usize {
     out_servers[0] = FALLBACK_DNS_PRIMARY;
     out_servers[1] = FALLBACK_DNS_SECONDARY;
     2_usize
 }
 
 /| Parses up to 4 nameserver endpoints from `/etc/resolv.conf`, appending `1.1.1.1:53` and `8.8.8.8:53` fallbacks.
-@cfg(not (target.os == "windows"))
-fn load_nameservers(out_servers: &mut [SocketAddr; 4], /) -> usize {
+@cfg(target.os != "windows")
+fn load_nameservers(out_servers: &mut [SocketAddr; 4], /): usize {
     var count: usize = 0;
     {
         if read_net_config_bytes("/etc/resolv.conf") is .Some(resolv_bytes) {
@@ -3650,7 +3651,7 @@ fn encode_dns_query(
     qtype: u16,
     out_pkt: &mut [u8; 512],
     /,
-) -> usize!IoError {
+): usize!IoError {
     if host_bytes.is_empty() or host_bytes.len() > MAX_DNS_NAME_LEN {
         return .Err(IoError.from_kind(.InvalidInput, op: .Resolve));
     }
@@ -3706,7 +3707,7 @@ fn build_dns_wire_query(
     qtype: u16,
     out_vec: &mut Vec[u8],
     /,
-) -> usize!IoError {
+): usize!IoError {
     var pkt_tmp: [u8; 512] = [0; 512];
     let q_len: usize = encode_dns_query(host_bytes, tx_id, qtype, &mut pkt_tmp)?;
     let dst_slice: &mut [u8] = out_vec.as_mut_slice();
@@ -3724,7 +3725,7 @@ fn decode_dns_wire_name(
     start_offset: usize,
     out_name: &mut [u8],
     /,
-) -> (usize, usize)!IoError {
+): (usize, usize)!IoError {
     if start_offset >= packet.len() {
         return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
     }
@@ -3808,7 +3809,7 @@ fn parse_dns_response_packet(
     port: u16,
     out_addrs: &mut ResolvedAddrs,
     /,
-) -> bool!IoError {
+): bool!IoError {
     if packet.len() < 12_usize {
         return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
     }
@@ -3822,7 +3823,7 @@ fn parse_dns_response_packet(
         return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
     }
     if (flags_hi & 0x02_u8) != 0_u8 {
-        // `TC == 1` truncated UDP DNS message -> caller retries over TCP DNS:
+        // `TC == 1` truncated UDP DNS message → caller retries over TCP DNS:
         return .Ok(true);
     }
     let rcode: u8 = flags_lo & 0x0F_u8;
@@ -3932,7 +3933,7 @@ async fn query_dns_over_tcp(
     deadline: Instant,
     out_addrs: &mut ResolvedAddrs,
     /,
-) -> unit!IoError {
+): unit!IoError {
     let rem_dur: Duration = deadline.duration_since(Instant.now());
     if rem_dur.is_zero() {
         return .Err(IoError.from_kind(.TimedOut, op: .Resolve));
@@ -3971,7 +3972,7 @@ async fn query_dns_single(
     deadline: Instant,
     out_addrs: &mut ResolvedAddrs,
     /,
-) -> unit!IoError {
+): unit!IoError {
     var rnd_tx: [u8; 2] = [0; 2];
     csprng.fill(&mut rnd_tx) catch return .Err(IoError.from_kind(.Other, op: .Resolve));
     let tx_id: u16 = ((rnd_tx[0] as u16) << 8_u16) | (rnd_tx[1] as u16);
@@ -4043,12 +4044,12 @@ async fn query_dns_single(
         } else {
             sleep(next_poll_backoff(spin_step, .Some(deadline))).await;
         }
-        spin_step = spin_step +| 1_u32;
+        spin_step +|= 1_u32;
     }
 }
 
 /| Interleaves `ResolvedAddrs` IPv6-first then IPv4 alternating families per RFC 8305 §4 (`H-05`).
-fn interleave_happy_eyeballs(resolved: &ResolvedAddrs, out_ordered: &mut [SocketAddr; 16], /) -> usize {
+fn interleave_happy_eyeballs(resolved: &ResolvedAddrs, out_ordered: &mut [SocketAddr; 16], /): usize {
     let src_slice: &[SocketAddr] = resolved.as_slice();
     var v6_idx: usize = 0;
     var v4_idx: usize = 0;
@@ -4090,7 +4091,7 @@ fn interleave_happy_eyeballs(resolved: &ResolvedAddrs, out_ordered: &mut [Socket
 
 // -------------- ASN.1 DER, X.509v3 & Root Stores --------------
 /| Reads a big-endian `u32` at `bytes[off..off + 4]`, or returns `.None` on overrun.
-fn read_be_u32_checked(bytes: &[u8], off: usize, /) -> u32? {
+fn read_be_u32_checked(bytes: &[u8], off: usize, /): u32? {
     if off +% 4_usize > bytes.len() {
         return .None;
     }
@@ -4103,7 +4104,7 @@ fn read_be_u32_checked(bytes: &[u8], off: usize, /) -> u32? {
 }
 
 /| Parses a single ASN.1 DER TLV at `buf[pos..]`, rejecting indefinite and non-minimal lengths.
-fn parse_der_tlv(buf: &[u8], pos: usize, /) -> (DerTlv, usize)!TlsError {
+fn parse_der_tlv(buf: &[u8], pos: usize, /): (DerTlv, usize)!TlsError {
     if pos +% 2_usize > buf.len() {
         return .Err(.CertSignatureInvalid);
     }
@@ -4157,7 +4158,7 @@ fn parse_der_tlv(buf: &[u8], pos: usize, /) -> (DerTlv, usize)!TlsError {
 }
 
 /| Parses `count` ASCII decimal digits at `bytes[off..off + count]`.
-fn parse_ascii_digits(bytes: &[u8], off: usize, count: usize, /) -> i64!TlsError {
+fn parse_ascii_digits(bytes: &[u8], off: usize, count: usize, /): i64!TlsError {
     if off +% count > bytes.len() {
         return .Err(.CertSignatureInvalid);
     }
@@ -4175,7 +4176,7 @@ fn parse_ascii_digits(bytes: &[u8], off: usize, count: usize, /) -> i64!TlsError
 }
 
 /| Returns `true` when Gregorian `year` is a leap year.
-fn is_leap_year(year: i64, /) -> bool {
+fn is_leap_year(year: i64, /): bool {
     (year % 4_i64 == 0_i64 and year % 100_i64 != 0_i64) or (year % 400_i64 == 0_i64)
 }
 
@@ -4188,7 +4189,7 @@ fn civil_utc_to_epoch_secs(
     minute: i64,
     second: i64,
     /,
-) -> i64!TlsError {
+): i64!TlsError {
     if month < 1_i64 or month > 12_i64 or hour > 23_i64 or minute > 59_i64 or second > 60_i64 {
         return .Err(.CertSignatureInvalid);
     }
@@ -4215,7 +4216,7 @@ fn civil_utc_to_epoch_secs(
 }
 
 /| Parses RFC 5280 `UTCTime` (`0x17`) or `GeneralizedTime` (`0x18`) into signed Unix-epoch seconds.
-fn parse_x509_time_tlv(cert_der: &[u8], time_tlv: DerTlv, /) -> i64!TlsError {
+fn parse_x509_time_tlv(cert_der: &[u8], time_tlv: DerTlv, /): i64!TlsError {
     let raw: &[u8] = subslice_bytes(cert_der, time_tlv.val_off, time_tlv.val_off +% time_tlv.val_len);
     if time_tlv.tag == 0x17_u8 {
         if raw.len() != 13_usize or raw[12] != b'Z' {
@@ -4245,8 +4246,8 @@ fn parse_x509_time_tlv(cert_der: &[u8], time_tlv: DerTlv, /) -> i64!TlsError {
     .Err(.CertSignatureInvalid)
 }
 
-/| Parses a DER `HashAlgorithm` `SEQUENCE` (`SHA-256` -> `false`, `SHA-384` -> `true`; absent/`NULL` params).
-fn parse_pss_hash_alg_seq(wrapper_bytes: &[u8], /) -> bool!TlsError {
+/| Parses a DER `HashAlgorithm` `SEQUENCE` (`SHA-256` → `false`, `SHA-384` → `true`; absent/`NULL` params).
+fn parse_pss_hash_alg_seq(wrapper_bytes: &[u8], /): bool!TlsError {
     let (hash_seq, after_hash_seq) = parse_der_tlv(wrapper_bytes, 0_usize)?;
     if hash_seq.tag != 0x30_u8 or after_hash_seq != wrapper_bytes.len() {
         return .Err(.CertSignatureInvalid);
@@ -4278,7 +4279,7 @@ fn parse_pss_hash_alg_seq(wrapper_bytes: &[u8], /) -> bool!TlsError {
 }
 
 /| Parses strict RFC 4055 §3.1 `RSASSA-PSS-params` (`[0]` hash, `[1]` MGF1, `[2]` sLen, optional `[3]` `1`).
-fn parse_rsa_pss_params(pss_body: &[u8], /) -> X509SigAlg!TlsError {
+fn parse_rsa_pss_params(pss_body: &[u8], /): X509SigAlg!TlsError {
     let (f0_tlv, after_f0) = parse_der_tlv(pss_body, 0_usize)?;
     if f0_tlv.tag != 0xA0_u8 or after_f0 >= pss_body.len() {
         return .Err(.CertSignatureInvalid);
@@ -4349,7 +4350,7 @@ fn parse_rsa_pss_params(pss_body: &[u8], /) -> X509SigAlg!TlsError {
 }
 
 /| Parses an X.509 `AlgorithmIdentifier` `SEQUENCE` content into `X509SigAlg`.
-fn parse_x509_sig_alg(alg_content: &[u8], /) -> X509SigAlg!TlsError {
+fn parse_x509_sig_alg(alg_content: &[u8], /): X509SigAlg!TlsError {
     let (oid_tlv, after_oid) = parse_der_tlv(alg_content, 0_usize)?;
     if oid_tlv.tag != 0x06_u8 or oid_tlv.val_len == 0_usize {
         return .Err(.CertSignatureInvalid);
@@ -4401,7 +4402,7 @@ fn parse_x509_sig_alg(alg_content: &[u8], /) -> X509SigAlg!TlsError {
 }
 
 /| Validates and strips a positive ASN.1 DER `INTEGER`, returning `(val_off, val_len)` inside `cert_der`.
-fn parse_der_positive_int(cert_der: &[u8], pos: usize, /) -> (usize, usize, usize)!TlsError {
+fn parse_der_positive_int(cert_der: &[u8], pos: usize, /): (usize, usize, usize)!TlsError {
     let (int_tlv, next_pos) = parse_der_tlv(cert_der, pos)?;
     if int_tlv.tag != 0x02_u8 or int_tlv.val_len == 0_usize {
         return .Err(.CertSignatureInvalid);
@@ -4424,7 +4425,7 @@ fn parse_x509_spki(
     cert_der: &[u8],
     spki_tlv: DerTlv,
     /,
-) -> (SpkiKind, usize, usize, usize, usize)!TlsError {
+): (SpkiKind, usize, usize, usize, usize)!TlsError {
     let spki_end: usize = spki_tlv.val_off +% spki_tlv.val_len;
     let (alg_seq, after_alg) = parse_der_tlv(cert_der, spki_tlv.val_off)?;
     if alg_seq.tag != 0x30_u8 or after_alg >= spki_end {
@@ -4519,7 +4520,7 @@ fn parse_x509_spki(
 }
 
 /| Parses X.509v3 `[3] EXPLICIT Extensions` into `out_cert` fields, rejecting duplicates and unknown critical OIDs.
-fn parse_x509_extensions(cert_der: &[u8], exts_seq_tlv: DerTlv, out_cert: &mut ParsedCert, /) -> unit!TlsError {
+fn parse_x509_extensions(cert_der: &[u8], exts_seq_tlv: DerTlv, out_cert: &mut ParsedCert, /): unit!TlsError {
     if exts_seq_tlv.val_len == 0_usize {
         return .Err(.CertSignatureInvalid);
     }
@@ -4734,7 +4735,7 @@ fn parse_x509_extensions(cert_der: &[u8], exts_seq_tlv: DerTlv, out_cert: &mut P
 }
 
 /| Parses a full DER-encoded X.509 certificate into `ParsedCert` (`0` heap allocations).
-fn parse_x509_cert(cert_der: &[u8], /) -> ParsedCert!TlsError {
+fn parse_x509_cert(cert_der: &[u8], /): ParsedCert!TlsError {
     let (outer_seq, after_outer) = parse_der_tlv(cert_der, 0_usize)?;
     if outer_seq.tag != 0x30_u8 or after_outer != cert_der.len() {
         return .Err(.CertSignatureInvalid);
@@ -4910,7 +4911,7 @@ fn verify_spki_signature(
     issuer: &ParsedCert,
     allow_ca_pkcs1: bool,
     /,
-) -> unit!TlsError {
+): unit!TlsError {
     let key_a: &[u8] = subslice_bytes(
         issuer_der,
         issuer.key_a_off,
@@ -5002,7 +5003,7 @@ fn verify_spki_signature(
 }
 
 /| Matches DNS `host` against SAN `dns_pattern` under strict RFC 6125 single-leftmost-label rules.
-fn matches_dns_san_pattern(dns_pattern: &[u8], host: &[u8], /) -> bool {
+fn matches_dns_san_pattern(dns_pattern: &[u8], host: &[u8], /): bool {
     if dns_pattern.is_empty() or host.is_empty() {
         return false;
     }
@@ -5059,7 +5060,7 @@ fn matches_dns_san_pattern(dns_pattern: &[u8], host: &[u8], /) -> bool {
 }
 
 /| Verifies leaf certificate `SubjectAltName` (`iPAddress` vs `dNSName`) against `server_name`.
-fn verify_leaf_san(cert_der: &[u8], leaf: &ParsedCert, server_name: str, /) -> unit!TlsError {
+fn verify_leaf_san(cert_der: &[u8], leaf: &ParsedCert, server_name: str, /): unit!TlsError {
     let clean_name: str = normalize_lookup_host(server_name);
     if clean_name.is_empty() or leaf.san_len == 0_usize {
         return .Err(.CertHostnameMismatch);
@@ -5119,7 +5120,7 @@ fn count_non_self_issued_intermediates(
     parsed: &[ParsedCert; 8],
     upper_idx: usize,
     /,
-) -> usize {
+): usize {
     var count: usize = 0;
     var idx: usize = 1;
     while idx <= upper_idx and idx < chain_ders.len() and idx < 8_usize {
@@ -5149,7 +5150,7 @@ fn is_aki_ski_compatible(
     issuer_der: &[u8],
     issuer: &ParsedCert,
     /,
-) -> bool {
+): bool {
     if child.aki_len == 0_u16 or issuer.ski_len == 0_u16 {
         return true;
     }
@@ -5160,7 +5161,7 @@ fn is_aki_ski_compatible(
 }
 
 /| Decodes a single Base64 character into `0..=63`, `64` for `'='`, `65` for whitespace, or `255` invalid.
-fn decode_base64_char(ch: u8, /) -> u8 {
+fn decode_base64_char(ch: u8, /): u8 {
     match ch {
         b'A'..=b'Z' => ch -% b'A',
         b'a'..=b'z' => (ch -% b'a') +% 26_u8,
@@ -5174,7 +5175,7 @@ fn decode_base64_char(ch: u8, /) -> u8 {
 }
 
 /| Decodes PEM Base64 `b64_slice` into `out_der`.
-fn decode_base64_block(b64_slice: &[u8], out_der: &mut Vec[u8], /) -> unit!TlsError {
+fn decode_base64_block(b64_slice: &[u8], out_der: &mut Vec[u8], /): unit!TlsError {
     out_der.clear();
     var quad: [u8; 4] = [0; 4];
     var q_len: usize = 0;
@@ -5224,7 +5225,7 @@ fn decode_base64_block(b64_slice: &[u8], out_der: &mut Vec[u8], /) -> unit!TlsEr
 }
 
 /| Finds the first byte index of `needle` inside `haystack[start..]`, or returns `.None`.
-fn find_subslice(haystack: &[u8], start: usize, needle: &[u8], /) -> usize? {
+fn find_subslice(haystack: &[u8], start: usize, needle: &[u8], /): usize? {
     if needle.is_empty() or haystack.len() < needle.len() or start > haystack.len() -% needle.len() {
         return .None;
     }
@@ -5240,7 +5241,7 @@ fn find_subslice(haystack: &[u8], start: usize, needle: &[u8], /) -> usize? {
 }
 
 /| Parses Apple `kych` Keychain `0x8000_8000` X.509 certificate records into `bundle` (`STD-03` §1.3).
-fn extract_apple_keychain_certs(kych_bytes: &[u8], bundle: &mut CertBundle, /) -> u32 {
+fn extract_apple_keychain_certs(kych_bytes: &[u8], bundle: &mut CertBundle, /): u32 {
     if kych_bytes.len() < 20_usize
         or not is_bytes_eq(subslice_bytes(kych_bytes, 0_usize, 4_usize), b"kych") {
         return 0_u32;
@@ -5311,7 +5312,7 @@ fn extract_apple_keychain_certs(kych_bytes: &[u8], bundle: &mut CertBundle, /) -
                                     der_start +% data_size,
                                 );
                                 if bundle.add_der(cert_slice) is .Ok(_) {
-                                    added = added +| 1_u32;
+                                    added +|= 1_u32;
                                 }
                             }
                         }
@@ -5326,7 +5327,7 @@ fn extract_apple_keychain_certs(kych_bytes: &[u8], bundle: &mut CertBundle, /) -
 }
 
 /| Loads PEM certificates from `pem_path` (`Path`) into `bundle` when present (`0` on missing file).
-fn try_load_pem_path_into(pem_path: Path, bundle: &mut CertBundle, /) -> u32 {
+fn try_load_pem_path_into(pem_path: Path, bundle: &mut CertBundle, /): u32 {
     if fs.read_to_bytes(pem_path, max_bytes: MAX_CERT_BUNDLE_FILE_BYTES) is .Ok(raw_pem) {
         return bundle.add_pem_bytes(raw_pem.as_slice()) catch 0_u32;
     }
@@ -5334,7 +5335,7 @@ fn try_load_pem_path_into(pem_path: Path, bundle: &mut CertBundle, /) -> u32 {
 }
 
 /| Loads PEM certificates from `pem_path` (`str`) into `bundle` when the file exists (`0` on missing file).
-fn try_load_pem_file_into(pem_path: str, bundle: &mut CertBundle, /) -> u32 {
+fn try_load_pem_file_into(pem_path: str, bundle: &mut CertBundle, /): u32 {
     try_load_pem_path_into(Path.new(pem_path), bundle)
 }
 
@@ -5345,14 +5346,14 @@ fn tls13_derive_secret(
     label: str,
     transcript_hash: &Digest256,
     /,
-) -> Digest256!TlsError {
+): Digest256!TlsError {
     var out: Digest256 = [0; 32];
     tls13_hkdf_expand_label(secret, label, transcript_hash, &mut out)?;
     .Ok(out)
 }
 
 /| Builds the 96-bit per-record AEAD nonce `base_iv XOR (0^32 || seq_be64)` (`RFC 8446` §5.3).
-fn build_tls13_record_nonce(base_iv: &[u8; 12], seq: u64, /) -> Nonce96 {
+fn build_tls13_record_nonce(base_iv: &[u8; 12], seq: u64, /): Nonce96 {
     var nonce: Nonce96 = base_iv.*;
     let seq_be: [u8; 8] = @to_be_bytes(seq);
     var i: usize = 0;
@@ -5373,7 +5374,7 @@ fn aead_open_tls13_record(
     record_buf: &mut Vec[u8],
     rlen: usize,
     /,
-) -> (u8, usize)!TlsError {
+): (u8, usize)!TlsError {
     if seq == u64.MAX {
         return .Err(.RecordOverflow);
     }
@@ -5443,7 +5444,7 @@ fn aead_seal_tls13_record(
     plaintext: &[u8],
     record_buf: &mut [u8],
     /,
-) -> usize!TlsError {
+): usize!TlsError {
     if seq == u64.MAX or plaintext.len() > TLS_MAX_PLAINTEXT_LEN {
         return .Err(.RecordOverflow);
     }
@@ -5534,7 +5535,7 @@ fn encode_tls13_client_hello(
     cookie: &[u8],
     alpn_http11: bool,
     /,
-) -> unit!TlsError {
+): unit!TlsError {
     out.clear();
     var exts = Vec[u8].with_capacity(256_usize);
 
@@ -5553,13 +5554,13 @@ fn encode_tls13_client_hello(
         push_byte_slice(&mut exts, host_raw);
     }
 
-    // `supported_versions (0x002B)` -> `[TLS 1.3 (0x0304)]`:
+    // `supported_versions (0x002B)` → `[TLS 1.3 (0x0304)]`:
     push_be_u16(&mut exts, 0x002B_u16);
     push_be_u16(&mut exts, 3_u16);
     exts.push(2_u8);
     push_be_u16(&mut exts, 0x0304_u16);
 
-    // `supported_groups (0x000A)` -> `[x25519 (0x001D), secp256r1 (0x0017)]`:
+    // `supported_groups (0x000A)` → `[x25519 (0x001D), secp256r1 (0x0017)]`:
     push_be_u16(&mut exts, 0x000A_u16);
     push_be_u16(&mut exts, 6_u16);
     push_be_u16(&mut exts, 4_u16);
@@ -5655,7 +5656,7 @@ async fn read_plaintext_server_hello(
     hs_out: &mut Vec[u8],
     deadline: Instant,
     /,
-) -> unit!TlsError {
+): unit!TlsError {
     hs_out.clear();
     var rec_hdr: [u8; 5] = [0; 5];
     loop {
@@ -5709,7 +5710,7 @@ fn insert_unique_tls_ext(
     seen_count: &mut usize,
     ext_type: u16,
     /,
-) -> bool {
+): bool {
     if seen_count.* >= 64_usize {
         return false;
     }
@@ -5727,7 +5728,7 @@ fn insert_unique_tls_ext(
 }
 
 /| Validates TLS 1.3 `EncryptedExtensions` framing, uniqueness, forbidden `SH` extensions, and ALPN.
-fn validate_tls13_encrypted_extensions(ee_body: &[u8], alpn_http11: bool, /) -> unit!TlsError {
+fn validate_tls13_encrypted_extensions(ee_body: &[u8], alpn_http11: bool, /): unit!TlsError {
     if ee_body.len() < 2_usize {
         return .Err(.UnexpectedMessage);
     }
@@ -5789,7 +5790,7 @@ fn parse_tls13_server_hello(
     expected_sid: &[u8; 32],
     offered_group: u16,
     /,
-) -> ParsedServerHello!TlsError {
+): ParsedServerHello!TlsError {
     if hs_msg.len() < 42_usize or hs_msg[0] != TLS_HS_SERVER_HELLO {
         return .Err(.UnexpectedMessage);
     }
@@ -5946,7 +5947,7 @@ fn validate_tls13_certificate_msg(
     now_epoch_secs: i64,
     out_leaf_der: &mut Vec[u8],
     /,
-) -> unit!TlsError {
+): unit!TlsError {
     if cert_msg_body.len() < 4_usize {
         return .Err(.UnexpectedMessage);
     }
@@ -6012,7 +6013,7 @@ fn verify_tls13_certificate_verify_msg(
     cert_verify_hash: &Digest256,
     cv_body: &[u8],
     /,
-) -> unit!TlsError {
+): unit!TlsError {
     if cv_body.len() < 4_usize {
         return .Err(.UnexpectedMessage);
     }
@@ -6053,7 +6054,7 @@ fn verify_tls13_certificate_verify_msg(
 }
 
 /| Generates a validated ephemeral NIST P-256 (`secp256r1`) keypair for `HelloRetryRequest` (`H-07`).
-fn generate_ephemeral_p256() -> (P256Secret, [u8; 65])!TlsError {
+fn generate_ephemeral_p256(): (P256Secret, [u8; 65])!TlsError {
     var tries: u32 = 0;
     while tries < 16_u32 {
         let raw_scalar: [u8; 32] = csprng.bytes32() catch return .Err(.IoError);
@@ -6081,7 +6082,7 @@ impl AutoDrop for TlsHandshakeScratch {
 
 /| Borrows the single heap-boxed `TlsHandshakeScratch` element in `hs_box` immutably.
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic @no_block
-fn tls_hs_slot_ref(hs_box: &Vec[TlsHandshakeScratch], /) -> &TlsHandshakeScratch {
+fn tls_hs_slot_ref(hs_box: &Vec[TlsHandshakeScratch], /): &TlsHandshakeScratch {
     let slice_ref: &[TlsHandshakeScratch] = hs_box.as_slice();
     if slice_ref.len() > 0_usize {
         return &slice_ref[0];
@@ -6091,7 +6092,7 @@ fn tls_hs_slot_ref(hs_box: &Vec[TlsHandshakeScratch], /) -> &TlsHandshakeScratch
 
 /| Borrows the single heap-boxed `TlsHandshakeScratch` element in `hs_box` mutably.
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic @no_block
-fn tls_hs_slot_mut(hs_box: &mut Vec[TlsHandshakeScratch], /) -> &mut TlsHandshakeScratch {
+fn tls_hs_slot_mut(hs_box: &mut Vec[TlsHandshakeScratch], /): &mut TlsHandshakeScratch {
     let slice_mut: &mut [TlsHandshakeScratch] = hs_box.as_mut_slice();
     if slice_mut.len() > 0_usize {
         return &mut slice_mut[0];
@@ -6104,7 +6105,7 @@ fn tls_hs_derive_handshake_keys(
     hs: &mut TlsHandshakeScratch,
     shared_secret: &mut [u8; 32],
     /,
-) -> unit!TlsError {
+): unit!TlsError {
     let key_len: usize = if hs.cipher_id == TLS_CIPHER_CHACHA20_POLY1305_SHA256 => 32_usize
         else 16_usize;
     let zeros32: Digest256 = [0; 32];
@@ -6146,7 +6147,7 @@ fn tls_hs_init_client_hello1(
     server_name: str,
     alpn_http11: bool,
     /,
-) -> Vec[TlsHandshakeScratch]!TlsError {
+): Vec[TlsHandshakeScratch]!TlsError {
     let raw_x25519: [u8; 32] = csprng.bytes32() catch return .Err(.IoError);
     let x25519_sec = X25519Secret.from_bytes(raw_x25519);
     let x25519_pub: [u8; 32] = x25519.public_from_secret(x25519_sec.as_bytes());
@@ -6217,7 +6218,7 @@ fn tls_hs_process_server_hello1(
     server_name: str,
     alpn_http11: bool,
     /,
-) -> bool!TlsError {
+): bool!TlsError {
     if hs_slice.is_empty() {
         return .Err(.UnexpectedMessage);
     }
@@ -6276,7 +6277,7 @@ fn tls_hs_process_server_hello1(
 }
 
 /| Processes post-HRR `ServerHello2` and derives handshake traffic keys.
-fn tls_hs_process_server_hello2(hs_slice: &mut [TlsHandshakeScratch], /) -> unit!TlsError {
+fn tls_hs_process_server_hello2(hs_slice: &mut [TlsHandshakeScratch], /): unit!TlsError {
     if hs_slice.is_empty() {
         return .Err(.UnexpectedMessage);
     }
@@ -6326,7 +6327,7 @@ fn tls_hs_consume_encrypted_record(
     alpn_http11: bool,
     now_secs: i64,
     /,
-) -> bool!TlsError {
+): bool!TlsError {
     if hs_slice.is_empty() {
         return .Err(.UnexpectedMessage);
     }
@@ -6442,7 +6443,7 @@ fn tls_hs_finalize_app_keys_and_finished(
     hs_slice: &mut [TlsHandshakeScratch],
     record_buf: &mut [u8],
     /,
-) -> (Key32, Key32, [u8; 12], [u8; 12], u16, usize)!TlsError {
+): (Key32, Key32, [u8; 12], [u8; 12], u16, usize)!TlsError {
     if hs_slice.is_empty() {
         return .Err(.UnexpectedMessage);
     }
@@ -6535,7 +6536,7 @@ impl TrivialDrop for AddrParseError {}
 impl Display for AddrParseError {
     /| Formats `self` as a concise diagnostic message with zero heap allocations.
     @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         let msg: &[u8] = match self.* {
             .Empty => b"empty address string",
             .InvalidIpv4Octet => b"invalid IPv4 decimal octet",
@@ -6561,13 +6562,13 @@ impl Ipv4Addr {
 
     /| Constructs an `Ipv4Addr` from four big-endian octets (`oct0.oct1.oct2.oct3`).
     @inline @no_alloc @no_panic @no_block
-    pub fn new(oct0: u8, oct1: u8, oct2: u8, oct3: u8, /) -> Self {
+    pub fn new(oct0: u8, oct1: u8, oct2: u8, oct3: u8, /): Self {
         Self { octets: [oct0, oct1, oct2, oct3] }
     }
 
-    /| Parses strict dotted-decimal IPv4 text, rejecting leading zeros (`"010.0.0.1"` -> `.LeadingZeroOctet`).
+    /| Parses strict dotted-decimal IPv4 text, rejecting leading zeros (`"010.0.0.1"` → `.LeadingZeroOctet`).
     @no_alloc @no_panic @no_block
-    pub fn parse(text: str, /) -> Self!AddrParseError {
+    pub fn parse(text: str, /): Self!AddrParseError {
         let raw: &[u8] = text.as_bytes();
         if raw.is_empty() {
             return .Err(.Empty);
@@ -6583,7 +6584,7 @@ impl Ipv4Addr {
                 if ch < b'0' or ch > b'9' {
                     return .Err(.InvalidIpv4Octet);
                 }
-                pos = pos +% 1_usize;
+                pos +%= 1_usize;
             }
             let seg_len: usize = pos -% seg_start;
             if seg_len == 0_usize {
@@ -6599,19 +6600,19 @@ impl Ipv4Addr {
             var k: usize = 0;
             while k < seg_len {
                 val = (val *% 10_u32) +% ((byte_at(raw, seg_start +% k) -% b'0') as u32);
-                k = k +% 1_usize;
+                k +%= 1_usize;
             }
             if val > 255_u32 {
                 return .Err(.InvalidIpv4Octet);
             }
             write_byte_at(&mut octs, oct_idx, val as u8);
-            oct_idx = oct_idx +% 1_usize;
+            oct_idx +%= 1_usize;
 
             if oct_idx < 4_usize {
                 if pos >= raw.len() or byte_at(raw, pos) != b'.' {
                     return .Err(.InvalidIpv4Octet);
                 }
-                pos = pos +% 1_usize;
+                pos +%= 1_usize;
             } else if pos != raw.len() {
                 return .Err(.InvalidIpv4Octet);
             }
@@ -6621,7 +6622,7 @@ impl Ipv4Addr {
 
     /| Packs `self.octets` into a big-endian 32-bit unsigned integer (`0x7F00_0001` for `127.0.0.1`).
     @inline @no_alloc @no_panic @no_block
-    pub fn to_be_u32(self) -> u32 {
+    pub fn to_be_u32(self): u32 {
         ((self.octets[0] as u32) << 24_u32)
             | ((self.octets[1] as u32) << 16_u32)
             | ((self.octets[2] as u32) << 8_u32)
@@ -6630,13 +6631,13 @@ impl Ipv4Addr {
 
     /| Returns `true` when `self` lies inside `127.0.0.0/8` (`RFC 1122`).
     @inline @no_alloc @no_panic @no_block
-    pub fn is_loopback(self) -> bool {
+    pub fn is_loopback(self): bool {
         self.octets[0] == 127_u8
     }
 
     /| Returns `true` when `self` equals `0.0.0.0`.
     @inline @no_alloc @no_panic @no_block
-    pub fn is_unspecified(self) -> bool {
+    pub fn is_unspecified(self): bool {
         self.to_be_u32() == 0_u32
     }
 }
@@ -6644,7 +6645,7 @@ impl Ipv4Addr {
 impl Display for Ipv4Addr {
     /| Formats `self` as `a.b.c.d` with zero heap allocations.
     @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         var raw_buf: [u8; 16] = [0; 16];
         let written: usize = format_ipv4_into(&mut raw_buf, 0_usize, self.*);
         out.write_padded(subslice_bytes(&raw_buf, 0_usize, written), spec)
@@ -6662,7 +6663,7 @@ impl Ipv6Addr {
 
     /| Parses RFC 4291 / RFC 5952 IPv6 text (supporting `::` zero-compression and trailing IPv4).
     @no_alloc @no_panic @no_block
-    pub fn parse(text: str, /) -> Self!AddrParseError {
+    pub fn parse(text: str, /): Self!AddrParseError {
         let raw: &[u8] = text.as_bytes();
         if raw.is_empty() {
             return .Err(.Empty);
@@ -6696,7 +6697,7 @@ impl Ipv6Addr {
                     saw_dot = true;
                     break;
                 }
-                scan = scan +% 1_usize;
+                scan +%= 1_usize;
             }
 
             if saw_dot {
@@ -6716,7 +6717,7 @@ impl Ipv6Addr {
                     ((byte_at(&v4_part.octets, 2_usize) as u16) *% 256_u16)
                         | (byte_at(&v4_part.octets, 3_usize) as u16),
                 );
-                seg_count = seg_count +% 2_usize;
+                seg_count +%= 2_usize;
                 pos = raw.len();
                 break;
             }
@@ -6730,14 +6731,14 @@ impl Ipv6Addr {
                 let nib: u16 = decode_hex_nibble(byte_at(raw, pos))
                     orelse return .Err(.InvalidIpv6Group);
                 grp_val = (grp_val *% 16_u16) | nib;
-                grp_digits = grp_digits +% 1_usize;
-                pos = pos +% 1_usize;
+                grp_digits +%= 1_usize;
+                pos +%= 1_usize;
             }
             if grp_digits == 0_usize {
                 return .Err(.InvalidIpv6Group);
             }
             write_u16_at(&mut segs, seg_count, grp_val);
-            seg_count = seg_count +% 1_usize;
+            seg_count +%= 1_usize;
 
             if pos < raw.len() {
                 // `raw[pos]` is `':'`:
@@ -6749,9 +6750,9 @@ impl Ipv6Addr {
                         return .Err(.MultipleEllipses);
                     }
                     ellipsis_at = .Some(seg_count);
-                    pos = pos +% 2_usize;
+                    pos +%= 2_usize;
                 } else {
-                    pos = pos +% 1_usize;
+                    pos +%= 1_usize;
                 }
             }
         }
@@ -6763,14 +6764,14 @@ impl Ipv6Addr {
             let zeros_len: usize = 8_usize -% seg_count;
             var rev_k: usize = seg_count;
             while rev_k > ins_idx {
-                rev_k = rev_k -% 1_usize;
+                rev_k -%= 1_usize;
                 let prev_seg: u16 = u16_at(&segs, rev_k);
                 write_u16_at(&mut segs, rev_k +% zeros_len, prev_seg);
             }
             var z_k: usize = 0;
             while z_k < zeros_len {
                 write_u16_at(&mut segs, ins_idx +% z_k, 0_u16);
-                z_k = z_k +% 1_usize;
+                z_k +%= 1_usize;
             }
         } else if seg_count != 8_usize {
             return .Err(.InvalidIpv6Group);
@@ -6781,21 +6782,21 @@ impl Ipv6Addr {
 
     /| Converts `self.segments` into 16 big-endian network octets.
     @no_alloc @no_panic @no_block
-    pub fn to_octets(&self) -> [u8; 16] {
+    pub fn to_octets(&self): [u8; 16] {
         var out: [u8; 16] = [0; 16];
         var i: usize = 0;
         while i < 8_usize {
             let seg_val: u16 = u16_at(&self.segments, i);
             write_byte_at(&mut out, i *% 2_usize, (seg_val >> 8_u16) as u8);
             write_byte_at(&mut out, (i *% 2_usize) +% 1_usize, (seg_val & 0xFF_u16) as u8);
-            i = i +% 1_usize;
+            i +%= 1_usize;
         }
         out
     }
 
     /| Returns `true` when `self` equals `::1`.
     @no_alloc @no_panic @no_block
-    pub fn is_loopback(&self) -> bool {
+    pub fn is_loopback(&self): bool {
         self.segments[0] == 0_u16
             and self.segments[1] == 0_u16
             and self.segments[2] == 0_u16
@@ -6808,12 +6809,12 @@ impl Ipv6Addr {
 
     /| Returns `true` when `self` equals `::` (`[0; 8]`).
     @no_alloc @no_panic @no_block
-    pub fn is_unspecified(&self) -> bool {
+    pub fn is_unspecified(&self): bool {
         var acc: u16 = 0;
         var i: usize = 0;
         while i < 8_usize {
             acc |= u16_at(&self.segments, i);
-            i = i +% 1_usize;
+            i +%= 1_usize;
         }
         acc == 0_u16
     }
@@ -6822,7 +6823,7 @@ impl Ipv6Addr {
 impl Display for Ipv6Addr {
     /| Formats `self` in canonical RFC 5952 lowercase compressed notation.
     @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         var raw_buf: [u8; 40] = [0; 40];
         let written: usize = format_ipv6_into(&mut raw_buf, 0_usize, self);
         out.write_padded(subslice_bytes(&raw_buf, 0_usize, written), spec)
@@ -6834,7 +6835,7 @@ impl TrivialDrop for IpAddr {}
 impl IpAddr {
     /| Parses either an IPv4 or IPv6 address literal without heap allocations.
     @no_alloc @no_panic @no_block
-    pub fn parse(text: str, /) -> Self!AddrParseError {
+    pub fn parse(text: str, /): Self!AddrParseError {
         let raw: &[u8] = text.as_bytes();
         if raw.is_empty() {
             return .Err(.Empty);
@@ -6844,26 +6845,26 @@ impl IpAddr {
             if byte_at(raw, i) == b':' {
                 return .Ok(.V6(Ipv6Addr.parse(text)?));
             }
-            i = i +% 1_usize;
+            i +%= 1_usize;
         }
         .Ok(.V4(Ipv4Addr.parse(text)?))
     }
 
     /| Returns `true` when `self` is `.V4(_)`.
     @inline @no_alloc @no_panic @no_block
-    pub fn is_ipv4(&self) -> bool {
+    pub fn is_ipv4(&self): bool {
         self.* is .V4(_)
     }
 
     /| Returns `true` when `self` is `.V6(_)`.
     @inline @no_alloc @no_panic @no_block
-    pub fn is_ipv6(&self) -> bool {
+    pub fn is_ipv6(&self): bool {
         self.* is .V6(_)
     }
 
     /| Returns `true` when `self` is a loopback address (`127.0.0.0/8` or `::1`).
     @no_alloc @no_panic @no_block
-    pub fn is_loopback(&self) -> bool {
+    pub fn is_loopback(&self): bool {
         match self.* {
             .V4(v4) => v4.is_loopback(),
             .V6(v6) => v6.is_loopback(),
@@ -6874,7 +6875,7 @@ impl IpAddr {
 impl Display for IpAddr {
     /| Formats `self` as IPv4 or RFC 5952 IPv6 text.
     @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         match self.* {
             .V4(v4) => v4.fmt(out, spec),
             .V6(v6) => v6.fmt(out, spec),
@@ -6887,13 +6888,13 @@ impl TrivialDrop for SocketAddrV4 {}
 impl SocketAddrV4 {
     /| Constructs an IPv4 socket endpoint from `ip` and `port`.
     @inline @no_alloc @no_panic @no_block
-    pub fn new(ip: Ipv4Addr, port: u16, /) -> Self {
+    pub fn new(ip: Ipv4Addr, port: u16, /): Self {
         Self { ip, port }
     }
 
     /| Parses `"a.b.c.d:port"` into `SocketAddrV4`.
     @no_alloc @no_panic @no_block
-    pub fn parse(text: str, /) -> Self!AddrParseError {
+    pub fn parse(text: str, /): Self!AddrParseError {
         let raw: &[u8] = text.as_bytes();
         if raw.is_empty() {
             return .Err(.Empty);
@@ -6907,7 +6908,7 @@ impl SocketAddrV4 {
                 }
                 colon_idx = .Some(i);
             }
-            i = i +% 1_usize;
+            i +%= 1_usize;
         }
         let split_at: usize = colon_idx orelse return .Err(.MissingPort);
         let parsed_port: u16 = parse_port_bytes(subslice_bytes(raw, split_at +% 1_usize, raw.len()))?;
@@ -6919,7 +6920,7 @@ impl SocketAddrV4 {
 impl Display for SocketAddrV4 {
     /| Formats `self` as `a.b.c.d:port`.
     @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         var raw_buf: [u8; 24] = [0; 24];
         var pos: usize = format_ipv4_into(&mut raw_buf, 0_usize, self.*.ip);
         write_byte_at(&mut raw_buf, pos, b':');
@@ -6933,7 +6934,7 @@ impl TrivialDrop for SocketAddrV6 {}
 impl SocketAddrV6 {
     /| Constructs an IPv6 socket endpoint from `ip` and `port` (`flowinfo = 0`, `scope_id = 0`).
     @inline @no_alloc @no_panic @no_block
-    pub fn new(ip: Ipv6Addr, port: u16, /) -> Self {
+    pub fn new(ip: Ipv6Addr, port: u16, /): Self {
         Self {
             ip,
             port,
@@ -6944,7 +6945,7 @@ impl SocketAddrV6 {
 
     /| Parses bracketed `"[ipv6]:port"` (with optional `%scope_id`) into `SocketAddrV6`.
     @no_alloc @no_panic @no_block
-    pub fn parse(text: str, /) -> Self!AddrParseError {
+    pub fn parse(text: str, /): Self!AddrParseError {
         let raw: &[u8] = text.as_bytes();
         if raw.is_empty() {
             return .Err(.Empty);
@@ -6959,7 +6960,7 @@ impl SocketAddrV6 {
                 close_idx = .Some(i);
                 break;
             }
-            i = i +% 1_usize;
+            i +%= 1_usize;
         }
         let close_at: usize = close_idx orelse return .Err(.UnclosedBracket);
         if close_at +% 1_usize >= raw.len() or byte_at(raw, close_at +% 1_usize) != b':' {
@@ -6988,12 +6989,12 @@ impl SocketAddrV6 {
                     if s_acc > (u32.MAX as u64) {
                         return .Err(.InvalidIpv6Group);
                     }
-                    s_i = s_i +% 1_usize;
+                    s_i +%= 1_usize;
                 }
                 scope_val = s_acc as u32;
                 break;
             }
-            pct_scan = pct_scan +% 1_usize;
+            pct_scan +%= 1_usize;
         }
         if ip_end <= 1_usize {
             return .Err(.InvalidIpv6Group);
@@ -7013,7 +7014,7 @@ impl SocketAddrV6 {
 impl Display for SocketAddrV6 {
     /| Formats `self` as `[ipv6]:port`.
     @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         var raw_buf: [u8; 56] = [0; 56];
         write_byte_at(&mut raw_buf, 0_usize, b'[');
         var pos: usize = format_ipv6_into(&mut raw_buf, 1_usize, &self.ip);
@@ -7029,7 +7030,7 @@ impl TrivialDrop for SocketAddr {}
 impl SocketAddr {
     /| Parses either `"a.b.c.d:port"` or `"[ipv6]:port"` into `SocketAddr`.
     @no_alloc @no_panic @no_block
-    pub fn parse(text: str, /) -> Self!AddrParseError {
+    pub fn parse(text: str, /): Self!AddrParseError {
         let raw: &[u8] = text.as_bytes();
         if raw.is_empty() {
             return .Err(.Empty);
@@ -7045,9 +7046,9 @@ impl SocketAddr {
                 return .Err(.UnclosedBracket);
             }
             if ch == b':' {
-                colons = colons +% 1_usize;
+                colons +%= 1_usize;
             }
-            i = i +% 1_usize;
+            i +%= 1_usize;
         }
         if colons > 1_usize {
             return .Err(.MissingPort);
@@ -7057,7 +7058,7 @@ impl SocketAddr {
 
     /| Returns the `IpAddr` component of `self`.
     @inline @no_alloc @no_panic @no_block
-    pub fn ip(&self) -> IpAddr {
+    pub fn ip(&self): IpAddr {
         match self.* {
             .V4(v4) => .V4(v4.ip),
             .V6(v6) => .V6(v6.ip),
@@ -7066,7 +7067,7 @@ impl SocketAddr {
 
     /| Returns the 16-bit TCP/UDP port number of `self`.
     @inline @no_alloc @no_panic @no_block
-    pub fn port(&self) -> u16 {
+    pub fn port(&self): u16 {
         match self.* {
             .V4(v4) => v4.port,
             .V6(v6) => v6.port,
@@ -7097,7 +7098,7 @@ impl SocketAddr {
 impl Display for SocketAddr {
     /| Formats `self` as `a.b.c.d:port` or `[ipv6]:port`.
     @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         match self.* {
             .V4(v4) => v4.fmt(out, spec),
             .V6(v6) => v6.fmt(out, spec),
@@ -7111,7 +7112,7 @@ impl TrivialDrop for ResolvedAddrs {}
 impl ResolvedAddrs {
     /| Borrows the populated `0..self.count` slice of resolved socket endpoints.
     @no_alloc @no_panic @no_block
-    pub fn as_slice(&self) -> &[SocketAddr] {
+    pub fn as_slice(&self): &[SocketAddr] {
         let limit: usize = if (self.count as usize) <= 16_usize => self.count as usize else 16_usize;
         unsafe {
             @slice_from_raw_parts(&raw self.addrs[0], limit)
@@ -7127,7 +7128,7 @@ pub async fn resolve_host(
     /,
     *,
     timeout: Duration = Duration.from_millis(3_000),
-) -> ResolvedAddrs!IoError {
+): ResolvedAddrs!IoError {
     if context.cancel_token.is_canceled() {
         return .Err(IoError.from_kind(.Canceled, op: .Resolve));
     }
@@ -7254,7 +7255,7 @@ impl TcpStream {
         *,
         timeout: Duration = Duration.from_millis(5_000),
         nodelay: bool = true,
-    ) -> Self!IoError {
+    ): Self!IoError {
         if context.cancel_token.is_canceled() {
             return .Err(IoError.from_kind(.Canceled, op: .Open));
         }
@@ -7283,7 +7284,7 @@ impl TcpStream {
                 } else {
                     sleep(next_poll_backoff(spin_step, .Some(deadline))).await;
                 }
-                spin_step = spin_step +| 1_u32;
+                spin_step +|= 1_u32;
             }
         }
         if nodelay {
@@ -7301,7 +7302,7 @@ impl TcpStream {
         *,
         timeout: Duration = Duration.from_millis(5_000),
         nodelay: bool = true,
-    ) -> Self!IoError {
+    ): Self!IoError {
         let overall_deadline: Instant = Instant.now().saturating_add(timeout);
         let resolved: ResolvedAddrs = resolve_host(host, port, timeout: timeout).await?;
         if resolved.count == 0_u8 {
@@ -7386,7 +7387,7 @@ impl TcpStream {
                         .Err(fail_err) => {
                             active_fds[slot_i] = INVALID_RAW_HANDLE;
                             net_close_raw_handle(fd_cand);
-                            active_cnt = active_cnt -| 1_usize;
+                            active_cnt -|= 1_usize;
                             last_err = fail_err;
                             // RFC 8305 §5; trigger next family attempt immediately upon failure:
                             last_launch = Instant.now().saturating_sub(stagger_dur);
@@ -7404,47 +7405,47 @@ impl TcpStream {
             } else {
                 sleep(next_poll_backoff(spin_step, .Some(overall_deadline))).await;
             }
-            spin_step = spin_step +| 1_u32;
+            spin_step +|= 1_u32;
         }
     }
 
     /| Reads available bytes into `buf` (`0` on clean peer EOF).
-    pub async fn read(&mut self, buf: &mut [u8], /) -> usize!IoError {
+    pub async fn read(&mut self, buf: &mut [u8], /): usize!IoError {
         net_tcp_read_deadline(self.raw_handle, buf, .None).await
     }
 
     /| Reads exact `buf.len()` bytes into `buf`, returning `.Err(.UnexpectedEof)` on early EOF.
-    pub async fn read_exact(&mut self, buf: &mut [u8], /) -> unit!IoError {
+    pub async fn read_exact(&mut self, buf: &mut [u8], /): unit!IoError {
         net_tcp_read_exact_deadline(self.raw_handle, buf, .None).await
     }
 
     /| Writes a non-empty prefix of `buf` into the stream and returns bytes accepted.
-    pub async fn write(&mut self, buf: &[u8], /) -> usize!IoError {
+    pub async fn write(&mut self, buf: &[u8], /): usize!IoError {
         net_tcp_write_deadline(self.raw_handle, buf, .None).await
     }
 
     /| Writes all bytes of `buf` into the stream.
-    pub async fn write_all(&mut self, buf: &[u8], /) -> unit!IoError {
+    pub async fn write_all(&mut self, buf: &[u8], /): unit!IoError {
         net_tcp_write_all_deadline(self.raw_handle, buf, .None).await
     }
 
     /| Enables or disables `TCP_NODELAY` (Nagle's algorithm) on this stream.
-    pub fn set_nodelay(&mut self, enabled: bool, /) -> unit!IoError {
+    pub fn set_nodelay(&mut self, enabled: bool, /): unit!IoError {
         net_set_tcp_nodelay(self.raw_handle, enabled)
     }
 
     /| Queries the bound local `SocketAddr` of this stream.
-    pub fn local_addr(&self) -> SocketAddr!IoError {
+    pub fn local_addr(&self): SocketAddr!IoError {
         net_query_sockaddr(self.raw_handle, false)
     }
 
     /| Queries the connected remote peer `SocketAddr` of this stream.
-    pub fn peer_addr(&self) -> SocketAddr!IoError {
+    pub fn peer_addr(&self): SocketAddr!IoError {
         net_query_sockaddr(self.raw_handle, true)
     }
 
     /| Non-blocking `MSG_PEEK` liveness check (`true` when half-closed or reset; used by `cx.http` pool).
-    pub fn is_peer_closed(&self) -> bool {
+    pub fn is_peer_closed(&self): bool {
         is_raw_tcp_peer_closed(self.raw_handle)
     }
 
@@ -7464,13 +7465,13 @@ impl TcpListener {
         reuse_addr: bool = true,
         dual_stack: bool = false,
         backlog: u32 = 128,
-    ) -> Self!IoError {
+    ): Self!IoError {
         let raw_fd: i64 = net_tcp_bind_listen(&addr, reuse_addr, dual_stack, backlog)?;
         .Ok(Self { raw_handle: raw_fd })
     }
 
     /| Cooperatively accepts the next incoming `(TcpStream, SocketAddr)` connection.
-    pub async fn accept(&mut self) -> (TcpStream, SocketAddr)!IoError {
+    pub async fn accept(&mut self): (TcpStream, SocketAddr)!IoError {
         var spin_step: u32 = 0;
         loop {
             if context.cancel_token.is_canceled() {
@@ -7496,12 +7497,12 @@ impl TcpListener {
             } else {
                 sleep(next_poll_backoff(spin_step, .None)).await;
             }
-            spin_step = spin_step +| 1_u32;
+            spin_step +|= 1_u32;
         }
     }
 
     /| Queries the bound local `SocketAddr` (including OS-assigned port when bound to `:0`).
-    pub fn local_addr(&self) -> SocketAddr!IoError {
+    pub fn local_addr(&self): SocketAddr!IoError {
         net_query_sockaddr(self.raw_handle, false)
     }
 
@@ -7514,13 +7515,13 @@ impl TcpListener {
 
 impl UdpSocket {
     /| Binds a non-blocking UDP datagram socket to `addr`.
-    pub fn bind(addr: SocketAddr, /, *, dual_stack: bool = false) -> Self!IoError {
+    pub fn bind(addr: SocketAddr, /, *, dual_stack: bool = false): Self!IoError {
         let raw_fd: i64 = net_udp_bind(&addr, dual_stack)?;
         .Ok(Self { raw_handle: raw_fd })
     }
 
     /| Transmits datagram `buf` to `target` cooperatively without blocking worker threads.
-    pub async fn send_to(&mut self, buf: &[u8], target: SocketAddr, /) -> usize!IoError {
+    pub async fn send_to(&mut self, buf: &[u8], target: SocketAddr, /): usize!IoError {
         var spin_step: u32 = 0;
         loop {
             if context.cancel_token.is_canceled() {
@@ -7543,12 +7544,12 @@ impl UdpSocket {
             } else {
                 sleep(next_poll_backoff(spin_step, .None)).await;
             }
-            spin_step = spin_step +| 1_u32;
+            spin_step +|= 1_u32;
         }
     }
 
     /| Receives one datagram into `buf`, returning `(byte_count, source_addr)`.
-    pub async fn recv_from(&mut self, buf: &mut [u8], /) -> (usize, SocketAddr)!IoError {
+    pub async fn recv_from(&mut self, buf: &mut [u8], /): (usize, SocketAddr)!IoError {
         var spin_step: u32 = 0;
         loop {
             if context.cancel_token.is_canceled() {
@@ -7571,12 +7572,12 @@ impl UdpSocket {
             } else {
                 sleep(next_poll_backoff(spin_step, .None)).await;
             }
-            spin_step = spin_step +| 1_u32;
+            spin_step +|= 1_u32;
         }
     }
 
     /| Queries the bound local `SocketAddr` of this UDP socket.
-    pub fn local_addr(&self) -> SocketAddr!IoError {
+    pub fn local_addr(&self): SocketAddr!IoError {
         net_query_sockaddr(self.raw_handle, false)
     }
 
@@ -7593,7 +7594,7 @@ impl TrivialDrop for TlsError {}
 impl Display for TlsError {
     /| Formats `self` as a concise TLS 1.3 / X.509v3 failure description.
     @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         let msg: &[u8] = match self.* {
             .IoError => b"TLS transport I/O failure",
             .UnexpectedMessage => b"unexpected TLS handshake or record message",
@@ -7621,12 +7622,12 @@ impl TrivialDrop for TlsClientConfig {}
 impl Default for TlsClientConfig {
     /| Returns default TLS 1.3 client options (`10 s` handshake timeout, `"http/1.1"` ALPN enabled).
     @no_alloc @no_panic @no_block
-    pub fn default() -> TlsClientConfig = TlsClientConfig { .. };
+    pub fn default(): TlsClientConfig => TlsClientConfig { .. };
 }
 
 impl CertBundle {
     /| Constructs an empty `CertBundle` with zero pre-allocated trust anchors.
-    pub fn new() -> Self {
+    pub fn new(): Self {
         Self {
             der_bytes: Vec[u8].new(),
             cert_ranges: Vec[CertSliceRange].new(),
@@ -7636,7 +7637,7 @@ impl CertBundle {
 
     /| Loads native OS root CA certificates (`PEM` on Linux, `kych`+`PEM` on macOS, `ROOT` on Windows).
     @std_cap_boundary(emits: [fs], clears: [env, ffi, unsafe_op, blocking_sync])
-    pub fn load_system() -> Self!IoError {
+    pub fn load_system(): Self!IoError {
         @cfg(target.os == "linux")
         {
             var bundle = Self.new();
@@ -7740,7 +7741,7 @@ impl CertBundle {
     }
 
     /| Validates and appends a single DER-encoded X.509 certificate (deduplicating identical DERs).
-    pub fn add_der(&mut self, cert_der: &[u8], /) -> unit!TlsError {
+    pub fn add_der(&mut self, cert_der: &[u8], /): unit!TlsError {
         if cert_der.is_empty() or cert_der.len() > 65_536_usize {
             return .Err(.CertSignatureInvalid);
         }
@@ -7793,7 +7794,7 @@ impl CertBundle {
     }
 
     /| Decodes all `-----BEGIN CERTIFICATE-----` PEM blocks in `pem`, returning the count added.
-    pub fn add_pem_bytes(&mut self, pem: &[u8], /) -> u32!TlsError {
+    pub fn add_pem_bytes(&mut self, pem: &[u8], /): u32!TlsError {
         let begin_marker: &[u8] = b"-----BEGIN CERTIFICATE-----";
         let end_marker: &[u8] = b"-----END CERTIFICATE-----";
         var cursor: usize = 0;
@@ -7806,7 +7807,7 @@ impl CertBundle {
                 orelse return .Err(.CertSignatureInvalid);
             decode_base64_block(subslice_bytes(pem, b64_start, e_pos), &mut scratch_der)?;
             self.add_der(scratch_der.as_slice())?;
-            added_cnt = added_cnt +| 1_u32;
+            added_cnt +|= 1_u32;
             cursor = e_pos +% end_marker.len();
         }
         .Ok(added_cnt)
@@ -7814,13 +7815,13 @@ impl CertBundle {
 
     /| Returns the number of unique root certificates stored in `self`.
     @no_alloc @no_panic @no_block
-    pub fn len(&self) -> usize {
+    pub fn len(&self): usize {
         self.cert_ranges.len()
     }
 
     /| Returns `true` when `self` contains zero root certificates.
     @no_alloc @no_panic @no_block
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(&self): bool {
         self.cert_ranges.is_empty()
     }
 }
@@ -7833,7 +7834,7 @@ pub fn tls13_hkdf_expand_label(
     context_hash: &[u8],
     out: &mut [u8],
     /,
-) -> unit!TlsError {
+): unit!TlsError {
     let label_bytes: &[u8] = label.as_bytes();
     if out.is_empty()
         or out.len() > 255_usize
@@ -7856,19 +7857,19 @@ pub fn tls13_hkdf_expand_label(
     var p_i: usize = 0;
     while p_i < 6_usize {
         write_byte_at(&mut info_buf, 3_usize +% p_i, byte_at(&prefix, p_i));
-        p_i = p_i +% 1_usize;
+        p_i +%= 1_usize;
     }
     var l_i: usize = 0;
     while l_i < label_bytes.len() {
         write_byte_at(&mut info_buf, 9_usize +% l_i, byte_at(label_bytes, l_i));
-        l_i = l_i +% 1_usize;
+        l_i +%= 1_usize;
     }
     let ctx_off: usize = 9_usize +% label_bytes.len();
     write_byte_at(&mut info_buf, ctx_off, context_hash.len() as u8);
     var c_i: usize = 0;
     while c_i < context_hash.len() {
         write_byte_at(&mut info_buf, ctx_off +% 1_usize +% c_i, byte_at(context_hash, c_i));
-        c_i = c_i +% 1_usize;
+        c_i +%= 1_usize;
     }
 
     sha256.hkdf_expand(secret, subslice_bytes(&info_buf, 0_usize, total_info), out)
@@ -7883,7 +7884,7 @@ pub fn verify_x509_chain(
     roots: &CertBundle,
     now_epoch_secs: i64,
     /,
-) -> unit!TlsError {
+): unit!TlsError {
     if chain_ders.is_empty() {
         return .Err(.CertChainEmpty);
     }
@@ -8124,7 +8125,7 @@ impl TlsClientStream {
         /,
         *,
         config: TlsClientConfig = TlsClientConfig { .. },
-    ) -> Self!TlsError {
+    ): Self!TlsError {
         // Static `E0317` frame budget assertion (`sizeof(TlsClientStream) <= 192 B`):
         assert(@size_of[TlsClientStream]() <= 192_usize);
 
@@ -8248,7 +8249,7 @@ impl TlsClientStream {
     }
 
     /| Reads decrypted application bytes into `out` (`0` on clean `close_notify` EOF).
-    pub async fn read(&mut self, out: &mut [u8], /) -> usize!TlsError {
+    pub async fn read(&mut self, out: &mut [u8], /): usize!TlsError {
         if out.is_empty() or self.eof_received {
             return .Ok(0_usize);
         }
@@ -8404,7 +8405,7 @@ impl TlsClientStream {
     }
 
     /| Encrypts and transmits all bytes of `data` in `<= 16,384 B` TLS 1.3 application-data records.
-    pub async fn write_all(&mut self, data: &[u8], /) -> unit!TlsError {
+    pub async fn write_all(&mut self, data: &[u8], /): unit!TlsError {
         if data.is_empty() {
             return .Ok(());
         }
@@ -8457,7 +8458,7 @@ impl TlsClientStream {
     }
 
     /| Returns `true` when `close_notify` has been received or the underlying TCP peer has closed.
-    pub fn is_peer_closed(&self) -> bool {
+    pub fn is_peer_closed(&self): bool {
         if self.eof_received {
             return true;
         }
@@ -8468,25 +8469,8 @@ impl TlsClientStream {
     }
 
     /| Transmits an encrypted TLS 1.3 `close_notify` alert (`[1, 0]`) and closes the TCP stream.
-    pub async fn close_notify(own self) -> unit!TlsError {
-        let Self {
-            tcp,
-            var record_buf,
-            client_app_key,
-            server_app_key: _,
-            client_app_iv,
-            server_app_iv: _,
-            pending_nst_rem: _,
-            cipher_id,
-            cleartext_pos: _,
-            cleartext_len: _,
-            pending_nst_hdr: _,
-            pending_nst_hdr_len: _,
-            new_ticket_count: _,
-            eof_received: _,
-            client_seq,
-            server_seq: _,
-        } = own self;
+    pub async fn close_notify(own self): unit!TlsError {
+        let Self { tcp, var record_buf, client_app_key, client_app_iv, cipher_id, client_seq, .. } = own self;
         let TcpStream { raw_handle: tcp_fd } = tcp;
         defer net_close_raw_handle(tcp_fd);
         defer zeroize(record_buf.as_mut_slice());
@@ -8515,24 +8499,7 @@ impl TlsClientStream {
 
     /| Immediately zeroizes `record_buf`, closes the TCP socket, and drops auto-zeroizing `@secret` keys.
     pub fn close_abort(own self) {
-        let Self {
-            tcp,
-            var record_buf,
-            client_app_key: _,
-            server_app_key: _,
-            client_app_iv: _,
-            server_app_iv: _,
-            pending_nst_rem: _,
-            cipher_id: _,
-            cleartext_pos: _,
-            cleartext_len: _,
-            pending_nst_hdr: _,
-            pending_nst_hdr_len: _,
-            new_ticket_count: _,
-            eof_received: _,
-            client_seq: _,
-            server_seq: _,
-        } = own self;
+        let Self { tcp, var record_buf, .. } = own self;
         zeroize(record_buf.as_mut_slice());
         tcp.close();
     }
@@ -8589,7 +8556,7 @@ test "Ipv4Addr, Ipv6Addr, SocketAddr, DNS H-06 compression guard, and RFC 8448 H
     dns_fwd_jump[19] = 0_u8;
     assert(decode_dns_wire_name(&dns_fwd_jump, 12_usize, &mut name_out) is .Err(_));
 
-    // [5] RFC 8448 §3 `s_hs_traffic` -> `s_hs_key` & `s_hs_iv` exact vector:
+    // [5] RFC 8448 §3 `s_hs_traffic` → `s_hs_key` & `s_hs_iv` exact vector:
     let rfc8448_s_hs: [u8; 32] = [
         0xB6, 0x7B, 0x7D, 0x69, 0x0C, 0xC1, 0x6C, 0x4E,
         0x75, 0xE5, 0x42, 0x13, 0xCB, 0x2D, 0x37, 0xB4,

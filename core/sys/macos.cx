@@ -7,6 +7,8 @@
 /# On `x86_64-apple-darwin`, `stat`/`fstat`/`lstat`/`fstatat` link to `*$INODE64` whereas on
 /# `aarch64-apple-darwin` plain symbols natively address the identical `144`-byte `DarwinStat64` ABI.
 
+@cfg(target.os == "macos");
+
 // ---------------------------------------- TYPES ----------------------------------------
 /| Darwin scatter/gather I/O buffer vector (`struct iovec`, `16` bytes on 64-bit targets).
 @repr(C)
@@ -203,7 +205,7 @@ pub struct PosixPthreadAttr {
 }
 
 /| Darwin `pthread_create` worker entry-point C-ABI function-pointer signature.
-pub type PosixThreadStartFn = extern "C" fn(*mut opaque) -> *mut opaque;
+pub type PosixThreadStartFn = extern "C" fn(*mut opaque): *mut opaque;
 
 // --------------------------------------- CONSTS ----------------------------------------
 /| Darwin standard input file descriptor (`0`).
@@ -755,95 +757,95 @@ pub const SHUT_RDWR: i32 = 2;
 // ------------------------------------- PUBLIC API --------------------------------------
 /| Returns the hosted `main` `argc` count captured at startup.
 @link(name: "_cx_rt_get_argc")
-pub extern "C" fn darwin_rt_get_argc() -> i32;
+pub extern "C" fn darwin_rt_get_argc(): i32;
 
 /| Returns the hosted `main` `argv` pointer array captured at startup.
 @link(name: "_cx_rt_get_argv")
-pub extern "C" fn darwin_rt_get_argv() -> *mut *mut u8;
+pub extern "C" fn darwin_rt_get_argv(): *mut *mut u8;
 
 /| Returns pointer to the calling thread's `errno` slot (`__error` in `libSystem`).
 @link(name: "__error")
-pub extern "C" fn darwin_errno_location() -> *mut i32;
+pub extern "C" fn darwin_errno_location(): *mut i32;
 
 /| Variadic Darwin `openat(dir_fd, path_ptr, flags, ...)` C-ABI prototype (`stack` varargs on ARM64!).
 @link(name: "openat") @no_alloc @no_panic
-pub extern "C" fn darwin_openat(dir_fd: i32, path_ptr: *u8, flags: i32, ...) -> i32;
+pub extern "C" fn darwin_openat(dir_fd: i32, path_ptr: *u8, flags: i32, ...): i32;
 
 /| Typed wrapper invoking variadic `openat` with `u32`-promoted `mode_bits` (safe on Apple Silicon).
 @inline @no_alloc @no_panic
-pub unsafe fn darwin_openat_mode(dir_fd: i32, path_ptr: *u8, flags: i32, mode_bits: u32) -> i32 {
+pub unsafe fn darwin_openat_mode(dir_fd: i32, path_ptr: *u8, flags: i32, mode_bits: u32): i32 {
     darwin_openat(dir_fd, path_ptr, flags, mode_bits)
 }
 
 /| Darwin `libSystem` `read(file_desc, buf_ptr, byte_len)` C-ABI prototype.
 @link(name: "read")
-pub extern "C" fn darwin_read(file_desc: i32, buf_ptr: *mut u8, byte_len: usize) -> isize;
+pub extern "C" fn darwin_read(file_desc: i32, buf_ptr: *mut u8, byte_len: usize): isize;
 
 /| Darwin `libSystem` `write(file_desc, buf_ptr, byte_len)` C-ABI prototype.
 @link(name: "write")
-pub extern "C" fn darwin_write(file_desc: i32, buf_ptr: *u8, byte_len: usize) -> isize;
+pub extern "C" fn darwin_write(file_desc: i32, buf_ptr: *u8, byte_len: usize): isize;
 
 /| Darwin `pread(file_desc, buf_ptr, byte_len, file_offset)` C-ABI prototype.
 @link(name: "pread")
-pub extern "C" fn darwin_pread(file_desc: i32, buf_ptr: *mut u8, byte_len: usize, file_offset: i64) -> isize;
+pub extern "C" fn darwin_pread(file_desc: i32, buf_ptr: *mut u8, byte_len: usize, file_offset: i64): isize;
 
 /| Darwin `pwrite(file_desc, buf_ptr, byte_len, file_offset)` C-ABI prototype.
 @link(name: "pwrite")
-pub extern "C" fn darwin_pwrite(file_desc: i32, buf_ptr: *u8, byte_len: usize, file_offset: i64) -> isize;
+pub extern "C" fn darwin_pwrite(file_desc: i32, buf_ptr: *u8, byte_len: usize, file_offset: i64): isize;
 
 /| Darwin scatter `readv(file_desc, iov_ptr, iov_cnt)` C-ABI prototype.
 @link(name: "readv")
-pub extern "C" fn darwin_readv(file_desc: i32, iov_ptr: *PosixIovec, iov_cnt: i32) -> isize;
+pub extern "C" fn darwin_readv(file_desc: i32, iov_ptr: *PosixIovec, iov_cnt: i32): isize;
 
 /| Darwin gather `writev(file_desc, iov_ptr, iov_cnt)` C-ABI prototype.
 @link(name: "writev")
-pub extern "C" fn darwin_writev(file_desc: i32, iov_ptr: *PosixIovec, iov_cnt: i32) -> isize;
+pub extern "C" fn darwin_writev(file_desc: i32, iov_ptr: *PosixIovec, iov_cnt: i32): isize;
 
 /| Darwin `lseek(file_desc, offset_delta, whence)` C-ABI prototype.
 @link(name: "lseek")
-pub extern "C" fn darwin_lseek(file_desc: i32, offset_delta: i64, whence: i32) -> i64;
+pub extern "C" fn darwin_lseek(file_desc: i32, offset_delta: i64, whence: i32): i64;
 
 /| Darwin `ftruncate(file_desc, byte_size)` C-ABI prototype.
 @link(name: "ftruncate")
-pub extern "C" fn darwin_ftruncate(file_desc: i32, byte_size: i64) -> i32;
+pub extern "C" fn darwin_ftruncate(file_desc: i32, byte_size: i64): i32;
 
 /| Darwin `fchmod(file_desc, mode_bits)` C-ABI prototype (`mode_t` is `u16` promoted in C ABI).
 @link(name: "fchmod")
-pub extern "C" fn darwin_fchmod(file_desc: i32, mode_bits: u16) -> i32;
+pub extern "C" fn darwin_fchmod(file_desc: i32, mode_bits: u16): i32;
 
 /| Variadic Darwin `fcntl(file_desc, cmd_code, ...)` C-ABI prototype (`stack` varargs on ARM64!).
 @link(name: "fcntl") @no_alloc @no_panic
-pub extern "C" fn darwin_fcntl(file_desc: i32, cmd_code: i32, ...) -> i32;
+pub extern "C" fn darwin_fcntl(file_desc: i32, cmd_code: i32, ...): i32;
 
 /| Typed wrapper invoking variadic `fcntl` with an integer `0` argument (`F_FULLFSYNC`, `F_BARRIERFSYNC`).
 @inline @no_alloc @no_panic
-pub unsafe fn darwin_fcntl_int(file_desc: i32, cmd_code: i32, arg_int: i32) -> i32 {
+pub unsafe fn darwin_fcntl_int(file_desc: i32, cmd_code: i32, arg_int: i32): i32 {
     darwin_fcntl(file_desc, cmd_code, arg_int)
 }
 
-/| Typed wrapper invoking variadic `fcntl` with a buffer pointer (`F_GETPATH` -> `1024B` buffer).
+/| Typed wrapper invoking variadic `fcntl` with a buffer pointer (`F_GETPATH` → `1024B` buffer).
 @inline @no_alloc @no_panic
-pub unsafe fn darwin_fcntl_ptr(file_desc: i32, cmd_code: i32, arg_ptr: *mut u8) -> i32 {
+pub unsafe fn darwin_fcntl_ptr(file_desc: i32, cmd_code: i32, arg_ptr: *mut u8): i32 {
     darwin_fcntl(file_desc, cmd_code, arg_ptr)
 }
 
 /| Variadic Darwin `ioctl(file_desc, request_code, ...)` C-ABI prototype (`stack` varargs on ARM64!).
 @link(name: "ioctl") @no_alloc @no_panic
-pub extern "C" fn darwin_ioctl(file_desc: i32, request_code: u64, ...) -> i32;
+pub extern "C" fn darwin_ioctl(file_desc: i32, request_code: u64, ...): i32;
 
 /| Typed wrapper invoking variadic Darwin `ioctl` with a mutable data pointer argument (`TIOCGWINSZ`).
 @inline @no_alloc @no_panic
-pub unsafe fn darwin_ioctl_ptr(file_desc: i32, request_code: u64, arg_ptr: *mut opaque, /) -> i32 {
+pub unsafe fn darwin_ioctl_ptr(file_desc: i32, request_code: u64, arg_ptr: *mut opaque, /): i32 {
     darwin_ioctl(file_desc, request_code, arg_ptr)
 }
 
 /| Darwin `fsync(file_desc)` page-cache flush prototype.
 @link(name: "fsync")
-pub extern "C" fn darwin_fsync(file_desc: i32) -> i32;
+pub extern "C" fn darwin_fsync(file_desc: i32): i32;
 
 /| Darwin `close(file_desc)` descriptor release prototype.
 @link(name: "close")
-pub extern "C" fn darwin_close(file_desc: i32) -> i32;
+pub extern "C" fn darwin_close(file_desc: i32): i32;
 
 /| Darwin `renameat(old_dir_fd, old_path_ptr, new_dir_fd, new_path_ptr)` prototype.
 @link(name: "renameat")
@@ -852,15 +854,15 @@ pub extern "C" fn darwin_renameat(
     old_path_ptr: *u8,
     new_dir_fd: i32,
     new_path_ptr: *u8,
-) -> i32;
+): i32;
 
 /| Darwin `unlinkat(dir_fd, path_ptr, flags)` prototype (`0` or `AT_REMOVEDIR`).
 @link(name: "unlinkat")
-pub extern "C" fn darwin_unlinkat(dir_fd: i32, path_ptr: *u8, flags: i32) -> i32;
+pub extern "C" fn darwin_unlinkat(dir_fd: i32, path_ptr: *u8, flags: i32): i32;
 
 /| Darwin `mkdirat(dir_fd, path_ptr, mode_bits)` prototype.
 @link(name: "mkdirat")
-pub extern "C" fn darwin_mkdirat(dir_fd: i32, path_ptr: *u8, mode_bits: u16) -> i32;
+pub extern "C" fn darwin_mkdirat(dir_fd: i32, path_ptr: *u8, mode_bits: u16): i32;
 
 /| Darwin `linkat(old_dir_fd, old_path_ptr, new_dir_fd, new_path_ptr, flags)` prototype.
 @link(name: "linkat")
@@ -870,27 +872,27 @@ pub extern "C" fn darwin_linkat(
     new_dir_fd: i32,
     new_path_ptr: *u8,
     flags: i32,
-) -> i32;
+): i32;
 
 /| Darwin `symlinkat(target_ptr, new_dir_fd, link_path_ptr)` prototype.
 @link(name: "symlinkat")
-pub extern "C" fn darwin_symlinkat(target_ptr: *u8, new_dir_fd: i32, link_path_ptr: *u8) -> i32;
+pub extern "C" fn darwin_symlinkat(target_ptr: *u8, new_dir_fd: i32, link_path_ptr: *u8): i32;
 
 /| Darwin `readlinkat(dir_fd, path_ptr, buf_out, buf_cap)` prototype.
 @link(name: "readlinkat")
-pub extern "C" fn darwin_readlinkat(dir_fd: i32, path_ptr: *u8, buf_out: *mut u8, buf_cap: usize) -> isize;
+pub extern "C" fn darwin_readlinkat(dir_fd: i32, path_ptr: *u8, buf_out: *mut u8, buf_cap: usize): isize;
 
 /| Darwin `realpath(path_ptr, resolved_buf_out)` canonical path prototype (`resolved_buf_out` >= `1024B`).
 @link(name: "realpath")
-pub extern "C" fn darwin_realpath(path_ptr: *u8, resolved_buf_out: *mut u8) -> *mut u8;
+pub extern "C" fn darwin_realpath(path_ptr: *u8, resolved_buf_out: *mut u8): *mut u8;
 
 /| Darwin `getcwd(buf_out, buf_cap)` current working directory prototype.
 @link(name: "getcwd")
-pub extern "C" fn darwin_getcwd(buf_out: *mut u8, buf_cap: usize) -> *mut u8;
+pub extern "C" fn darwin_getcwd(buf_out: *mut u8, buf_cap: usize): *mut u8;
 
 /| Darwin `chdir(path_ptr)` working-directory change prototype.
 @link(name: "chdir")
-pub extern "C" fn darwin_chdir(path_ptr: *u8) -> i32;
+pub extern "C" fn darwin_chdir(path_ptr: *u8): i32;
 
 /| Darwin APFS `clonefileat(src_dir_fd, src_ptr, dst_dir_fd, dst_ptr, clone_flags)` CoW clone prototype.
 @link(name: "clonefileat")
@@ -900,7 +902,7 @@ pub extern "C" fn darwin_clonefileat(
     dst_dir_fd: i32,
     dst_path_ptr: *u8,
     clone_flags: u32,
-) -> i32;
+): i32;
 
 /| Darwin `fcopyfile(src_fd, dst_fd, state_ptr, copy_flags)` kernel-assisted copy prototype.
 @link(name: "fcopyfile")
@@ -909,7 +911,7 @@ pub extern "C" fn darwin_fcopyfile(
     dst_fd: i32,
     state_ptr: *mut opaque,
     copy_flags: u32,
-) -> i32;
+): i32;
 
 /| Darwin `mmap(addr_hint, map_len, prot_flags, map_flags, file_desc, file_offset)` prototype.
 @link(name: "mmap")
@@ -920,19 +922,19 @@ pub extern "C" fn darwin_mmap(
     map_flags: i32,
     file_desc: i32,
     file_offset: i64,
-) -> *mut opaque;
+): *mut opaque;
 
 /| Darwin `munmap(base_addr, map_len)` prototype.
 @link(name: "munmap")
-pub extern "C" fn darwin_munmap(base_addr: *mut opaque, map_len: usize) -> i32;
+pub extern "C" fn darwin_munmap(base_addr: *mut opaque, map_len: usize): i32;
 
 /| Darwin `flock(file_desc, lock_op)` advisory whole-file lock prototype.
 @link(name: "flock")
-pub extern "C" fn darwin_flock(file_desc: i32, lock_op: i32) -> i32;
+pub extern "C" fn darwin_flock(file_desc: i32, lock_op: i32): i32;
 
 /| Darwin `kqueue()` event-notification descriptor creation prototype.
 @link(name: "kqueue")
-pub extern "C" fn darwin_kqueue() -> i32;
+pub extern "C" fn darwin_kqueue(): i32;
 
 /| Darwin `kevent64(…)` registration and completion wait prototype.
 @link(name: "kevent64")
@@ -944,39 +946,39 @@ pub extern "C" fn darwin_kevent64(
     nevents: i32,
     kevent_flags: u32,
     timeout_ptr: *PosixTimespec,
-) -> i32;
+): i32;
 
 /| Darwin `poll(fds_ptr, nfds_count, timeout_ms)` readiness wait prototype.
 @link(name: "poll")
-pub extern "C" fn darwin_poll(fds_ptr: *mut PosixPollFd, nfds_count: u32, timeout_ms: i32) -> i32;
+pub extern "C" fn darwin_poll(fds_ptr: *mut PosixPollFd, nfds_count: u32, timeout_ms: i32): i32;
 
 /| Darwin `isatty(file_desc)` terminal detection prototype.
 @link(name: "isatty")
-pub extern "C" fn darwin_isatty(file_desc: i32) -> i32;
+pub extern "C" fn darwin_isatty(file_desc: i32): i32;
 
 /| Darwin `x86_64` `stat$INODE64(path_ptr, stat_out)` `144`-byte metadata prototype.
 @cfg(target.arch == "x86_64") @link(name: "stat$INODE64")
-pub extern "C" fn darwin_stat(path_ptr: *u8, stat_out: *mut DarwinStat64) -> i32;
+pub extern "C" fn darwin_stat(path_ptr: *u8, stat_out: *mut DarwinStat64): i32;
 
 /| Darwin `aarch64` `stat(path_ptr, stat_out)` native `144`-byte metadata prototype.
-@cfg(not (target.arch == "x86_64")) @link(name: "stat")
-pub extern "C" fn darwin_stat(path_ptr: *u8, stat_out: *mut DarwinStat64) -> i32;
+@cfg(target.arch != "x86_64") @link(name: "stat")
+pub extern "C" fn darwin_stat(path_ptr: *u8, stat_out: *mut DarwinStat64): i32;
 
 /| Darwin `x86_64` `fstat$INODE64(file_desc, stat_out)` `144`-byte metadata prototype.
 @cfg(target.arch == "x86_64") @link(name: "fstat$INODE64")
-pub extern "C" fn darwin_fstat(file_desc: i32, stat_out: *mut DarwinStat64) -> i32;
+pub extern "C" fn darwin_fstat(file_desc: i32, stat_out: *mut DarwinStat64): i32;
 
 /| Darwin `aarch64` `fstat(file_desc, stat_out)` native `144`-byte metadata prototype.
-@cfg(not (target.arch == "x86_64")) @link(name: "fstat")
-pub extern "C" fn darwin_fstat(file_desc: i32, stat_out: *mut DarwinStat64) -> i32;
+@cfg(target.arch != "x86_64") @link(name: "fstat")
+pub extern "C" fn darwin_fstat(file_desc: i32, stat_out: *mut DarwinStat64): i32;
 
 /| Darwin `x86_64` `lstat$INODE64(path_ptr, stat_out)` `144`-byte no-follow metadata prototype.
 @cfg(target.arch == "x86_64") @link(name: "lstat$INODE64")
-pub extern "C" fn darwin_lstat(path_ptr: *u8, stat_out: *mut DarwinStat64) -> i32;
+pub extern "C" fn darwin_lstat(path_ptr: *u8, stat_out: *mut DarwinStat64): i32;
 
 /| Darwin `aarch64` `lstat(path_ptr, stat_out)` native `144`-byte no-follow metadata prototype.
-@cfg(not (target.arch == "x86_64")) @link(name: "lstat")
-pub extern "C" fn darwin_lstat(path_ptr: *u8, stat_out: *mut DarwinStat64) -> i32;
+@cfg(target.arch != "x86_64") @link(name: "lstat")
+pub extern "C" fn darwin_lstat(path_ptr: *u8, stat_out: *mut DarwinStat64): i32;
 
 /| Darwin `x86_64` `fstatat$INODE64(dir_fd, path_ptr, stat_out, flags)` `144`-byte metadata prototype.
 @cfg(target.arch == "x86_64") @link(name: "fstatat$INODE64")
@@ -985,16 +987,16 @@ pub extern "C" fn darwin_fstatat(
     path_ptr: *u8,
     stat_out: *mut DarwinStat64,
     flags: i32,
-) -> i32;
+): i32;
 
 /| Darwin `aarch64` `fstatat(dir_fd, path_ptr, stat_out, flags)` native `144`-byte metadata prototype.
-@cfg(not (target.arch == "x86_64")) @link(name: "fstatat")
+@cfg(target.arch != "x86_64") @link(name: "fstatat")
 pub extern "C" fn darwin_fstatat(
     dir_fd: i32,
     path_ptr: *u8,
     stat_out: *mut DarwinStat64,
     flags: i32,
-) -> i32;
+): i32;
 
 /| Darwin `__getdirentries64(dir_fd, buf_out, buf_bytes, basep_inout)` directory batch read prototype.
 @link(name: "__getdirentries64")
@@ -1003,63 +1005,63 @@ pub extern "C" fn darwin_getdirentries64(
     buf_out: *mut u8,
     buf_bytes: usize,
     basep_inout: *mut i64,
-) -> isize;
+): isize;
 
 /| Darwin `clock_gettime(clock_id, tp_out)` nanosecond clock query prototype.
 @link(name: "clock_gettime")
-pub extern "C" fn darwin_clock_gettime(clock_id: i32, tp_out: *mut PosixTimespec) -> i32;
+pub extern "C" fn darwin_clock_gettime(clock_id: i32, tp_out: *mut PosixTimespec): i32;
 
 /| Darwin `clock_gettime_nsec_np(clock_id)` single-call `u64` nanosecond clock prototype.
 @link(name: "clock_gettime_nsec_np")
-pub extern "C" fn darwin_clock_gettime_nsec_np(clock_id: i32) -> u64;
+pub extern "C" fn darwin_clock_gettime_nsec_np(clock_id: i32): u64;
 
 /| Darwin `mach_continuous_time()` hardware-counter query including system sleep.
 @link(name: "mach_continuous_time")
-pub extern "C" fn darwin_mach_continuous_time() -> u64;
+pub extern "C" fn darwin_mach_continuous_time(): u64;
 
 /| Darwin `mach_timebase_info(info_out)` tick-to-nanosecond ratio query prototype.
 @link(name: "mach_timebase_info")
-pub extern "C" fn darwin_mach_timebase_info(info_out: *mut DarwinMachTimebaseInfo) -> i32;
+pub extern "C" fn darwin_mach_timebase_info(info_out: *mut DarwinMachTimebaseInfo): i32;
 
 /| Darwin `nanosleep(req_time, rem_time_out)` sleep prototype.
 @link(name: "nanosleep")
-pub extern "C" fn darwin_nanosleep(req_time: *PosixTimespec, rem_time_out: *mut PosixTimespec) -> i32;
+pub extern "C" fn darwin_nanosleep(req_time: *PosixTimespec, rem_time_out: *mut PosixTimespec): i32;
 
 /| Darwin `getenv(key_ptr)` environment lookup prototype.
 @link(name: "getenv")
-pub extern "C" fn darwin_getenv(key_ptr: *u8) -> *mut u8;
+pub extern "C" fn darwin_getenv(key_ptr: *u8): *mut u8;
 
 /| Darwin `setenv(key_ptr, val_ptr, overwrite_flag)` prototype.
 @link(name: "setenv")
-pub extern "C" fn darwin_setenv(key_ptr: *u8, val_ptr: *u8, overwrite_flag: i32) -> i32;
+pub extern "C" fn darwin_setenv(key_ptr: *u8, val_ptr: *u8, overwrite_flag: i32): i32;
 
 /| Darwin `unsetenv(key_ptr)` prototype.
 @link(name: "unsetenv")
-pub extern "C" fn darwin_unsetenv(key_ptr: *u8) -> i32;
+pub extern "C" fn darwin_unsetenv(key_ptr: *u8): i32;
 
 /| Darwin `_NSGetEnviron()` pointer to the process `environ` vector.
 @link(name: "_NSGetEnviron")
-pub extern "C" fn darwin_ns_get_environ() -> *mut *mut *mut u8;
+pub extern "C" fn darwin_ns_get_environ(): *mut *mut *mut u8;
 
 /| Darwin `_NSGetExecutablePath(buf_out, bufsize_inout)` executable path query prototype.
 @link(name: "_NSGetExecutablePath")
-pub extern "C" fn darwin_ns_get_executable_path(buf_out: *mut u8, bufsize_inout: *mut u32) -> i32;
+pub extern "C" fn darwin_ns_get_executable_path(buf_out: *mut u8, bufsize_inout: *mut u32): i32;
 
 /| Darwin `getpid()` process identifier prototype.
 @link(name: "getpid")
-pub extern "C" fn darwin_getpid() -> i32;
+pub extern "C" fn darwin_getpid(): i32;
 
 /| Darwin `pipe(pipe_fds_out)` unidirectional pipe creation prototype.
 @link(name: "pipe")
-pub extern "C" fn darwin_pipe(pipe_fds_out: *mut i32) -> i32;
+pub extern "C" fn darwin_pipe(pipe_fds_out: *mut i32): i32;
 
 /| Darwin `posix_spawn_file_actions_init(actions_ptr)` prototype.
 @link(name: "posix_spawn_file_actions_init")
-pub extern "C" fn darwin_spawn_file_actions_init(actions_ptr: *mut PosixSpawnFileActions) -> i32;
+pub extern "C" fn darwin_spawn_file_actions_init(actions_ptr: *mut PosixSpawnFileActions): i32;
 
 /| Darwin `posix_spawn_file_actions_destroy(actions_ptr)` prototype.
 @link(name: "posix_spawn_file_actions_destroy")
-pub extern "C" fn darwin_spawn_file_actions_destroy(actions_ptr: *mut PosixSpawnFileActions) -> i32;
+pub extern "C" fn darwin_spawn_file_actions_destroy(actions_ptr: *mut PosixSpawnFileActions): i32;
 
 /| Darwin `posix_spawn_file_actions_adddup2(actions_ptr, src_fd, target_fd)` prototype.
 @link(name: "posix_spawn_file_actions_adddup2")
@@ -1067,33 +1069,33 @@ pub extern "C" fn darwin_spawn_file_actions_adddup2(
     actions_ptr: *mut PosixSpawnFileActions,
     src_fd: i32,
     target_fd: i32,
-) -> i32;
+): i32;
 
 /| Darwin `posix_spawn_file_actions_addclose(actions_ptr, file_desc)` prototype.
 @link(name: "posix_spawn_file_actions_addclose")
 pub extern "C" fn darwin_spawn_file_actions_addclose(
     actions_ptr: *mut PosixSpawnFileActions,
     file_desc: i32,
-) -> i32;
+): i32;
 
 /| Darwin macOS 10.15+ `posix_spawn_file_actions_addchdir_np(actions_ptr, dir_path_ptr)` prototype.
 @link(name: "posix_spawn_file_actions_addchdir_np")
 pub extern "C" fn darwin_spawn_file_actions_addchdir_np(
     actions_ptr: *mut PosixSpawnFileActions,
     dir_path_ptr: *u8,
-) -> i32;
+): i32;
 
 /| Darwin `posix_spawnattr_init(attr_ptr)` prototype.
 @link(name: "posix_spawnattr_init")
-pub extern "C" fn darwin_spawnattr_init(attr_ptr: *mut PosixSpawnAttr) -> i32;
+pub extern "C" fn darwin_spawnattr_init(attr_ptr: *mut PosixSpawnAttr): i32;
 
 /| Darwin `posix_spawnattr_destroy(attr_ptr)` prototype.
 @link(name: "posix_spawnattr_destroy")
-pub extern "C" fn darwin_spawnattr_destroy(attr_ptr: *mut PosixSpawnAttr) -> i32;
+pub extern "C" fn darwin_spawnattr_destroy(attr_ptr: *mut PosixSpawnAttr): i32;
 
 /| Darwin `posix_spawnattr_setflags(attr_ptr, spawn_flags)` prototype.
 @link(name: "posix_spawnattr_setflags")
-pub extern "C" fn darwin_spawnattr_setflags(attr_ptr: *mut PosixSpawnAttr, spawn_flags: i16) -> i32;
+pub extern "C" fn darwin_spawnattr_setflags(attr_ptr: *mut PosixSpawnAttr, spawn_flags: i16): i32;
 
 /| Darwin `posix_spawn(…)` direct executable child-process creation prototype.
 @link(name: "posix_spawn")
@@ -1104,7 +1106,7 @@ pub extern "C" fn darwin_posix_spawn(
     attr_ptr: *PosixSpawnAttr,
     argv_ptrs: *mut *mut u8,
     envp_ptrs: *mut *mut u8,
-) -> i32;
+): i32;
 
 /| Darwin `posix_spawnp(…)` `PATH`-searching child-process creation prototype.
 @link(name: "posix_spawnp")
@@ -1115,19 +1117,19 @@ pub extern "C" fn darwin_posix_spawnp(
     attr_ptr: *PosixSpawnAttr,
     argv_ptrs: *mut *mut u8,
     envp_ptrs: *mut *mut u8,
-) -> i32;
+): i32;
 
 /| Darwin `waitpid(child_pid, status_out, wait_options)` process reap prototype.
 @link(name: "waitpid")
-pub extern "C" fn darwin_waitpid(child_pid: i32, status_out: *mut i32, wait_options: i32) -> i32;
+pub extern "C" fn darwin_waitpid(child_pid: i32, status_out: *mut i32, wait_options: i32): i32;
 
 /| Darwin `kill(target_pid, sig_num)` signal dispatch prototype.
 @link(name: "kill")
-pub extern "C" fn darwin_kill(target_pid: i32, sig_num: i32) -> i32;
+pub extern "C" fn darwin_kill(target_pid: i32, sig_num: i32): i32;
 
 /| Darwin `getentropy(buf_out, buf_len)` kernel CSPRNG prototype (`<= 256` bytes per call).
 @link(name: "getentropy")
-pub extern "C" fn darwin_getentropy(buf_out: *mut u8, buf_len: usize) -> i32;
+pub extern "C" fn darwin_getentropy(buf_out: *mut u8, buf_len: usize): i32;
 
 /| Darwin `arc4random_buf(buf_out, buf_len)` infallible user-space CSPRNG fill prototype.
 @link(name: "arc4random_buf")
@@ -1140,7 +1142,7 @@ pub extern "C" fn darwin_ulock_wait(
     addr: *opaque,
     expected_val: u64,
     timeout_us: u32,
-) -> i32;
+): i32;
 
 /| XNU `__ulock_wait2(ulock_op, addr, expected_val, timeout_ns, value2)` nanosecond futex park prototype.
 @link(name: "__ulock_wait2")
@@ -1150,11 +1152,11 @@ pub extern "C" fn darwin_ulock_wait2(
     expected_val: u64,
     timeout_ns: u64,
     value2: u64,
-) -> i32;
+): i32;
 
 /| XNU `__ulock_wake(ulock_op, addr, wake_value)` futex wake prototype.
 @link(name: "__ulock_wake")
-pub extern "C" fn darwin_ulock_wake(ulock_op: u32, addr: *opaque, wake_value: u64) -> i32;
+pub extern "C" fn darwin_ulock_wake(ulock_op: u32, addr: *opaque, wake_value: u64): i32;
 
 /| Darwin `pthread_create(thread_out, attr_ptr, start_fn, arg_ptr)` worker thread spawn prototype.
 @link(name: "pthread_create")
@@ -1163,27 +1165,27 @@ pub extern "C" fn darwin_pthread_create(
     attr_ptr: *PosixPthreadAttr,
     start_fn: PosixThreadStartFn,
     arg_ptr: *mut opaque,
-) -> i32;
+): i32;
 
 /| Darwin `pthread_join(thread_id, retval_out)` worker thread join prototype.
 @link(name: "pthread_join")
-pub extern "C" fn darwin_pthread_join(thread_id: usize, retval_out: *mut *mut opaque) -> i32;
+pub extern "C" fn darwin_pthread_join(thread_id: usize, retval_out: *mut *mut opaque): i32;
 
 /| Darwin `pthread_detach(thread_id)` worker thread detach prototype.
 @link(name: "pthread_detach")
-pub extern "C" fn darwin_pthread_detach(thread_id: usize) -> i32;
+pub extern "C" fn darwin_pthread_detach(thread_id: usize): i32;
 
 /| Darwin `sched_yield()` scheduler timeslice yield prototype.
 @link(name: "sched_yield")
-pub extern "C" fn darwin_sched_yield() -> i32;
+pub extern "C" fn darwin_sched_yield(): i32;
 
 /| Darwin `sysconf(name_code)` runtime configuration query prototype (`SC_NPROCESSORS_ONLN = 58`).
 @link(name: "sysconf")
-pub extern "C" fn darwin_sysconf(name_code: i32) -> isize;
+pub extern "C" fn darwin_sysconf(name_code: i32): isize;
 
 /| Darwin `socket(domain, sock_type, protocol)` descriptor creation prototype.
 @link(name: "socket")
-pub extern "C" fn darwin_socket(domain: i32, sock_type: i32, protocol: i32) -> i32;
+pub extern "C" fn darwin_socket(domain: i32, sock_type: i32, protocol: i32): i32;
 
 /| Darwin `socketpair(domain, sock_type, protocol, sv_out)` connected socket pair prototype.
 @link(name: "socketpair")
@@ -1192,15 +1194,15 @@ pub extern "C" fn darwin_socketpair(
     sock_type: i32,
     protocol: i32,
     sv_out: *mut i32,
-) -> i32;
+): i32;
 
 /| Darwin `bind(sock_fd, addr_ptr, addr_len)` local address binding prototype.
 @link(name: "bind")
-pub extern "C" fn darwin_bind(sock_fd: i32, addr_ptr: *opaque, addr_len: u32) -> i32;
+pub extern "C" fn darwin_bind(sock_fd: i32, addr_ptr: *opaque, addr_len: u32): i32;
 
 /| Darwin `listen(sock_fd, backlog)` passive TCP listener setup prototype.
 @link(name: "listen")
-pub extern "C" fn darwin_listen(sock_fd: i32, backlog: i32) -> i32;
+pub extern "C" fn darwin_listen(sock_fd: i32, backlog: i32): i32;
 
 /| Darwin `accept(sock_fd, addr_out, addr_len_inout)` incoming connection accept prototype.
 @link(name: "accept")
@@ -1208,19 +1210,19 @@ pub extern "C" fn darwin_accept(
     sock_fd: i32,
     addr_out: *mut opaque,
     addr_len_inout: *mut u32,
-) -> i32;
+): i32;
 
 /| Darwin `connect(sock_fd, addr_ptr, addr_len)` remote endpoint connection prototype.
 @link(name: "connect")
-pub extern "C" fn darwin_connect(sock_fd: i32, addr_ptr: *opaque, addr_len: u32) -> i32;
+pub extern "C" fn darwin_connect(sock_fd: i32, addr_ptr: *opaque, addr_len: u32): i32;
 
 /| Darwin `recv(sock_fd, buf_out, buf_len, flags)` stream/datagram receive prototype.
 @link(name: "recv")
-pub extern "C" fn darwin_recv(sock_fd: i32, buf_out: *mut u8, buf_len: usize, flags: i32) -> isize;
+pub extern "C" fn darwin_recv(sock_fd: i32, buf_out: *mut u8, buf_len: usize, flags: i32): isize;
 
 /| Darwin `send(sock_fd, buf_ptr, buf_len, flags)` stream/datagram transmit prototype (`SO_NOSIGPIPE`).
 @link(name: "send")
-pub extern "C" fn darwin_send(sock_fd: i32, buf_ptr: *u8, buf_len: usize, flags: i32) -> isize;
+pub extern "C" fn darwin_send(sock_fd: i32, buf_ptr: *u8, buf_len: usize, flags: i32): isize;
 
 /| Darwin `recvfrom(…)` datagram receive with source address prototype.
 @link(name: "recvfrom")
@@ -1231,7 +1233,7 @@ pub extern "C" fn darwin_recvfrom(
     flags: i32,
     src_addr_out: *mut opaque,
     addr_len_inout: *mut u32,
-) -> isize;
+): isize;
 
 /| Darwin `sendto(…)` datagram transmit to destination address prototype.
 @link(name: "sendto")
@@ -1242,7 +1244,7 @@ pub extern "C" fn darwin_sendto(
     flags: i32,
     dest_addr_ptr: *opaque,
     addr_len: u32,
-) -> isize;
+): isize;
 
 /| Darwin `setsockopt(…)` socket option configuration prototype.
 @link(name: "setsockopt")
@@ -1252,7 +1254,7 @@ pub extern "C" fn darwin_setsockopt(
     opt_name: i32,
     opt_val_ptr: *opaque,
     opt_len: u32,
-) -> i32;
+): i32;
 
 /| Darwin `getsockopt(…)` socket option query prototype (`SO_ERROR`).
 @link(name: "getsockopt")
@@ -1262,7 +1264,7 @@ pub extern "C" fn darwin_getsockopt(
     opt_name: i32,
     opt_val_out: *mut opaque,
     opt_len_inout: *mut u32,
-) -> i32;
+): i32;
 
 /| Darwin `getsockname(sock_fd, addr_out, addr_len_inout)` bound local address query prototype.
 @link(name: "getsockname")
@@ -1270,7 +1272,7 @@ pub extern "C" fn darwin_getsockname(
     sock_fd: i32,
     addr_out: *mut opaque,
     addr_len_inout: *mut u32,
-) -> i32;
+): i32;
 
 /| Darwin `getpeername(sock_fd, addr_out, addr_len_inout)` connected peer address query prototype.
 @link(name: "getpeername")
@@ -1278,30 +1280,30 @@ pub extern "C" fn darwin_getpeername(
     sock_fd: i32,
     addr_out: *mut opaque,
     addr_len_inout: *mut u32,
-) -> i32;
+): i32;
 
 /| Darwin `shutdown(sock_fd, how)` half-duplex socket close prototype.
 @link(name: "shutdown")
-pub extern "C" fn darwin_shutdown(sock_fd: i32, how: i32) -> i32;
+pub extern "C" fn darwin_shutdown(sock_fd: i32, how: i32): i32;
 
 /| Darwin `libSystem` `_exit(status_code)` C-ABI prototype.
 @link(name: "_exit")
-pub extern "C" fn darwin_exit(status_code: i32) -> never;
+pub extern "C" fn darwin_exit(status_code: i32): never;
 
 /| Safe wrapper writing `text` to Darwin `STDOUT_FILENO` (`1`).
 @inline @no_alloc
-pub fn write_stdout(text: str) -> isize {
+pub fn write_stdout(text: str): isize {
     @sys_write(STDOUT_FILENO, text)
 }
 
 /| Safe wrapper writing `text` to Darwin `STDERR_FILENO` (`2`).
 @inline @no_alloc
-pub fn write_stderr(text: str) -> isize {
+pub fn write_stderr(text: str): isize {
     @sys_write(STDERR_FILENO, text)
 }
 
 /| Safe wrapper terminating the process with `status_code`.
 @noinline @cold @no_alloc
-pub fn exit_process(status_code: i32) -> never {
+pub fn exit_process(status_code: i32): never {
     @sys_exit(status_code);
 }

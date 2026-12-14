@@ -1,8 +1,8 @@
 //! Repository-Wide Drift Guards (`tests/drift/drift_guard_test.zig`)
 //!
 //! Enforces zero colored emojis across the entire repository, 100% parity between `router.zig`
-//! tables and `corex --help`, `DIAGNOSTIC_CATALOG` subsystem prefix integrity, Phase 1–10 IR/VM/
-//! SAST/ABI/Async/Pkg struct layouts, `DR-08`/`DR-11`/`DR-16`–`DR-23` seams, enum contiguity, and
+//! tables and `corex --help`, `DIAGNOSTIC_CATALOG` subsystem prefix integrity, Phase 1–11.4a IR/VM/
+//! SAST/ABI/Async/Pkg struct layouts, `DR-08`/`DR-11`/`DR-16`–`DR-32` seams, enum contiguity, and
 //! diagnostic coverage, plus `< 150` column line length and 90-char dividers in `.zig`/`.cx` files.
 //!
 //! Prevents code/documentation drift and stylistic regressions automatically during `zig build test`.
@@ -55,6 +55,59 @@ const CANONICAL_TOP_DIVIDERS = [_]struct {
         .label = " TESTS ",
         .expected = "// ---------------------------------------- TESTS ----------------------------------------",
     },
+};
+
+/// Canonical 49-rule external code table (`UR-21-00`–`UR-26-03`) ordered by `UpgradeRuleId` (`0..48`).
+const EXPECTED_UPGRADE_RULE_CODES = [49][]const u8{
+    "UR-21-00",
+    "UR-21-01",
+    "UR-21-02",
+    "UR-21-03",
+    "UR-21-04",
+    "UR-21-05",
+    "UR-21-06",
+    "UR-21-07",
+    "UR-22-00",
+    "UR-22-01",
+    "UR-22-02",
+    "UR-22-03",
+    "UR-22-04",
+    "UR-22-05",
+    "UR-22-06",
+    "UR-23-00",
+    "UR-23-01",
+    "UR-23-02",
+    "UR-23-03",
+    "UR-23-04",
+    "UR-23-05",
+    "UR-23-06",
+    "UR-24-00",
+    "UR-24-01",
+    "UR-24-02",
+    "UR-24-03",
+    "UR-24-04",
+    "UR-24-05",
+    "UR-24-06",
+    "UR-29-00",
+    "UR-29-01",
+    "UR-29-02",
+    "UR-30-00",
+    "UR-30-01",
+    "UR-30-02",
+    "UR-30-03",
+    "UR-30-04",
+    "UR-30-05",
+    "UR-31-02",
+    "UR-32-00",
+    "UR-32-01",
+    "UR-32-02",
+    "UR-32-03",
+    "UR-32-04",
+    "UR-32-05",
+    "UR-26-00",
+    "UR-26-01",
+    "UR-26-02",
+    "UR-26-03",
 };
 
 // -------------------------------------- INTERNALS --------------------------------------
@@ -292,6 +345,34 @@ fn walkCxDirectoryFormatting(
     try std.testing.expect(found_cx_count >= min_expected_count);
 }
 
+/// Recursively walks `dir_path` and asserts zero retired `mod.cx`, `index.cx`, or `root.cx` hub files exist.
+fn walkDirectoryZeroRetiredHubFiles(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+) !void {
+    var opened_dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer opened_dir.close(io);
+
+    var walker = try opened_dir.walk(allocator);
+    defer walker.deinit();
+
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        const base = entry.basename;
+        if (std.mem.eql(u8, base, "mod.cx") or
+            std.mem.eql(u8, base, "index.cx") or
+            std.mem.eql(u8, base, "root.cx"))
+        {
+            std.debug.print(
+                "Drift Guard Phase 11.4a violation: retired hub file `{s}/{s}`\n",
+                .{ dir_path, entry.path },
+            );
+            return error.RetiredHubModuleFileFound;
+        }
+    }
+}
+
 // ------------------------------------- PUBLIC API --------------------------------------
 
 test "test_drift_guard_zero_colored_emojis_across_repository" {
@@ -361,8 +442,10 @@ test "test_drift_guard_phase1_token_kind_contiguity_and_keyword_table" {
     @setEvalBranchQuota(20_000);
     const token_enum_info = @typeInfo(TokenKind).@"enum";
     const token_values = std.enums.values(TokenKind);
-    try std.testing.expectEqual(@as(usize, 121), token_enum_info.field_names.len);
-    try std.testing.expectEqual(@as(usize, 121), token_values.len);
+    try std.testing.expectEqual(@as(usize, 123), token_enum_info.field_names.len);
+    try std.testing.expectEqual(@as(usize, 123), token_values.len);
+    try std.testing.expectEqual(@as(u8, 121), @backingInt(TokenKind.invalid_token));
+    try std.testing.expectEqual(@as(u8, 122), @backingInt(TokenKind.eof));
 
     inline for (token_values, 0..) |tok_val, i| {
         try std.testing.expectEqual(@as(u8, @intCast(i)), @backingInt(tok_val));
@@ -372,13 +455,13 @@ test "test_drift_guard_phase1_token_kind_contiguity_and_keyword_table" {
 
     const keys = lexer.KEYWORD_OR_PRIM_MAP.keys();
     const values = lexer.KEYWORD_OR_PRIM_MAP.values();
-    try std.testing.expectEqual(@as(usize, 70), keys.len);
+    try std.testing.expectEqual(@as(usize, 69), keys.len);
 
-    var has_seen_keyword: [50]bool = @splat(false);
+    var has_seen_keyword: [49]bool = @splat(false);
     var prim_count: usize = 0;
     for (values) |kind_val| {
         const backing = @backingInt(kind_val);
-        if (backing < 50) {
+        if (backing < 49) {
             try std.testing.expect(!has_seen_keyword[backing]);
             has_seen_keyword[backing] = true;
         } else {
@@ -415,9 +498,10 @@ test "test_drift_guard_phase2_cst_node_kind_ast_tag_and_parser_diagnostics" {
         try std.testing.expectEqualStrings(ast_enum_info.field_names[i], @tagName(ast_val));
     }
 
-    // [3] Verify `TokenSet128` covers all 121 `TokenKind`s (`@backingInt(tok) < 128`):
+    // [3] Verify `TokenSet128` covers all 123 `TokenKind`s (`@backingInt(tok) < 128`, `5` spare bits `123..127`):
     const token_values = std.enums.values(TokenKind);
-    try std.testing.expectEqual(@as(usize, 121), token_values.len);
+    try std.testing.expectEqual(@as(usize, 123), token_values.len);
+    try std.testing.expectEqual(@as(usize, 5), 128 - token_values.len);
     var full_set = TokenSet128.EMPTY;
     for (token_values) |tok_val| {
         try std.testing.expect(@backingInt(tok_val) < 128);
@@ -1001,7 +1085,7 @@ test "test_drift_guard_phase7_abi_codegen_seam_layouts_and_core" {
 
     // [4] Verify all `core/**/*.cx` and `stdlib/cx/**/*.cx` files obey `< 150` cols, 90/65-char dividers, and `corex fmt --check`:
     try walkCxDirectoryFormatting(std.testing.allocator, std.testing.io, "core", 14);
-    try walkCxDirectoryFormatting(std.testing.allocator, std.testing.io, "stdlib/cx", 20);
+    try walkCxDirectoryFormatting(std.testing.allocator, std.testing.io, "stdlib/cx", 39);
 
     // [5] Verify Phase 7 diagnostics (`E0006`, `E0007`, `E0008`) and test-suite references:
     const phase7_specs = [_]struct {
@@ -1045,24 +1129,24 @@ test "test_drift_guard_phase7_abi_codegen_seam_layouts_and_core" {
 }
 
 test "test_drift_guard_phase7_5_dr21_surface_syntax_and_diagnostics" {
-    // [1] Verify retired tokens and canonical `121`-variant `TokenKind` ordinals (`DR-21`, `DR-22` §3.1 & `DR-24` §2.1):
+    // [1] Verify retired tokens and canonical `123`-variant `TokenKind` ordinals (`DR-21`, `DR-22`, `DR-24`, `DR-26`, `DR-29`–`DR-32`):
     try std.testing.expect(!@hasField(TokenKind, "coloncolon"));
     try std.testing.expect(!@hasDecl(TokenKind, "colon_colon"));
     try std.testing.expect(!@hasField(TokenKind, "kw_ref"));
     try std.testing.expect(!@hasField(TokenKind, "ampamp"));
     try std.testing.expect(!@hasDecl(TokenKind, "amp_amp"));
-    try std.testing.expectEqual(@as(u8, 16), @backingInt(TokenKind.kw_subscript));
-    try std.testing.expectEqual(@as(u8, 27), @backingInt(TokenKind.kw_with));
-    try std.testing.expectEqual(@as(u8, 28), @backingInt(TokenKind.kw_context));
-    try std.testing.expectEqual(@as(u8, 40), @backingInt(TokenKind.kw_orelse));
-    try std.testing.expectEqual(@as(u8, 41), @backingInt(TokenKind.kw_unreachable));
-    try std.testing.expectEqual(@as(u8, 42), @backingInt(TokenKind.kw_yield));
-    try std.testing.expectEqual(@as(u8, 58), @backingInt(TokenKind.byte_lit));
-    try std.testing.expectEqual(@as(u8, 59), @backingInt(TokenKind.byte_string_lit));
-    try std.testing.expectEqual(@as(u8, 60), @backingInt(TokenKind.fmt_string_lit));
-    try std.testing.expectEqual(@as(u8, 73), @backingInt(TokenKind.dotdotdot));
-    try std.testing.expectEqual(@as(u8, 81), @backingInt(TokenKind.colon_eq));
-    try std.testing.expectEqual(@as(u8, 82), @backingInt(TokenKind.dollar));
+    try std.testing.expectEqual(@as(u8, 15), @backingInt(TokenKind.kw_subscript));
+    try std.testing.expectEqual(@as(u8, 26), @backingInt(TokenKind.kw_with));
+    try std.testing.expectEqual(@as(u8, 27), @backingInt(TokenKind.kw_context));
+    try std.testing.expectEqual(@as(u8, 39), @backingInt(TokenKind.kw_orelse));
+    try std.testing.expectEqual(@as(u8, 40), @backingInt(TokenKind.kw_unreachable));
+    try std.testing.expectEqual(@as(u8, 41), @backingInt(TokenKind.kw_yield));
+    try std.testing.expectEqual(@as(u8, 57), @backingInt(TokenKind.byte_lit));
+    try std.testing.expectEqual(@as(u8, 58), @backingInt(TokenKind.byte_string_lit));
+    try std.testing.expectEqual(@as(u8, 59), @backingInt(TokenKind.fmt_string_lit));
+    try std.testing.expectEqual(@as(u8, 72), @backingInt(TokenKind.dotdotdot));
+    try std.testing.expectEqual(@as(u8, 77), @backingInt(TokenKind.colon_eq));
+    try std.testing.expectEqual(@as(u8, 78), @backingInt(TokenKind.dollar));
 
     // [2] Verify `--internal-core` CLI flag parsing and subcommand `--help` parity across `check`, `fmt`, and `upgrade`:
     var internal_sink = corex.DiagnosticSink.init(std.testing.allocator);
@@ -1122,8 +1206,8 @@ test "test_drift_guard_phase7_5_dr21_surface_syntax_and_diagnostics" {
         try std.testing.expectEqual(@as(u8, @intCast(i)), resolved.?.slot_ordinal);
     }
 
-    // [4] Verify all 8 `DR-21` `DiagnosticCode` tags (`146` total catalog entries) and test coverage:
-    try std.testing.expectEqual(@as(usize, 182), diagnostic.DIAGNOSTIC_CATALOG.len);
+    // [4] Verify all 8 `DR-21` `DiagnosticCode` tags (`213` total catalog entries) and test coverage:
+    try std.testing.expectEqual(@as(usize, 213), diagnostic.DIAGNOSTIC_CATALOG.len);
     const dr21_specs = [_]struct {
         /// Canonical Phase 7.5 `DR-21` `DiagnosticCode` tag.
         code: DiagnosticCode,
@@ -1177,45 +1261,14 @@ test "test_drift_guard_phase7_5_dr21_surface_syntax_and_diagnostics" {
 }
 
 test "test_drift_guard_phase7_6_dr22_surface_syntax_upgrade_rules_and_diagnostics" {
-    // [1] Verify `UPGRADE_RULE_CATALOG` (`UR-21-00`–`UR-24-06`) contiguous parity:
+    // [1] Verify `UPGRADE_RULE_CATALOG` (`UR-21-00`–`UR-26-03`) contiguous parity:
     try expectContiguousEnum(corex.UpgradeRuleId);
     const upgrade_catalog = corex.upgrade_rules.UPGRADE_RULE_CATALOG;
-    try std.testing.expectEqual(@as(usize, 29), upgrade_catalog.len);
+    try std.testing.expectEqual(@as(usize, 49), upgrade_catalog.len);
 
-    const expected_rule_codes = [_][]const u8{
-        "UR-21-00",
-        "UR-21-01",
-        "UR-21-02",
-        "UR-21-03",
-        "UR-21-04",
-        "UR-21-05",
-        "UR-21-06",
-        "UR-21-07",
-        "UR-22-00",
-        "UR-22-01",
-        "UR-22-02",
-        "UR-22-03",
-        "UR-22-04",
-        "UR-22-05",
-        "UR-22-06",
-        "UR-23-00",
-        "UR-23-01",
-        "UR-23-02",
-        "UR-23-03",
-        "UR-23-04",
-        "UR-23-05",
-        "UR-23-06",
-        "UR-24-00",
-        "UR-24-01",
-        "UR-24-02",
-        "UR-24-03",
-        "UR-24-04",
-        "UR-24-05",
-        "UR-24-06",
-    };
     for (upgrade_catalog, 0..) |rule_desc, i| {
         try std.testing.expectEqual(i, @as(usize, @backingInt(rule_desc.id)));
-        try std.testing.expectEqualStrings(expected_rule_codes[i], rule_desc.rule_code);
+        try std.testing.expectEqualStrings(EXPECTED_UPGRADE_RULE_CODES[i], rule_desc.rule_code);
         try std.testing.expect(rule_desc.summary.len > 0);
         try std.testing.expectEqual(
             rule_desc.id,
@@ -1530,9 +1583,9 @@ test "test_drift_guard_phase8_cross_compile_ffi_async_seams_and_diagnostics" {
 }
 
 test "test_drift_guard_phase9_pkg_seams_diagnostics_and_cli" {
-    // [1] Verify `TokenKind` stays frozen at `121` (`0..120`) and `router.SUBCOMMANDS.len` stays frozen at `9`:
+    // [1] Verify `TokenKind` stays locked at `123` (`0..122`) and `router.SUBCOMMANDS.len` stays frozen at `9`:
     try expectContiguousEnum(TokenKind);
-    try std.testing.expectEqual(@as(usize, 121), std.enums.values(TokenKind).len);
+    try std.testing.expectEqual(@as(usize, 123), std.enums.values(TokenKind).len);
     const frozen_subcommands = [_][]const u8{
         "bench",
         "build",
@@ -1627,7 +1680,7 @@ test "test_drift_guard_phase9_pkg_seams_diagnostics_and_cli" {
 
     // [5] Verify all 7 new Phase 9 `DiagnosticCode` tags (`E0010`–`E0016`) + reused `DR-17` codes (`E0324`–`E0327`,
     //     `E0435`, `W0330`) in `DIAGNOSTIC_CATALOG`, `stage0/src/`, and `tests/unit/`:
-    try std.testing.expectEqual(@as(usize, 182), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 213), diagnostic.DIAGNOSTIC_CATALOG.len);
     try std.testing.expectEqual(
         DiagnosticCode.e0435_invalid_cfg_predicate,
         DiagnosticCode.e0435_unknown_cfg_feature,
@@ -1699,10 +1752,10 @@ test "test_drift_guard_phase9_pkg_seams_diagnostics_and_cli" {
 }
 
 test "test_drift_guard_phase10_tooling_lsp_check_and_upgrade" {
-    // [1] Verify `DIAGNOSTIC_CATALOG` (`146` contiguous entries) and `W0202` / `W0403` coverage:
+    // [1] Verify `DIAGNOSTIC_CATALOG` (`213` contiguous entries) and `W0202` / `W0403` coverage:
     try expectContiguousEnum(DiagnosticCode);
-    try std.testing.expectEqual(@as(usize, 182), diagnostic.DIAGNOSTIC_CATALOG.len);
-    try std.testing.expectEqual(@as(usize, 182), std.enums.values(DiagnosticCode).len);
+    try std.testing.expectEqual(@as(usize, 213), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 213), std.enums.values(DiagnosticCode).len);
 
     const phase10_diag_specs = [_]struct {
         /// Canonical Phase 10 `DiagnosticCode` tag exercised by `check` and `upgrade`.
@@ -1745,11 +1798,11 @@ test "test_drift_guard_phase10_tooling_lsp_check_and_upgrade" {
         try std.testing.expect(has_test_ref[i]);
     }
 
-    // [2] Verify frozen `SUBCOMMANDS` (`9`), `TokenKind` (`121`), and `COMPILE_FLAGS` (`25`):
+    // [2] Verify frozen `SUBCOMMANDS` (`9`), `TokenKind` (`123`), and `COMPILE_FLAGS` (`25`):
     try expectContiguousEnum(router.SubcommandId);
     try std.testing.expectEqual(@as(usize, 9), router.SUBCOMMANDS.len);
     try expectContiguousEnum(TokenKind);
-    try std.testing.expectEqual(@as(usize, 121), std.enums.values(TokenKind).len);
+    try std.testing.expectEqual(@as(usize, 123), std.enums.values(TokenKind).len);
     try expectContiguousEnum(router.CompileFlagId);
     try std.testing.expectEqual(@as(usize, 25), router.COMPILE_FLAGS.len);
 
@@ -1831,44 +1884,13 @@ test "test_drift_guard_phase10_tooling_lsp_check_and_upgrade" {
         try std.testing.expect(std.mem.indexOf(u8, lsp_help_text, lsp_desc.summary) != null);
     }
 
-    // [4] Verify `UPGRADE_RULE_CATALOG` (`29` contiguous rules `UR-21-00`–`UR-24-06`):
+    // [4] Verify `UPGRADE_RULE_CATALOG` (`49` contiguous rules `UR-21-00`–`UR-26-03`):
     try expectContiguousEnum(corex.UpgradeRuleId);
-    try std.testing.expectEqual(@as(usize, 29), corex.UPGRADE_RULE_COUNT);
-    try std.testing.expectEqual(@as(usize, 29), corex.UPGRADE_RULE_CATALOG.len);
-    const expected_rule_codes = [_][]const u8{
-        "UR-21-00",
-        "UR-21-01",
-        "UR-21-02",
-        "UR-21-03",
-        "UR-21-04",
-        "UR-21-05",
-        "UR-21-06",
-        "UR-21-07",
-        "UR-22-00",
-        "UR-22-01",
-        "UR-22-02",
-        "UR-22-03",
-        "UR-22-04",
-        "UR-22-05",
-        "UR-22-06",
-        "UR-23-00",
-        "UR-23-01",
-        "UR-23-02",
-        "UR-23-03",
-        "UR-23-04",
-        "UR-23-05",
-        "UR-23-06",
-        "UR-24-00",
-        "UR-24-01",
-        "UR-24-02",
-        "UR-24-03",
-        "UR-24-04",
-        "UR-24-05",
-        "UR-24-06",
-    };
+    try std.testing.expectEqual(@as(usize, 49), corex.UPGRADE_RULE_COUNT);
+    try std.testing.expectEqual(@as(usize, 49), corex.UPGRADE_RULE_CATALOG.len);
     for (corex.UPGRADE_RULE_CATALOG, 0..) |rule_desc, i| {
         try std.testing.expectEqual(i, @as(usize, rule_desc.id.asInt()));
-        try std.testing.expectEqualStrings(expected_rule_codes[i], rule_desc.rule_code);
+        try std.testing.expectEqualStrings(EXPECTED_UPGRADE_RULE_CODES[i], rule_desc.rule_code);
         try std.testing.expectEqual(rule_desc.id, corex.lookupUpgradeRule(rule_desc.rule_code).?);
         try std.testing.expect(rule_desc.summary.len > 0);
     }
@@ -1887,18 +1909,18 @@ test "test_drift_guard_phase10_tooling_lsp_check_and_upgrade" {
 }
 
 test "test_drift_guard_phase106_dr23_diagnostics_tokens_and_upgrade_rules" {
-    // [1] Verify `TokenKind` is locked at `121` variants (`7` spare bits in `TokenSet128`, `DR-23` §2.1 & `DR-24` §2.1):
+    // [1] Verify `TokenKind` is locked at `123` variants (`5` spare bits in `TokenSet128`, `DR-26` & `DR-29`–`DR-32`):
     try expectContiguousEnum(TokenKind);
     const token_count = std.enums.values(TokenKind).len;
-    try std.testing.expectEqual(@as(usize, 121), token_count);
-    try std.testing.expectEqual(@as(usize, 7), 128 - token_count);
+    try std.testing.expectEqual(@as(usize, 123), token_count);
+    try std.testing.expectEqual(@as(usize, 5), 128 - token_count);
     try std.testing.expect(!@hasField(TokenKind, "kw_elif"));
     try std.testing.expect(!@hasField(TokenKind, "kw_elsif"));
     try std.testing.expect(!@hasField(TokenKind, "kw_elseif"));
 
-    // [2] Verify all 10 `DR-23` `DiagnosticCode` tags (`146` total catalog entries) and `.err` severity:
+    // [2] Verify all 10 `DR-23` `DiagnosticCode` tags (`213` total catalog entries) and `.err` severity:
     try expectContiguousEnum(DiagnosticCode);
-    try std.testing.expectEqual(@as(usize, 182), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 213), diagnostic.DIAGNOSTIC_CATALOG.len);
     const dr23_diag_specs = [_]struct {
         /// Canonical Phase 10.6 `DR-23` `DiagnosticCode` tag.
         code: DiagnosticCode,
@@ -1964,7 +1986,7 @@ test "test_drift_guard_phase106_dr23_diagnostics_tokens_and_upgrade_rules" {
 
     // [3] Verify all 7 `DR-23` `UpgradeRuleId` entries (`UR-23-00`–`UR-23-06`) under `.dr23_phase106`:
     try expectContiguousEnum(corex.UpgradeRuleId);
-    try std.testing.expectEqual(@as(usize, 29), corex.UPGRADE_RULE_COUNT);
+    try std.testing.expectEqual(@as(usize, 49), corex.UPGRADE_RULE_COUNT);
     const dr23_rule_specs = [_]struct {
         /// Canonical `DR-23` `UpgradeRuleId` tag (`15..21`).
         id: corex.UpgradeRuleId,
@@ -2017,12 +2039,12 @@ test "test_drift_guard_phase106_dr23_diagnostics_tokens_and_upgrade_rules" {
 }
 
 test "test_drift_guard_phase111b_dr24_diagnostics_tokens_and_upgrade_rules" {
-    // [1] Verify `TokenKind.fmt_string_lit == 60` (`121` variants `< 128`), `TriviaKind` (`9` variants, `0` block comments),
+    // [1] Verify `TokenKind.fmt_string_lit == 59` (`123` variants `< 128`), `TriviaKind` (`9` variants, `0` block comments),
     //     and `AstTag.fmt_string_lit`:
     try expectContiguousEnum(TokenKind);
-    try std.testing.expectEqual(@as(usize, 121), std.enums.values(TokenKind).len);
-    try std.testing.expectEqual(@as(u8, 60), @backingInt(TokenKind.fmt_string_lit));
-    try std.testing.expectEqual(@as(u8, 120), @backingInt(TokenKind.eof));
+    try std.testing.expectEqual(@as(usize, 123), std.enums.values(TokenKind).len);
+    try std.testing.expectEqual(@as(u8, 59), @backingInt(TokenKind.fmt_string_lit));
+    try std.testing.expectEqual(@as(u8, 122), @backingInt(TokenKind.eof));
     try std.testing.expect(!@hasField(TokenKind, "kw_then"));
 
     try expectContiguousEnum(corex.syntax_arenas.TriviaKind);
@@ -2030,9 +2052,9 @@ test "test_drift_guard_phase111b_dr24_diagnostics_tokens_and_upgrade_rules" {
     try std.testing.expect(!@hasField(corex.syntax_arenas.TriviaKind, "block_comment"));
     try std.testing.expect(@hasField(AstTag, "fmt_string_lit"));
 
-    // [2] Verify all 8 new `DR-24` `DiagnosticCode` tags (`146` total catalog entries) and `stage0/src` + `tests/unit` coverage:
+    // [2] Verify all 8 new `DR-24` `DiagnosticCode` tags (`213` total catalog entries) and `stage0/src` + `tests/unit` coverage:
     try expectContiguousEnum(DiagnosticCode);
-    try std.testing.expectEqual(@as(usize, 182), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 213), diagnostic.DIAGNOSTIC_CATALOG.len);
     const dr24_diag_specs = [_]struct {
         /// Canonical Phase 11.1b `DR-24` `DiagnosticCode` tag.
         code: DiagnosticCode,
@@ -2097,7 +2119,7 @@ test "test_drift_guard_phase111b_dr24_diagnostics_tokens_and_upgrade_rules" {
 
     // [3] Verify all 7 `DR-24` `UpgradeRuleId` entries (`UR-24-00`–`UR-24-06`, indices `22..28`) under `.dr24_phase111b`:
     try expectContiguousEnum(corex.UpgradeRuleId);
-    try std.testing.expectEqual(@as(usize, 29), corex.UPGRADE_RULE_COUNT);
+    try std.testing.expectEqual(@as(usize, 49), corex.UPGRADE_RULE_COUNT);
     const dr24_rule_codes = [_][]const u8{
         "UR-24-00",
         "UR-24-01",
@@ -2119,15 +2141,20 @@ test "test_drift_guard_phase111b_dr24_diagnostics_tokens_and_upgrade_rules" {
 }
 
 test "test_drift_guard_phase111c_dr25_lint_catalog_manifest_firewall_and_grammar" {
-    // [1] Verify 44-rule `DIAGNOSTIC_LINT_CATALOG` contiguity, category/applicability counts, and selector bijection:
+    // [1] Verify 49-rule sparse `DIAGNOSTIC_LINT_CATALOG` bijection, category/applicability counts, and bitmask parity:
     const RuleId = diagnostic.RuleId;
-    try expectContiguousEnum(RuleId);
-    try std.testing.expectEqual(@as(usize, 44), std.enums.values(RuleId).len);
-    try std.testing.expectEqual(@as(usize, 44), diagnostic.DIAGNOSTIC_LINT_CATALOG.len);
+    const rule_values = std.enums.values(RuleId);
+    try std.testing.expectEqual(@as(usize, 49), rule_values.len);
+    try std.testing.expectEqual(@as(usize, 49), diagnostic.DIAGNOSTIC_LINT_CATALOG.len);
     try std.testing.expectEqual(@as(usize, 1), @sizeOf(RuleId));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(corex.lint_filter.RuleMask64));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(corex.lint_filter.EffectiveFileRules));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(corex.lint_filter.RawLintCandidate));
+
+    for (rule_values) |rule_val| {
+        try std.testing.expect(rule_val.asInt() < 64);
+        try std.testing.expectEqual(@as(u64, 0), rule_val.bit() & RuleId.RESERVED_MASK);
+    }
 
     var cat_correctness: usize = 0;
     var cat_suspicious: usize = 0;
@@ -2137,11 +2164,18 @@ test "test_drift_guard_phase111c_dr25_lint_catalog_manifest_firewall_and_grammar
     var fix_machine: usize = 0;
     var fix_unsafe: usize = 0;
     var fix_diag_only: usize = 0;
+    var union_rules_mask: u64 = 0;
 
     for (diagnostic.DIAGNOSTIC_LINT_CATALOG, 0..) |meta, idx| {
-        try std.testing.expectEqual(idx, @as(usize, meta.rule_id.asInt()));
+        try std.testing.expect(meta.rule_id.asInt() < 64);
+        if (idx > 0) {
+            try std.testing.expect(meta.rule_id.asInt() > diagnostic.DIAGNOSTIC_LINT_CATALOG[idx - 1].rule_id.asInt());
+        }
         try std.testing.expect(meta.slug.len > 0);
+        try std.testing.expectEqual(meta.diag_code, meta.rule_id.asMeta().diag_code);
         try std.testing.expectEqual(meta.rule_id, meta.diag_code.asLintRuleId().?);
+        try std.testing.expectEqual(@as(u64, 0), union_rules_mask & meta.rule_id.bit());
+        union_rules_mask |= meta.rule_id.bit();
         switch (diagnostic.lookupLintRuleBySelector(meta.slug)) {
             .rule => |by_slug| try std.testing.expectEqual(meta.rule_id, by_slug),
             else => return error.TestUnexpectedResult,
@@ -2163,12 +2197,15 @@ test "test_drift_guard_phase111c_dr25_lint_catalog_manifest_firewall_and_grammar
             .unspecified, .has_placeholders => fix_diag_only += 1,
         }
     }
+    try std.testing.expectEqual(@as(u64, 49), @popCount(diagnostic.ALL_RULES_MASK));
+    try std.testing.expectEqual(union_rules_mask, diagnostic.ALL_RULES_MASK);
+    try std.testing.expectEqual(@as(u64, 0), diagnostic.ALL_RULES_MASK & RuleId.RESERVED_MASK);
     try std.testing.expectEqual(@as(usize, 4), cat_correctness);
-    try std.testing.expectEqual(@as(usize, 11), cat_suspicious);
+    try std.testing.expectEqual(@as(usize, 12), cat_suspicious);
     try std.testing.expectEqual(@as(usize, 14), cat_clarity);
-    try std.testing.expectEqual(@as(usize, 10), cat_style);
+    try std.testing.expectEqual(@as(usize, 14), cat_style);
     try std.testing.expectEqual(@as(usize, 5), cat_perf);
-    try std.testing.expectEqual(@as(usize, 26), fix_machine);
+    try std.testing.expectEqual(@as(usize, 31), fix_machine);
     try std.testing.expectEqual(@as(usize, 7), fix_unsafe);
     try std.testing.expectEqual(@as(usize, 11), fix_diag_only);
 
@@ -2215,117 +2252,45 @@ test "test_drift_guard_phase111c_core_stdlib_and_comparisons_zero_warnings" {
     const io = std.testing.io;
     const FileId = corex.FileId;
     const CompilerDb = corex.CompilerDb;
+    const canonical_modules = corex.query_db.STD_CORE_CANONICAL_MODULES;
+    try std.testing.expectEqual(@as(usize, 53), canonical_modules.len);
+    try std.testing.expectEqualStrings("core/lib.cx", canonical_modules[0]);
+    try std.testing.expectEqualStrings("stdlib/cx/lib.cx", canonical_modules[14]);
 
-    const core_paths = [_][]const u8{
-        "core/root.cx",
-        "core/primitives.cx",
-        "core/mem.cx",
-        "core/atomic.cx",
-        "core/simd.cx",
-        "core/panic.cx",
-        "core/runtime.cx",
-        "core/sys/mod.cx",
-        "core/sys/linux.cx",
-        "core/sys/macos.cx",
-        "core/sys/windows.cx",
-        "core/sys/wasi.cx",
-        "core/ffi.cx",
-        "core/async.cx",
-    };
-    const stdlib_paths = [_][]const u8{
-        "stdlib/cx/mod.cx",
-        "stdlib/cx/async.cx",
-        "stdlib/cx/col.cx",
-        "stdlib/cx/crypto.cx",
-        "stdlib/cx/env.cx",
-        "stdlib/cx/fs.cx",
-        "stdlib/cx/http.cx",
-        "stdlib/cx/io.cx",
-        "stdlib/cx/math.cx",
-        "stdlib/cx/mem.cx",
-        "stdlib/cx/net.cx",
-        "stdlib/cx/path.cx",
-        "stdlib/cx/process.cx",
-        "stdlib/cx/str.cx",
-        "stdlib/cx/sync.cx",
-        "stdlib/cx/time.cx",
-        "stdlib/cx/bench.cx",
-        "stdlib/cx/cli.cx",
-        "stdlib/cx/serde.cx",
-        "stdlib/cx/test.cx",
-    };
-
-    // [1] Verify `core/**/*.cx` and `stdlib/cx/*.cx` emit 0 errors and 0 warnings under `--sast-strict`:
+    // [1] Verify all 53 `STD_CORE_CANONICAL_MODULES` (`14` `core/` + `39` `stdlib/cx/`) emit 0 diagnostics under `--sast-strict`:
     {
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
         try db.setInternalCore(true);
         db.setSastStrict(true);
 
-        var all_fids: [core_paths.len + stdlib_paths.len]FileId = undefined;
-        for (core_paths, 0..) |mod_path, i| {
-            const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(io, mod_path, allocator, .limited(4 * 1024 * 1024));
-            defer allocator.free(raw_bytes);
-            const fid = FileId.fromInt(@intCast(100 + i));
-            all_fids[i] = fid;
+        var vfs_map = corex.VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+
+        var all_fids: [canonical_modules.len]FileId = undefined;
+        for (canonical_modules, 0..) |mod_path, idx| {
+            const fid = try vfs_map.resolveOrCreatePath(io, mod_path, .std_core);
+            _ = vfs_map.getLineIndex(fid) catch {};
+            const raw_bytes = vfs_map.getFileSource(fid) orelse return error.MissingStdCoreSource;
+            all_fids[idx] = fid;
             try db.setFilePackageId(fid, .std_core);
+            if (std.mem.startsWith(u8, mod_path, "core/")) {
+                try db.symbol_table.markCoreKernelFile(fid);
+            }
             try db.setFilePath(fid, mod_path);
             _ = try db.setInput(fid, raw_bytes, .low);
         }
 
         const core_root_fid = all_fids[0];
+        const cx_root_fid = all_fids[14];
         try db.registerRootModule("core", core_root_fid);
-        try db.bindExternalModule(core_root_fid, "primitives", all_fids[1]);
-        try db.bindExternalModule(core_root_fid, "mem", all_fids[2]);
-        try db.bindExternalModule(core_root_fid, "atomic", all_fids[3]);
-        try db.bindExternalModule(core_root_fid, "simd", all_fids[4]);
-        try db.bindExternalModule(core_root_fid, "panic", all_fids[5]);
-        try db.bindExternalModule(core_root_fid, "runtime", all_fids[6]);
-        try db.bindExternalModule(core_root_fid, "sys", all_fids[7]);
-        try db.bindExternalModule(core_root_fid, "ffi", all_fids[12]);
-        try db.bindExternalModule(core_root_fid, "async", all_fids[13]);
-
-        const sys_mod_fid = all_fids[7];
-        try db.bindExternalModule(sys_mod_fid, "linux", all_fids[8]);
-        try db.bindExternalModule(sys_mod_fid, "macos", all_fids[9]);
-        try db.bindExternalModule(sys_mod_fid, "windows", all_fids[10]);
-        try db.bindExternalModule(sys_mod_fid, "wasi", all_fids[11]);
-        try db.markCoreKernelSubtree(core_root_fid);
-
-        for (stdlib_paths, 0..) |cx_path, i| {
-            const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(io, cx_path, allocator, .limited(4 * 1024 * 1024));
-            defer allocator.free(raw_bytes);
-            const slot_idx = core_paths.len + i;
-            const fid = FileId.fromInt(@intCast(100 + slot_idx));
-            all_fids[slot_idx] = fid;
-            try db.setFilePackageId(fid, .std_core);
-            try db.setFilePath(fid, cx_path);
-            _ = try db.setInput(fid, raw_bytes, .low);
-        }
-
-        const cx_mod_fid = all_fids[core_paths.len];
-        try db.registerRootModule("cx", cx_mod_fid);
-        try db.registerCxStdlibPreludeRoot(cx_mod_fid);
-        try db.bindExternalModule(cx_mod_fid, "async", all_fids[core_paths.len + 1]);
-        try db.bindExternalModule(cx_mod_fid, "col", all_fids[core_paths.len + 2]);
-        try db.bindExternalModule(cx_mod_fid, "crypto", all_fids[core_paths.len + 3]);
-        try db.bindExternalModule(cx_mod_fid, "env", all_fids[core_paths.len + 4]);
-        try db.bindExternalModule(cx_mod_fid, "fs", all_fids[core_paths.len + 5]);
-        try db.bindExternalModule(cx_mod_fid, "http", all_fids[core_paths.len + 6]);
-        try db.bindExternalModule(cx_mod_fid, "io", all_fids[core_paths.len + 7]);
-        try db.bindExternalModule(cx_mod_fid, "math", all_fids[core_paths.len + 8]);
-        try db.bindExternalModule(cx_mod_fid, "mem", all_fids[core_paths.len + 9]);
-        try db.bindExternalModule(cx_mod_fid, "net", all_fids[core_paths.len + 10]);
-        try db.bindExternalModule(cx_mod_fid, "path", all_fids[core_paths.len + 11]);
-        try db.bindExternalModule(cx_mod_fid, "process", all_fids[core_paths.len + 12]);
-        try db.bindExternalModule(cx_mod_fid, "str", all_fids[core_paths.len + 13]);
-        try db.bindExternalModule(cx_mod_fid, "sync", all_fids[core_paths.len + 14]);
-        try db.bindExternalModule(cx_mod_fid, "time", all_fids[core_paths.len + 15]);
-        try db.bindExternalModule(cx_mod_fid, "bench", all_fids[core_paths.len + 16]);
-        try db.bindExternalModule(cx_mod_fid, "cli", all_fids[core_paths.len + 17]);
-        try db.bindExternalModule(cx_mod_fid, "serde", all_fids[core_paths.len + 18]);
-        try db.bindExternalModule(cx_mod_fid, "test", all_fids[core_paths.len + 19]);
-
+        try db.registerRootModule("cx", cx_root_fid);
+        try db.registerCxStdlibPreludeRoot(cx_root_fid);
+        try db.discoverAndMountReachableUseGraph(&all_fids, .{
+            .io = io,
+            .vfs_map = &vfs_map,
+            .default_durability = .low,
+        });
         try db.setExplicitLintTargetFiles(&all_fids);
 
         for (all_fids) |fid| {
@@ -2335,12 +2300,12 @@ test "test_drift_guard_phase111c_core_stdlib_and_comparisons_zero_warnings" {
             _ = try db.resolveSignatures(fid);
         }
         for (all_fids, 0..) |fid, idx| {
-            const path_label = if (idx < core_paths.len) core_paths[idx] else stdlib_paths[idx - core_paths.len];
+            const path_label = canonical_modules[idx];
             const proj_sink = try db.projectFileDiagnostics(fid);
             if (proj_sink.diagnostics.items.len > 0) {
                 for (proj_sink.diagnostics.items) |diag_item| {
                     std.debug.print(
-                        "Phase 11.1c zero-warning drift in `{s}` [{s}]: {s}\n",
+                        "Phase 11.4a zero-warning drift in `{s}` [{s}]: {s}\n",
                         .{ path_label, diag_item.code.asCodeStr(), diag_item.message },
                     );
                 }
@@ -2425,9 +2390,15 @@ test "test_drift_guard_phase111c_core_stdlib_and_comparisons_zero_warnings" {
 
             if (std.mem.startsWith(u8, body_slice, "/#")) {
                 checked_module_showcases += 1;
+                try db.setPackageSourceRoot(.root, "docs");
                 try db.setFilePackageId(snippet_fid, .root);
                 try db.setFilePath(snippet_fid, "docs/showcase_check.cx");
                 _ = try db.setInput(snippet_fid, body_slice, .low);
+                try db.discoverAndMountReachableUseGraph(&.{snippet_fid}, .{
+                    .io = io,
+                    .vfs_map = &vfs_map,
+                    .default_durability = .low,
+                });
                 var lint_and_snippet: [all_fids.len + 1]FileId = undefined;
                 @memcpy(lint_and_snippet[0..all_fids.len], &all_fids);
                 lint_and_snippet[all_fids.len] = snippet_fid;
@@ -2449,4 +2420,154 @@ test "test_drift_guard_phase111c_core_stdlib_and_comparisons_zero_warnings" {
         try std.testing.expect(showcase_count >= 13);
         try std.testing.expect(checked_module_showcases >= 4);
     }
+}
+
+test "test_drift_guard_phase114a_dr26_dr29_dr30_dr31_dr32_surface_and_topology_lock" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // [1] Assert retired `TokenKind`, `CstNodeKind`, and `AstTag` fields no longer exist (`Zero-Legacy Firewall`):
+    try std.testing.expect(!@hasField(TokenKind, "kw_mod"));
+    try std.testing.expect(!@hasField(TokenKind, "arrow"));
+    try std.testing.expect(!@hasField(TokenKind, "hash_soa"));
+    try std.testing.expect(!@hasField(TokenKind, "pipe_gt"));
+
+    try std.testing.expect(!@hasField(CstNodeKind, "mod_introducer"));
+    try std.testing.expect(!@hasField(CstNodeKind, "mod_item"));
+    try std.testing.expect(!@hasField(CstNodeKind, "let_else_branch"));
+
+    try std.testing.expect(!@hasField(AstTag, "mod_decl"));
+    try std.testing.expect(!@hasField(AstTag, "at_pat"));
+    try std.testing.expect(@hasField(AstTag, "bind_sub_pat"));
+    try std.testing.expect(@hasField(AstTag, "file_cfg_decl"));
+
+    // [2] Verify all 31 new `Phase 11.4a` `DiagnosticCode` entries and references in `stage0/src` & `tests/`:
+    try expectContiguousEnum(DiagnosticCode);
+    try std.testing.expectEqual(@as(usize, 213), diagnostic.DIAGNOSTIC_CATALOG.len);
+    const phase114a_diag_specs = [_]struct {
+        /// Canonical `Phase 11.4a` `DiagnosticCode` tag.
+        code: DiagnosticCode,
+        /// Expected 5-character CLI diagnostic code string.
+        expected_str: []const u8,
+        /// Expected default diagnostic severity.
+        expected_sev: corex.Severity,
+    }{
+        .{ .code = .e0023_invalid_or_missing_module_file, .expected_str = "E0023", .expected_sev = .err },
+        .{ .code = .e0024_module_root_escape_or_reexport_cycle, .expected_str = "E0024", .expected_sev = .err },
+        .{ .code = .e0025_private_or_jailed_module_import, .expected_str = "E0025", .expected_sev = .err },
+        .{ .code = .e0241_retired_eq_fn_body, .expected_str = "E0241", .expected_sev = .err },
+        .{ .code = .e0242_arrow_fn_with_block, .expected_str = "E0242", .expected_sev = .err },
+        .{ .code = .e0243_braced_stmt_trailing_call_or_index, .expected_str = "E0243", .expected_sev = .err },
+        .{ .code = .e0244_retired_arrow_return_type, .expected_str = "E0244", .expected_sev = .err },
+        .{ .code = .e0245_malformed_closure_body_delimiter, .expected_str = "E0245", .expected_sev = .err },
+        .{ .code = .e0246_unparenthesized_postfix_callable_type, .expected_str = "E0246", .expected_sev = .err },
+        .{ .code = .e0250_retired_mod_declaration, .expected_str = "E0250", .expected_sev = .err },
+        .{ .code = .e0251_glob_import_forbidden, .expected_str = "E0251", .expected_sev = .err },
+        .{ .code = .e0252_invalid_use_placement_or_alias, .expected_str = "E0252", .expected_sev = .err },
+        .{ .code = .e0253_retired_use_tree_self_item, .expected_str = "E0253", .expected_sev = .err },
+        .{ .code = .e0254_retired_dot_or_super_module_path, .expected_str = "E0254", .expected_sev = .err },
+        .{ .code = .e0257_retired_soa_syntax, .expected_str = "E0257", .expected_sev = .err },
+        .{ .code = .e0260_invalid_or_retired_control_label, .expected_str = "E0260", .expected_sev = .err },
+        .{ .code = .e0261_retired_at_pattern_binding, .expected_str = "E0261", .expected_sev = .err },
+        .{ .code = .e0262_retired_if_match_guard, .expected_str = "E0262", .expected_sev = .err },
+        .{ .code = .e0263_retired_let_else_stmt, .expected_str = "E0263", .expected_sev = .err },
+        .{ .code = .e0264_retired_pipeline_operator, .expected_str = "E0264", .expected_sev = .err },
+        .{ .code = .e0442_invalid_multi_target_impl, .expected_str = "E0442", .expected_sev = .err },
+        .{ .code = .e0443_duplicate_impl_target, .expected_str = "E0443", .expected_sev = .err },
+        .{ .code = .e0456_invalid_control_label_target, .expected_str = "E0456", .expected_sev = .err },
+        .{ .code = .e0457_refutable_let_or_mutating_guard, .expected_str = "E0457", .expected_sev = .err },
+        .{ .code = .e0458_invalid_range_or_rest_pattern, .expected_str = "E0458", .expected_sev = .err },
+        .{ .code = .e0459_invalid_error_capture_or_for_own, .expected_str = "E0459", .expected_sev = .err },
+        .{ .code = .w0211_unit_expression_body, .expected_str = "W0211", .expected_sev = .warning },
+        .{ .code = .w0216_noncanonical_import_locality, .expected_str = "W0216", .expected_sev = .warning },
+        .{ .code = .w0217_intra_package_barrel_import, .expected_str = "W0217", .expected_sev = .warning },
+        .{ .code = .w0220_exclusive_char_range_pattern, .expected_str = "W0220", .expected_sev = .warning },
+        .{ .code = .w0221_multiline_or_pattern_guard, .expected_str = "W0221", .expected_sev = .warning },
+    };
+    try std.testing.expectEqual(@as(usize, 31), phase114a_diag_specs.len);
+
+    var diag_tag_names: [phase114a_diag_specs.len][]const u8 = undefined;
+    var has_src_ref: [phase114a_diag_specs.len]bool = @splat(false);
+    var has_test_ref: [phase114a_diag_specs.len]bool = @splat(false);
+    for (phase114a_diag_specs, 0..) |spec, i| {
+        const cat_entry = diagnostic.DIAGNOSTIC_CATALOG[@backingInt(spec.code)];
+        try std.testing.expectEqual(spec.code, cat_entry.code);
+        try std.testing.expectEqualStrings(spec.expected_str, spec.code.asCodeStr());
+        try std.testing.expectEqualStrings(spec.expected_str, cat_entry.code_str);
+        try std.testing.expectEqual(spec.expected_sev, cat_entry.default_severity);
+        try std.testing.expect(cat_entry.title.len > 0);
+        try std.testing.expect(cat_entry.explanation.len > 0);
+        diag_tag_names[i] = @tagName(spec.code);
+    }
+
+    try markReferencedIdentifiersInDir(allocator, io, "stage0/src", &diag_tag_names, &has_src_ref);
+    try markReferencedIdentifiersInDir(allocator, io, "tests/unit", &diag_tag_names, &has_test_ref);
+    try markReferencedIdentifiersInDir(allocator, io, "tests/compile_fail", &diag_tag_names, &has_test_ref);
+    for (0..phase114a_diag_specs.len) |i| {
+        if (!has_src_ref[i]) {
+            std.debug.print(
+                "Phase 11.4a diagnostic `{s}` is not referenced in `stage0/src/`\n",
+                .{diag_tag_names[i]},
+            );
+        }
+        try std.testing.expect(has_src_ref[i]);
+        if (!has_test_ref[i]) {
+            std.debug.print(
+                "Phase 11.4a diagnostic `{s}` is not referenced in `tests/unit/` or `tests/compile_fail/`\n",
+                .{diag_tag_names[i]},
+            );
+        }
+        try std.testing.expect(has_test_ref[i]);
+    }
+
+    // [3] Verify all 20 new `Phase 11.4a` `UpgradeRuleId` entries (`indices 29..48`, `UPGRADE_RULE_COUNT == 49`):
+    try expectContiguousEnum(corex.UpgradeRuleId);
+    try std.testing.expectEqual(@as(usize, 49), corex.UPGRADE_RULE_COUNT);
+    const UpgradeWave = corex.upgrade_rules.UpgradeWave;
+    const phase114a_rule_specs = [_]struct {
+        /// Canonical `Phase 11.4a` `UpgradeRuleId` tag (`29..48`).
+        id: corex.UpgradeRuleId,
+        /// Expected zero-based catalog index (`29..48`).
+        expected_idx: u8,
+        /// Expected `"UR-XX-YY"` rule code string.
+        rule_code: []const u8,
+        /// Expected `UpgradeWave` specification tag.
+        wave: UpgradeWave,
+    }{
+        .{ .id = .ur_29_00_colon_return_types, .expected_idx = 29, .rule_code = "UR-29-00", .wave = .dr29_phase114a },
+        .{ .id = .ur_29_01_typed_closure_fat_arrow, .expected_idx = 30, .rule_code = "UR-29-01", .wave = .dr29_phase114a },
+        .{ .id = .ur_29_02_return_docstring_fat_arrow, .expected_idx = 31, .rule_code = "UR-29-02", .wave = .dr29_phase114a },
+        .{ .id = .ur_30_00_relocate_mod_and_root_files, .expected_idx = 32, .rule_code = "UR-30-00", .wave = .dr30_phase114a },
+        .{ .id = .ur_30_01_remove_mod_declarations, .expected_idx = 33, .rule_code = "UR-30-01", .wave = .dr30_phase114a },
+        .{ .id = .ur_30_02_dual_axis_slash_module_paths, .expected_idx = 34, .rule_code = "UR-30-02", .wave = .dr30_phase114a },
+        .{ .id = .ur_30_03_use_self_alias_and_flat_trees, .expected_idx = 35, .rule_code = "UR-30-03", .wave = .dr30_phase114a },
+        .{ .id = .ur_30_04_expand_glob_imports, .expected_idx = 36, .rule_code = "UR-30-04", .wave = .dr30_phase114a },
+        .{ .id = .ur_30_05_canonical_import_locality_and_barrels, .expected_idx = 37, .rule_code = "UR-30-05", .wave = .dr30_phase114a },
+        .{ .id = .ur_31_02_hash_soa_to_at_soa, .expected_idx = 38, .rule_code = "UR-31-02", .wave = .dr31_phase114a },
+        .{ .id = .ur_32_00_symmetric_caret_control_labels, .expected_idx = 39, .rule_code = "UR-32-00", .wave = .dr32_phase114a },
+        .{ .id = .ur_32_01_subpattern_walrus_and_slice_rest, .expected_idx = 40, .rule_code = "UR-32-01", .wave = .dr32_phase114a },
+        .{ .id = .ur_32_02_match_arm_where_guards, .expected_idx = 41, .rule_code = "UR-32-02", .wave = .dr32_phase114a },
+        .{ .id = .ur_32_03_retire_let_else_guards, .expected_idx = 42, .rule_code = "UR-32-03", .wave = .dr32_phase114a },
+        .{ .id = .ur_32_04_braceless_defer_with_and_for_own, .expected_idx = 43, .rule_code = "UR-32-04", .wave = .dr32_phase114a },
+        .{ .id = .ur_32_05_unroll_pipeline_operator, .expected_idx = 44, .rule_code = "UR-32-05", .wave = .dr32_phase114a },
+        .{ .id = .ur_26_00_fat_arrow_fn_bodies, .expected_idx = 45, .rule_code = "UR-26-00", .wave = .dr26_phase114a },
+        .{ .id = .ur_26_01_merge_multi_target_impls, .expected_idx = 46, .rule_code = "UR-26-01", .wave = .dr26_phase114a },
+        .{ .id = .ur_26_02_compound_overflow_assignments, .expected_idx = 47, .rule_code = "UR-26-02", .wave = .dr26_phase114a },
+        .{ .id = .ur_26_03_cfg_inequality_and_linear_rest, .expected_idx = 48, .rule_code = "UR-26-03", .wave = .dr26_phase114a },
+    };
+    try std.testing.expectEqual(@as(usize, 20), phase114a_rule_specs.len);
+
+    for (phase114a_rule_specs) |rule_spec| {
+        try std.testing.expectEqual(rule_spec.expected_idx, rule_spec.id.asInt());
+        const desc = corex.UPGRADE_RULE_CATALOG[rule_spec.expected_idx];
+        try std.testing.expectEqual(rule_spec.id, desc.id);
+        try std.testing.expectEqualStrings(rule_spec.rule_code, desc.rule_code);
+        try std.testing.expectEqual(rule_spec.wave, desc.wave);
+        try std.testing.expectEqual(rule_spec.id, corex.lookupUpgradeRule(rule_spec.rule_code).?);
+        try std.testing.expect(desc.summary.len > 0);
+    }
+
+    // [4] Walk `core/` and `stdlib/cx/` asserting zero retired `mod.cx`, `index.cx`, or `root.cx` hub files exist:
+    try walkDirectoryZeroRetiredHubFiles(allocator, io, "core");
+    try walkDirectoryZeroRetiredHubFiles(allocator, io, "stdlib/cx");
 }

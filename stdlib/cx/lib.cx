@@ -7,67 +7,31 @@
 /# Every prelude descriptor (`Ordering`, `FmtSpec`, `FmtWriter`, `FmtArg`, `SourceLoc`) is an
 /# unboxed `Copy` value with zero pre-`main` static constructors across native and `wasm32` targets.
 
-/| Structured cooperative async runtime, deterministic `SimReactor`, and channels (`cx.async`).
-pub mod async;
+pub use core/atomic;
+pub use core/ffi;
+pub use core/runtime;
+pub use core/simd;
+pub use core/sys;
 
-/| Statistical `1.4826 * MAD` benchmarking, peak-memory metering, and baselines (`cx.bench`).
-pub mod bench;
-
-/| Monochrome terminal UI, diagnostics, Myers diffs, and `@no_alloc` CLI parsing (`cx.cli`).
-pub mod cli;
-
-/| Contiguous, ring, generational, and SIMD/SWAR SwissTable collections (`cx.col`).
-pub mod col;
-
-/| Cryptographic hashing, signatures, key exchange, AEAD, Merkle proofs, and CSPRNG (`cx.crypto`).
-pub mod crypto;
-
-/| Process arguments, environment variables, working directory, and standard paths (`cx.env`).
-pub mod env;
-
-/| Capability-safe filesystem handles, thresholded `Mmap`, atomic publish, and watchers (`cx.fs`).
-pub mod fs;
-
-/| Zero-allocation `Span16` HTTP/1.1 client, anti-smuggling, and Bao streaming (`cx.http`).
-pub mod http;
-
-/| Zero-copy buffered streaming I/O, scatter-gather slices, and standard streams (`cx.io`).
-pub mod io;
-
-/| Zero-`libc` scalar, overflow-checked, IEEE-754 bit, and elementary math (`cx.math`).
-pub mod math;
-
-/| Arena, pool, fixed-buffer, OS/Wasm page allocators, and safe wire views (`cx.mem`).
-pub mod mem;
-
-/| Non-blocking TCP/UDP sockets, async DNS, Happy Eyeballs, and pure-`.cx` TLS 1.3 (`cx.net`).
-pub mod net;
-
-/| Cross-platform WTF-8 `Path` views, 24-byte SSO `PathBuf`, and lexical normalization (`cx.path`).
-pub mod path;
-
-/| Injection-hardened child process spawning, pipes, and exit status (`cx.process`).
-pub mod process;
-
-/| Zero-copy SIMD JSON, lossless `#soa` TOML v1.1.0, and LEB128 binary codecs (`cx.serde`).
-pub mod serde;
-
-/| 24-byte SSO `String`, UTF-8/Unicode tries, and zero-allocation formatters (`cx.str`).
-pub mod str;
-
-/| OS-futex blocking synchronization, `Once` gates, and `WaitGroup` barriers (`cx.sync`).
-pub mod sync;
-
-/| Rich assertions, `.snap` snapshots, deterministic `sim`, and `SanCov` fuzzing (`cx.test`).
-pub mod test;
-
-/| Overflow-free monotonic `Instant`, `Duration`, and Unix-epoch `SystemTime` clocks (`cx.time`).
-pub mod time;
-
-pub use core.{atomic, ffi, runtime, simd, sys};
-
-pub use col.{Map, Set, Vec};
-pub use str.String;
+pub use ./async;
+pub use ./bench;
+pub use ./cli;
+pub use ./col as col.{Map, Set, Vec};
+pub use ./crypto;
+pub use ./env;
+pub use ./fs;
+pub use ./http;
+pub use ./io;
+pub use ./math;
+pub use ./mem;
+pub use ./net;
+pub use ./path;
+pub use ./process;
+pub use ./serde;
+pub use ./str as str.{String};
+pub use ./sync;
+pub use ./test;
+pub use ./time;
 
 // ---------------------------------------- TYPES ----------------------------------------
 // -------------------- Comparison & Hashing --------------------
@@ -86,14 +50,14 @@ pub enum Ordering: i8 {
 pub trait Equatable {
     /| Returns `true` iff `self` and `other` represent equal values.
     @no_alloc @no_panic
-    fn eq(&self, other: &Self, /) -> bool;
+    fn eq(&self, other: &Self, /): bool;
 }
 
 /| Total ordering contract refining `Equatable` and backing `<`, `<=`, `>`, and `>=`.
 pub trait Comparable: Equatable {
     /| Returns the total `Ordering` between `self` and `other`.
     @no_alloc @no_panic
-    fn cmp(&self, other: &Self, /) -> Ordering;
+    fn cmp(&self, other: &Self, /): Ordering;
 }
 
 /| Streaming byte-oriented hash accumulator (`WyHasher` by default in `cx.col.Map`).
@@ -110,7 +74,7 @@ pub trait Hasher {
 
     /| Finalizes and returns the 64-bit hash digest without consuming `self`.
     @no_alloc @no_panic
-    fn finish(&self) -> u64;
+    fn finish(&self): u64;
 }
 
 /| Prefix-free structural hashing contract feeding a generic `Hasher`.
@@ -124,13 +88,13 @@ pub trait Hash {
 /| Canonical zero-argument value constructor trait (`Type.default()`).
 pub trait Default {
     /| Constructs the canonical default value of `Self`.
-    fn default() -> Self;
+    fn default(): Self;
 }
 
 /| Explicit deep duplication contract for `Copy` and `AutoDrop` types.
 pub trait Clone {
     /| Returns an independent owned duplicate of `self`.
-    fn clone(&self) -> Self;
+    fn clone(&self): Self;
 }
 
 /| Deterministic scope destructor lowered automatically by `MIR` Pass 1 (`ElaborateDrops`).
@@ -207,19 +171,19 @@ pub struct FmtWriter {
     /| Type-erased sink state pointer passed to `write_fn`.
     pub ctx: *mut opaque,
     /| Direct callback streaming UTF-8/raw `bytes` into `ctx`.
-    pub write_fn: fn(*mut opaque, &[u8]) -> unit!FmtError,
+    pub write_fn: fn(*mut opaque, &[u8]): unit!FmtError,
 }
 
 /| Human-facing text formatting contract invoked by `"{val}"` interpolation holes (`SE-12`).
 pub trait Display {
     /| Streams the formatted representation of `self` into `out` honoring `spec`.
-    fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError;
+    fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError;
 }
 
 /| Developer-facing structural formatting contract invoked by `"{val:?}"`, `"{val=}"`, and `dbg`.
 pub trait Debug {
     /| Streams the structural debug representation of `self` into `out` honoring `spec`.
-    fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError;
+    fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError;
 }
 
 /| Stack-resident type-erased format argument descriptor (`24 B` on 64-bit, `E0306` escape-checked).
@@ -228,7 +192,7 @@ pub struct FmtArg {
     /| Type-erased read-only pointer to the formatted value on the caller stack.
     pub data: *opaque,
     /| Monomorphized formatting shim invoking `Display.fmt` or `Debug.fmt_debug`.
-    pub fmt_fn: fn(*opaque, &mut FmtWriter, FmtSpec) -> unit!FmtError,
+    pub fmt_fn: fn(*opaque, &mut FmtWriter, FmtSpec): unit!FmtError,
     /| Compile-time validated 8-byte format specification for this hole.
     pub spec: FmtSpec,
 }
@@ -264,7 +228,7 @@ pub const FMT_SPEC_NONE: u16 = 0xFFFF_u16;
 
 // -------------------------------------- INTERNALS --------------------------------------
 /| Encodes Unicode scalar codepoint `raw_cp` into `out_buf` (`1..=4` UTF-8 bytes), defaulting invalid codes to `' '`.
-fn encode_fill_utf8(raw_cp: u32, out_buf: &mut [u8; 4], /) -> usize {
+fn encode_fill_utf8(raw_cp: u32, out_buf: &mut [u8; 4], /): usize {
     let cp: u32 = if raw_cp == 0_u32
         or raw_cp > 0x10_FFFF_u32
         or (raw_cp >= 0xD800_u32 and raw_cp <= 0xDFFF_u32) {
@@ -299,7 +263,7 @@ fn write_repeated_fill(
     encoded_fill: &[u8],
     repeat_count: usize,
     /,
-) -> unit!FmtError {
+): unit!FmtError {
     if repeat_count == 0_usize or encoded_fill.is_empty() {
         return .Ok(());
     }
@@ -324,8 +288,7 @@ fn write_repeated_fill(
 }
 
 /| Direct unbuffered standard-error sink callback (`fd = 2`) used by `dbg`.
-@no_alloc @no_panic
-fn stderr_fmt_write_cb(ctx: *mut opaque, chunk: &[u8]) -> unit!FmtError {
+fn stderr_fmt_write_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {
     _ = ctx;
     if not chunk.is_empty() {
         _ = @sys_write(2, chunk);
@@ -338,31 +301,31 @@ fn stderr_fmt_write_cb(ctx: *mut opaque, chunk: &[u8]) -> unit!FmtError {
 impl Ordering {
     /| Returns `true` when `self` is `.Equal`.
     @no_alloc @no_panic
-    pub fn is_eq(self) -> bool = self == .Equal;
+    pub fn is_eq(self): bool => self == .Equal;
 
     /| Returns `true` when `self` is not `.Equal`.
     @no_alloc @no_panic
-    pub fn is_ne(self) -> bool = self != .Equal;
+    pub fn is_ne(self): bool => self != .Equal;
 
     /| Returns `true` when `self` is `.Less`.
     @no_alloc @no_panic
-    pub fn is_lt(self) -> bool = self == .Less;
+    pub fn is_lt(self): bool => self == .Less;
 
     /| Returns `true` when `self` is `.Less` or `.Equal`.
     @no_alloc @no_panic
-    pub fn is_le(self) -> bool = self != .Greater;
+    pub fn is_le(self): bool => self != .Greater;
 
     /| Returns `true` when `self` is `.Greater`.
     @no_alloc @no_panic
-    pub fn is_gt(self) -> bool = self == .Greater;
+    pub fn is_gt(self): bool => self == .Greater;
 
     /| Returns `true` when `self` is `.Greater` or `.Equal`.
     @no_alloc @no_panic
-    pub fn is_ge(self) -> bool = self != .Less;
+    pub fn is_ge(self): bool => self != .Less;
 
-    /| Inverts `.Less` <-> `.Greater`, leaving `.Equal` unchanged.
+    /| Inverts `.Less` ↔ `.Greater`, leaving `.Equal` unchanged.
     @inline @no_alloc @no_panic
-    pub fn reverse(self) -> Ordering {
+    pub fn reverse(self): Ordering {
         match self {
             .Less => .Greater,
             .Equal => .Equal,
@@ -372,7 +335,7 @@ impl Ordering {
 
     /| Lexicographically chains `self` with `tie_breaker` when `self` is `.Equal`.
     @inline @no_alloc @no_panic
-    pub fn then(self, tie_breaker: Ordering, /) -> Ordering {
+    pub fn then(self, tie_breaker: Ordering, /): Ordering {
         match self {
             .Equal => tie_breaker,
             _ => self,
@@ -512,12 +475,12 @@ impl FmtSpec {
     };
 
     /| Returns the canonical default `FmtSpec` (`FmtSpec.DEFAULT`).
-    @inline @no_alloc @no_panic
-    pub fn default_spec() -> FmtSpec = FmtSpec.DEFAULT;
+    @no_alloc @no_panic
+    pub fn default_spec(): FmtSpec => FmtSpec.DEFAULT;
 
     /| Extracts the Unicode scalar fill character (`bits 0..20`, defaulting to `' '`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn fill_char(self) -> char {
+    pub fn fill_char(self): char {
         let raw_cp: u32 = self.flags_and_fill & 0x1F_FFFF_u32;
         if raw_cp == 0_u32
             or raw_cp > 0x10_FFFF_u32
@@ -534,7 +497,7 @@ impl FmtSpec {
 
     /| Extracts the decoded `FmtAlign` mode (`bits 21..22`).
     @inline @no_alloc @no_panic
-    pub fn align_mode(self) -> FmtAlign {
+    pub fn align_mode(self): FmtAlign {
         match (self.flags_and_fill >> 21_u32) & 0x3_u32 {
             1_u32 => .Left,
             2_u32 => .Center,
@@ -545,7 +508,7 @@ impl FmtSpec {
 
     /| Extracts the decoded `FmtSign` mode (`bits 23..24`).
     @inline @no_alloc @no_panic
-    pub fn sign_mode(self) -> FmtSign {
+    pub fn sign_mode(self): FmtSign {
         match (self.flags_and_fill >> 23_u32) & 0x3_u32 {
             1_u32 => .Plus,
             2_u32 => .Minus,
@@ -554,16 +517,16 @@ impl FmtSpec {
     }
 
     /| Returns `true` when the alternate `#` flag (`bit 25`) is set.
-    @inline @no_alloc @no_panic
-    pub fn has_alt_prefix(self) -> bool = ((self.flags_and_fill >> 25_u32) & 0x1_u32) != 0_u32;
+    @no_alloc @no_panic
+    pub fn has_alt_prefix(self): bool => ((self.flags_and_fill >> 25_u32) & 0x1_u32) != 0_u32;
 
     /| Returns `true` when the zero-padding `0` flag (`bit 26`) is set.
-    @inline @no_alloc @no_panic
-    pub fn is_zero_padded(self) -> bool = ((self.flags_and_fill >> 26_u32) & 0x1_u32) != 0_u32;
+    @no_alloc @no_panic
+    pub fn is_zero_padded(self): bool => ((self.flags_and_fill >> 26_u32) & 0x1_u32) != 0_u32;
 
     /| Extracts the presentation `FmtVerb` (`bits 27..30`).
     @inline @no_alloc @no_panic
-    pub fn verb(self) -> FmtVerb {
+    pub fn verb(self): FmtVerb {
         match (self.flags_and_fill >> 27_u32) & 0xF_u32 {
             1_u32 => .Debug,
             2_u32 => .LowerHex,
@@ -579,18 +542,18 @@ impl FmtSpec {
     }
 
     /| Returns `true` when `{expr=}` self-debugging output (`bit 31`) was requested.
-    @inline @no_alloc @no_panic
-    pub fn is_debug_eq(self) -> bool = ((self.flags_and_fill >> 31_u32) & 0x1_u32) != 0_u32;
+    @no_alloc @no_panic
+    pub fn is_debug_eq(self): bool => ((self.flags_and_fill >> 31_u32) & 0x1_u32) != 0_u32;
 
     /| Returns the explicit minimum field width, or `.None` when omitted (`0xFFFF`).
     @inline @no_alloc @no_panic
-    pub fn width(self) -> u16? {
+    pub fn width(self): u16? {
         if self.width_or_none == FMT_SPEC_NONE => .None else .Some(self.width_or_none)
     }
 
     /| Returns the explicit precision, or `.None` when omitted (`0xFFFF`).
     @inline @no_alloc @no_panic
-    pub fn precision(self) -> u16? {
+    pub fn precision(self): u16? {
         if self.precision_or_none == FMT_SPEC_NONE => .None else .Some(self.precision_or_none)
     }
 }
@@ -598,19 +561,19 @@ impl FmtSpec {
 impl FmtWriter {
     /| Streams raw `bytes` into the underlying sink callback.
     @std_cap_boundary(clears: [alloc, may_panic, blocking_sync]) @inline
-    pub fn write_bytes(&mut self, bytes: &[u8], /) -> unit!FmtError {
+    pub fn write_bytes(&mut self, bytes: &[u8], /): unit!FmtError {
         (self.write_fn)(self.ctx, bytes)
     }
 
     /| Streams UTF-8 `text` into the underlying sink callback.
     @std_cap_boundary(clears: [alloc, may_panic, blocking_sync]) @inline
-    pub fn write_str(&mut self, text: str, /) -> unit!FmtError {
+    pub fn write_str(&mut self, text: str, /): unit!FmtError {
         (self.write_fn)(self.ctx, text.as_bytes())
     }
 
     /| Streams `raw` padded to `spec.width()` UTF-8 codepoints according to `spec.align_mode()`.
     @std_cap_boundary(clears: [alloc, may_panic, blocking_sync])
-    pub fn write_padded(&mut self, raw: &[u8], spec: FmtSpec, /) -> unit!FmtError {
+    pub fn write_padded(&mut self, raw: &[u8], spec: FmtSpec, /): unit!FmtError {
         let min_width: usize = match spec.width() {
             .Some(width_u16) => width_u16 as usize,
             .None => return (self.write_fn)(self.ctx, raw),
@@ -653,7 +616,7 @@ impl FmtWriter {
 impl Display for SourceLoc {
     /| Formats `self` as `<file>:<line>:<col>` into `out`.
     @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         @fmt_write(out, f"{self.file}:{self.line}:{self.col}")
     }
 }
@@ -661,7 +624,7 @@ impl Display for SourceLoc {
 impl Debug for SourceLoc {
     /| Formats `self` in debug mode as `<file>:<line>:<col> (<fn_name>)` into `out`.
     @no_alloc
-    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         @fmt_write(out, f"{self.file}:{self.line}:{self.col} ({self.fn_name})")
     }
 }
@@ -669,7 +632,7 @@ impl Debug for SourceLoc {
 impl Display for FmtArgs {
     /| Streams pre-packaged `FmtArgs` directly into `out`.
     @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         @fmt_write(out, self.*)
     }
 }
@@ -719,13 +682,13 @@ pub fn debug_assert(
 
 /| Formats `[loc.file:loc.line:loc.col]` and `message` to standard error and terminates execution (`never`).
 @noinline @cold @no_alloc
-pub fn panic(message: FmtArgs = "", /, *, loc: SourceLoc = @caller_location()) -> never {
+pub fn panic(message: FmtArgs = "", /, *, loc: SourceLoc = @caller_location()): never {
     @panic(f"[{loc.file}:{loc.line}:{loc.col}] {message}");
 }
 
 /| Prints `[{loc.file}:{loc.line}] = {value:?}` to `stderr` and returns `value` by move (`DR-22` §2.6).
 @std_cap_boundary(clears: [fs, io_fs])
-pub fn dbg[T: Debug](value: own T, /, *, loc: SourceLoc = @caller_location()) -> T {
+pub fn dbg[T: Debug](value: own T, /, *, loc: SourceLoc = @caller_location()): T {
     var writer = FmtWriter {
         ctx: 0_usize as *mut opaque,
         write_fn: stderr_fmt_write_cb,

@@ -27,13 +27,13 @@ const TargetSpec = corex.TargetSpec;
 
 // ---------------------------------------- TYPES ----------------------------------------
 
-/// Mounted `FileId` handles for `core/**/*.cx`, `stdlib/cx/*.cx`, and `cx.__std04_fuzz_probe`.
+/// Mounted `FileId` handles for `STD_CORE_CANONICAL_MODULES` (`53`) and `src/probe.cx`.
 const FuzzStdBundle = struct {
-    /// Fixed storage for `35` mounted `FileId`s (`14` `core` + `20` `cx` + `1` probe).
-    storage: [CORE_MODULE_PATHS.len + CX_STDLIB_PATHS.len + 1]FileId = undefined,
-    /// Active `FileId` count (`35`).
+    /// Fixed storage for `54` mounted `FileId`s (`53` `.std_core` + `1` probe).
+    storage: [corex.query_db.STD_CORE_CANONICAL_MODULES.len + 1]FileId = undefined,
+    /// Active `FileId` count (`54`).
     count: usize = 0,
-    /// `FileId` of `stdlib/cx/__std04_fuzz_probe.cx`.
+    /// `FileId` of `src/probe.cx`.
     probe_fid: FileId = .none,
 
     /// Returns the active slice of mounted `FileId`s for `extra_file_ids`.
@@ -44,48 +44,6 @@ const FuzzStdBundle = struct {
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Canonical Stage-1 `core` source file paths (`14` files).
-const CORE_MODULE_PATHS = [_][]const u8{
-    "core/root.cx",
-    "core/primitives.cx",
-    "core/mem.cx",
-    "core/atomic.cx",
-    "core/simd.cx",
-    "core/panic.cx",
-    "core/runtime.cx",
-    "core/sys/mod.cx",
-    "core/sys/linux.cx",
-    "core/sys/macos.cx",
-    "core/sys/windows.cx",
-    "core/sys/wasi.cx",
-    "core/ffi.cx",
-    "core/async.cx",
-};
-
-/// Canonical mounted `stdlib/cx/` source file paths (`20` files).
-const CX_STDLIB_PATHS = [_][]const u8{
-    "stdlib/cx/mod.cx",
-    "stdlib/cx/async.cx",
-    "stdlib/cx/col.cx",
-    "stdlib/cx/crypto.cx",
-    "stdlib/cx/env.cx",
-    "stdlib/cx/fs.cx",
-    "stdlib/cx/http.cx",
-    "stdlib/cx/io.cx",
-    "stdlib/cx/math.cx",
-    "stdlib/cx/mem.cx",
-    "stdlib/cx/net.cx",
-    "stdlib/cx/path.cx",
-    "stdlib/cx/process.cx",
-    "stdlib/cx/str.cx",
-    "stdlib/cx/sync.cx",
-    "stdlib/cx/time.cx",
-    "stdlib/cx/bench.cx",
-    "stdlib/cx/cli.cx",
-    "stdlib/cx/serde.cx",
-    "stdlib/cx/test.cx",
-};
-
 /// Embedded `.cx` fuzz probe for `cx.cli` DFA, `195 B` stack OSA, diagnostics, and Myers diff.
 const FUZZ_CLI_PROBE_SRC =
     \\/# Deterministic CLI Parser, Stack OSA, and Monochrome Renderer Fuzz Probe (`STD-04` §1)
@@ -95,8 +53,7 @@ const FUZZ_CLI_PROBE_SRC =
     \\/#
     \\/# Verifies `alloc_seq == 0` on `parse_from_slice`, `write_cli_error`, and `render_diagnostic` across 4 tiers.
     \\
-    \\use cx.cli.{
-    \\    self,
+    \\use cx/cli as cli.{
     \\    ByteTextEdit,
     \\    CliError,
     \\    DiagReportView,
@@ -112,17 +69,17 @@ const FUZZ_CLI_PROBE_SRC =
     \\    suggest_closest_token,
     \\    write_cli_error,
     \\};
-    \\use cx.col.Vec;
-    \\use cx.crypto.wyhash;
-    \\use cx.io.{SliceWriter, Writer};
-    \\use cx.mem.{
+    \\use cx/col.Vec;
+    \\use cx/crypto/wyhash;
+    \\use cx/io.{SliceWriter, Writer};
+    \\use cx/mem.{
     \\    Arena,
     \\    disable_alloc_telemetry,
     \\    enable_alloc_telemetry,
     \\    reset_alloc_telemetry,
     \\    snapshot_alloc_telemetry,
     \\};
-    \\use cx.str.{String, is_valid_utf8};
+    \\use cx/str.{String, is_valid_utf8};
     \\
     \\// ---------------------------------------- TYPES ----------------------------------------
     \\/| Declarative `@cli_command` fuzz target with negatable switches, countable `-v`, and positionals.
@@ -215,8 +172,8 @@ const FUZZ_CLI_PROBE_SRC =
     \\
     \\// -------------------------------------- INTERNALS --------------------------------------
     \\/| Advances a deterministic SplitMix64 state and returns the next 64-bit word.
-    \\fn next_rng(state: &mut u64, /) -> u64 {
-    \\    state.* = state.* +% 0x9E37_79B9_7F4A_7C15_u64;
+    \\fn next_rng(state: &mut u64, /): u64 {
+    \\    state.* +%= 0x9E37_79B9_7F4A_7C15_u64;
     \\    var mixed: u64 = state.*;
     \\    mixed = (mixed ^ (mixed >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;
     \\    mixed = (mixed ^ (mixed >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;
@@ -234,7 +191,7 @@ const FUZZ_CLI_PROBE_SRC =
     \\}
     \\
     \\/| Generates a deterministic ASCII flag-like string of length `target_len` (`0..=96`).
-    \\fn make_ascii_token(rng: &mut u64, target_len: usize, /) -> String {
+    \\fn make_ascii_token(rng: &mut u64, target_len: usize, /): String {
     \\    let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789-_";
     \\    var out = String.with_capacity(target_len);
     \\    var idx = 0_usize;
@@ -247,7 +204,7 @@ const FUZZ_CLI_PROBE_SRC =
     \\}
     \\
     \\/| Exercises `120` deterministic OSA metric, transposition, and `> 64 B` cap-exceeded cases.
-    \\fn fuzz_osa_properties(rng: &mut u64, digest: &mut u64, /) -> i32 {
+    \\fn fuzz_osa_properties(rng: &mut u64, digest: &mut u64, /): i32 {
     \\    let candidates: &[str] = &KNOWN_FLAG_POOL;
     \\    var iter = 0_usize;
     \\    while iter < 120_usize {
@@ -333,9 +290,10 @@ const FUZZ_CLI_PROBE_SRC =
     \\            let swap_next: usize = swap_i + 1_usize;
     \\            let tb_mut: &mut [u8] = trans_bytes.as_mut_slice();
     \\            if swap_next < tb_mut.len() and tb_mut[swap_i] != tb_mut[swap_next] {
-    \\                let tmp_b: u8 = tb_mut[swap_i];
-    \\                tb_mut[swap_i] = tb_mut[swap_next];
-    \\                tb_mut[swap_next] = tmp_b;
+    \\                let left_byte: u8 = tb_mut[swap_i];
+    \\                let right_byte: u8 = tb_mut[swap_next];
+    \\                tb_mut[swap_i] = right_byte;
+    \\                tb_mut[swap_next] = left_byte;
     \\                let trans_s = String.from_utf8(own trans_bytes) catch return 17;
     \\                if damerau_levenshtein_osa(trans_s.as_str(), "output") != 1_u8 {
     \\                    return 18;
@@ -353,7 +311,7 @@ const FUZZ_CLI_PROBE_SRC =
     \\}
     \\
     \\/| Exercises `320` adversarial `argv` slices on `parse_from_slice` with `alloc_seq == 0` checks.
-    \\fn fuzz_cli_argv_dfa(rng: &mut u64, digest: &mut u64, /) -> i32 {
+    \\fn fuzz_cli_argv_dfa(rng: &mut u64, digest: &mut u64, /): i32 {
     \\    var err_scratch: [u8; 1_024] = [0_u8; 1_024];
     \\    var overlong_flag = String.with_capacity(74_usize);
     \\    overlong_flag.push_str("--");
@@ -469,13 +427,13 @@ const FUZZ_CLI_PROBE_SRC =
     \\}
     \\
     \\/| Exercises `156` adversarial diagnostic spans, `ByteTextEdit` batches, and Myers unified diffs.
-    \\fn fuzz_renderer_and_myers_diff(rng: &mut u64, digest: &mut u64, /) -> i32 {
+    \\fn fuzz_renderer_and_myers_diff(rng: &mut u64, digest: &mut u64, /): i32 {
     \\    let sample_sources: [str; 6] = [
     \\        "",
-    \\        "fn no_newline() -> i32 { 42 }",
+    \\        "fn no_newline(): i32 { 42 }",
     \\        "let λ_αβ = \"╭─▸ ✓\";\nlet δ_εζ = 99;\nreturn 0;\n",
     \\        "line_one\r\nline_two\r\nline_three\r\nline_four\r\n",
-    \\        "pub fn compute(val: u64) -> u64 {\n    let next = val + 1;\n    let out = next * 3;\n    out\n}\n",
+    \\        "pub fn compute(val: u64): u64 {\n    let next = val + 1;\n    let out = next * 3;\n    out\n}\n",
     \\        "\n\n   \nlet tail = true;",
     \\    ];
     \\    let severities: [DiagSeverity; 4] = [.Error, .Warning, .Note, .Help];
@@ -658,7 +616,7 @@ const FUZZ_CLI_PROBE_SRC =
     \\
     \\// ------------------------------------- PUBLIC API --------------------------------------
     \\/| Runs all `596` CLI DFA, stack OSA, diagnostic renderer, and Myers diff fuzz vectors.
-    \\pub fn run_fuzz() -> i32 {
+    \\pub fn run_fuzz(): i32 {
     \\    var rng = 0x57D0_4C11_F022_0001_u64;
     \\    var digest = 0xCBF2_9CE4_8422_2325_u64;
     \\
@@ -692,11 +650,12 @@ const FUZZ_JSON_PROBE_SRC =
     \\/#
     \\/# Every test vector uses a fixed SplitMix64 stream with zero panics, zero OOB, and bounded memory.
     \\
-    \\use cx.col.Vec;
-    \\use cx.io.{BufReader, ByteReader, SliceWriter, Writer};
-    \\use cx.mem.{Arena, snapshot_alloc_telemetry};
-    \\use cx.serde.{self, json};
-    \\use cx.str.{String, is_valid_utf8};
+    \\use cx/col.Vec;
+    \\use cx/io.{BufReader, ByteReader, SliceWriter, Writer};
+    \\use cx/mem.{Arena, snapshot_alloc_telemetry};
+    \\use cx/serde;
+    \\use cx/serde/json;
+    \\use cx/str.{String, is_valid_utf8};
     \\
     \\// ---------------------------------------- TYPES ----------------------------------------
     \\/| Externally tagged `@derive(Serialize, Deserialize)` enum for nested JSON round-trips.
@@ -809,10 +768,10 @@ const FUZZ_JSON_PROBE_SRC =
     \\];
     \\
     \\// -------------------------------------- INTERNALS --------------------------------------
-    \\// ---------------- PRNG & SWAR Stage-1 Reference ----------------
+    \\// --------------- PRNG & SWAR Stage-1 Reference ----------------
     \\/| Advances a deterministic SplitMix64 state and returns the next 64-bit word.
-    \\fn next_rng(state: &mut u64, /) -> u64 {
-    \\    state.* = state.* +% 0x9E37_79B9_7F4A_7C15_u64;
+    \\fn next_rng(state: &mut u64, /): u64 {
+    \\    state.* +%= 0x9E37_79B9_7F4A_7C15_u64;
     \\    var mixed: u64 = state.*;
     \\    mixed = (mixed ^ (mixed >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;
     \\    mixed = (mixed ^ (mixed >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;
@@ -825,7 +784,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\}
     \\
     \\/| Safely reads `slice[idx]` (`returns .None` when out of bounds).
-    \\fn byte_at(slice: &[u8], idx: usize, /) -> u8? {
+    \\fn byte_at(slice: &[u8], idx: usize, /): u8? {
     \\    if idx < slice.len() {
     \\        return .Some(slice[idx]);
     \\    }
@@ -833,7 +792,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\}
     \\
     \\/| Packs MSB bits (`0x80` per byte lane) of `word` into an 8-bit mask.
-    \\fn swar_pack_msbs(word: u64, /) -> u64 {
+    \\fn swar_pack_msbs(word: u64, /): u64 {
     \\    let masked: u64 = (word & SWAR_HIGHS) >> 7_u64;
     \\    let p2: u64 = masked | (masked >> 7_u64);
     \\    let p4: u64 = p2 | (p2 >> 14_u64);
@@ -841,14 +800,14 @@ const FUZZ_JSON_PROBE_SRC =
     \\}
     \\
     \\/| Returns a borrow-free 8-bit lane equality mask (`bit k == 1` iff byte `k` of `word` equals `target`).
-    \\fn swar_eq_byte(word: u64, target: u8, /) -> u64 {
+    \\fn swar_eq_byte(word: u64, target: u8, /): u64 {
     \\    let diff: u64 = word ^ ((target as u64) *% SWAR_ONES);
     \\    let nonzero_lo7: u64 = (diff & SWAR_LO7) +% SWAR_LO7;
     \\    swar_pack_msbs((~(nonzero_lo7 | diff)) & SWAR_HIGHS)
     \\}
     \\
     \\/| Packs 8 little-endian bytes from `raw[base..]` (padded with `0x20` past EOF) into a `u64`.
-    \\fn read_padded_u64_le(raw: &[u8], base: usize, /) -> u64 {
+    \\fn read_padded_u64_le(raw: &[u8], base: usize, /): u64 {
     \\    var word = 0_u64;
     \\    var lane = 0_usize;
     \\    while lane < 8_usize {
@@ -861,7 +820,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\}
     \\
     \\/| Computes SWAR Stage-1 structural byte indices across `raw_utf8` with zero SIMD instructions.
-    \\fn swar_extract_indices(raw_utf8: &[u8], out_indices: &mut Vec[u32], /) -> bool {
+    \\fn swar_extract_indices(raw_utf8: &[u8], out_indices: &mut Vec[u32], /): bool {
     \\    let total_len: usize = raw_utf8.len();
     \\    if total_len == 0_usize or not is_valid_utf8(raw_utf8) {
     \\        return false;
@@ -947,7 +906,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\}
     \\
     \\/| Decodes 4 hex digits at `raw[pos..pos+4]`.
-    \\fn swar_hex4(raw: &[u8], pos: usize, /) -> u32? {
+    \\fn swar_hex4(raw: &[u8], pos: usize, /): u32? {
     \\    var acc = 0_u32;
     \\    var k = 0_usize;
     \\    while k < 4_usize {
@@ -989,7 +948,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\    words: &mut Vec[json.TapeWord],
     \\    str_buf: &mut Vec[u8],
     \\    /,
-    \\) -> bool {
+    \\): bool {
     \\    let start_i: usize = open_q + 1_usize;
     \\    if close_q < start_i or close_q > raw.len() {
     \\        return false;
@@ -1068,7 +1027,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\}
     \\
     \\/| Appends a numeric `TapeWord` pair (`Int64`, `Uint64`, or `Float64`) into `words`.
-    \\fn swar_push_number(raw: &[u8], start_off: usize, words: &mut Vec[json.TapeWord], /) -> bool {
+    \\fn swar_push_number(raw: &[u8], start_off: usize, words: &mut Vec[json.TapeWord], /): bool {
     \\    var pos: usize = start_off;
     \\    var is_neg = false;
     \\    if byte_at(raw, pos) == .Some(b'-') {
@@ -1182,7 +1141,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\    words: &mut Vec[json.TapeWord],
     \\    str_buf: &mut Vec[u8],
     \\    /,
-    \\) -> bool {
+    \\): bool {
     \\    var indices = Vec[u32].with_capacity((raw_utf8.len() >> 2_usize) + 8_usize);
     \\    if not swar_extract_indices(raw_utf8, &mut indices) {
     \\        return false;
@@ -1371,9 +1330,9 @@ const FUZZ_JSON_PROBE_SRC =
     \\    true
     \\}
     \\
-    \\// -------- Structured Boundary Round-Trip & Mutator Suite -------
+    \\// ------- Structured Boundary Round-Trip & Mutator Suite -------
     \\/| Exercises `256` boundary-aligned structured JSON round-trips and SIMD-vs-SWAR `JsonTape` parity.
-    \\fn fuzz_structured_json_simd_vs_swar(rng: &mut u64, digest: &mut u64, /) -> i32 {
+    \\fn fuzz_structured_json_simd_vs_swar(rng: &mut u64, digest: &mut u64, /): i32 {
     \\    let escapes_pool: [str; 6] = [
     \\        "plain_zero_copy",
     \\        "quote\"bs\\slash/nl\ntab\t",
@@ -1584,7 +1543,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\}
     \\
     \\/| Exercises `304` adversarial JSON mutations and `32` malformed LSP `Content-Length` frames.
-    \\fn fuzz_adversarial_json_and_lsp(rng: &mut u64, digest: &mut u64, /) -> i32 {
+    \\fn fuzz_adversarial_json_and_lsp(rng: &mut u64, digest: &mut u64, /): i32 {
     \\    let invalid_fixed: [&[u8]; 20] = [
     \\                          b"",        b"\"\\uD800\"",        b"\"\\uDBFF\"",        b"\"\\uDC00\"",
     \\               b"\"\\uDFFF\"", b"\"\\uD834\\u0041\"", b"\"\\uD834\\uD834\"",        b"\"\\uD834\"",
@@ -1735,7 +1694,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\
     \\// ------------------------------------- PUBLIC API --------------------------------------
     \\/| Runs all `592` structured SIMD-vs-SWAR JSON, round-trip, and adversarial LSP/JSON vectors.
-    \\pub fn run_fuzz() -> i32 {
+    \\pub fn run_fuzz(): i32 {
     \\    var rng = 0x57D0_4A50_F022_0002_u64;
     \\    var digest = 0xCBF2_9CE4_8422_2325_u64;
     \\
@@ -1763,14 +1722,15 @@ const FUZZ_TOML_PROBE_SRC =
     \\/# `to_string -> from_str` parity, and randomized `TomlEditor` patch sequences preserving `# comments`,
     \\/# plus `204` corrupted/mutated TOML inputs asserting fail-closed `SerdeError` rejection across 4 tiers.
     \\/#
-    \\/# All `#soa` token columns, CST spans, and `ByteTextEdit` invariants are checked deterministically.
+    \\/# All `@soa` token columns, CST spans, and `ByteTextEdit` invariants are checked deterministically.
     \\
-    \\use cx.cli.{ByteTextEdit, TransactionalPatcher};
-    \\use cx.col.Vec;
-    \\use cx.crypto.wyhash;
-    \\use cx.mem.Arena;
-    \\use cx.serde.{self, toml};
-    \\use cx.str.{String, from_utf8};
+    \\use cx/cli.{ByteTextEdit, TransactionalPatcher};
+    \\use cx/col.Vec;
+    \\use cx/crypto/wyhash;
+    \\use cx/mem.Arena;
+    \\use cx/serde;
+    \\use cx/serde/toml;
+    \\use cx/str.{String, from_utf8};
     \\
     \\// ---------------------------------------- TYPES ----------------------------------------
     \\/| Dotted-key `meta.*` table (`meta.edition`, `meta.mode`).
@@ -1848,8 +1808,8 @@ const FUZZ_TOML_PROBE_SRC =
     \\
     \\// -------------------------------------- INTERNALS --------------------------------------
     \\/| Advances a deterministic SplitMix64 state and returns the next 64-bit word.
-    \\fn next_rng(state: &mut u64, /) -> u64 {
-    \\    state.* = state.* +% 0x9E37_79B9_7F4A_7C15_u64;
+    \\fn next_rng(state: &mut u64, /): u64 {
+    \\    state.* +%= 0x9E37_79B9_7F4A_7C15_u64;
     \\    var mixed: u64 = state.*;
     \\    mixed = (mixed ^ (mixed >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;
     \\    mixed = (mixed ^ (mixed >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;
@@ -1862,7 +1822,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\}
     \\
     \\/| Resolves the exact byte length of token `tok_idx` (handling `len_overflow` in `large_lengths`).
-    \\fn resolve_toml_tok_len(buf: &toml.TomlTokenBuffer, tok_idx: usize, raw_len: u16, is_ovf: bool, /) -> usize {
+    \\fn resolve_toml_tok_len(buf: &toml.TomlTokenBuffer, tok_idx: usize, raw_len: u16, is_ovf: bool, /): usize {
     \\    if not is_ovf {
     \\        return raw_len as usize;
     \\    }
@@ -1879,7 +1839,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\}
     \\
     \\/| Verifies 100% byte-for-byte `concat(tokens) == source` lossless CST token coverage.
-    \\fn is_cst_lossless_equal(cst: &toml.TomlCstArena, expected_src: str, /) -> bool {
+    \\fn is_cst_lossless_equal(cst: &toml.TomlCstArena, expected_src: str, /): bool {
     \\    if cst.tokens.source != expected_src {
     \\        return false;
     \\    }
@@ -1920,7 +1880,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\}
     \\
     \\/| Checks whether `vec` contains string `needle`.
-    \\fn has_str_elem(vec: &Vec[String], needle: str, /) -> bool {
+    \\fn has_str_elem(vec: &Vec[String], needle: str, /): bool {
     \\    let items: &[String] = vec.as_slice();
     \\    var idx = 0_usize;
     \\    while idx < items.len() {
@@ -1933,7 +1893,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\}
     \\
     \\/| Exercises `204` lossless CST round-trips, `to_string -> from_str` parity, and `TomlEditor` edits.
-    \\fn fuzz_valid_toml_cst_and_editor(rng: &mut u64, digest: &mut u64, /) -> i32 {
+    \\fn fuzz_valid_toml_cst_and_editor(rng: &mut u64, digest: &mut u64, /): i32 {
     \\    let dt_pool: [str; 4] = [
     \\        "07:32",
     \\        "2026-11-20 11:52Z",
@@ -2127,7 +2087,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\}
     \\
     \\/| Exercises `204` corrupted/mutated TOML inputs asserting fail-closed `SerdeError` rejection.
-    \\fn fuzz_corrupted_toml_inputs(rng: &mut u64, digest: &mut u64, /) -> i32 {
+    \\fn fuzz_corrupted_toml_inputs(rng: &mut u64, digest: &mut u64, /): i32 {
     \\    let static_bad: [str; 14] = [
     \\                                  "dup = 1\ndup = 2\n",
     \\                                  "a.b = 1\na.b = 2\n",
@@ -2255,7 +2215,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\
     \\// ------------------------------------- PUBLIC API --------------------------------------
     \\/| Runs all `408` lossless TOML CST, `TomlEditor` surgical patch, and corrupted-input vectors.
-    \\pub fn run_fuzz() -> i32 {
+    \\pub fn run_fuzz(): i32 {
     \\    var rng = 0x57D0_4704_F022_0003_u64;
     \\    var digest = 0xCBF2_9CE4_8422_2325_u64;
     \\
@@ -2285,19 +2245,21 @@ const FUZZ_BIN_PROBE_SRC =
     \\/#
     \\/# Verifies zero OOM on untrusted length prefixes, zero memory leaks, and 4-tier parity.
     \\
-    \\use cx.bench.{BenchStats, compute_mad_stats};
-    \\use cx.col.{SmallVec, Vec};
-    \\use cx.crypto.wyhash;
-    \\use cx.mem.{
+    \\use cx/bench.{BenchStats, compute_mad_stats};
+    \\use cx/col.{SmallVec, Vec};
+    \\use cx/crypto/wyhash;
+    \\use cx/mem.{
     \\    Arena,
     \\    disable_alloc_telemetry,
     \\    enable_alloc_telemetry,
     \\    reset_alloc_telemetry,
     \\    snapshot_alloc_telemetry,
     \\};
-    \\use cx.serde.{SerdeError, bin};
-    \\use cx.str.String;
-    \\use cx.test.{ChoiceCursor, ChoiceSpan, fuzz};
+    \\use cx/serde.SerdeError;
+    \\use cx/serde/bin;
+    \\use cx/str.String;
+    \\use cx/test.{ChoiceCursor, ChoiceSpan};
+    \\use cx/test/fuzz;
     \\
     \\// ---------------------------------------- TYPES ----------------------------------------
     \\/| Tagged binary wire action enum exercised across `bin.to_vec` / `bin.to_slice` / `bin.from_slice`.
@@ -2410,8 +2372,8 @@ const FUZZ_BIN_PROBE_SRC =
     \\
     \\// -------------------------------------- INTERNALS --------------------------------------
     \\/| Advances a deterministic SplitMix64 state and returns the next 64-bit word.
-    \\fn next_rng(state: &mut u64, /) -> u64 {
-    \\    state.* = state.* +% 0x9E37_79B9_7F4A_7C15_u64;
+    \\fn next_rng(state: &mut u64, /): u64 {
+    \\    state.* +%= 0x9E37_79B9_7F4A_7C15_u64;
     \\    var mixed: u64 = state.*;
     \\    mixed = (mixed ^ (mixed >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;
     \\    mixed = (mixed ^ (mixed >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;
@@ -2424,7 +2386,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\}
     \\
     \\/| Returns `true` when `lhs <= rhs` under shortlex order (shorter length first, then bytewise).
-    \\fn is_shortlex_le(lhs: &[u8], rhs: &[u8], /) -> bool {
+    \\fn is_shortlex_le(lhs: &[u8], rhs: &[u8], /): bool {
     \\    if lhs.len() != rhs.len() {
     \\        return lhs.len() < rhs.len();
     \\    }
@@ -2439,7 +2401,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\}
     \\
     \\/| Returns `true` when `lhs < rhs` strictly under shortlex order.
-    \\fn is_shortlex_lt(lhs: &[u8], rhs: &[u8], /) -> bool {
+    \\fn is_shortlex_lt(lhs: &[u8], rhs: &[u8], /): bool {
     \\    if lhs.len() != rhs.len() {
     \\        return lhs.len() < rhs.len();
     \\    }
@@ -2454,7 +2416,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\}
     \\
     \\/| Checks whether `haystack` contains byte `needle`.
-    \\fn has_byte(haystack: &[u8], needle: u8, /) -> bool {
+    \\fn has_byte(haystack: &[u8], needle: u8, /): bool {
     \\    var idx = 0_usize;
     \\    while idx < haystack.len() {
     \\        if haystack[idx] == needle {
@@ -2466,7 +2428,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\}
     \\
     \\/| Evaluates synthetic failure predicate `pred_kind` (`0..=3`) for `shrink_shortlex` monotonicity tests.
-    \\fn is_shrink_pred_hit(pred_kind: usize, cand: &[u8], /) -> bool {
+    \\fn is_shrink_pred_hit(pred_kind: usize, cand: &[u8], /): bool {
     \\    match pred_kind {
     \\        0_usize => {
     \\            if cand.len() < 2_usize or (cand[0] as usize) != (cand.len() - 1_usize) {
@@ -2502,7 +2464,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\}
     \\
     \\/| Compares two `FuzzArbEnvelope` values with bitwise `f64` `NaN` equivalence.
-    \\fn is_arb_envelope_identical(lhs: &FuzzArbEnvelope, rhs: &FuzzArbEnvelope, /) -> bool {
+    \\fn is_arb_envelope_identical(lhs: &FuzzArbEnvelope, rhs: &FuzzArbEnvelope, /): bool {
     \\    lhs.id == rhs.id
     \\        and lhs.delta == rhs.delta
     \\        and @bit_cast[u64](lhs.ratio) == @bit_cast[u64](rhs.ratio)
@@ -2515,7 +2477,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\}
     \\
     \\/| Exercises `252` `cx.serde.bin` round-trips and `252` corrupted/length-bomb wire streams.
-    \\fn fuzz_binary_wire_codec(rng: &mut u64, digest: &mut u64, /) -> i32 {
+    \\fn fuzz_binary_wire_codec(rng: &mut u64, digest: &mut u64, /): i32 {
     \\    var arena = Arena.new(slab_bytes: 8_192_usize);
     \\    defer arena.release();
     \\    var fixed_buf: [u8; 512] = [0_u8; 512];
@@ -2676,7 +2638,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\}
     \\
     \\/| Exercises `156` `@derive(Arbitrary)` `ChoiceCursor` decodings + `12` `shrink_shortlex` runs.
-    \\fn fuzz_arbitrary_and_shortlex_shrinker(rng: &mut u64, digest: &mut u64, /) -> i32 {
+    \\fn fuzz_arbitrary_and_shortlex_shrinker(rng: &mut u64, digest: &mut u64, /): i32 {
     \\    let baseline_blocks: u64 = snapshot_alloc_telemetry().live_system_blocks;
     \\
     \\    // [1] `156` `ChoiceCursor.fast` vs `ChoiceCursor.recording` `@derive(Arbitrary)` decodings:
@@ -2818,7 +2780,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\        let shrunk: Vec[u8] = fuzz.shrink_shortlex(
     \\            init_seed.as_slice(),
     \\            init_spans.as_slice(),
-    \\            |cand: &[u8]| -> bool {
+    \\            |cand: &[u8]|: bool {
     \\                is_shrink_pred_hit(pred_kind, cand)
     \\            },
     \\            budget_ms: 250_u64,
@@ -2888,7 +2850,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\
     \\// ------------------------------------- PUBLIC API --------------------------------------
     \\/| Runs all `704` binary wire, `@derive(Arbitrary)`, shortlex shrinker, and MAD/SanCov vectors.
-    \\pub fn run_fuzz() -> i32 {
+    \\pub fn run_fuzz(): i32 {
     \\    var rng = 0x57D0_4B14_F022_0004_u64;
     \\    var digest = 0xCBF2_9CE4_8422_2325_u64;
     \\
@@ -2912,127 +2874,57 @@ const FUZZ_BIN_PROBE_SRC =
 
 // --------------- CompilerDb Mounting & Helpers ----------------
 
-/// Normalizes CRLF line endings in `raw_bytes` to LF.
-fn normalizeLfAlloc(allocator: std.mem.Allocator, raw_bytes: []const u8) ![]u8 {
-    var out_buf = try std.ArrayList(u8).initCapacity(allocator, raw_bytes.len);
-    errdefer out_buf.deinit(allocator);
-    for (raw_bytes) |byte_val| {
-        if (byte_val != '\r') {
-            out_buf.appendAssumeCapacity(byte_val);
-        }
-    }
-    return out_buf.toOwnedSlice(allocator);
-}
-
-/// Mounts `core`, `stdlib/cx`, and `probe_src` (`cx.__std04_fuzz_probe`) into `db`.
+/// Mounts `STD_CORE_CANONICAL_MODULES` and `probe_src` (`src/probe.cx`) into `db`.
 fn mountStdAndFuzzProbeIntoDb(
-    allocator: std.mem.Allocator,
     io: std.Io,
     db: *CompilerDb,
-    base_file_id: u32,
+    vfs_map: *corex.VfsSourceMap,
     probe_src: []const u8,
 ) !FuzzStdBundle {
     var bundle: FuzzStdBundle = .{};
-    for (CORE_MODULE_PATHS, 0..) |mod_path, i| {
-        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
-            io,
-            mod_path,
-            allocator,
-            .limited(2 * 1024 * 1024),
-        );
-        defer allocator.free(raw_bytes);
-        const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
-        defer allocator.free(norm_bytes);
-
-        const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(i)));
-        bundle.storage[i] = fid;
+    const canonical_modules = corex.query_db.STD_CORE_CANONICAL_MODULES;
+    for (canonical_modules, 0..) |mod_path, idx| {
+        const fid = try vfs_map.resolveOrCreatePath(io, mod_path, .std_core);
+        _ = vfs_map.getLineIndex(fid) catch {};
+        const raw_bytes = vfs_map.getFileSource(fid) orelse return error.MissingStdCoreSource;
+        bundle.storage[idx] = fid;
         try db.setFilePackageId(fid, .std_core);
-        try db.setFilePath(fid, mod_path);
-        _ = try db.setInput(fid, norm_bytes, .high);
-    }
-
-    const core_root_fid = bundle.storage[0];
-    try db.registerRootModule("core", core_root_fid);
-    try db.bindExternalModule(core_root_fid, "primitives", bundle.storage[1]);
-    try db.bindExternalModule(core_root_fid, "mem", bundle.storage[2]);
-    try db.bindExternalModule(core_root_fid, "atomic", bundle.storage[3]);
-    try db.bindExternalModule(core_root_fid, "simd", bundle.storage[4]);
-    try db.bindExternalModule(core_root_fid, "panic", bundle.storage[5]);
-    try db.bindExternalModule(core_root_fid, "runtime", bundle.storage[6]);
-    try db.bindExternalModule(core_root_fid, "sys", bundle.storage[7]);
-    try db.bindExternalModule(core_root_fid, "ffi", bundle.storage[12]);
-    try db.bindExternalModule(core_root_fid, "async", bundle.storage[13]);
-
-    const sys_mod_fid = bundle.storage[7];
-    try db.bindExternalModule(sys_mod_fid, "linux", bundle.storage[8]);
-    try db.bindExternalModule(sys_mod_fid, "macos", bundle.storage[9]);
-    try db.bindExternalModule(sys_mod_fid, "windows", bundle.storage[10]);
-    try db.bindExternalModule(sys_mod_fid, "wasi", bundle.storage[11]);
-    try db.markCoreKernelSubtree(core_root_fid);
-
-    for (CX_STDLIB_PATHS, 0..) |cx_path, i| {
-        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
-            io,
-            cx_path,
-            allocator,
-            .limited(4 * 1024 * 1024),
-        );
-        defer allocator.free(raw_bytes);
-        const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
-        defer allocator.free(norm_bytes);
-
-        const slot_idx = CORE_MODULE_PATHS.len + i;
-        const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(slot_idx)));
-        bundle.storage[slot_idx] = fid;
-        try db.setFilePackageId(fid, .std_core);
-        try db.setFilePath(fid, cx_path);
-
-        if (i == 0) {
-            const augmented_mod = try std.fmt.allocPrint(
-                allocator,
-                "{s}\npub mod __std04_fuzz_probe;\n",
-                .{norm_bytes},
-            );
-            defer allocator.free(augmented_mod);
-            _ = try db.setInput(fid, augmented_mod, .high);
-        } else {
-            _ = try db.setInput(fid, norm_bytes, .high);
+        if (std.mem.startsWith(u8, mod_path, "core/")) {
+            try db.symbol_table.markCoreKernelFile(fid);
         }
+        try db.setFilePath(fid, mod_path);
+        _ = try db.setInput(fid, raw_bytes, .high);
     }
 
-    const cx_base = CORE_MODULE_PATHS.len;
-    const cx_mod_fid = bundle.storage[cx_base];
-    try db.registerRootModule("cx", cx_mod_fid);
-    try db.registerCxStdlibPreludeRoot(cx_mod_fid);
-    try db.bindExternalModule(cx_mod_fid, "async", bundle.storage[cx_base + 1]);
-    try db.bindExternalModule(cx_mod_fid, "col", bundle.storage[cx_base + 2]);
-    try db.bindExternalModule(cx_mod_fid, "crypto", bundle.storage[cx_base + 3]);
-    try db.bindExternalModule(cx_mod_fid, "env", bundle.storage[cx_base + 4]);
-    try db.bindExternalModule(cx_mod_fid, "fs", bundle.storage[cx_base + 5]);
-    try db.bindExternalModule(cx_mod_fid, "http", bundle.storage[cx_base + 6]);
-    try db.bindExternalModule(cx_mod_fid, "io", bundle.storage[cx_base + 7]);
-    try db.bindExternalModule(cx_mod_fid, "math", bundle.storage[cx_base + 8]);
-    try db.bindExternalModule(cx_mod_fid, "mem", bundle.storage[cx_base + 9]);
-    try db.bindExternalModule(cx_mod_fid, "net", bundle.storage[cx_base + 10]);
-    try db.bindExternalModule(cx_mod_fid, "path", bundle.storage[cx_base + 11]);
-    try db.bindExternalModule(cx_mod_fid, "process", bundle.storage[cx_base + 12]);
-    try db.bindExternalModule(cx_mod_fid, "str", bundle.storage[cx_base + 13]);
-    try db.bindExternalModule(cx_mod_fid, "sync", bundle.storage[cx_base + 14]);
-    try db.bindExternalModule(cx_mod_fid, "time", bundle.storage[cx_base + 15]);
-    try db.bindExternalModule(cx_mod_fid, "bench", bundle.storage[cx_base + 16]);
-    try db.bindExternalModule(cx_mod_fid, "cli", bundle.storage[cx_base + 17]);
-    try db.bindExternalModule(cx_mod_fid, "serde", bundle.storage[cx_base + 18]);
-    try db.bindExternalModule(cx_mod_fid, "test", bundle.storage[cx_base + 19]);
+    try db.registerRootModule("core", bundle.storage[0]);
+    try db.registerRootModule("cx", bundle.storage[14]);
+    try db.registerCxStdlibPreludeRoot(bundle.storage[14]);
+    try db.discoverAndMountReachableUseGraph(bundle.storage[0..canonical_modules.len], .{
+        .io = io,
+        .vfs_map = vfs_map,
+        .default_durability = .high,
+    });
 
-    const probe_idx = CORE_MODULE_PATHS.len + CX_STDLIB_PATHS.len;
-    const probe_fid = FileId.fromInt(base_file_id + @as(u32, @intCast(probe_idx)));
+    const probe_idx = canonical_modules.len;
+    const probe_fid = try vfs_map.setOverlay("src/probe.cx", probe_src, .root);
     bundle.storage[probe_idx] = probe_fid;
     bundle.probe_fid = probe_fid;
     bundle.count = probe_idx + 1;
-    try db.setFilePackageId(probe_fid, .std_core);
-    try db.setFilePath(probe_fid, "stdlib/cx/__std04_fuzz_probe.cx");
+    try db.setPackageSourceRoot(.root, "src");
+    try db.setFilePackageId(probe_fid, .root);
+    try db.setFilePath(probe_fid, "src/probe.cx");
     _ = try db.setInput(probe_fid, probe_src, .low);
-    try db.bindExternalModule(cx_mod_fid, "__std04_fuzz_probe", probe_fid);
+    try db.discoverAndMountReachableUseGraph(&.{probe_fid}, .{
+        .io = io,
+        .vfs_map = vfs_map,
+        .default_durability = .low,
+    });
+    for (bundle.storage[0..canonical_modules.len]) |std_fid| {
+        _ = try db.parseCst(std_fid);
+    }
+    for (bundle.storage[0..canonical_modules.len]) |std_fid| {
+        _ = try db.resolveSignatures(std_fid);
+    }
     return bundle;
 }
 
@@ -3047,14 +2939,16 @@ fn runFuzzProbeFourTier(
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
-    const bundle = try mountStdAndFuzzProbeIntoDb(allocator, io, &db, 10, probe_src);
+    var vfs_map = corex.VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+    const bundle = try mountStdAndFuzzProbeIntoDb(io, &db, &vfs_map, probe_src);
 
-    const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(
-        app_fid,
-        "pub fn main() -> i32 {\n    cx.__std04_fuzz_probe.run_fuzz()\n}\n",
-        .low,
-    );
+    const app_src = "use ./probe.run_fuzz;\n\npub fn main(): i32 => run_fuzz();\n";
+    const app_fid = try vfs_map.setOverlay("src/main.cx", app_src, .root);
+    try db.setFilePackageId(app_fid, .root);
+    try db.setFilePath(app_fid, "src/main.cx");
+    _ = try db.setInput(app_fid, app_src, .low);
+    try db.discoverAndMountReachableUseGraph(&.{app_fid}, .{ .io = io, .vfs_map = &vfs_map });
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -3107,6 +3001,7 @@ fn runFuzzProbeFourTier(
         app_fid,
         .{
             .io = io,
+            .vfs_source_map = &vfs_map,
             .extra_file_ids = bundle.asSlice(),
             .comptime_step_limit = 2_000_000_000,
             .comptime_mem_limit = 512 * 1024 * 1024,

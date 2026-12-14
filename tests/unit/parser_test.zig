@@ -2,7 +2,7 @@
 //!
 //! Exercises `TokenSet128` bitset operations, canonical recovery anchor sets, all top-level `Item`
 //! declarations, generics and `where` clauses, all 11 `PrimaryType` forms and postfix `?`, all
-//! statement and pattern forms, all 15 Pratt expression precedence tiers and `LL(k)` disambiguations,
+//! statement and pattern forms, all 14 Pratt expression precedence tiers and `LL(k)` disambiguations,
 //! all 4 `DR-21` Showcase `.cx` programs, fault-tolerant recovery (`E0201`–`E0203`, `E0215`, `E0216`),
 //! semantic holes, IDE completion nodes (`incomplete_member_access`, `incomplete_call`),
 //! `reparseIncremental`, and Red-Team adversarial regressions (`RT-01`–`RT-07`).
@@ -232,7 +232,7 @@ test "test_parser_token_set_128_operations_and_recovery_anchor_sets" {
     try std.testing.expect(parser.STMT_STARTER_SET.contains(.kw_let));
     try std.testing.expect(parser.STMT_STARTER_SET.contains(.kw_defer));
     try std.testing.expect(parser.TYPE_STARTER_SET.contains(.prim_type));
-    try std.testing.expect(parser.TYPE_STARTER_SET.contains(.hash_soa));
+    try std.testing.expect(parser.TYPE_STARTER_SET.contains(.at));
     try std.testing.expect(parser.ITEM_CONSUME_SET.contains(.semi));
     try std.testing.expect(parser.ITEM_STOP_SET.contains(.rbrace));
     try std.testing.expect(parser.ITEM_STOP_SET.contains(.eof));
@@ -252,6 +252,8 @@ test "test_parser_token_set_128_operations_and_recovery_anchor_sets" {
     try std.testing.expect(parser.EXPR_SYNC_STOP_SET.contains(.semi));
     try std.testing.expect(parser.ASSIGN_OP_SET.contains(.eq));
     try std.testing.expect(parser.ASSIGN_OP_SET.contains(.shr_eq));
+    try std.testing.expect(parser.ASSIGN_OP_SET.contains(.plus_percent_eq));
+    try std.testing.expect(parser.ASSIGN_OP_SET.contains(.star_pipe_eq));
     try std.testing.expect(parser.RELATIONAL_OP_SET.contains(.eqeq));
     try std.testing.expect(parser.RANGE_OP_SET.contains(.dotdoteq));
 
@@ -265,16 +267,13 @@ test "test_parser_token_set_128_operations_and_recovery_anchor_sets" {
 
 test "test_parser_all_top_level_item_declarations_and_attributes" {
     const items_source =
-        \\mod external_mod;
-        \\pub mod inline_mod {
-        \\    use self.inner;
-        \\    use Self.Assoc;
-        \\    use cx.io.*;
-        \\    use cx.fs.{File, BufReader as Br};
-        \\    use net.http as http_alias;
-        \\    pub const LIMIT: usize = 256;
-        \\    const UNTYPED_CONST = 42;
-        \\}
+        \\@cfg(target.os != "plan9");
+        \\use ./inner;
+        \\use cx/io.{Stdin, Stdout};
+        \\use cx/fs.{File, BufReader as Br};
+        \\use net/http as http_alias;
+        \\pub const LIMIT: usize = 256;
+        \\const UNTYPED_CONST = 42;
         \\pub type ByteSlice = &[u8];
         \\pub type NonZeroPort = u16 is 1..=65535;
         \\pub bit_field RegFlags: u32 {
@@ -309,28 +308,28 @@ test "test_parser_all_top_level_item_declarations_and_attributes" {
         \\pub trait Container[Elem]: Sized + Clone where Elem: Copy {
         \\    type Item: Copy = Elem;
         \\    const MAX_LEN: usize = 1024;
-        \\    fn count(&self) -> usize;
+        \\    fn count(&self): usize;
         \\    pub async unsafe fn reset(&mut self) { }
-        \\    subscript(index: usize) -> &Elem;
+        \\    subscript(index: usize): &Elem;
         \\}
         \\impl[T: Copy, const CAP: usize] Packet[T, const CAP] {
         \\    pub const VERSION: u32 = 1;
         \\    pub type ElemType = T;
-        \\    pub fn take_ownership(own self) -> Self { return self; }
-        \\    pub fn borrow_ref(&self) -> i32 { return 0; }
-        \\    pub fn borrow_ref_mut(&mut self, _: i32) -> i32 { return 1; }
-        \\    pub fn mutate_self(var own self, self_typed: i32 = 10) -> i32 { return self_typed; }
+        \\    pub fn take_ownership(own self): Self { return self; }
+        \\    pub fn borrow_ref(&self): i32 => 0;
+        \\    pub fn borrow_ref_mut(&mut self, _: i32): i32 => 1;
+        \\    pub fn mutate_self(var own self, self_typed: i32 = 10): i32 { return self_typed; }
         \\    pub fn explicit_self(self: &Self, val: &mut i32, out_slot: &out i32, owned: own i32) {}
-        \\    pub subscript(idx: usize) -> u32 {
+        \\    pub subscript(idx: usize): u32 {
         \\        let {
         \\            yield self.header;
         \\        }
         \\    }
         \\}
         \\impl[T: Copy, const CAP: usize] Container[T] for Packet[T, const CAP] where T: Sized {
-        \\    fn count(&self) -> usize { return CAP; }
+        \\    fn count(&self): usize => CAP;
         \\}
-        \\extern "C" fn c_puts(msg: *u8) -> i32;
+        \\extern "C" fn c_puts(msg: *u8): i32;
         \\comptime {
         \\    let check = 1 + 1;
         \\}
@@ -343,7 +342,7 @@ test "test_parser_all_top_level_item_declarations_and_attributes" {
 
     try expectCleanParse(items_source, &ast_arena, &cst_arena);
 
-    try std.testing.expect(hasAstTag(&ast_arena, .mod_decl));
+    try std.testing.expect(hasAstTag(&ast_arena, .file_cfg_decl));
     try std.testing.expect(hasAstTag(&ast_arena, .use_decl));
     try std.testing.expect(hasAstTag(&ast_arena, .const_decl));
     try std.testing.expect(hasAstTag(&ast_arena, .type_alias_decl));
@@ -371,16 +370,18 @@ test "test_parser_all_11_primary_types_and_postfix_optional_chains" {
         \\    pub f_ptr: *u8,
         \\    pub f_ptr_mut: *mut u8,
         \\    pub f_own: own T,
-        \\    pub f_soa_slice: #soa [T],
-        \\    pub f_soa_array: #soa [T; N],
+        \\    pub f_soa_slice: &@soa [T],
+        \\    pub f_soa_mut_slice: &mut @soa [T],
+        \\    pub f_soa_vec: @soa Vec[T],
         \\    pub f_slice: [u8],
         \\    pub f_array: [u64; 32],
         \\    pub f_unit_tuple: (),
         \\    pub f_single_tuple: (i32,),
         \\    pub f_pair_tuple: (i32, str),
-        \\    pub f_fn_ptr: async unsafe fn(count: usize, &str) -> bool,
+        \\    pub f_fn_ptr: async unsafe fn(count: usize, &str): bool,
+        \\    pub f_opt_fn_ptr: (fn(usize): bool)?,
         \\    pub f_dyn_trait: dyn Printable,
-        \\    pub f_qualified: cx.col.Map[str, T, const 8, 16, true, MAX_CAP],
+        \\    pub f_qualified: col.Map[str, T, const 8, 16, true, MAX_CAP],
         \\    pub f_assoc: Container.Item,
         \\    pub f_opt: T?,
         \\    pub f_res: T!IoErr,
@@ -410,13 +411,13 @@ test "test_parser_all_11_primary_types_and_postfix_optional_chains" {
 
 // ------------------- Statements & Patterns --------------------
 
-test "test_parser_all_statement_forms_and_all_11_assignment_operators" {
+test "test_parser_all_statement_forms_and_all_17_assignment_operators" {
     const stmts_source =
-        \\pub fn exercise_statements(input: i32) -> i32 {
+        \\pub fn exercise_statements(input: i32): i32 {
         \\    ;
         \\    @state let immut_val: i32 = input;
         \\    var counter: i32 = 0;
-        \\    let .Ok(extracted) = validate(immut_val) else {
+        \\    let extracted = validate(immut_val) catch {
         \\        return -1;
         \\    };
         \\    defer cleanup_fast();
@@ -457,6 +458,13 @@ test "test_parser_all_statement_forms_and_all_11_assignment_operators" {
         \\    counter ^= 0x03;
         \\    counter <<= 1;
         \\    counter >>= 1;
+        \\    counter +%= 2;
+        \\    counter -%= 1;
+        \\    counter *%= 2;
+        \\    counter +|= 4;
+        \\    counter -|= 1;
+        \\    counter *|= 2;
+        \\    _ = loop_out;
         \\    return counter + extracted;
         \\}
     ;
@@ -478,19 +486,19 @@ test "test_parser_all_statement_forms_and_all_11_assignment_operators" {
     try std.testing.expect(hasAstTag(&ast_arena, .loop_expr));
     try std.testing.expect(hasAstTag(&ast_arena, .assign_stmt));
     try std.testing.expect(hasCstKind(&cst_arena, .empty_stmt));
-    try std.testing.expect(hasCstKind(&cst_arena, .let_else_branch));
 
     var assign_count: usize = 0;
     for (ast_arena.nodes.items(.tag)) |tag_val| {
         if (tag_val == .assign_stmt) assign_count += 1;
     }
-    try std.testing.expectEqual(@as(usize, 14), assign_count);
+    try std.testing.expectEqual(@as(usize, 21), assign_count);
 }
 
 test "test_parser_all_refutable_and_irrefutable_patterns" {
     const patterns_source =
-        \\pub fn match_patterns(scrutinee: Event) -> i32 {
+        \\pub fn match_patterns(scrutinee: Event): i32 {
         \\    let (var a_val, &b_val, c_val, &d_val, &mut e_val, _) = unpack();
+        \\    _ = (a_val, b_val, c_val, d_val, e_val);
         \\    return match scrutinee {
         \\        _ => 0,
         \\        0 | 1 | -42 => 1,
@@ -500,7 +508,10 @@ test "test_parser_all_refutable_and_irrefutable_patterns" {
         \\        MAX_LIMIT => 5,
         \\        "ping" | true | false | 3.14 => 6,
         \\        .Quit => 7,
-        \\        .Resize(width, height) if width > 0 => width + height,
+        \\        whole_ev := .Resize(width, height) where width > 0 => {
+        \\            _ = whole_ev;
+        \\            width + height
+        \\        },
         \\        .Click { x_pos, y_pos: 0, .. } => x_pos,
         \\        Event.KeyPress(code) => code,
         \\        Point { x_coord, &y_coord, z_coord: 10, .. } => x_coord + y_coord,
@@ -519,24 +530,26 @@ test "test_parser_all_refutable_and_irrefutable_patterns" {
 
     try std.testing.expect(hasAstTag(&ast_arena, .wildcard_pat));
     try std.testing.expect(hasAstTag(&ast_arena, .bind_pat));
+    try std.testing.expect(hasAstTag(&ast_arena, .bind_sub_pat));
     try std.testing.expect(hasAstTag(&ast_arena, .lit_pat));
     try std.testing.expect(hasAstTag(&ast_arena, .variant_pat));
     try std.testing.expect(hasAstTag(&ast_arena, .struct_pat));
     try std.testing.expect(hasAstTag(&ast_arena, .tuple_pat));
     try std.testing.expect(hasAstTag(&ast_arena, .or_pat));
     try std.testing.expect(hasCstKind(&cst_arena, .range_pat));
+    try std.testing.expect(hasCstKind(&cst_arena, .match_guard));
 }
 
 // ----------------- Pratt Expressions & LL(k) ------------------
 
-test "test_parser_all_15_pratt_precedence_tiers_and_llk_disambiguations" {
+test "test_parser_all_14_pratt_precedence_tiers_and_llk_disambiguations" {
     const expr_source =
-        \\pub fn pratt_and_llk(vec: &[i32], var point: Point) -> i32 {
+        \\pub fn pratt_and_llk(vec: &[i32], var point: Point): i32 {
         \\    let arith = -1 + 2 * 3 +% 4 *% 5 -% 6 +| 7 *| 8 -| 9 / 2 % 3;
         \\    let bits = (1 << 4 >> 1) & 0xFF ^ 0x0F | 0x01;
         \\    let logic = (arith == bits and not false) or (arith != 0 and bits >= 1 or ~bits == 0);
         \\    let casted = (arith as i64) as i32;
-        \\    let piped = arith |> transform_a() |> transform_b(scale: 2);
+        \\    let chained = transform_b(transform_a(arith), scale: 2);
         \\    let caught = fallible_a() catch fallible_b() catch |err| {
         \\        log_err(err);
         \\        0
@@ -545,25 +558,26 @@ test "test_parser_all_15_pratt_precedence_tiers_and_llk_disambiguations" {
         \\    let modes = borrow_check(&mut point, &point, &out point, &raw point, &raw mut point, own point);
         \\    let tuple_and_arr = ((1), (1,), (1, 2), [0; 16], [1, 2, 3,]);
         \\    let generic_calls = alloc[u64](16) + alloc[(u64, i64)](4) + alloc[[u8]](2)
-        \\        + alloc[cx.io.File](1) + alloc[dyn Printable](1);
+        \\        + alloc[io.File](1) + alloc[dyn Printable](1);
         \\    let indexing = vec[0] + matrix[1, 2] + table[EnumType.VariantKey] + EnumType.Make[i32](1);
         \\    let tuple_field = tuple_and_arr.0;
-        \\    let closures = (|x: i32, var y: i32| -> i32 { x + y })(1, 2) + (|_| 0)(1) + (|| 42)();
+        \\    let closures = (|x: i32, var y: i32|: i32 => x + y)(1, 2) + (|_| 0)(1) + (|| 42)();
         \\    let blocks = (async { 1 }) + (unsafe { 2 }) + (comptime { 3 });
         \\    let variants = .UnitVar + .TupleVar(1, 2) + .StructVar { a: 1, b, ..base };
         \\    let struct_val = Point { x: 1, y, ..point };
+        \\    _ = (logic, prefixes, modes, generic_calls, indexing, closures, blocks, variants, struct_val);
         \\    if point == (Point { x: 1, y: 2 }) {
         \\        Card(padding: 16) {
         \\            Row {
         \\                Badge[u32](count: 1) {}
         \\            }
         \\        }
-        \\    } else if opt_val is .Some(v) {
-        \\        return v;
+        \\    } else if opt_val is .Some(val_a) {
+        \\        return val_a;
         \\    } else if has_item is .Some(cap) {
         \\        return cap;
         \\    }
-        \\    return casted + piped + caught + tuple_field;
+        \\    return casted + chained + caught + tuple_field;
         \\}
     ;
 
@@ -576,7 +590,6 @@ test "test_parser_all_15_pratt_precedence_tiers_and_llk_disambiguations" {
 
     try std.testing.expect(hasAstTag(&ast_arena, .unary_expr));
     try std.testing.expect(hasAstTag(&ast_arena, .binary_expr));
-    try std.testing.expect(hasAstTag(&ast_arena, .pipe_expr));
     try std.testing.expect(hasAstTag(&ast_arena, .cast_expr));
     try std.testing.expect(hasAstTag(&ast_arena, .field_access));
     try std.testing.expect(hasAstTag(&ast_arena, .generic_call));
@@ -591,13 +604,21 @@ test "test_parser_all_15_pratt_precedence_tiers_and_llk_disambiguations" {
     try std.testing.expect(hasCstKind(&cst_arena, .view_block_expr));
 }
 
-test "test_parser_catch_right_associativity_vs_pipe_left_associativity" {
-    // [1] `a |> b |> c` is left-associative `(a |> b) |> c`, so outer `pipe_expr.lhs` is inner `pipe_expr`:
+test "test_parser_catch_and_orelse_right_associativity_and_e0264_pipe_recovery" {
+    // [1] Retired `a |> b |> c` emits `E0264` and recovers as left-associative `(a |> b) |> c`:
+    var token_buf = TokenBuffer.init(std.testing.allocator);
+    defer token_buf.deinit();
     var cst_arena = LosslessCstArena.init(std.testing.allocator);
     defer cst_arena.deinit();
     var ast_arena = AstArena.init(std.testing.allocator);
     defer ast_arena.deinit();
-    try expectCleanParse("fn p() -> i32 { return a |> b |> c; }\n", &ast_arena, &cst_arena);
+    var pipe_sink = DiagnosticSink.init(std.testing.allocator);
+    defer pipe_sink.deinit();
+    const pipe_src = "fn p(): i32 { return a |> b |> c; }\n";
+    _ = try corex.parseSource(pipe_src, FileId.fromInt(0), &token_buf, &cst_arena, &ast_arena, &pipe_sink, null);
+    try std.testing.expectEqual(@as(u32, 2), pipe_sink.error_count);
+    try std.testing.expectEqual(DiagnosticCode.e0264_retired_pipeline_operator, pipe_sink.asSlice()[0].code);
+    try expectValidCstAndAstInvariants(pipe_src, &token_buf, &cst_arena, &ast_arena);
 
     var outer_pipe_id: ?NodeIndex = null;
     var i: usize = 0;
@@ -614,7 +635,7 @@ test "test_parser_catch_right_associativity_vs_pipe_left_associativity" {
     );
 
     // [2] `a catch b catch c` is right-associative `a catch (b catch c)`, so outer `rhs` is inner `binary_expr`:
-    try expectCleanParse("fn c() -> i32 { return a catch b catch c; }\n", &ast_arena, &cst_arena);
+    try expectCleanParse("fn c(): i32 { return a catch b catch c; }\n", &ast_arena, &cst_arena);
 
     var outer_catch_id: ?NodeIndex = null;
     i = 0;
@@ -630,8 +651,8 @@ test "test_parser_catch_right_associativity_vs_pipe_left_associativity" {
         ast_arena.getNode(NodeIndex.fromInt(ast_arena.getNode(outer_catch_id.?).rhs.payload)).tag,
     );
 
-    // [3] `a orelse b orelse c` is right-associative `a orelse (b orelse c)`, and `|>` binds tighter than `catch`:
-    try expectCleanParse("fn o() -> i32 { return a orelse b orelse c; }\n", &ast_arena, &cst_arena);
+    // [3] `a orelse b orelse c` is right-associative `a orelse (b orelse c)`:
+    try expectCleanParse("fn o(): i32 { return a orelse b orelse c; }\n", &ast_arena, &cst_arena);
     var outer_orelse_id: ?NodeIndex = null;
     i = 0;
     while (i < ast_arena.countNodes()) : (i += 1) {
@@ -645,32 +666,16 @@ test "test_parser_catch_right_associativity_vs_pipe_left_associativity" {
         AstTag.binary_expr,
         ast_arena.getNode(NodeIndex.fromInt(ast_arena.getNode(outer_orelse_id.?).rhs.payload)).tag,
     );
-
-    try expectCleanParse("fn pc() -> i32 { return a |> b() catch c; }\n", &ast_arena, &cst_arena);
-    var pipe_catch_id: ?NodeIndex = null;
-    i = 0;
-    while (i < ast_arena.countNodes()) : (i += 1) {
-        const id = NodeIndex.fromInt(@intCast(i));
-        if (ast_arena.getNode(id).tag == .binary_expr) {
-            pipe_catch_id = id;
-        }
-    }
-    try std.testing.expect(pipe_catch_id != null);
-    try std.testing.expectEqual(
-        AstTag.pipe_expr,
-        ast_arena.getNode(NodeIndex.fromInt(ast_arena.getNode(pipe_catch_id.?).lhs.payload)).tag,
-    );
 }
 
 // ------------------- DR-22 Domain Showcases -------------------
 
 test "test_parser_all_four_dr03_showcase_programs_lossless_and_zero_diagnostics" {
     const showcase_1_cli =
-        \\mod cli_scanner;
-        \\use cx.env;
-        \\use cx.fs.{File, BufReader};
-        \\use cx.io.{IoError, Stdout};
-        \\use cx.mem.Arena;
+        \\use cx/env;
+        \\use cx/fs.{File, BufReader};
+        \\use cx/io.{IoError, Stdout};
+        \\use cx/mem.Arena;
         \\const DEFAULT_BUF_CAP: usize = 65_536;
         \\@cli_command(name: "cx-scan", version: "1.0.0")
         \\pub struct ScanOptions {
@@ -683,7 +688,7 @@ test "test_parser_all_four_dr03_showcase_programs_lossless_and_zero_diagnostics"
         \\    @arg(short: 'm', long: "max-matches")
         \\    pub max_matches: usize = 1_000,
         \\}
-        \\pub fn scan_file(arena: &mut Arena, opts: &ScanOptions, out: &mut Stdout) -> u64!IoError {
+        \\pub fn scan_file(arena: &mut Arena, opts: &ScanOptions, out: &mut Stdout): u64!IoError {
         \\    let file = File.open(opts.file_path)?;
         \\    defer file.close();
         \\    var reader = BufReader.with_capacity(arena, own file, DEFAULT_BUF_CAP);
@@ -699,8 +704,7 @@ test "test_parser_all_four_dr03_showcase_programs_lossless_and_zero_diagnostics"
     ;
 
     const showcase_2_http =
-        \\mod user_api;
-        \\use net.http.{Request, Response, StatusCode, Json};
+        \\use net/http.{Request, Response, StatusCode, Json};
         \\const MAX_BODY_BYTES: usize = 16_384;
         \\@derive(Deserialize)
         \\pub struct CreateUserReq {
@@ -709,19 +713,17 @@ test "test_parser_all_four_dr03_showcase_programs_lossless_and_zero_diagnostics"
         \\    pub role: UserRole?,
         \\}
         \\@route(method: "POST", path: "/v1/users")
-        \\pub async fn create_user(req: &mut Request) -> Json[CreateUserReq]!ApiError {
+        \\pub async fn create_user(req: &mut Request): Json[CreateUserReq]!ApiError {
         \\    let body_bytes = req.read_body_bounded(MAX_BODY_BYTES).await?;
-        \\    let payload = body_bytes
-        \\        |> Json.parse[CreateUserReq]()
+        \\    let payload = Json.parse[CreateUserReq](body_bytes)
         \\        catch |err| return .Err(ApiError.InvalidJson(err.message()));
         \\    .Ok(Json.from(own payload))
         \\}
     ;
 
     const showcase_3_avl =
-        \\mod avl_tree;
-        \\use cx.cmp.Comparable;
-        \\use cx.mem.OwnPtr;
+        \\use cx/cmp.Comparable;
+        \\use cx/mem.OwnPtr;
         \\pub struct AvlNode[K: Comparable, V] {
         \\    pub key: K,
         \\    pub value: V,
@@ -729,7 +731,7 @@ test "test_parser_all_four_dr03_showcase_programs_lossless_and_zero_diagnostics"
         \\    pub right: OwnPtr[AvlNode[K, V]]?,
         \\}
         \\impl[K: Comparable, V] AvlNode[K, V] {
-        \\    fn rotate_right(var y_node: own OwnPtr[AvlNode[K, V]]) -> OwnPtr[AvlNode[K, V]] {
+        \\    fn rotate_right(var y_node: own OwnPtr[AvlNode[K, V]]): OwnPtr[AvlNode[K, V]] {
         \\        var x_node = y_node.left.take() orelse return y_node;
         \\        y_node.left = x_node.right.take();
         \\        x_node.right = .Some(own y_node);
@@ -739,12 +741,12 @@ test "test_parser_all_four_dr03_showcase_programs_lossless_and_zero_diagnostics"
     ;
 
     const showcase_4_ui =
-        \\mod ui_telemetry;
-        \\use cx.ui.{View, Signal, Computed, Theme, Color};
+        \\use cx/ui.{View, Signal, Computed, Theme, Color};
         \\@component
-        \\pub fn telemetry_dashboard(node_name: str, cpu_sig: &Signal[f32], theme: &Theme) -> View {
+        \\pub fn telemetry_dashboard(node_name: str, cpu_sig: &Signal[f32], theme: &Theme): View {
         \\    @state var is_paused: bool = false;
         \\    let is_critical = Computed.new(|| cpu_sig.get() >= 80.0);
+        \\    _ = is_critical;
         \\    Card(padding: 16, border_color: theme.border_subtle) {
         \\        Row(justify: .SpaceBetween, align: .Center) {
         \\            Text(value: f"Node: {node_name}", weight: .Bold, size: 18);
@@ -778,7 +780,7 @@ test "test_parser_fault_tolerant_recovery_e0201_e0202_e0203_and_holes" {
         \\enum BrokenEnum { 789, ValidVariant }
         \\trait BrokenTrait { 111; fn valid_fn(&self); }
         \\impl BrokenStruct { 222; fn ok_method(&self, +) {} }
-        \\fn broken_body(val: i32) -> i32 {
+        \\fn broken_body(val: i32): i32 {
         \\    let + = ;
         \\    let non_assoc = (1 == 2 == 3) + (0..5..10);
         \\    let nested_assign = (val = 10);
@@ -878,7 +880,7 @@ test "test_parser_w0201_contextual_casing_recovery_and_transactional_patcher" {
         "    pub BadFieldName: i32,\n" ++
         "}\n" ++
         "const badConstName: i32 = 10;\n" ++
-        "fn BadFuncName(BadParam: bad_struct_name) -> i32 {\n" ++
+        "fn BadFuncName(BadParam: bad_struct_name): i32 {\n" ++
         "    return bad_param.badFieldName;\n" ++
         "}\n";
 
@@ -887,7 +889,7 @@ test "test_parser_w0201_contextual_casing_recovery_and_transactional_patcher" {
         "    pub bad_field_name: i32,\n" ++
         "}\n" ++
         "const BAD_CONST_NAME: i32 = 10;\n" ++
-        "fn bad_func_name(bad_param: BadStructName) -> i32 {\n" ++
+        "fn bad_func_name(bad_param: BadStructName): i32 {\n" ++
         "    return bad_param.bad_field_name;\n" ++
         "}\n";
 
@@ -974,7 +976,7 @@ test "test_parser_ide_completion_nodes_and_carrier_token_flushing" {
         &.{.{ .kind = .spaces, .byte_offset = 0, .byte_len = 2 }},
         &.{},
     );
-    _ = try carrier_tokens.appendToken(.kw_mod, .{}, 2, 3, &.{}, &.{
+    _ = try carrier_tokens.appendToken(.kw_use, .{}, 2, 3, &.{}, &.{
         .{ .kind = .spaces, .byte_offset = 5, .byte_len = 1 },
     });
     _ = try carrier_tokens.appendToken(.ident, .{}, 6, 3, &.{}, &.{});
@@ -988,7 +990,7 @@ test "test_parser_ide_completion_nodes_and_carrier_token_flushing" {
     ast_arena.extra_data.clearRetainingCapacity();
     ast_arena.ast_to_cst.clearRetainingCapacity();
 
-    const carrier_src = "  mod foo;";
+    const carrier_src = "  use foo;";
     _ = try corex.parseTokens(
         carrier_src,
         FileId.fromInt(1),
@@ -1007,15 +1009,15 @@ test "test_parser_ide_completion_nodes_and_carrier_token_flushing" {
 
 test "test_parser_reparse_incremental_prefix_middle_suffix_and_fallback_edits" {
     const base_source =
-        \\pub fn first_item(val: u32) -> u32 {
+        \\pub fn first_item(val: u32): u32 {
         \\    return val + 1;
         \\}
         \\
-        \\pub fn second_item(val: u32) -> u32 {
+        \\pub fn second_item(val: u32): u32 {
         \\    return val + 2;
         \\}
         \\
-        \\pub fn third_item(val: u32) -> u32 {
+        \\pub fn third_item(val: u32): u32 {
         \\    return val + 3;
         \\}
     ;
@@ -1031,15 +1033,15 @@ test "test_parser_reparse_incremental_prefix_middle_suffix_and_fallback_edits" {
 
     // [1] Middle-item growing edit (`val + 2` -> `val + 200_000`):
     const mid_source =
-        \\pub fn first_item(val: u32) -> u32 {
+        \\pub fn first_item(val: u32): u32 {
         \\    return val + 1;
         \\}
         \\
-        \\pub fn second_item(val: u32) -> u32 {
+        \\pub fn second_item(val: u32): u32 {
         \\    return val + 200_000;
         \\}
         \\
-        \\pub fn third_item(val: u32) -> u32 {
+        \\pub fn third_item(val: u32): u32 {
         \\    return val + 3;
         \\}
     ;
@@ -1062,15 +1064,15 @@ test "test_parser_reparse_incremental_prefix_middle_suffix_and_fallback_edits" {
 
     // [2] First-item shrinking edit (`val + 1` -> `val`):
     const first_source =
-        \\pub fn first_item(val: u32) -> u32 {
+        \\pub fn first_item(val: u32): u32 {
         \\    return val;
         \\}
         \\
-        \\pub fn second_item(val: u32) -> u32 {
+        \\pub fn second_item(val: u32): u32 {
         \\    return val + 200_000;
         \\}
         \\
-        \\pub fn third_item(val: u32) -> u32 {
+        \\pub fn third_item(val: u32): u32 {
         \\    return val + 3;
         \\}
     ;
@@ -1093,15 +1095,15 @@ test "test_parser_reparse_incremental_prefix_middle_suffix_and_fallback_edits" {
 
     // [3] Last-item edit (`val + 3` -> `val * 99`):
     const last_source =
-        \\pub fn first_item(val: u32) -> u32 {
+        \\pub fn first_item(val: u32): u32 {
         \\    return val;
         \\}
         \\
-        \\pub fn second_item(val: u32) -> u32 {
+        \\pub fn second_item(val: u32): u32 {
         \\    return val + 200_000;
         \\}
         \\
-        \\pub fn third_item(val: u32) -> u32 {
+        \\pub fn third_item(val: u32): u32 {
         \\    return val * 99;
         \\}
     ;
@@ -1180,7 +1182,7 @@ test "test_parser_red_team_adversarial_regressions_rt01_through_rt07" {
     try std.testing.expect(cst_arena.countNodes() >= 2);
 
     // [3] `RT-03` & `RT-04` – Bounded lookahead and `recoverDepthOverflow` when overflowing on `stop_set` token:
-    const rt04_src = "mod outer { fn deep(val: ((((((((((i32))))))))))) -> i32 { return ((((((((((1)))))))))); } }\n";
+    const rt04_src = "impl Outer { fn deep(val: ((((((((((i32))))))))))): i32 { return ((((((((((1)))))))))); } }\n";
     sink.diagnostics.clearRetainingCapacity();
     sink.error_count = 0;
     sink.warning_count = 0;
@@ -1221,7 +1223,7 @@ test "test_parser_red_team_adversarial_regressions_rt01_through_rt07" {
     try std.testing.expect(!rt05_stats.is_fast_splice);
 
     // [5] `RT-06` – Malformed patterns (`-true`, `1..`, `Foo.`) emit `E0201` without hanging:
-    const rt06_src = "fn rt06(val: i32) -> i32 { return match val { -true => 1, 1.. => 2, Foo. => 3 }; }\n";
+    const rt06_src = "fn rt06(val: i32): i32 { return match val { -true => 1, 1.. => 2, Foo. => 3 }; }\n";
     sink.diagnostics.clearRetainingCapacity();
     sink.error_count = 0;
     sink.warning_count = 0;
@@ -1235,12 +1237,12 @@ test "test_parser_red_team_adversarial_regressions_rt01_through_rt07" {
 
     // [7] `DR-21` elevated constructs and negative diagnostics (`E0215`, `E0216`):
     const dr21_src =
-        \\pub fn double_val(val: i32) -> i32 = val * 2;
-        \\pub fn scan_frames(frame: &[u8], scratch: &mut Arena) -> usize {
+        \\pub fn double_val(val: i32): i32 => val * 2;
+        \\pub fn scan_frames(frame: &[u8], scratch: &mut Arena): usize {
         \\    if (hdr_len := frame.len()) >= 4 and frame[..$-2] is [0x43, ..] {
-        \\        let found_idx: usize = search: for byte_val, idx in frame[$-4..] {
+        \\        let found_idx: usize = ^search for byte_val, idx in frame[$-4..] {
         \\            if byte_val == 0xFF {
-        \\                break :search idx;
+        \\                break ^search idx;
         \\            }
         \\        } orelse return hdr_len;
         \\        return with context.allocator = &mut scratch {
@@ -1265,7 +1267,7 @@ test "test_parser_red_team_adversarial_regressions_rt01_through_rt07" {
     try std.testing.expect(has_e0215);
     try expectValidCstAndAstInvariants(bad_walrus_src, &token_buf, &cst_arena, &ast_arena);
 
-    const retired_if_let_src = "fn bad_if_let(opt: i32?) -> i32 { if let .Some(val) = opt { return val; } return 0; }\n";
+    const retired_if_let_src = "fn bad_if_let(opt: i32?): i32 { if let .Some(val) = opt { return val; } return 0; }\n";
     sink.diagnostics.clearRetainingCapacity();
     sink.error_count = 0;
     sink.warning_count = 0;
@@ -1293,7 +1295,7 @@ test "test_parser_dr21_index_vs_type_args_const_patterns_and_if_let_guard_fix" {
 
     // [1] Disambiguate `IndexExpr` (`arr[idx_ptr.*]`, `map[SlotIdx(0)]`, `arr[Vec[u8].LEN]`) vs `TypeArgs`:
     const disambig_index_src =
-        \\fn test_indexing(arr: &[i32], idx_ptr: *usize, map: &[i32]) -> i32 {
+        \\fn test_indexing(arr: &[i32], idx_ptr: *usize, map: &[i32]): i32 {
         \\    let elem_a = arr[idx_ptr.*];
         \\    let elem_b = map[SlotIdx(0)];
         \\    let elem_c = arr[Vec[u8].LEN];
@@ -1307,7 +1309,7 @@ test "test_parser_dr21_index_vs_type_args_const_patterns_and_if_let_guard_fix" {
     try expectValidCstAndAstInvariants(disambig_index_src, &token_buf, &cst_arena, &ast_arena);
 
     const generic_call_src =
-        \\fn test_generic_calls(ptr: *u8, mut_ptr: *mut u8) -> usize {
+        \\fn test_generic_calls(ptr: *u8, mut_ptr: *mut u8): usize {
         \\    return foo[Vec[u8]](1) + bar[*u8](ptr) + baz[*mut u8](mut_ptr);
         \\}
     ;
@@ -1321,7 +1323,7 @@ test "test_parser_dr21_index_vs_type_args_const_patterns_and_if_let_guard_fix" {
 
     // [2] Bare `SCREAMING_SNAKE_CASE` constants in `is` and `match` lower to `.variant_pat` (not `.bind_pat`):
     const const_pat_src =
-        \\fn check_retries(count: i32) -> i32 {
+        \\fn check_retries(count: i32): i32 {
         \\    if count is MAX_RETRIES {
         \\        return 1;
         \\    }
@@ -1349,7 +1351,7 @@ test "test_parser_dr21_index_vs_type_args_const_patterns_and_if_let_guard_fix" {
     try expectValidCstAndAstInvariants(const_pat_src, &token_buf, &cst_arena, &ast_arena);
 
     // [3] `if let` with `and` guard produces clean `SuggestedFix` without swallowing `and val > 0`:
-    const guarded_if_let_src = "fn check_guard(opt: i32?) -> i32 { if let .Some(val) = opt and val > 0 { return val; } return 0; }";
+    const guarded_if_let_src = "fn check_guard(opt: i32?): i32 { if let .Some(val) = opt and val > 0 { return val; } return 0; }";
     sink.diagnostics.clearRetainingCapacity();
     sink.error_count = 0;
     _ = try corex.parseSource(guarded_if_let_src, FileId.fromInt(3), &token_buf, &cst_arena, &ast_arena, &sink, &interner);
@@ -1366,13 +1368,13 @@ test "test_parser_dr21_index_vs_type_args_const_patterns_and_if_let_guard_fix" {
     );
     defer std.testing.allocator.free(patched_guard.patched_source);
     try std.testing.expectEqualStrings(
-        "fn check_guard(opt: i32?) -> i32 { if opt is .Some(val) and val > 0 { return val; } return 0; }",
+        "fn check_guard(opt: i32?): i32 { if opt is .Some(val) and val > 0 { return val; } return 0; }",
         patched_guard.patched_source,
     );
 
     // Struct literals inside call args, index brackets, closures, and walrus RHS inside `if` condition headers parse cleanly:
     const nested_cond_struct_src =
-        \\fn check_nested_cond(arr: &[i32]) -> i32 {
+        \\fn check_nested_cond(arr: &[i32]): i32 {
         \\    if accept_pt(Point { x: 1, y: 2 }) and (got := (|| Point { x: 3, y: 4 })().x) > arr[idx_of(Point { x: 0, y: 0 })] {
         \\        return got;
         \\    }
@@ -1392,7 +1394,7 @@ test "test_parser_deep_postfix_dot_and_bracket_chains_are_bounded_without_recurs
 
     var src_buf: std.ArrayList(u8) = .empty;
     defer src_buf.deinit(std.testing.allocator);
-    try src_buf.appendSlice(std.testing.allocator, "fn deep_postfix_chains() -> i32 {\n    let dot_val = pkg");
+    try src_buf.appendSlice(std.testing.allocator, "fn deep_postfix_chains(): i32 {\n    let dot_val = pkg");
     var i: usize = 0;
     while (i < dot_chain_len) : (i += 1) {
         try src_buf.appendSlice(std.testing.allocator, ".sub");
@@ -1421,7 +1423,7 @@ test "test_parser_deep_postfix_dot_and_bracket_chains_are_bounded_without_recurs
 
     // Exceeding `MAX_PARSE_DEPTH` (`512`) emits `E0203` once and recovers losslessly without recursion:
     src_buf.clearRetainingCapacity();
-    try src_buf.appendSlice(std.testing.allocator, "fn overflow_dot_chain() -> i32 {\n    return pkg");
+    try src_buf.appendSlice(std.testing.allocator, "fn overflow_dot_chain(): i32 {\n    return pkg");
     i = 0;
     while (i < 1024) : (i += 1) {
         try src_buf.appendSlice(std.testing.allocator, ".sub");
@@ -1451,7 +1453,7 @@ test "test_regression_is_type_start_contextual_any_dyn_distinct_index_and_linear
     const contextual_disambig_src =
         \\pub type UserId = distinct u32;
         \\
-        \\fn check_contextual_brackets(arr: &[i32]) -> i32 {
+        \\fn check_contextual_brackets(arr: &[i32]): i32 {
         \\    let idx_a = arr[any()];
         \\    let idx_b = arr[any[u32]()];
         \\    let idx_c = arr[dyn()];
@@ -1459,7 +1461,7 @@ test "test_regression_is_type_start_contextual_any_dyn_distinct_index_and_linear
         \\    let idx_e = arr[any * 2];
         \\    let idx_f = arr[any.offset];
         \\    let gen_a = wrap[dyn Reader](idx_a);
-        \\    let gen_b = wrap[&dyn cx.io.Reader[u8]](idx_b);
+        \\    let gen_b = wrap[&dyn io.Reader[u8]](idx_b);
         \\    let gen_c = wrap[any Number](idx_c);
         \\    return idx_d + idx_e + idx_f + gen_a + gen_b + gen_c;
         \\}
@@ -1481,7 +1483,7 @@ test "test_regression_is_type_start_contextual_any_dyn_distinct_index_and_linear
     // [2] Deep lowercase `.ident` path inside `arr[mod0.mod1. … .mod255]` scans linearly with `0` errors:
     var deep_index_buf: std.ArrayList(u8) = .empty;
     defer deep_index_buf.deinit(std.testing.allocator);
-    try deep_index_buf.appendSlice(std.testing.allocator, "fn deep_index_path(arr: &[i32]) -> i32 {\n    return arr[root_pkg");
+    try deep_index_buf.appendSlice(std.testing.allocator, "fn deep_index_path(arr: &[i32]): i32 {\n    return arr[root_pkg");
     var i: usize = 0;
     while (i < 256) : (i += 1) {
         try deep_index_buf.appendSlice(std.testing.allocator, ".seg");
@@ -1532,7 +1534,7 @@ test "test_parser_dr22_visibility_zones_subscript_test_bench_fsm_and_e0219_throu
         \\pub struct Grid[T: Copy | Send = f32, const N: usize = 4] {
         \\    pub(pkg) cells: [T; N],
         \\}
-        \\extern "C" fn c_printf(fmt: *u8, ...) -> i32;
+        \\extern "C" fn c_printf(fmt: *u8, ...): i32;
         \\impl[T: Copy, const N: usize] Grid[T, N] {
         \\    @inline @no_alloc @no_panic
         \\    pub fn swap_ptrs(left: *mut T, right: *mut T, /, *, var count: usize = 1, dst: &out T) {
@@ -1544,7 +1546,7 @@ test "test_parser_dr22_visibility_zones_subscript_test_bench_fsm_and_e0219_throu
         \\            rw_ptr.* = dst.*;
         \\        }
         \\    }
-        \\    pub subscript(row: usize, col: usize) -> &T {
+        \\    pub subscript(row: usize, col: usize): &T {
         \\        let {
         \\            yield &self.cells[row + col];
         \\        }
@@ -1553,14 +1555,14 @@ test "test_parser_dr22_visibility_zones_subscript_test_bench_fsm_and_e0219_throu
         \\        }
         \\    }
         \\}
-        \\pub fn run_fsm(ui_body: @builder |&mut RegBits|) -> i32!StepOrder {
+        \\pub fn run_fsm(ui_body: @builder |&mut RegBits|): i32!StepOrder {
         \\    let header_byte = b'\n';
         \\    let magic_bytes = b"CX22";
         \\    let base_grid = Grid { cells: [0.0_f32; 4] };
         \\    let next_grid = Grid { ..own base_grid };
         \\    _ = (ui_body, header_byte, magic_bytes, next_grid);
-        \\    let code = fsm: match StepOrder.Relaxed {
-        \\        .Relaxed => continue :fsm .Acquire,
+        \\    let code = ^fsm match StepOrder.Relaxed {
+        \\        .Relaxed => continue ^fsm .Acquire,
         \\        .Acquire => 42_i32,
         \\    };
         \\    .Ok(code)
@@ -1635,10 +1637,8 @@ test "test_parser_dr23_doc_attachment_impl_elif_discard_and_colon_diagnostics" {
     const valid_dr23_src =
         \\/# Canonical module header (`ADR-24A`).
         \\
-        \\use cx.mem.size_of_type;
+        \\use cx/mem.size_of_type;
         \\
-        \\/| Child module declaration.
-        \\pub mod child;
         \\/| Module-level constant.
         \\pub const RING_SLOTS: usize = 8;
         \\/| Type alias declaration.
@@ -1674,27 +1674,27 @@ test "test_parser_dr23_doc_attachment_impl_elif_discard_and_colon_diagnostics" {
         \\/| Trait contract declaration.
         \\pub trait Inspectable {
         \\    /| Returns slot score.
-        \\    fn score(&self) -> u32;
+        \\    fn score(&self): u32;
         \\}
         \\/| Foreign block declaration.
         \\extern "C" {
         \\    /| Foreign status poll prototype.
-        \\    fn c_poll_status() -> i32;
+        \\    fn c_poll_status(): i32;
         \\}
         \\/| Foreign standalone function declaration.
-        \\extern "C" fn c_fast_nop() -> i32;
+        \\extern "C" fn c_fast_nop(): i32;
         \\/| Inherent implementation block.
         \\impl PairSlot {
         \\    /| Computes lane sum.
-        \\    pub fn sum(&self) -> u32 = self.first_lane + self.second_lane;
+        \\    pub fn sum(&self): u32 => self.first_lane + self.second_lane;
         \\    /| Projects lane by index.
-        \\    pub subscript(idx: usize) -> u32 {
+        \\    pub subscript(idx: usize): u32 {
         \\        let { yield self.first_lane; }
         \\        inout { yield &mut self.first_lane; }
         \\    }
         \\}
         \\/| Standalone function exercising canonical `_ =` and partial destructuring.
-        \\pub fn exercise_discards(pair_in: (u32, u32)) -> u32 {
+        \\pub fn exercise_discards(pair_in: (u32, u32)): u32 {
         \\    let (bound_first, _) = pair_in;
         \\    var mut_lane: u32 = 0;
         \\    (mut_lane, _) = pair_in;
@@ -1727,22 +1727,22 @@ test "test_parser_dr23_doc_attachment_impl_elif_discard_and_colon_diagnostics" {
         /// Minimum number of occurrences of `expected_code` expected in `sink`.
         min_hits: usize = 1,
     }{
-        // `E0229`; mid-file `/#` after an item and `/#` inside `mod inner { … }`:
+        // `E0229`; mid-file `/#` after an item and `/#` inside `impl` block:
         .{
             .source = "pub const SEED: u32 = 1;\n/# misplaced module doc\npub fn after() {}\n",
             .expected_code = .e0229_misplaced_module_doc_comment,
         },
         .{
-            .source = "pub mod inner {\n    /# inner module doc forbidden\n    pub fn f() {}\n}\n",
+            .source = "pub struct Inner { pub x: u32 }\nimpl Inner {\n    /# inner module doc forbidden\n    pub fn f() {}\n}\n",
             .expected_code = .e0229_misplaced_module_doc_comment,
         },
         // `E0230`; `/|` before `use`, local `let`, blank line, `//` comment, and `EOF`:
         .{
-            .source = "/| doc on use\nuse cx.mem;\npub fn f() {}\n",
+            .source = "/| doc on use\nuse cx/mem;\npub fn f() {}\n",
             .expected_code = .e0230_unattached_doc_comment,
         },
         .{
-            .source = "pub fn f() -> i32 {\n    /| doc on local let\n    let local_x = 1;\n    return local_x;\n}\n",
+            .source = "pub fn f(): i32 {\n    /| doc on local let\n    let local_x = 1;\n    return local_x;\n}\n",
             .expected_code = .e0230_unattached_doc_comment,
         },
         .{
@@ -1767,21 +1767,21 @@ test "test_parser_dr23_doc_attachment_impl_elif_discard_and_colon_diagnostics" {
             .source =
             \\pub struct InlineStruct {
             \\    pub val: u32,
-            \\    pub fn get(&self) -> u32 = self.val;
-            \\    pub subscript(idx: usize) -> u32 { let { yield self.val; } }
+            \\    pub fn get(&self): u32 => self.val;
+            \\    pub subscript(idx: usize): u32 { let { yield self.val; } }
             \\}
             \\pub enum InlineEnum: u8 {
             \\    Idle = 0,
-            \\    pub fn is_idle(&self) -> bool = true;
+            \\    pub fn is_idle(&self): bool => true;
             \\}
             \\pub bit_field InlineBits: u8 {
             \\    pub flag: bool | 1,
             \\    pub rest: u8 | 7,
-            \\    pub fn check(&self) -> bool = self.flag;
+            \\    pub fn check(&self): bool => self.flag;
             \\}
             \\pub union InlineUnion {
             \\    pub raw: u32,
-            \\    pub fn read_raw(&self) -> u32 = 0;
+            \\    pub fn read_raw(&self): u32 => 0;
             \\}
             ,
             .expected_code = .e0232_inline_method_in_type_decl,
@@ -1790,7 +1790,7 @@ test "test_parser_dr23_doc_attachment_impl_elif_discard_and_colon_diagnostics" {
         // `E0233`; `elif`, `elsif`, and `elseif` conditional recovery:
         .{
             .source =
-            \\pub fn branch_tier(code: u32) -> u32 {
+            \\pub fn branch_tier(code: u32): u32 {
             \\    if code == 0 {
             \\        return 10;
             \\    } elif code == 1 {
@@ -1835,7 +1835,7 @@ test "test_parser_dr23_doc_attachment_impl_elif_discard_and_colon_diagnostics" {
         // `E0236`; missing `:` before type annotation in params, `let`, and closures:
         .{
             .source =
-            \\pub fn missing_colons(left_val u32, ptr *mut u8) -> u32 {
+            \\pub fn missing_colons(left_val u32, ptr *mut u8): u32 {
             \\    let count usize = 0;
             \\    let mapper = |item_v u32| item_v + 1_u32;
             \\    _ = (ptr, count);
@@ -1892,7 +1892,7 @@ test "test_parser_dr24_inline_if_fmt_strings_and_retired_grouped_attributes" {
         \\}
         \\
         \\/| Evaluates inline `if … => … else …` with `is` and `:=` flow conditions.
-        \\pub fn select_point(opt_val: i32?, alt: bool) -> str {
+        \\pub fn select_point(opt_val: i32?, alt: bool): str {
         \\    let chosen = if opt_val is .Some(val) and (doubled := val * 2) > 0 => Point { x: doubled, y: val }
         \\        else if alt => Point { x: 1, y: 2 }
         \\        else Point { x: 0, y: 0 };
@@ -1946,7 +1946,7 @@ test "test_parser_dr24_inline_if_fmt_strings_and_retired_grouped_attributes" {
         },
         .{
             .source =
-            \\pub fn mixed_forms(flag: bool) -> i32 {
+            \\pub fn mixed_forms(flag: bool): i32 {
             \\    let first_val = if flag => { 1 } else { 2 };
             \\    let second_val = if flag => 1 else { 2 };
             \\    let third_val = if flag { 1 } else => 2;
@@ -1957,11 +1957,11 @@ test "test_parser_dr24_inline_if_fmt_strings_and_retired_grouped_attributes" {
             .min_hits = 3,
         },
         .{
-            .source = "pub fn nested_arrow(c1: bool, c2: bool) -> i32 = if c1 => if c2 => 1 else 2 else 3;\n",
+            .source = "pub fn nested_arrow(c1: bool, c2: bool): i32 => if c1 => if c2 => 1 else 2 else 3;\n",
             .expected_code = .e0201_unexpected_token,
         },
         .{
-            .source = "@[inline, must_use]\n@(cold)\npub fn grouped_attrs() -> i32 = 1;\n",
+            .source = "@[inline, must_use]\n@(cold)\npub fn grouped_attrs(): i32 => 1;\n",
             .expected_code = .e0239_retired_layout_or_link_attribute,
             .min_hits = 2,
         },
@@ -2001,7 +2001,7 @@ test "test_parser_dr24_inline_if_fmt_strings_and_retired_grouped_attributes" {
 test "test_parser_dr24_parenthesized_vs_unparenthesized_nested_if_and_incremental_nested_fmt" {
     // [1] Parenthesized `(if b => 1 else 2)` inside `=>` is allowed (`0` errors):
     const paren_nested_src =
-        \\pub fn paren_inline(cond_a: bool, cond_b: bool) -> i32 {
+        \\pub fn paren_inline(cond_a: bool, cond_b: bool): i32 {
         \\    let direct_val = if cond_a => (if cond_b => 1 else 2) else 3;
         \\    let sum_val = if cond_a => 10 + (if cond_b => 1 else 2) else 3;
         \\    return direct_val + sum_val;
@@ -2034,7 +2034,7 @@ test "test_parser_dr24_parenthesized_vs_unparenthesized_nested_if_and_incrementa
 
     // [2] Unparenthesized nested `if` inside binary subexpression `1 + if b => 2 else 3` emits `E0201`:
     const unparen_bin_src =
-        "pub fn unparen_bin(cond_a: bool, cond_b: bool) -> i32 = if cond_a => 1 + if cond_b => 2 else 3 else 4;\n";
+        "pub fn unparen_bin(cond_a: bool, cond_b: bool): i32 => if cond_a => 1 + if cond_b => 2 else 3 else 4;\n";
     {
         var bad_toks = TokenBuffer.init(std.testing.allocator);
         defer bad_toks.deinit();
@@ -2066,20 +2066,20 @@ test "test_parser_dr24_parenthesized_vs_unparenthesized_nested_if_and_incrementa
 
     // [3] `reparseIncremental` falls back when a reused item contains nested 0-hole `f"{f"static"}"` (`W0119`):
     const inc_before =
-        \\pub fn outer_fmt() -> str {
+        \\pub fn outer_fmt(): str {
         \\    return f"{f"static"}";
         \\}
         \\
-        \\pub fn tail_num() -> u32 {
+        \\pub fn tail_num(): u32 {
         \\    return 10;
         \\}
     ;
     const inc_after =
-        \\pub fn outer_fmt() -> str {
+        \\pub fn outer_fmt(): str {
         \\    return f"{f"static"}";
         \\}
         \\
-        \\pub fn tail_num() -> u32 {
+        \\pub fn tail_num(): u32 {
         \\    return 200;
         \\}
     ;

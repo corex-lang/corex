@@ -164,18 +164,18 @@ test "test_mir_vm_three_way_value_repr_execution_across_all_types" {
         "    pub low_half: u64 | 64,\n" ++
         "    pub high_half: u64 | 64,\n" ++
         "}\n" ++
-        "pub fn make_wide_u128(seed: u128) -> u128 {\n" ++
+        "pub fn make_wide_u128(seed: u128): u128 {\n" ++
         "    let shift_bits: u128 = 64;\n" ++
         "    let low_tag: u128 = 99;\n" ++
         "    return (seed << shift_bits) | low_tag;\n" ++
         "}\n" ++
-        "pub fn read_ptr_val(ptr_in: &i64) -> i64 {\n" ++
+        "pub fn read_ptr_val(ptr_in: &i64): i64 {\n" ++
         "    return ptr_in.*;\n" ++
         "}\n" ++
-        "pub fn read_slice_head(items: &[i64]) -> i64 {\n" ++
+        "pub fn read_slice_head(items: &[i64]): i64 {\n" ++
         "    return items[0];\n" ++
         "}\n" ++
-        "pub fn run_all_reprs() -> i64 {\n" ++
+        "pub fn run_all_reprs(): i64 {\n" ++
         "    let seed_wide: u128 = 3;\n" ++
         "    let shift_bits: u128 = 64;\n" ++
         "    let low_mask: u128 = 255;\n" ++
@@ -186,7 +186,7 @@ test "test_mir_vm_three_way_value_repr_execution_across_all_types" {
         "        .Wide(payload) => ((payload >> shift_bits) as i64) + ((payload & low_mask) as i64),\n" ++
         "    };\n" ++
         "    let tup: (i64, str) = (11, \"corex\");\n" ++
-        "    var soa_arr: #soa [SampleNode; 2] = @default_init[#soa [SampleNode; 2]]();\n" ++
+        "    var soa_arr: @soa [SampleNode; 2] = @default_init[@soa [SampleNode; 2]]();\n" ++
         "    soa_arr[0].weight = 20;\n" ++
         "    soa_arr[0].tag = 1;\n" ++
         "    soa_arr[1].weight = 30;\n" ++
@@ -290,24 +290,24 @@ test "test_mir_vm_three_way_value_repr_execution_across_all_types" {
 
 test "test_mir_vm_comptime_diagnostics_e0501_e0502_e0507_and_e0510_with_stack_traces" {
     const trap_src =
-        "pub fn spin_callee(seed: i64) -> i64 {\n" ++
+        "pub fn spin_callee(seed: i64): i64 {\n" ++
         "    var cur: i64 = seed;\n" ++
         "    while cur > 0 {\n" ++
         "        cur += 1;\n" ++
         "    }\n" ++
         "    return cur;\n" ++
         "}\n" ++
-        "pub fn spin_caller() -> i64 {\n" ++
+        "pub fn spin_caller(): i64 {\n" ++
         "    return spin_callee(1);\n" ++
         "}\n" ++
-        "pub fn repeat_callee() -> u8 {\n" ++
+        "pub fn repeat_callee(): u8 {\n" ++
         "    let big_arr: [u8; 4096] = [7u8; 4096];\n" ++
         "    return big_arr[0];\n" ++
         "}\n" ++
-        "pub fn repeat_caller() -> u8 {\n" ++
+        "pub fn repeat_caller(): u8 {\n" ++
         "    return repeat_callee();\n" ++
         "}\n" ++
-        "pub fn overflow_callee(mode: i32, byte_in: i8, shift_amt: u32) -> i32 {\n" ++
+        "pub fn overflow_callee(mode: i32, byte_in: i8, shift_amt: u32): i32 {\n" ++
         "    if mode == 0 {\n" ++
         "        return (byte_in + 1i8) as i32;\n" ++
         "    } else if mode == 1 {\n" ++
@@ -315,19 +315,19 @@ test "test_mir_vm_comptime_diagnostics_e0501_e0502_e0507_and_e0510_with_stack_tr
         "    }\n" ++
         "    return (-byte_in) as i32;\n" ++
         "}\n" ++
-        "pub fn overflow_caller(mode: i32, byte_in: i8, shift_amt: u32) -> i32 {\n" ++
+        "pub fn overflow_caller(mode: i32, byte_in: i8, shift_amt: u32): i32 {\n" ++
         "    return overflow_callee(mode, byte_in, shift_amt);\n" ++
         "}\n" ++
-        "pub fn div_rem_callee(is_rem: bool, num: i64, den: i64) -> i64 {\n" ++
+        "pub fn div_rem_callee(is_rem: bool, num: i64, den: i64): i64 {\n" ++
         "    if is_rem {\n" ++
         "        return num % den;\n" ++
         "    }\n" ++
         "    return num / den;\n" ++
         "}\n" ++
-        "pub fn div_rem_caller(is_rem: bool, num: i64, den: i64) -> i64 {\n" ++
+        "pub fn div_rem_caller(is_rem: bool, num: i64, den: i64): i64 {\n" ++
         "    return div_rem_callee(is_rem, num, den);\n" ++
         "}\n" ++
-        "pub fn assert_callee(is_err_intr: bool, flag: bool) -> i32 {\n" ++
+        "pub fn assert_callee(is_err_intr: bool, flag: bool): i32 {\n" ++
         "    if is_err_intr {\n" ++
         "        if not flag {\n" ++
         "            @compile_error(\"explicit user error\");\n" ++
@@ -337,7 +337,7 @@ test "test_mir_vm_comptime_diagnostics_e0501_e0502_e0507_and_e0510_with_stack_tr
         "    @compile_assert(flag, \"invariant violated\");\n" ++
         "    return 2;\n" ++
         "}\n" ++
-        "pub fn assert_caller(is_err_intr: bool, flag: bool) -> i32 {\n" ++
+        "pub fn assert_caller(is_err_intr: bool, flag: bool): i32 {\n" ++
         "    return assert_callee(is_err_intr, flag);\n" ++
         "}\n";
 
@@ -515,22 +515,22 @@ test "test_mir_vm_comptime_diagnostics_e0503_ffi_ptr_cast_and_embed_escapes" {
     // [2] `extern` FFI call, `ptr as usize` cast, and escaping `@embed_bytes` inside `MirVm`:
     const ffi_src =
         "extern \"C\" {\n" ++
-        "    pub fn host_random() -> i32;\n" ++
+        "    pub fn host_random(): i32;\n" ++
         "}\n" ++
-        "pub fn call_ffi_inner() -> i32 {\n" ++
+        "pub fn call_ffi_inner(): i32 {\n" ++
         "    return unsafe { host_random() };\n" ++
         "}\n" ++
-        "pub fn call_ffi_outer() -> i32 {\n" ++
+        "pub fn call_ffi_outer(): i32 {\n" ++
         "    return call_ffi_inner();\n" ++
         "}\n" ++
-        "pub fn expose_ptr_inner(val_ref: &i32) -> usize {\n" ++
+        "pub fn expose_ptr_inner(val_ref: &i32): usize {\n" ++
         "    return unsafe { (val_ref as *i32) as usize };\n" ++
         "}\n" ++
-        "pub fn expose_ptr_outer() -> usize {\n" ++
+        "pub fn expose_ptr_outer(): usize {\n" ++
         "    let local_num: i32 = 5;\n" ++
         "    return expose_ptr_inner(&local_num);\n" ++
         "}\n" ++
-        "pub fn bad_embed_escape(which_mode: i32) -> usize {\n" ++
+        "pub fn bad_embed_escape(which_mode: i32): usize {\n" ++
         "    if which_mode == 0 {\n" ++
         "        return @embed_bytes(\"../escape.bin\").len();\n" ++
         "    }\n" ++
@@ -603,29 +603,29 @@ test "test_mir_vm_comptime_diagnostics_e0503_ffi_ptr_cast_and_embed_escapes" {
     );
 }
 
-// `E0504` spatial out-of-bounds indexing (array, slice, `#soa`, negative signed index):
+// `E0504` spatial out-of-bounds indexing (array, slice, `@soa`, negative signed index):
 
 test "test_mir_vm_comptime_diagnostics_e0504_spatial_oob_and_negative_index" {
     const oob_src =
         "pub struct Cell {\n" ++
         "    pub val: i32,\n" ++
         "}\n" ++
-        "pub fn slice_read_oob(items: &[i32], idx: usize) -> i32 {\n" ++
+        "pub fn slice_read_oob(items: &[i32], idx: usize): i32 {\n" ++
         "    return items[idx];\n" ++
         "}\n" ++
-        "pub fn trigger_oob_inner(kind: i32, raw_idx: i32) -> i32 {\n" ++
+        "pub fn trigger_oob_inner(kind: i32, raw_idx: i32): i32 {\n" ++
         "    let fixed_arr: [i32; 3] = [10, 20, 30];\n" ++
         "    if kind == 0 {\n" ++
         "        return fixed_arr[raw_idx as usize];\n" ++
         "    } else if kind == 1 {\n" ++
         "        return slice_read_oob(&fixed_arr, raw_idx as usize);\n" ++
         "    }\n" ++
-        "    var soa_cells: #soa [Cell; 2] = @default_init[#soa [Cell; 2]]();\n" ++
+        "    var soa_cells: @soa [Cell; 2] = @default_init[@soa [Cell; 2]]();\n" ++
         "    soa_cells[0].val = 1;\n" ++
         "    soa_cells[1].val = 2;\n" ++
         "    return soa_cells[raw_idx as usize].val;\n" ++
         "}\n" ++
-        "pub fn trigger_oob_outer(kind: i32, raw_idx: i32) -> i32 {\n" ++
+        "pub fn trigger_oob_outer(kind: i32, raw_idx: i32): i32 {\n" ++
         "    return trigger_oob_inner(kind, raw_idx);\n" ++
         "}\n";
 
@@ -662,7 +662,7 @@ test "test_mir_vm_comptime_diagnostics_e0504_spatial_oob_and_negative_index" {
         "trigger_oob_outer",
     ).?;
 
-    // Array OOB (`idx = 3`), negative index cast (`idx = -1`), slice OOB (`idx = 2`), `#soa` OOB (`idx = 2`):
+    // Array OOB (`idx = 3`), negative index cast (`idx = -1`), slice OOB (`idx = 2`), `@soa` OOB (`idx = 2`):
     try std.testing.expectError(
         error.OutOfBounds,
         vm_engine.evalBody(outer_body, &[_]RegSlot{ .{ .scalar_i64 = 0 }, .{ .scalar_i64 = 3 } }),
@@ -800,11 +800,11 @@ test "test_mir_vm_comptime_diagnostics_e0505_init_mask_and_rodata_padding" {
 
 test "test_mir_vm_comptime_diagnostics_e0506_temporal_uaf_null_and_rodata_write" {
     const ptr_src =
-        "pub fn leak_stack_ptr() -> *i32 {\n" ++
+        "pub fn leak_stack_ptr(): *i32 {\n" ++
         "    var local_slot: i32 = 77;\n" ++
         "    return &raw local_slot;\n" ++
         "}\n" ++
-        "pub fn loop_uaf_deref() -> i64 {\n" ++
+        "pub fn loop_uaf_deref(): i64 {\n" ++
         "    var keeper: i64 = 100;\n" ++
         "    var saved_ref: &i64 = &keeper;\n" ++
         "    var step: i64 = 0;\n" ++
@@ -887,13 +887,13 @@ test "test_mir_vm_comptime_diagnostics_e0506_temporal_uaf_null_and_rodata_write"
 
 test "test_mir_vm_comptime_diagnostics_e0508_recursion_memory_caps_and_e0509_cycles" {
     const rec_src =
-        "pub fn recurse_deep(depth: i64) -> i64 {\n" ++
+        "pub fn recurse_deep(depth: i64): i64 {\n" ++
         "    if depth <= 0 {\n" ++
         "        return 0;\n" ++
         "    }\n" ++
         "    return 1 + recurse_deep(depth - 1);\n" ++
         "}\n" ++
-        "pub fn blow_memory() -> u8 {\n" ++
+        "pub fn blow_memory(): u8 {\n" ++
         "    let huge: [u8; 2048] = [1u8; 2048];\n" ++
         "    return huge[0];\n" ++
         "}\n";
@@ -997,7 +997,7 @@ test "test_mir_vm_all_nine_reflection_intrinsics_native64_vs_wasm32" {
         "    pub slot_id: i32 = 0,\n" ++
         "}\n" ++
         "pub trait Identifiable {\n" ++
-        "    fn id_code(&self) -> usize;\n" ++
+        "    fn id_code(&self): usize;\n" ++
         "}\n" ++
         "pub struct PtrRecord {\n" ++
         "    pub ptr_ref: &i32,\n" ++
@@ -1005,11 +1005,11 @@ test "test_mir_vm_all_nine_reflection_intrinsics_native64_vs_wasm32" {
         "    pub tag_word: usize,\n" ++
         "}\n" ++
         "impl Identifiable for PtrRecord {\n" ++
-        "    fn id_code(&self) -> usize {\n" ++
+        "    fn id_code(&self): usize {\n" ++
         "        return self.tag_word;\n" ++
         "    }\n" ++
         "}\n" ++
-        "pub fn eval_surface_reflection() -> usize {\n" ++
+        "pub fn eval_surface_reflection(): usize {\n" ++
         "    let anchor: i32 = 9;\n" ++
         "    let rec = PtrRecord { ptr_ref: &anchor, tag_word: 100 };\n" ++
         "    let sz = @size_of[PtrRecord]();\n" ++
@@ -1121,17 +1121,17 @@ test "test_mir_vm_all_nine_reflection_intrinsics_native64_vs_wasm32" {
 
 test "test_mir_vm_pure_call_memo_cache_eviction_and_rodata_deduplication" {
     const memo_src =
-        "pub fn pure_checksum(slice_in: &[u8], bias: i64) -> i64 {\n" ++
+        "pub fn pure_checksum(slice_in: &[u8], bias: i64): i64 {\n" ++
         "    var acc: i64 = bias;\n" ++
         "    for idx in 0..slice_in.len() {\n" ++
         "        acc = acc * 31 + (slice_in[idx] as i64);\n" ++
         "    }\n" ++
         "    return acc;\n" ++
         "}\n" ++
-        "pub fn pure_square(num: i64) -> i64 {\n" ++
+        "pub fn pure_square(num: i64): i64 {\n" ++
         "    return num * num + 3;\n" ++
         "}\n" ++
-        "pub fn run_memo_pair(seed: i64) -> i64 {\n" ++
+        "pub fn run_memo_pair(seed: i64): i64 {\n" ++
         "    let bytes: [u8; 3] = [1, 2, 3];\n" ++
         "    let first = pure_checksum(&bytes, seed);\n" ++
         "    let second = pure_checksum(&bytes, seed);\n" ++
@@ -1244,10 +1244,10 @@ test "test_mir_vm_pure_call_memo_cache_eviction_and_rodata_deduplication" {
 
 test "test_mir_vm_standalone_pure_memo_structural_body_identity_without_db" {
     const standalone_src =
-        "pub fn standalone_add(val: i64) -> i64 {\n" ++
+        "pub fn standalone_add(val: i64): i64 {\n" ++
         "    return val + 10;\n" ++
         "}\n" ++
-        "pub fn standalone_mul(val: i64) -> i64 {\n" ++
+        "pub fn standalone_mul(val: i64): i64 {\n" ++
         "    return val * 10;\n" ++
         "}\n";
 
@@ -1304,10 +1304,10 @@ test "test_mir_vm_standalone_pure_memo_structural_body_identity_without_db" {
 
 test "test_mir_vm_dr22_byte_literals_raw_ptr_deref_and_caller_location" {
     const dr22_vm_src =
-        "pub fn caller_line(loc: SourceLoc = @caller_location()) -> i64 {\n" ++
+        "pub fn caller_line(loc: SourceLoc = @caller_location()): i64 {\n" ++
         "    return (loc.line as i64) + (loc.fn_name.len() as i64);\n" ++
         "}\n" ++
-        "pub fn eval_dr22_vm() -> i64 {\n" ++
+        "pub fn eval_dr22_vm(): i64 {\n" ++
         "    let magic: &[u8] = b\"CX\";\n" ++
         "    let nl_byte: u8 = b'\\n';\n" ++
         "    var local_cell: i64 = 100;\n" ++
@@ -1361,7 +1361,7 @@ test "test_mir_vm_dr24_plain_literal_braces_fmt_strings_cache_line_and_inline_if
         "pub struct CacheAlignedSlot {\n" ++
         "    pub word: u64,\n" ++
         "}\n" ++
-        "pub fn eval_dr24_vm(seed: i64) -> usize {\n" ++
+        "pub fn eval_dr24_vm(seed: i64): usize {\n" ++
         "    let x: i64 = 77;\n" ++
         "    let plain_three: str = \"{x}\";\n" ++
         "    let plain_four: str = \"{{}}\";\n" ++

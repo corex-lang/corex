@@ -15,7 +15,7 @@
 13 │     return items[index_val];
    │                 ^ index exceeds fixed array length
 14 │ }
-15 │ pub fn oob_outer() -> i32 {
+15 │ pub fn oob_outer(): i32 {
 16 │     return oob_inner(3);
    │                     ─ called at `comptime` from `oob_outer`
    │

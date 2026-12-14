@@ -114,7 +114,7 @@ const VFS_UTF8_EDIT_SNIPPETS = [_][]const u8{
     "f#\"{\"tag\": \"{tag_str}\"}\"#",
     "\"\n        dedented café 𐍈\n        \"",
     " + (1_i32 << 2) ",
-    "\npub fn extra_item(in_v: i32) -> i32 {\n    return if in_v > 0 => in_v +% 7 else 1;\n}\n",
+    "\npub fn extra_item(in_v: i32): i32 {\n    return if in_v > 0 => in_v +% 7 else 1;\n}\n",
     "if flag_v => 1 else 0",
     "match count_v { 0 => 10, _ => 20 }",
     "{ let inner_tmp = 9; }",
@@ -172,6 +172,15 @@ const UPGRADE_SEED_FRAGMENTS = [_][]const u8{
         "pub fn call_deprecated(in_num: Option[i32]) -> i32 {\n" ++
         "    return old_helper(in_num.unwrap_or(0));\n}\n",
     "@test\npub fn test_legacy_case() -> unit {\n    let mut check_v = 5;\n    check_v += 1;\n}\n",
+    "pub fn phase114a_eq_fn(val: i32) -> i32 = val |> modern_helper();\n",
+    "pub fn phase114a_flow(items: &#soa [SlotPair], opt_v: i32?) -> i32 {\n" ++
+        "    let .Some(var acc_v) = opt_v else { return 0; };\n" ++
+        "    scan: for idx in 0..items.len() {\n" ++
+        "        if idx > 2 { break :scan; }\n" ++
+        "        acc_v = acc_v +% 1;\n" ++
+        "    }\n" ++
+        "    return match opt_v { whole @ .Some(inner) if inner > 0 => acc_v, _ => 0 };\n" ++
+        "}\n",
 };
 
 /// Generated-file header prefixes that `upgradeSource` must preserve untouched (`0` edits).
@@ -329,7 +338,7 @@ test "test_fuzz_lsp_jsonrpc_framing_and_untrusted_payloads" {
                 &session_wire,
                 "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{" ++
                     "\"uri\":\"file:///D%3A/virt/fuzz.cx\",\"languageId\":\"corex\",\"version\":1," ++
-                    "\"text\":\"pub fn sample_fn(val: i32) -> i32 {\\n" ++
+                    "\"text\":\"pub fn sample_fn(val: i32): i32 {\\n" ++
                     "    let tmp = if val > 0 => val + 1 else 0;\\n" ++
                     "    let _msg = f\\\"v={tmp}\\\";\\n" ++
                     "    return tmp;\\n}\\n\"}}}",
@@ -455,10 +464,10 @@ test "test_fuzz_vfs_incremental_edits_match_fresh_parse" {
             "    pub val_num: i32,\n" ++
             "    pub tag_str: str,\n" ++
             "}\n" ++
-            "pub fn update_counter(cnt: &mut Counter, delta: i32) -> i32 {\n" ++
+            "pub fn update_counter(cnt: &mut Counter, delta: i32): i32 {\n" ++
             "    let glyph_note = f\"café • 𐍈𝐀 {delta}\";\n" ++
             "    _ = glyph_note;\n" ++
-            "    cnt.val_num = cnt.val_num +% (if delta > 0 => delta else 1);\n" ++
+            "    cnt.val_num +%= if delta > 0 => delta else 1;\n" ++
             "    return cnt.val_num;\n" ++
             "}\n";
 
@@ -575,7 +584,7 @@ test "test_fuzz_vfs_incremental_edits_match_fresh_parse" {
         stress_vfs.setIo(io);
 
         // Include a disk-backed file alongside `290` virtual paths to exercise disk-revert + two-queue LRU eviction:
-        const disk_fid = try stress_vfs.resolveOrCreatePath(io, "core/root.cx", .std_core);
+        const disk_fid = try stress_vfs.resolveOrCreatePath(io, "core/lib.cx", .std_core);
         var recorded_fids: std.ArrayListUnmanaged(FileId) = .empty;
         defer recorded_fids.deinit(allocator);
         try recorded_fids.append(allocator, disk_fid);
@@ -596,7 +605,7 @@ test "test_fuzz_vfs_incremental_edits_match_fresh_parse" {
                     recorded_fids.items[random.intRangeLessThan(usize, 0, recorded_fids.items.len)],
                 );
             } else if (action_pick == 1) {
-                _ = try stress_vfs.setEditorOverlay(io, "core/root.cx", "// temporary overlay\n", .std_core, true);
+                _ = try stress_vfs.setEditorOverlay(io, "core/lib.cx", "// temporary overlay\n", .std_core, true);
                 _ = try stress_vfs.closeOverlay(io, disk_fid);
             } else {
                 const fid = try stress_vfs.setEditorOverlay(
@@ -652,6 +661,8 @@ test "test_fuzz_vfs_incremental_edits_match_fresh_parse" {
 
 test "test_fuzz_upgrade_engine_convergence_idempotency_and_rollback_safety" {
     const allocator = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 49), corex.UPGRADE_RULE_COUNT);
+    try std.testing.expectEqual((@as(u64, 1) << 49) - 1, upgrade_engine.ALL_UPGRADE_RULES_MASK);
     var prng = std.Random.Xoroshiro128.init(0xC0AE_1010_F022_0003);
     const random = prng.random();
 
@@ -697,7 +708,16 @@ test "test_fuzz_upgrade_engine_convergence_idempotency_and_rollback_safety" {
         const file_id = FileId.fromInt(@intCast(iter + 1));
         const pre_errors = try countSyntaxErrorsForSource(allocator, file_id, snippet_buf.items);
 
-        var first_res = try upgrade_engine.upgradeSource(allocator, snippet_buf.items, file_id, .{});
+        const active_mask: u64 = if (iter % 8 == 7)
+            @as(u64, 1) << random.uintLessThan(u6, 49)
+        else
+            upgrade_engine.ALL_UPGRADE_RULES_MASK;
+        const upg_opts: upgrade_engine.UpgradeOptions = .{
+            .rule_mask = active_mask,
+            .has_explicit_rule_filter = active_mask != upgrade_engine.ALL_UPGRADE_RULES_MASK,
+        };
+
+        var first_res = try upgrade_engine.upgradeSource(allocator, snippet_buf.items, file_id, upg_opts);
         defer first_res.deinit(allocator);
 
         // [1] `@generated` / `DO NOT EDIT` headers must never be modified:
@@ -723,7 +743,7 @@ test "test_fuzz_upgrade_engine_convergence_idempotency_and_rollback_safety" {
             allocator,
             first_res.upgraded_source,
             file_id,
-            .{},
+            upg_opts,
         );
         defer second_res.deinit(allocator);
         try std.testing.expect(!second_res.is_changed);

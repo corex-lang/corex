@@ -1,11 +1,11 @@
 //! Phase 5, Phase 7.5 & Phase 7.6 Deterministic HIR, MIR, Comptime VM, Optimizer & `DR-22` Fuzzing Suite (`tests/fuzz/phase5_mir_comptime_fuzz.zig`)
 //!
 //! Exercises three complementary verification invariants across the Phase 5–7.6 middle-end:
-//! 1. **Fault Tolerance & Verifier Soundness (`>= 400` iterations):** Combines Phase 5, `DR-21`, & `DR-22`
-//!    `.cx` constructs (`|>`, `T!E` `?`/`catch`, `let … else`, `is`, `:=`, `orelse`, `$` indexing/slicing,
-//!    indexed `for item, idx in`, labeled `T?` value-`break` loops, `= expr;`, named/default args,
-//!    `with context`, `#soa`, `bit_field`, `@derive(From)`, `comptime if`/`for`, `defer`/`errdefer`,
-//!    `&out`, `own T`, `ptr.*`, `&raw`, `..base`, `(a, b) = (b, a)`, `fsm: match`, and `subscript`/`yield`)
+//! 1. **Fault Tolerance & Verifier Soundness (`>= 400` iterations):** Combines Phase 5 & `DR-21`..`DR-32`
+//!    `.cx` constructs (`T!E` `?`/`catch`, `is`, `:=`, `orelse`, `$` indexing/slicing, indexed
+//!    `for item, idx in`, labeled `^lbl` `T?` value-`break` loops, `=> expr;`, named/default args,
+//!    `with context`, `@soa`, `bit_field`, `@derive(From)`, `comptime if`/`for`, `defer`/`errdefer`,
+//!    `&out`, `own T`, `ptr.*`, `&raw`, `..base`, `(a, b) = (b, a)`, `^fsm match`, and `subscript`/`yield`)
 //!    with malformed snippets and byte perturbations, asserting zero leaks and `V1`–`V6` `MirVerifier`
 //!    acceptance whenever `!diagnostics.hasErrors()`.
 //! 2. **Differential `--dev` vs `--release` `MirVm` Parity (`>= 200` programs x 2 target layouts):**
@@ -57,29 +57,29 @@ const DIFFERENTIAL_DEV_RELEASE_ITERATIONS: usize = 210;
 /// Number of incremental `CompilerDb` revision steps verified in `test_fuzz_phase5_incremental_compiler_db_stages_10_to_13_parity`.
 const INCREMENTAL_DB_ITERATIONS: usize = 128;
 
-/// Valid Phase 5, Phase 7.5 (`DR-21`), & Phase 7.6 (`DR-22`) seed items covering all `AST -> HIR -> MIR` desugarings.
+/// Valid Phase 5 & `Phase 11.4a` (`DR-21`..`DR-32`) seed items covering all `AST -> HIR -> MIR` desugarings.
 const PHASE5_SEED_ITEMS = [_][]const u8{
     "pub const ENABLE_FAST_PATH: bool = true;\n",
     "pub struct IoFault { pub code: i32 }\n",
     "@derive(From)\npub enum PipelineErr { Io(IoFault), BadInput, }\n",
     "@derive(Equatable, Clone)\npub struct RowPoint { pub x: i32, pub y: i32 }\n",
     "pub bit_field RegControl: u16 { pub is_active: bool | 1, pub mode_bits: u16 | 15 }\n",
-    "pub fn scale_pipe(val: i32, factor: i32) -> i32 = val * factor + 1;\n",
-    "pub fn generic_mix(lhs: Number, rhs: Number) -> Number = lhs + rhs;\n",
-    "pub fn fetch_checked(is_ok: bool) -> i32!IoFault {\n" ++
+    "pub fn scale_pipe(val: i32, factor: i32): i32 => val * factor + 1;\n",
+    "pub fn generic_mix(lhs: Number, rhs: Number): Number => lhs + rhs;\n",
+    "pub fn fetch_checked(is_ok: bool): i32!IoFault {\n" ++
         "    if is_ok { return .Ok(12); }\n" ++
         "    return .Err(IoFault { code: 7 });\n" ++
         "}\n",
-    "pub fn affine_default(lhs: i32, rhs: i32 = lhs + 3, scale: i32 = 2) -> i32 = lhs * scale + rhs;\n",
-    "pub fn lift_pipeline(is_ok: bool, seed: i32) -> i32!PipelineErr {\n" ++
+    "pub fn affine_default(lhs: i32, rhs: i32 = lhs + 3, scale: i32 = 2): i32 => lhs * scale + rhs;\n",
+    "pub fn lift_pipeline(is_ok: bool, seed: i32): i32!PipelineErr {\n" ++
         "    var err_trace: i32 = 0;\n" ++
         "    errdefer { err_trace += 1; }\n" ++
         "    let base = fetch_checked(is_ok)?;\n" ++
-        "    let piped = seed |> scale_pipe(2);\n" ++
+        "    let piped = scale_pipe(seed, 2);\n" ++
         "    return .Ok(piped + base + err_trace);\n" ++
         "}\n",
-    "pub fn recover_and_loop(opt_in: i32?, is_ok: bool) -> i32 {\n" ++
-        "    let .Some(start_val) = opt_in else { return 0; };\n" ++
+    "pub fn recover_and_loop(opt_in: i32?, is_ok: bool): i32 {\n" ++
+        "    let start_val = opt_in orelse return 0;\n" ++
         "    let lifted = lift_pipeline(is_ok, start_val) catch |err| match err {\n" ++
         "        .Io(fault) => fault.code,\n" ++
         "        .BadInput => -1,\n" ++
@@ -90,8 +90,8 @@ const PHASE5_SEED_ITEMS = [_][]const u8{
         "    while rem_steps > 0 { acc += 1; rem_steps -= 1; }\n" ++
         "    return acc;\n" ++
         "}\n",
-    "pub fn soa_and_bitfield_ops() -> i32 {\n" ++
-        "    var pts: #soa [RowPoint; 2] = @default_init[#soa [RowPoint; 2]]();\n" ++
+    "pub fn soa_and_bitfield_ops(): i32 {\n" ++
+        "    var pts: @soa [RowPoint; 2] = @default_init[@soa [RowPoint; 2]]();\n" ++
         "    pts[0].x = 4;\n" ++
         "    pts.y[1] += 6;\n" ++
         "    var reg = RegControl { is_active: true, mode_bits: 9 };\n" ++
@@ -104,12 +104,12 @@ const PHASE5_SEED_ITEMS = [_][]const u8{
         "}\n",
     "pub struct LanePair {\n    pub lanes: [i32; 2],\n}\n" ++
         "impl LanePair {\n" ++
-        "    pub subscript(idx: usize, /) -> i32 {\n" ++
+        "    pub subscript(idx: usize, /): i32 {\n" ++
         "        let { yield self.lanes[idx]; }\n" ++
         "        inout { yield &mut self.lanes[idx]; }\n" ++
         "    }\n" ++
         "}\n",
-    "pub fn dr21_flow_and_search(opt_in: i32?, seed_in: i32) -> i32 {\n" ++
+    "pub fn dr21_flow_and_search(opt_in: i32?, seed_in: i32): i32 {\n" ++
         "    let base_val: i32 = opt_in orelse return 5;\n" ++
         "    let bonus_val: i32 = if (cand_opt := opt_in) is .Some(inner_val) and (shifted_val := inner_val + 2) > 3 {\n" ++
         "        let _keep = cand_opt;\n" ++
@@ -121,16 +121,16 @@ const PHASE5_SEED_ITEMS = [_][]const u8{
         "    let head_sub: &[i32] = nums[..$ - 1];\n" ++
         "    var idx_acc: i32 = nums[$ - 1] + head_sub[$ - 1];\n" ++
         "    for item_val, item_idx in nums {\n" ++
-        "        idx_acc = idx_acc + item_val + (item_idx as i32);\n" ++
+        "        idx_acc += item_val + (item_idx as i32);\n" ++
         "    }\n" ++
-        "    let found_val: i32 = search: for item_val, item_idx in nums {\n" ++
+        "    let found_val: i32 = ^search for item_val, item_idx in nums {\n" ++
         "        if item_val > 8 {\n" ++
-        "            break :search item_val + (item_idx as i32);\n" ++
+        "            break ^search item_val + (item_idx as i32);\n" ++
         "        }\n" ++
         "    } orelse 2;\n" ++
         "    return idx_acc + found_val;\n" ++
         "}\n",
-    "pub fn dr21_scoped_context() -> i64 {\n" ++
+    "pub fn dr21_scoped_context(): i64 {\n" ++
         "    let local_flag: u64 = 9;\n" ++
         "    let local_tok = CancelToken { flag_ptr: &raw local_flag };\n" ++
         "    return with context.cancel_token = local_tok {\n" ++
@@ -142,7 +142,7 @@ const PHASE5_SEED_ITEMS = [_][]const u8{
     "pub fn consume_fault_into(fault_in: own IoFault, out_code: &out i32, /) {\n" ++
         "    out_code.* = fault_in.code + (b'A' as i32);\n" ++
         "}\n" ++
-        "pub fn dr22_mvs_fsm_and_swap(flag: bool) -> i32 {\n" ++
+        "pub fn dr22_mvs_fsm_and_swap(flag: bool): i32 {\n" ++
         "    enum FsmStep: u8 { Start = 0, Advance = 1, Done = 2 }\n" ++
         "    let fault = IoFault { code: 6_i32 };\n" ++
         "    var out_v: i32;\n" ++
@@ -153,9 +153,9 @@ const PHASE5_SEED_ITEMS = [_][]const u8{
         "    var swap_b: i32 = pt_next.y + (flag as i32) + (b\"ok\".len() as i32);\n" ++
         "    (swap_a, swap_b) = (swap_b, swap_a);\n" ++
         "    let raw_p: *i32 = &raw swap_a;\n" ++
-        "    let fsm_bonus: i32 = fsm: match FsmStep.Start {\n" ++
-        "        .Start => continue :fsm .Advance,\n" ++
-        "        .Advance => continue :fsm .Done,\n" ++
+        "    let fsm_bonus: i32 = ^fsm match FsmStep.Start {\n" ++
+        "        .Start => continue ^fsm .Advance,\n" ++
+        "        .Advance => continue ^fsm .Done,\n" ++
         "        .Done => (FsmStep.Done as u8 as i32),\n" ++
         "    };\n" ++
         "    return unsafe { raw_p.* } + swap_b + fsm_bonus;\n" ++
@@ -164,17 +164,17 @@ const PHASE5_SEED_ITEMS = [_][]const u8{
 
 /// Deliberately malformed, poison-typed, or error-triggering snippets for fault-tolerance fuzzing.
 const PHASE5_MUTATION_SNIPPETS = [_][]const u8{
-    "pub fn syntax_hole_fn(seed: i32) -> i32 { let broken: = ; return broken + seed; }\n",
-    "pub fn mismatched_pipe(seed: i32) -> bool { return seed |> scale_pipe(3); }\n",
-    "pub fn non_exhaustive_bool(flag: bool) -> i32 { return match flag { true => 10 }; }\n",
-    "pub fn invalid_try_context(is_ok: bool) -> i32 { return fetch_checked(is_ok)?; }\n",
-    "pub bit_field BrokenBits : u16 { pub flag: bool | 1, pub tiny: u8 | 4 }\n",
-    "pub fn conflicting_number_args(left: i32, right: i64) -> i32 { return generic_mix(left, right); }\n",
-    "pub fn unresolved_ident_use(val: i32) -> i32 { return missing_callee(val) + unknown_var; }\n",
-    "pub fn bad_outer_dollar() -> usize = $;\n",
-    "pub fn bad_or_walrus(flag: bool) -> i32 { if flag or (leaked_v := 4) > 0 { return leaked_v; } return 0; }\n",
-    "pub fn bad_named_order() -> i32 = affine_default(scale: 2, 5);\n",
-    "pub fn bad_rng_override() -> i32 { return with context.rng_seed = 7 { 1 }; }\n",
+    "pub fn syntax_hole_fn(seed: i32): i32 { let broken: = ; return broken + seed; }\n",
+    "pub fn mismatched_pipe(seed: i32): bool { return scale_pipe(seed, 3); }\n",
+    "pub fn non_exhaustive_bool(flag: bool): i32 { return match flag { true => 10 }; }\n",
+    "pub fn invalid_try_context(is_ok: bool): i32 { return fetch_checked(is_ok)?; }\n",
+    "pub bit_field BrokenBits: u16 { pub flag: bool | 1, pub tiny: u8 | 4 }\n",
+    "pub fn conflicting_number_args(left: i32, right: i64): i32 { return generic_mix(left, right); }\n",
+    "pub fn unresolved_ident_use(val: i32): i32 { return missing_callee(val) + unknown_var; }\n",
+    "pub fn bad_outer_dollar(): usize => $;\n",
+    "pub fn bad_or_walrus(flag: bool): i32 { if flag or (leaked_v := 4) > 0 { return leaked_v; } return 0; }\n",
+    "pub fn bad_named_order(): i32 => affine_default(scale: 2, 5);\n",
+    "pub fn bad_rng_override(): i32 { return with context.rng_seed = 7 { 1 }; }\n",
 };
 
 /// `const` initializer variants for Stage 12 `evalComptimeDef` Early Cutoff & backdating parity.
@@ -197,8 +197,8 @@ const INCREMENTAL_WORKER_VARIANTS = [_][]const u8{
         "    for item_val, item_idx in lanes {\n" ++
         "        total += item_val + (item_idx as i64);\n" ++
         "    }\n" ++
-        "    let hit_val: i64 = search: for item_val, item_idx in lanes {\n" ++
-        "        if item_val > 10 { break :search item_val + (item_idx as i64); }\n" ++
+        "    let hit_val: i64 = ^search for item_val, item_idx in lanes {\n" ++
+        "        if item_val > 10 { break ^search item_val + (item_idx as i64); }\n" ++
         "    } orelse 3;\n" ++
         "    return mix_generic(total, hit_val);\n",
     "    let opt_num: i64? = if input_val > 0 => .Some(input_val) else .None;\n" ++
@@ -259,20 +259,20 @@ fn generateWellTypedDifferentialProgram(
         "pub struct AccPair {\n    pub left: i64,\n    pub right: i64,\n}\n" ++
             "pub enum StepMode {\n    Idle,\n    Shift(i64),\n    Scale(i64),\n}\n" ++
             "@derive(Copy, Equatable)\npub enum FsmPhase: u8 {\n    Init = 0,\n    Next = 1,\n    Done = 2,\n}\n" ++
-            "pub fn bump_defer_log(slot: &mut i64, delta: i64) {\n    slot.* = slot.* + delta;\n}\n" ++
+            "pub fn bump_defer_log(slot: &mut i64, delta: i64) {\n    slot.* += delta;\n}\n" ++
             "pub fn write_out_slot(dst: &out i64, val_in: i64, /) {\n    dst.* = val_in + (b'B' as i64);\n}\n" ++
-            "pub fn generic_combine(lhs: Number, rhs: Number) -> Number = lhs + rhs;\n" ++
-            "pub fn opt_probe(raw_seed: i64, thresh: i64) -> i64? {\n" ++
+            "pub fn generic_combine(lhs: Number, rhs: Number): Number => lhs + rhs;\n" ++
+            "pub fn opt_probe(raw_seed: i64, thresh: i64): i64? {\n" ++
             "    if raw_seed > thresh { return .Some((raw_seed & 31) + 4); }\n" ++
             "    return .None;\n" ++
             "}\n" ++
-            "pub fn unwrap_or_early(opt_in: i64?, fallback_ret: i64) -> i64 {\n" ++
+            "pub fn unwrap_or_early(opt_in: i64?, fallback_ret: i64): i64 {\n" ++
             "    let core_val: i64 = opt_in orelse return fallback_ret;\n" ++
             "    return core_val + 5;\n" ++
             "}\n",
     );
 
-    // [1] Emit `= expr;` single-expression helper & dependent-default function:
+    // [1] Emit `=> expr;` single-expression helper & dependent-default function:
     const inline_expr = switch (inline_op_choice) {
         0 => "(val + delta) ^ 5",
         1 => "(val - delta) | 3",
@@ -286,8 +286,8 @@ fn generateWellTypedDifferentialProgram(
         allocator,
         try std.fmt.bufPrint(
             &helper_buf,
-            "pub fn inline_step(val: i64, delta: i64 = 3) -> i64 = {s};\n" ++
-                "pub fn affine_window(lhs_val: i64, mid_val: i64 = lhs_val + {d}, scale_val: i64 = 2) -> i64 =\n" ++
+            "pub fn inline_step(val: i64, delta: i64 = 3): i64 => {s};\n" ++
+                "pub fn affine_window(lhs_val: i64, mid_val: i64 = lhs_val + {d}, scale_val: i64 = 2): i64 =>\n" ++
                 "    (lhs_val & 63) * scale_val + mid_val;\n",
             .{ inline_expr, default_bias },
         ),
@@ -299,7 +299,7 @@ fn generateWellTypedDifferentialProgram(
         allocator,
         try std.fmt.bufPrint(
             &worker_buf,
-            "pub fn run_mode_worker(mode: StepMode, audit_log: &mut i64) -> i64 {{\n" ++
+            "pub fn run_mode_worker(mode: StepMode, audit_log: &mut i64): i64 {{\n" ++
                 "    defer bump_defer_log(audit_log, {d});\n" ++
                 "    return match mode {{\n" ++
                 "        .Idle => 1,\n" ++
@@ -311,7 +311,7 @@ fn generateWellTypedDifferentialProgram(
         ),
     );
 
-    // [3] Emit `entry_main(seed: i64) -> i64` exercising `DR-21` `is`, `:=`, `orelse`, `$`, `for`, `search:`, & `with`:
+    // [3] Emit `entry_main(seed: i64): i64` exercising `is`, `:=`, `orelse`, `$`, `for`, `^search`, & `with`:
     const final_tail = if (is_overflow_probe)
         "    _ = dr21_total;\n    let max_pos: i64 = 9223372036854775806;\n    return max_pos + (safe_seed & 7);\n}\n"
     else
@@ -322,7 +322,7 @@ fn generateWellTypedDifferentialProgram(
         allocator,
         try std.fmt.bufPrint(
             &main_buf,
-            "pub fn entry_main(seed: i64) -> i64 {{\n" ++
+            "pub fn entry_main(seed: i64): i64 {{\n" ++
                 "    let safe_seed: i64 = (seed & 31) + 1_i64;\n" ++
                 "    let two_i64: i64 = 2_i64;\n" ++
                 "    var pair = AccPair {{ left: safe_seed, right: {d} }};\n" ++
@@ -338,7 +338,7 @@ fn generateWellTypedDifferentialProgram(
                 "        iter_idx += 1;\n" ++
                 "    }}\n" ++
                 "    for step_num in 0..{d} {{\n" ++
-                "        pair.right = pair.right + (step_num as i64);\n" ++
+                "        pair.right += (step_num as i64);\n" ++
                 "    }}\n" ++
                 "    let spread_pair = AccPair {{ left: pair.left + 1, ..pair }};\n" ++
                 "    (pair.left, pair.right) = (spread_pair.right, spread_pair.left);\n" ++
@@ -346,15 +346,15 @@ fn generateWellTypedDifferentialProgram(
                 "    write_out_slot(&out out_slot_val, safe_seed);\n" ++
                 "    let raw_left_ptr: *i64 = &raw pair.left;\n" ++
                 "    let raw_read_val: i64 = unsafe {{ raw_left_ptr.* }};\n" ++
-                "    let fsm_term: i64 = fsm: match FsmPhase.Init {{\n" ++
-                "        .Init => continue :fsm .Next,\n" ++
-                "        .Next => continue :fsm .Done,\n" ++
+                "    let fsm_term: i64 = ^fsm match FsmPhase.Init {{\n" ++
+                "        .Init => continue ^fsm .Next,\n" ++
+                "        .Next => continue ^fsm .Done,\n" ++
                 "        .Done => (FsmPhase.Done as u8 as i64) + ((safe_seed > 2) as i64),\n" ++
                 "    }};\n" ++
                 "    let matched: i64 = match safe_seed {{\n" ++
                 "        0..=4 => pair.left + 3,\n" ++
                 "        5 | 6 | 7 => pair.right + 5,\n" ++
-                "        other if other > {d} => inline_step(other, 1),\n" ++
+                "        other where other > {d} => inline_step(other, 1),\n" ++
                 "        _ => generic_combine(pair.left, two_i64),\n" ++
                 "    }};\n" ++
                 "    var audit_acc: i64 = 0;\n" ++
@@ -378,11 +378,11 @@ fn generateWellTypedDifferentialProgram(
                 "    let trimmed_lanes: &[i64] = lane_arr[..$ - 1];\n" ++
                 "    var indexed_sum: i64 = lane_arr[$ - 1] + trimmed_lanes[$ - 1];\n" ++
                 "    for lane_item, lane_idx in lane_arr {{\n" ++
-                "        indexed_sum = indexed_sum + lane_item + (lane_idx as i64);\n" ++
+                "        indexed_sum += lane_item + (lane_idx as i64);\n" ++
                 "    }}\n" ++
-                "    let search_val: i64 = search: for lane_item, lane_idx in lane_arr {{\n" ++
+                "    let search_val: i64 = ^search for lane_item, lane_idx in lane_arr {{\n" ++
                 "        if lane_item > {d} {{\n" ++
-                "            break :search lane_item + (lane_idx as i64);\n" ++
+                "            break ^search lane_item + (lane_idx as i64);\n" ++
                 "        }}\n" ++
                 "    }} orelse 7;\n" ++
                 "    let named_val: i64 = affine_window(safe_seed) + affine_window(scale_val: 3, lhs_val: safe_seed, mid_val: 4);\n" ++
@@ -469,9 +469,9 @@ fn buildIncrementalPhase5Module(
     try builder.appendSlice(allocator, INCREMENTAL_CONST_VARIANTS[const_choice]);
     try builder.appendSlice(
         allocator,
-        "pub fn mix_generic(lhs: Number, rhs: Number) -> Number = lhs + rhs;\n\n" ++
-            "pub fn add_offset(val: i64, offset: i64 = val + 2) -> i64 = val + offset;\n\n" ++
-            "pub fn ct_dr21_probe(seed_val: i64) -> i64 {\n" ++
+        "pub fn mix_generic(lhs: Number, rhs: Number): Number => lhs + rhs;\n\n" ++
+            "pub fn add_offset(val: i64, offset: i64 = val + 2): i64 => val + offset;\n\n" ++
+            "pub fn ct_dr21_probe(seed_val: i64): i64 {\n" ++
             "    let nums: [i64; 3] = [seed_val, seed_val + 4, (seed_val << 2) + 5];\n" ++
             "    return nums[$ - 1];\n" ++
             "}\n\n",
@@ -484,7 +484,7 @@ fn buildIncrementalPhase5Module(
             allocator,
             try std.fmt.bufPrint(
                 &hdr_buf,
-                "pub fn worker_{d}(input_val: i64) -> i64 {{\n",
+                "pub fn worker_{d}(input_val: i64): i64 {{\n",
                 .{worker_idx},
             ),
         );

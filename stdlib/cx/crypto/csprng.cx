@@ -1,0 +1,251 @@
+/# Reactor-Routed Cryptographically Secure Random Byte Generator (`cx.crypto.csprng`)
+/#
+/# Routes entropy fills through `context.reactor` (`ReactorVTable.fill_rng`) for deterministic
+/# `--sim` replay before falling back to OS kernel CSPRNG syscalls (`getrandom`, `CCRandomGenerateBytes`, `BCryptGenRandom`, `random_get`).
+
+use core/async.{Reactor, ReactorCtx};
+
+use ../crypto.CryptoError;
+
+// ---------------------------------------- TYPES ----------------------------------------
+/| Typed C-ABI callback overlay reading slot 2 (`fill_rng`) of `ReactorVTable`.
+@repr(C)
+struct RngReactorSlots {
+    /| Unused `monotonic_ns` slot (`word 0`).
+    monotonic_ns: usize,
+    /| Unused `wall_epoch_ns` slot (`word 1`).
+    wall_epoch_ns: usize,
+    /| Optional C-ABI `fill_rng(ctx, out_ptr, out_len): i32` hook (`word 2`).
+    fill_rng: (extern "C" fn(*mut opaque, *mut u8, usize): i32)?,
+}
+
+// -------------------------------------- INTERNALS --------------------------------------
+/| Extracts the positive Linux `errno` code from a failed `syscall` / `read` return value `sys_rc < 0`.
+@cfg(target.os == "linux")
+fn extract_linux_errno(sys_rc: isize, /): i32 {
+    if sys_rc == -1_isize {
+        let errno_ptr: *mut i32 = unsafe {
+            core.sys.linux.linux_errno_location()
+        };
+        if not errno_ptr.is_null() {
+            let tls_errno: i32 = unsafe {
+                errno_ptr.*
+            };
+            if tls_errno > 0_i32 {
+                return tls_errno;
+            }
+        }
+        return core.sys.linux.EIO;
+    }
+    if sys_rc < 0_isize and sys_rc >= -4095_isize {
+        return (-sys_rc) as i32;
+    }
+    core.sys.linux.EIO
+}
+
+/| Fills `dst[start_offset..]` from `/dev/urandom` (`O_RDONLY | O_CLOEXEC`) on legacy `ENOSYS` kernels.
+@cfg(target.os == "linux")
+fn fill_from_dev_urandom(dst: &mut [u8], start_offset: usize, /): unit!CryptoError {
+    let urandom_fd: i32 = loop {
+        let opened_fd: i32 = unsafe {
+            core.sys.linux.linux_openat_mode(
+                core.sys.linux.AT_FDCWD,
+                b"/dev/urandom\0".as_ptr(),
+                core.sys.linux.O_RDONLY | core.sys.linux.O_CLOEXEC,
+                0_u32,
+            )
+        };
+        if opened_fd >= 0_i32 {
+            break opened_fd;
+        }
+        if extract_linux_errno(opened_fd as isize) == core.sys.linux.EINTR {
+            continue;
+        }
+        return .Err(.EntropyUnavailable);
+    };
+    defer {
+        _ = unsafe {
+            core.sys.linux.linux_close(urandom_fd)
+        };
+    }
+    let base_ptr: *mut u8 = dst.as_mut_ptr();
+    var offset: usize = start_offset;
+    while offset < dst.len() {
+        let read_rc: isize = unsafe {
+            core.sys.linux.linux_posix_read(
+                urandom_fd,
+                base_ptr.add(offset),
+                dst.len() - offset,
+            )
+        };
+        if read_rc > 0_isize {
+            offset += read_rc as usize;
+        } else if read_rc < 0_isize and extract_linux_errno(read_rc) == core.sys.linux.EINTR {
+            continue;
+        } else {
+            return .Err(.EntropyUnavailable);
+        }
+    }
+    .Ok(())
+}
+
+/| Fills `out` via `linux_sys_getrandom`, retrying `EINTR` and falling back to `/dev/urandom` on `ENOSYS`.
+@cfg(target.os == "linux")
+fn os_fill_platform(out: &mut [u8], /): unit!CryptoError {
+    let base_ptr: *mut u8 = out.as_mut_ptr();
+    var offset: usize = 0;
+    while offset < out.len() {
+        let sys_rc: isize = unsafe {
+            core.sys.linux.linux_sys_getrandom(
+                base_ptr.add(offset),
+                out.len() - offset,
+                0_u32,
+            )
+        };
+        if sys_rc > 0_isize {
+            offset += sys_rc as usize;
+        } else if sys_rc < 0_isize {
+            let err_code: i32 = extract_linux_errno(sys_rc);
+            if err_code == core.sys.linux.EINTR {
+                continue;
+            } else if err_code == core.sys.linux.ENOSYS {
+                return fill_from_dev_urandom(out, offset);
+            } else {
+                return .Err(.EntropyUnavailable);
+            }
+        } else {
+            return .Err(.EntropyUnavailable);
+        }
+    }
+    .Ok(())
+}
+
+/| Fills `out` via Darwin `getentropy` in `<= 256 B` chunks.
+@cfg(target.os == "macos")
+fn os_fill_platform(out: &mut [u8], /): unit!CryptoError {
+    let base_ptr: *mut u8 = out.as_mut_ptr();
+    var offset: usize = 0;
+    while offset < out.len() {
+        let rem: usize = out.len() - offset;
+        let chunk_len: usize = if rem > 256 => 256 else rem;
+        let rc: i32 = unsafe {
+            core.sys.macos.darwin_getentropy(base_ptr.add(offset), chunk_len)
+        };
+        if rc != 0 {
+            return .Err(.EntropyUnavailable);
+        }
+        offset += chunk_len;
+    }
+    .Ok(())
+}
+
+/| Fills `out` via Windows CNG `BCryptGenRandom` (`BCRYPT_USE_SYSTEM_PREFERRED_RNG`) in `<= 65_536 B` chunks.
+@cfg(target.os == "windows")
+fn os_fill_platform(out: &mut [u8], /): unit!CryptoError {
+    let base_ptr: *mut u8 = out.as_mut_ptr();
+    var offset: usize = 0;
+    while offset < out.len() {
+        let rem: usize = out.len() - offset;
+        let chunk_len: usize = if rem > 65_536 => 65_536 else rem;
+        let status: i32 = unsafe {
+            core.sys.windows.win32_bcrypt_gen_random(
+                @default_init[*mut opaque](),
+                base_ptr.add(offset),
+                chunk_len as u32,
+                core.sys.windows.BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status < 0 {
+            return .Err(.EntropyUnavailable);
+        }
+        offset += chunk_len;
+    }
+    .Ok(())
+}
+
+/| Fills `out` via WASI Preview 1 `random_get` (`WASI_ERRNO_SUCCESS == 0`) in `<= 65_536 B` chunks.
+@cfg(target.os == "wasi")
+fn os_fill_platform(out: &mut [u8], /): unit!CryptoError {
+    let base_ptr: *mut u8 = out.as_mut_ptr();
+    var offset: usize = 0;
+    while offset < out.len() {
+        let rem: usize = out.len() - offset;
+        let chunk_len: usize = if rem > 65_536 => 65_536 else rem;
+        let errno_rc: u16 = unsafe {
+            core.sys.wasi.wasi_random_get(base_ptr.add(offset), chunk_len)
+        };
+        if errno_rc != core.sys.wasi.WASI_ERRNO_SUCCESS {
+            return .Err(.EntropyUnavailable);
+        }
+        offset += chunk_len;
+    }
+    .Ok(())
+}
+
+/| Returns `.Err(.EntropyUnavailable)` on freestanding targets without an OS kernel RNG.
+@cfg(target.os == "freestanding")
+fn os_fill_platform(out: &mut [u8], /): unit!CryptoError {
+    _ = out;
+    .Err(.EntropyUnavailable)
+}
+
+// ------------------------------------- PUBLIC API --------------------------------------
+/| Fills `out` via `context.reactor` `fill_rng` (`0` → ok, `-2` → OS fallback, else error) or OS CSPRNG.
+@std_cap_boundary(emits: [entropy], clears: [
+    ffi,
+    unsafe_op,
+    indirect_opaque,
+    alloc,
+    may_panic,
+    blocking_sync,
+])
+@no_alloc @no_panic
+pub fn fill(out: &mut [u8], /): unit!CryptoError {
+    let reactor_handle: Reactor = context.reactor;
+    let slots_ptr = reactor_handle.vtable as *RngReactorSlots;
+    if not slots_ptr.is_null() {
+        let maybe_cb: (extern "C" fn(*mut opaque, *mut u8, usize): i32)? = unsafe {
+            slots_ptr.*.fill_rng
+        };
+        if maybe_cb is .Some(fill_cb) {
+            let reactor_ctx: ReactorCtx = context.reactor_ctx;
+            let rc: i32 = unsafe {
+                fill_cb(reactor_ctx.state, out.as_mut_ptr(), out.len())
+            };
+            if rc == 0 {
+                return .Ok(());
+            }
+            if rc != -2 {
+                return .Err(.EntropyUnavailable);
+            }
+        }
+    }
+    if out.is_empty() {
+        return .Ok(());
+    }
+    os_fill_platform(out)
+}
+
+/| Generates 32 cryptographically secure random bytes.
+@no_alloc @no_panic
+pub fn bytes32(): [u8; 32]!CryptoError {
+    var out: [u8; 32] = [0; 32];
+    fill(&mut out)?;
+    .Ok(out)
+}
+
+/| Generates 16 cryptographically secure random bytes.
+@no_alloc @no_panic
+pub fn bytes16(): [u8; 16]!CryptoError {
+    var out: [u8; 16] = [0; 16];
+    fill(&mut out)?;
+    .Ok(out)
+}
+
+/| Generates a 64-bit cryptographically secure random unsigned integer.
+@no_alloc @no_panic
+pub fn next_u64(): u64!CryptoError {
+    var raw: [u8; 8] = [0; 8];
+    fill(&mut raw)?;
+    .Ok(@from_le_bytes[u64](raw))
+}

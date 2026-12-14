@@ -1,9 +1,10 @@
 //! Phase 11.1 (`STD-01` Step 2) Standard Library & Stage-0 Seam Verification Suite
 //!
 //! Verifies all Phase 11.1 (`STD-01` Step 2) compiler seams and `stdlib/cx/` invariants:
-//! - All 5 `stdlib/cx/{mod,mem,math,col,str}.cx` files satisfy `< 150` column limits, canonical
-//!   90-char / 65-char centered dividers, `corex fmt` idempotency, zero blanket `@allow` suppressors,
-//!   canonical `pub fn expm1`, and zero errors/warnings under `mir_sast` on host and `wasm32-wasi`.
+//! - All 39 `stdlib/cx/**/*.cx` files (including `stdlib/cx/{lib,mem,math,col,str}.cx`) satisfy
+//!   `< 150` column limits, canonical 90-char / 65-char centered dividers, `corex fmt` idempotency,
+//!   zero blanket `@allow` suppressors, canonical `pub fn expm1`, and zero errors/warnings under
+//!   `mir_sast` on host and `wasm32-wasi`.
 //! - Fat-slice reference representation (`&[T]` / `&mut [T]` == `16 B` on 64-bit, `8 B` on `wasm32`,
 //!   `&[T]? == 16 B` / `8 B` via `.zero_ptr` niche, while `& &[T]` and `&str` remain thin pointers).
 //! - Demand-driven `.std_core` body compilation (`collectActiveModuleDefIds`) and negative safety
@@ -22,50 +23,18 @@ const DiagnosticSink = corex.DiagnosticSink;
 const DiagnosticCode = corex.DiagnosticCode;
 const TargetSpec = corex.TargetSpec;
 const TypeLayoutResolver = corex.TypeLayoutResolver;
+const VfsSourceMap = corex.VfsSourceMap;
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Canonical Stage-1 `core` source file paths in deterministic module order (`14` files).
-const CORE_MODULE_PATHS = [_][]const u8{
-    "core/root.cx",
-    "core/primitives.cx",
-    "core/mem.cx",
-    "core/atomic.cx",
-    "core/simd.cx",
-    "core/panic.cx",
-    "core/runtime.cx",
-    "core/sys/mod.cx",
-    "core/sys/linux.cx",
-    "core/sys/macos.cx",
-    "core/sys/windows.cx",
-    "core/sys/wasi.cx",
-    "core/ffi.cx",
-    "core/async.cx",
-};
+/// Canonical `core/` (`0..14`) and `stdlib/cx/` (`14..53`) module paths (`53` files).
+const STD_CORE_MODULES = corex.query_db.STD_CORE_CANONICAL_MODULES;
 
-/// Canonical mounted `stdlib/cx/` source file paths (`20` files).
-const CX_STDLIB_PATHS = [_][]const u8{
-    "stdlib/cx/mod.cx",
-    "stdlib/cx/mem.cx",
-    "stdlib/cx/math.cx",
-    "stdlib/cx/col.cx",
-    "stdlib/cx/str.cx",
-    "stdlib/cx/io.cx",
-    "stdlib/cx/path.cx",
-    "stdlib/cx/time.cx",
-    "stdlib/cx/env.cx",
-    "stdlib/cx/fs.cx",
-    "stdlib/cx/process.cx",
-    "stdlib/cx/async.cx",
-    "stdlib/cx/crypto.cx",
-    "stdlib/cx/http.cx",
-    "stdlib/cx/net.cx",
-    "stdlib/cx/sync.cx",
-    "stdlib/cx/bench.cx",
-    "stdlib/cx/cli.cx",
-    "stdlib/cx/serde.cx",
-    "stdlib/cx/test.cx",
-};
+/// Number of `core/` kernel files at the prefix of `STD_CORE_MODULES`.
+const CORE_MODULE_COUNT: usize = 14;
+
+/// Number of `stdlib/cx/` files in `STD_CORE_MODULES[CORE_MODULE_COUNT..]`.
+const CX_MODULE_COUNT: usize = STD_CORE_MODULES.len - CORE_MODULE_COUNT;
 
 // -------------------------------------- INTERNALS --------------------------------------
 
@@ -120,56 +89,20 @@ fn verifyCxStyleAndDividers(cx_path: []const u8, normalized_source: []const u8) 
     }
 }
 
-/// Mounts all `core/**/*.cx` and `stdlib/cx/*.cx` files into `db` as `.std_core` and returns the 5 `cx` `FileId`s.
+/// Mounts all `core/` and `stdlib/cx/` canonical modules into `db` via `vfs_map` and returns the `39` `cx` `FileId`s.
 fn mountStdCoreAndCxIntoDb(
     allocator: std.mem.Allocator,
     io: std.Io,
     db: *CompilerDb,
+    vfs_map: *VfsSourceMap,
     base_file_id: u32,
-) ![CX_STDLIB_PATHS.len]FileId {
-    var core_fids: [CORE_MODULE_PATHS.len]FileId = undefined;
-    for (CORE_MODULE_PATHS, 0..) |mod_path, i| {
+) ![CX_MODULE_COUNT]FileId {
+    var all_fids: [STD_CORE_MODULES.len]FileId = undefined;
+    var cx_fids: [CX_MODULE_COUNT]FileId = undefined;
+    for (STD_CORE_MODULES, 0..) |mod_path, i| {
         const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
             io,
             mod_path,
-            allocator,
-            .limited(2 * 1024 * 1024),
-        );
-        defer allocator.free(raw_bytes);
-        const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
-        defer allocator.free(norm_bytes);
-
-        const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(i)));
-        core_fids[i] = fid;
-        try db.setFilePackageId(fid, .std_core);
-        try db.setFilePath(fid, mod_path);
-        _ = try db.setInput(fid, norm_bytes, .high);
-    }
-
-    const core_root_fid = core_fids[0];
-    try db.registerRootModule("core", core_root_fid);
-    try db.bindExternalModule(core_root_fid, "primitives", core_fids[1]);
-    try db.bindExternalModule(core_root_fid, "mem", core_fids[2]);
-    try db.bindExternalModule(core_root_fid, "atomic", core_fids[3]);
-    try db.bindExternalModule(core_root_fid, "simd", core_fids[4]);
-    try db.bindExternalModule(core_root_fid, "panic", core_fids[5]);
-    try db.bindExternalModule(core_root_fid, "runtime", core_fids[6]);
-    try db.bindExternalModule(core_root_fid, "sys", core_fids[7]);
-    try db.bindExternalModule(core_root_fid, "ffi", core_fids[12]);
-    try db.bindExternalModule(core_root_fid, "async", core_fids[13]);
-
-    const sys_mod_fid = core_fids[7];
-    try db.bindExternalModule(sys_mod_fid, "linux", core_fids[8]);
-    try db.bindExternalModule(sys_mod_fid, "macos", core_fids[9]);
-    try db.bindExternalModule(sys_mod_fid, "windows", core_fids[10]);
-    try db.bindExternalModule(sys_mod_fid, "wasi", core_fids[11]);
-
-    const cx_base = base_file_id + @as(u32, CORE_MODULE_PATHS.len);
-    var cx_fids: [CX_STDLIB_PATHS.len]FileId = undefined;
-    for (CX_STDLIB_PATHS, 0..) |cx_path, i| {
-        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
-            io,
-            cx_path,
             allocator,
             .limited(4 * 1024 * 1024),
         );
@@ -177,37 +110,53 @@ fn mountStdCoreAndCxIntoDb(
         const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
         defer allocator.free(norm_bytes);
 
-        const fid = FileId.fromInt(cx_base + @as(u32, @intCast(i)));
-        cx_fids[i] = fid;
+        const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(i)));
+        all_fids[i] = fid;
         try db.setFilePackageId(fid, .std_core);
-        try db.setFilePath(fid, cx_path);
+        if (i < CORE_MODULE_COUNT) {
+            try db.symbol_table.markCoreKernelFile(fid);
+        } else {
+            cx_fids[i - CORE_MODULE_COUNT] = fid;
+        }
+        try db.setFilePath(fid, mod_path);
         _ = try db.setInput(fid, norm_bytes, .high);
     }
 
-    const cx_mod_fid = cx_fids[0];
-    try db.registerRootModule("cx", cx_mod_fid);
-    try db.registerCxStdlibPreludeRoot(cx_mod_fid);
-    try db.bindExternalModule(cx_mod_fid, "mem", cx_fids[1]);
-    try db.bindExternalModule(cx_mod_fid, "math", cx_fids[2]);
-    try db.bindExternalModule(cx_mod_fid, "col", cx_fids[3]);
-    try db.bindExternalModule(cx_mod_fid, "str", cx_fids[4]);
-    try db.bindExternalModule(cx_mod_fid, "io", cx_fids[5]);
-    try db.bindExternalModule(cx_mod_fid, "path", cx_fids[6]);
-    try db.bindExternalModule(cx_mod_fid, "time", cx_fids[7]);
-    try db.bindExternalModule(cx_mod_fid, "env", cx_fids[8]);
-    try db.bindExternalModule(cx_mod_fid, "fs", cx_fids[9]);
-    try db.bindExternalModule(cx_mod_fid, "process", cx_fids[10]);
-    try db.bindExternalModule(cx_mod_fid, "async", cx_fids[11]);
-    try db.bindExternalModule(cx_mod_fid, "crypto", cx_fids[12]);
-    try db.bindExternalModule(cx_mod_fid, "http", cx_fids[13]);
-    try db.bindExternalModule(cx_mod_fid, "net", cx_fids[14]);
-    try db.bindExternalModule(cx_mod_fid, "sync", cx_fids[15]);
-    try db.bindExternalModule(cx_mod_fid, "bench", cx_fids[16]);
-    try db.bindExternalModule(cx_mod_fid, "cli", cx_fids[17]);
-    try db.bindExternalModule(cx_mod_fid, "serde", cx_fids[18]);
-    try db.bindExternalModule(cx_mod_fid, "test", cx_fids[19]);
+    const core_root_fid = all_fids[0];
+    const cx_root_fid = all_fids[CORE_MODULE_COUNT];
+    try db.registerRootModule("core", core_root_fid);
+    try db.registerRootModule("cx", cx_root_fid);
+    try db.registerCxStdlibPreludeRoot(cx_root_fid);
+    try db.discoverAndMountReachableUseGraph(&all_fids, .{
+        .io = null,
+        .vfs_map = vfs_map,
+        .default_durability = .high,
+    });
+    for (all_fids) |fid| {
+        _ = try db.parseCst(fid);
+    }
+    for (all_fids) |fid| {
+        _ = try db.resolveSignatures(fid);
+    }
 
     return cx_fids;
+}
+
+/// Mounts a user `.cx` test buffer at `path` into `db` and discovers its reachable `use` graph.
+fn mountUserSourceIntoDb(
+    io: std.Io,
+    db: *CompilerDb,
+    vfs_map: *VfsSourceMap,
+    fid: FileId,
+    path: []const u8,
+    source: []const u8,
+) !void {
+    try db.setFilePath(fid, path);
+    _ = try db.setInput(fid, source, .low);
+    try db.discoverAndMountReachableUseGraph(&.{fid}, .{
+        .io = io,
+        .vfs_map = vfs_map,
+    });
 }
 
 /// Collects all frontend, body, and SAST diagnostics for `fid` into `out_sink`.
@@ -255,7 +204,7 @@ test "test_step2_stdlib_cx_files_format_style_and_sast_strict_clean" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    for (CX_STDLIB_PATHS, 0..) |cx_path, i| {
+    for (STD_CORE_MODULES[CORE_MODULE_COUNT..], 0..) |cx_path, i| {
         const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
             io,
             cx_path,
@@ -293,8 +242,10 @@ test "test_step2_stdlib_cx_files_format_style_and_sast_strict_clean" {
     for (targets) |target_spec| {
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
         db.setTargetSpec(target_spec);
-        const cx_fids = try mountStdCoreAndCxIntoDb(allocator, io, &db, 10);
+        const cx_fids = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 10);
 
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();
@@ -315,10 +266,10 @@ test "test_step2_slice_ref_fat_layout_demand_driven_std_core_and_negative_safety
     // [1] Fat-slice `&[u8]` / `&[u8]?` (`16 B` / `8 B`) vs thin `& &[u8]` / `&str` (`8 B` / `4 B`):
     {
         const layout_src =
-            "pub fn probe_slice_ref(val: &[u8]) -> &[u8] { return val; }\n" ++
-            "pub fn probe_opt_slice_ref() -> &[u8]? { return .None; }\n" ++
-            "pub fn probe_nested_ref(val: & &[u8]) -> & &[u8] { return val; }\n" ++
-            "pub fn probe_str_ref(val: &str) -> &str { return val; }\n";
+            "pub fn probe_slice_ref(val: &[u8]): &[u8] { return val; }\n" ++
+            "pub fn probe_opt_slice_ref(): &[u8]? { return .None; }\n" ++
+            "pub fn probe_nested_ref(val: & &[u8]): & &[u8] { return val; }\n" ++
+            "pub fn probe_str_ref(val: &str): &str { return val; }\n";
         const targets = [_]struct { spec: TargetSpec, ptr_bytes: u64 }{
             .{ .spec = TargetSpec.X86_64_LINUX, .ptr_bytes = 8 },
             .{ .spec = TargetSpec.WASM32_WASI, .ptr_bytes = 4 },
@@ -358,17 +309,19 @@ test "test_step2_slice_ref_fat_layout_demand_driven_std_core_and_negative_safety
     {
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
         db.setTargetSpec(TargetSpec.host());
-        const cx_fids = try mountStdCoreAndCxIntoDb(allocator, io, &db, 10);
+        const cx_fids = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 10);
 
         const tiny_src =
-            "pub fn main() -> i32 {\n" ++
+            "pub fn main(): i32 {\n" ++
             "    var vals = Vec[u32].new();\n" ++
             "    vals.push(9_u32);\n" ++
             "    return vals[0] as i32;\n" ++
             "}\n";
         const root_fid = FileId.fromInt(0);
-        _ = try db.setInput(root_fid, tiny_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, root_fid, "src/main.cx", tiny_src);
 
         var reachable_files: std.ArrayListUnmanaged(FileId) = .empty;
         defer reachable_files.deinit(allocator);
@@ -389,37 +342,40 @@ test "test_step2_slice_ref_fat_layout_demand_driven_std_core_and_negative_safety
 
         try std.testing.expect(total_std_defs > 300);
         try std.testing.expect(active_defs.items.len > 0);
-        try std.testing.expect(active_defs.items.len < 90);
+        try std.testing.expect(active_defs.items.len < 130);
+        try std.testing.expect(active_defs.items.len * 10 < total_std_defs);
     }
 
     // [3] Negative refinement (`E0406`) and scratch-escape (`E0328`) checks without `--internal-core`:
     {
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
         db.setTargetSpec(TargetSpec.host());
-        _ = try mountStdCoreAndCxIntoDb(allocator, io, &db, 10);
+        _ = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 10);
 
         const bad_ilog2_src =
-            "use cx.math;\n" ++
-            "pub fn bad_zero_log() -> u32 {\n" ++
+            "use cx/math;\n" ++
+            "pub fn bad_zero_log(): u32 {\n" ++
             "    return math.ilog2(0_u32);\n" ++
             "}\n";
         const fid_ilog2 = FileId.fromInt(0);
-        _ = try db.setInput(fid_ilog2, bad_ilog2_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, fid_ilog2, "src/bad_ilog2.cx", bad_ilog2_src);
         var sink_ilog2 = DiagnosticSink.init(allocator);
         defer sink_ilog2.deinit();
         try collectAllDiagnostics(&db, fid_ilog2, &sink_ilog2);
         try std.testing.expect(sinkHasCode(&sink_ilog2, .e0406_range_refinement_violation));
 
         const bad_scratch_src =
-            "use cx.mem.{Arena, with_scratch};\n" ++
-            "pub fn bad_escape() -> str {\n" ++
-            "    return with_scratch(|scratch: &mut Arena| -> str {\n" ++
+            "use cx/mem.{Arena, with_scratch};\n" ++
+            "pub fn bad_escape(): str {\n" ++
+            "    return with_scratch(|scratch: &mut Arena|: str {\n" ++
             "        return scratch.dupe_str(\"dangling\");\n" ++
             "    });\n" ++
             "}\n";
         const fid_scratch = FileId.fromInt(1);
-        _ = try db.setInput(fid_scratch, bad_scratch_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, fid_scratch, "src/bad_scratch.cx", bad_scratch_src);
         var sink_scratch = DiagnosticSink.init(allocator);
         defer sink_scratch.deinit();
         try collectAllDiagnostics(&db, fid_scratch, &sink_scratch);
@@ -433,17 +389,19 @@ test "test_step2_stdlib_cx_four_tier_differential_parity" {
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
     try std.testing.expect(!db.is_internal_core);
-    _ = try mountStdCoreAndCxIntoDb(allocator, io, &db, 10);
+    _ = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 10);
 
     const smoke_app_src =
-        "use cx.col.{Deque, SlotKey, SlotMap, SmallVec};\n" ++
-        "use cx.math;\n" ++
-        "use cx.mem.{Arena, with_scratch};\n" ++
-        "use cx.str.{format_float, format_int, parse_float};\n" ++
+        "use cx/col.{Deque, SlotKey, SlotMap, SmallVec};\n" ++
+        "use cx/math;\n" ++
+        "use cx/mem.{Arena, with_scratch};\n" ++
+        "use cx/str.{format_float, format_int, parse_float};\n" ++
         "\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    var nums = Vec[u32].new();\n" ++
         "    nums.push(40_u32);\n" ++
         "    nums.push(10_u32);\n" ++
@@ -495,7 +453,7 @@ test "test_step2_stdlib_cx_four_tier_differential_parity" {
         "    let duped: str = arena.dupe_str(\"arena-backed\");\n" ++
         "    if duped != \"arena-backed\" { own arena.release(); return 9; }\n" ++
         "    own arena.release();\n" ++
-        "    let scratch_len: usize = with_scratch(|scratch: &mut Arena| -> usize {\n" ++
+        "    let scratch_len: usize = with_scratch(|scratch: &mut Arena|: usize {\n" ++
         "        scratch.dupe_str(\"ping-pong\").len()\n" ++
         "    });\n" ++
         "    if scratch_len != 9 { return 10; }\n" ++
@@ -517,7 +475,7 @@ test "test_step2_stdlib_cx_four_tier_differential_parity" {
         "}\n";
 
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, smoke_app_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", smoke_app_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -539,14 +497,14 @@ test "test_regression_critical03_soa_vec_as_soa_slice_immutable_and_subslice_str
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    // [1] Verify 4-word `#soa [S]` and `&#soa [S]` descriptor layouts (`32 B` on 64-bit, `16 B` on `wasm32`):
+    // [1] Verify 4-word `@soa [S]` and `&@soa [S]` descriptor layouts (`32 B` on 64-bit, `16 B` on `wasm32`):
     {
         const layout_src =
             "@soa\n" ++
             "@derive(Copy, Equatable)\n" ++
             "pub struct Point2 { pub x: i32, pub y: i32 }\n" ++
-            "pub fn probe_soa_slice(view: #soa [Point2]) -> #soa [Point2] { return view; }\n" ++
-            "pub fn probe_soa_slice_ref(view: &#soa [Point2]) -> &#soa [Point2] { return view; }\n";
+            "pub fn probe_soa_slice(view: @soa [Point2]): @soa [Point2] { return view; }\n" ++
+            "pub fn probe_soa_slice_ref(view: &@soa [Point2]): &@soa [Point2] { return view; }\n";
         const targets = [_]struct { spec: TargetSpec, ptr_bytes: u64 }{
             .{ .spec = TargetSpec.X86_64_LINUX, .ptr_bytes = 8 },
             .{ .spec = TargetSpec.WASM32_WASI, .ptr_bytes = 4 },
@@ -577,8 +535,10 @@ test "test_regression_critical03_soa_vec_as_soa_slice_immutable_and_subslice_str
     // [2] Verify `as_soa_slice(&self)` never mutates/compacts `self` (`len < cap`) and sub-slicing preserves stride across 4 tiers:
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
-    _ = try mountStdCoreAndCxIntoDb(allocator, io, &db, 10);
+    _ = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 10);
 
     const crit03_src =
         "@soa\n" ++
@@ -588,8 +548,8 @@ test "test_regression_critical03_soa_vec_as_soa_slice_immutable_and_subslice_str
         "    pub y: i32,\n" ++
         "}\n" ++
         "\n" ++
-        "pub fn main() -> i32 {\n" ++
-        "    var pvec: #soa Vec[Particle] = #soa Vec[Particle].with_capacity(8_usize);\n" ++
+        "pub fn main(): i32 {\n" ++
+        "    var pvec: @soa Vec[Particle] = @soa Vec[Particle].with_capacity(8_usize);\n" ++
         "    pvec.push(Particle { x: 1, y: 10 });\n" ++
         "    pvec.push(Particle { x: 2, y: 20 });\n" ++
         "    pvec.push(Particle { x: 3, y: 30 });\n" ++
@@ -598,24 +558,24 @@ test "test_regression_critical03_soa_vec_as_soa_slice_immutable_and_subslice_str
         "    if pvec.len() != 5_usize or pvec.capacity() < 8_usize { return 1; }\n" ++
         "\n" ++
         "    let ys = pvec.y;\n" ++
-        "    let full: #soa [Particle] = pvec.as_soa_slice();\n" ++
+        "    let full: @soa [Particle] = pvec.as_soa_slice();\n" ++
         "    if ys[0] != 10 or ys[1] != 20 or ys[2] != 30 or ys[3] != 40 or ys[4] != 50 { return 2; }\n" ++
         "    if full.len() != 5_usize or full[0].y != 10 or full[4].y != 50 { return 3; }\n" ++
         "\n" ++
-        "    let sub: &#soa [Particle] = full[1..4];\n" ++
+        "    let sub: &@soa [Particle] = full[1..4];\n" ++
         "    if sub.len() != 3_usize { return 4; }\n" ++
         "    if sub[0].x != 2 or sub[0].y != 20 or sub[2].x != 4 or sub[2].y != 40 { return 5; }\n" ++
         "    let sub_ys = sub.y;\n" ++
         "    if sub_ys.len() != 3_usize or sub_ys[0] != 20 or sub_ys[1] != 30 or sub_ys[2] != 40 { return 6; }\n" ++
         "\n" ++
-        "    let nested: &#soa [Particle] = sub[1..3];\n" ++
+        "    let nested: &@soa [Particle] = sub[1..3];\n" ++
         "    if nested.len() != 2_usize or nested[0].x != 3 or nested[0].y != 30 or nested[1].y != 40 { return 7; }\n" ++
         "    if nested.* != (full[2..4]).* { return 8; }\n" ++
         "    0\n" ++
         "}\n";
 
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, crit03_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", crit03_src);
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
     try collectAllDiagnostics(&db, app_fid, &sink);
@@ -651,14 +611,14 @@ test "test_regression_critical04_sast_arena_drop_elision_nontrivial_string_and_p
             "    pub fn drop(&mut self) { @drop_trace(91); }\n" ++
             "}\n" ++
             "impl[T] Vec[T] {\n" ++
-            "    pub fn new() -> Vec[T] { return Vec[T] { ptr: 1, len: 0 }; }\n" ++
-            "    pub fn in_arena(arena: &mut Arena) -> Vec[T] {\n" ++
+            "    pub fn new(): Vec[T] { return Vec[T] { ptr: 1, len: 0 }; }\n" ++
+            "    pub fn in_arena(arena: &mut Arena): Vec[T] {\n" ++
             "        arena.pos = arena.pos +% 1;\n" ++
             "        return Vec[T] { ptr: 2, len: 0 };\n" ++
             "    }\n" ++
             "}\n" ++
             "pub struct Wrapper { pub inner: Vec[u64] }\n" ++
-            "pub fn overwrite_subfield() -> usize {\n" ++
+            "pub fn overwrite_subfield(): usize {\n" ++
             "    var arena = Arena { pos: 0 };\n" ++
             "    var wrap = Wrapper { inner: Vec[u64].in_arena(&mut arena) };\n" ++
             "    wrap.inner = Vec[u64].new();\n" ++
@@ -684,12 +644,14 @@ test "test_regression_critical04_sast_arena_drop_elision_nontrivial_string_and_p
     //     constructed inside `with context.allocator = &mut arena` are NOT drop-elided:
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
-    _ = try mountStdCoreAndCxIntoDb(allocator, io, &db, 10);
+    _ = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 10);
 
     const crit04_src =
-        "use cx.col.SmallVec;\n" ++
-        "use cx.mem.Arena;\n" ++
+        "use cx/col.SmallVec;\n" ++
+        "use cx/mem.Arena;\n" ++
         "\n" ++
         "pub struct TrackedElem {\n" ++
         "    pub tag: i32,\n" ++
@@ -701,7 +663,7 @@ test "test_regression_critical04_sast_arena_drop_elision_nontrivial_string_and_p
         "}\n" ++
         "\n" ++
         "@inline(never)\n" ++
-        "pub fn run_arena_nontrivial_vec() -> usize {\n" ++
+        "pub fn run_arena_nontrivial_vec(): usize {\n" ++
         "    var arena = Arena.new();\n" ++
         "    var count = 0_usize;\n" ++
         "    {\n" ++
@@ -715,7 +677,7 @@ test "test_regression_critical04_sast_arena_drop_elision_nontrivial_string_and_p
         "}\n" ++
         "\n" ++
         "@inline(never)\n" ++
-        "pub fn run_with_ctx_inline_containers() -> usize {\n" ++
+        "pub fn run_with_ctx_inline_containers(): usize {\n" ++
         "    var arena = Arena.new();\n" ++
         "    let total: usize = with context.allocator = &mut arena {\n" ++
         "        var text = String.new();\n" ++
@@ -732,14 +694,14 @@ test "test_regression_critical04_sast_arena_drop_elision_nontrivial_string_and_p
         "    total\n" ++
         "}\n" ++
         "\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    if run_arena_nontrivial_vec() != 2_usize { return 1; }\n" ++
         "    if run_with_ctx_inline_containers() != 56_usize { return 2; }\n" ++
         "    0\n" ++
         "}\n";
 
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, crit04_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", crit04_src);
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
     try collectAllDiagnostics(&db, app_fid, &sink);
@@ -768,11 +730,13 @@ test "test_regression_critical05_soa_vec_in_arena_routing_and_try_push_oom_elem_
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
-    _ = try mountStdCoreAndCxIntoDb(allocator, io, &db, 10);
+    _ = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 10);
 
     const crit05_src =
-        "use cx.mem.{AllocError, Arena, FixedBuffer};\n" ++
+        "use cx/mem.{AllocError, Arena, FixedBuffer};\n" ++
         "\n" ++
         "pub struct DropToken {\n" ++
         "    pub code: i32,\n" ++
@@ -796,17 +760,17 @@ test "test_regression_critical05_soa_vec_in_arena_routing_and_try_push_oom_elem_
         "    pub weight: i32,\n" ++
         "}\n" ++
         "\n" ++
-        "pub fn is_signed_type[T: Integer]() -> bool {\n" ++
+        "pub fn is_signed_type[T: Integer](): bool {\n" ++
         "    @implements[T, Signed]()\n" ++
         "}\n" ++
         "\n" ++
-        "pub fn main() -> i32 {\n" ++
-        "    // [1] `#soa Vec.in_arena(&mut arena)` routes slab allocation directly through `arena`:\n" ++
+        "pub fn main(): i32 {\n" ++
+        "    // [1] `@soa Vec.in_arena(&mut arena)` routes slab allocation directly through `arena`:\n" ++
         "    var arena = Arena.new();\n" ++
         "    let cp_before = arena.checkpoint();\n" ++
         "    var arena_err: i32 = 0;\n" ++
         "    {\n" ++
-        "        var avec = #soa Vec[Point].in_arena(&mut arena);\n" ++
+        "        var avec = @soa Vec[Point].in_arena(&mut arena);\n" ++
         "        avec.push(Point { x: 3, y: 30 });\n" ++
         "        avec.push(Point { x: 7, y: 70 });\n" ++
         "        if avec.len() != 2_usize or avec[0].x != 3 or avec[1].y != 70 {\n" ++
@@ -819,11 +783,11 @@ test "test_regression_critical05_soa_vec_in_arena_routing_and_try_push_oom_elem_
         "    own arena.release();\n" ++
         "    if arena_err != 0 { return arena_err; }\n" ++
         "\n" ++
-        "    // [2] `#soa Vec.try_push(own elem)` drops `elem` on deterministic `OutOfMemory`:\n" ++
+        "    // [2] `@soa Vec.try_push(own elem)` drops `elem` on deterministic `OutOfMemory`:\n" ++
         "    var tiny_backing: [u8; 8] = [0_u8; 8];\n" ++
         "    var fb = FixedBuffer.init(&mut tiny_backing);\n" ++
         "    let oom_ok: bool = with context.allocator = &mut fb {\n" ++
-        "        var svec = #soa Vec[TrackedParticle].new();\n" ++
+        "        var svec = @soa Vec[TrackedParticle].new();\n" ++
         "        let push_res: unit!AllocError = svec.try_push(TrackedParticle {\n" ++
         "            token: DropToken { code: 404 },\n" ++
         "            weight: 9,\n" ++
@@ -838,7 +802,7 @@ test "test_regression_critical05_soa_vec_in_arena_routing_and_try_push_oom_elem_
         "}\n";
 
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, crit05_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", crit05_src);
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
     try collectAllDiagnostics(&db, app_fid, &sink);

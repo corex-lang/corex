@@ -1,6 +1,6 @@
 //! Lossless Concrete Syntax Tree, Token Buffer & Abstract Syntax Tree Arenas
 //!
-//! Defines the 121-variant CoreX `TokenKind` taxonomy, 12-byte SoA `TokenRecord` and 8-byte `TriviaPiece`
+//! Defines the 123-variant CoreX `TokenKind` taxonomy, 12-byte SoA `TokenRecord` and 8-byte `TriviaPiece`
 //! tables (`TokenBuffer`), 10-byte SoA `CstNodeRecord` arena with bounded non-recursive `ParseState` stack
 //! (`LosslessCstArena`), and 13-byte SoA `AstNode` store with `extra_data` trail (`AstArena` / `AstStore`).
 //!
@@ -25,250 +25,254 @@ const Span = mem.Span;
 
 // -------------------- Token & Trivia Types --------------------
 
-/// Authoritative 121-variant lexical token kind table (`0..120`, `DR-03` §5.2, `DR-12` §1.4, `DR-21` §3.1, `DR-22` §3.1, `DR-24` §2.1).
+/// Authoritative 123-variant lexical token kind table (`0..122`, `DR-26` §2.1, `DR-29` §3.1, `DR-30` §2.1, `DR-31` §2.3, `DR-32` §2.1).
 pub const TokenKind = enum(u8) {
     /// Keyword `pub` (`0`).
     kw_pub = 0,
-    /// Keyword `mod` (`1`).
-    kw_mod = 1,
-    /// Keyword `use` (`2`).
-    kw_use = 2,
-    /// Keyword `as` (`3`).
-    kw_as = 3,
-    /// Keyword `fn` (`4`).
-    kw_fn = 4,
-    /// Keyword `struct` (`5`).
-    kw_struct = 5,
-    /// Keyword `enum` (`6`).
-    kw_enum = 6,
-    /// Keyword `union` (`7`).
-    kw_union = 7,
-    /// Keyword `trait` (`8`).
-    kw_trait = 8,
-    /// Keyword `impl` (`9`).
-    kw_impl = 9,
-    /// Keyword `type` (`10`).
-    kw_type = 10,
-    /// Keyword `const` (`11`).
-    kw_const = 11,
-    /// Keyword `let` (`12`).
-    kw_let = 12,
-    /// Keyword `var` (`13`).
-    kw_var = 13,
-    /// Keyword `bit_field` (`14`).
-    kw_bit_field = 14,
-    /// Keyword `comptime` (`15`).
-    kw_comptime = 15,
-    /// Keyword `subscript` (`16`).
-    kw_subscript = 16,
-    /// Keyword `mut` (`17`).
-    kw_mut = 17,
-    /// Keyword `own` (`18`).
-    kw_own = 18,
-    /// Keyword `where` (`19`).
-    kw_where = 19,
-    /// Keyword `extern` (`20`).
-    kw_extern = 20,
-    /// Keyword `async` (`21`).
-    kw_async = 21,
-    /// Keyword `await` (`22`).
-    kw_await = 22,
-    /// Keyword `unsafe` (`23`).
-    kw_unsafe = 23,
-    /// Keyword `defer` (`24`).
-    kw_defer = 24,
-    /// Keyword `errdefer` (`25`).
-    kw_errdefer = 25,
-    /// Keyword `is` (`26`).
-    kw_is = 26,
-    /// Keyword `with` (`27`).
-    kw_with = 27,
-    /// Keyword `context` (`28`).
-    kw_context = 28,
-    /// Keyword `if` (`29`).
-    kw_if = 29,
-    /// Keyword `else` (`30`).
-    kw_else = 30,
-    /// Keyword `match` (`31`).
-    kw_match = 31,
-    /// Keyword `for` (`32`).
-    kw_for = 32,
-    /// Keyword `in` (`33`).
-    kw_in = 33,
-    /// Keyword `while` (`34`).
-    kw_while = 34,
-    /// Keyword `loop` (`35`).
-    kw_loop = 35,
-    /// Keyword `return` (`36`).
-    kw_return = 36,
-    /// Keyword `break` (`37`).
-    kw_break = 37,
-    /// Keyword `continue` (`38`).
-    kw_continue = 38,
-    /// Keyword `catch` (`39`).
-    kw_catch = 39,
-    /// Keyword `orelse` (`40`).
-    kw_orelse = 40,
-    /// Keyword `unreachable` (`41`).
-    kw_unreachable = 41,
-    /// Keyword `yield` (`42`).
-    kw_yield = 42,
-    /// Boolean literal keyword `true` (`43`).
-    kw_true = 43,
-    /// Boolean literal keyword `false` (`44`).
-    kw_false = 44,
-    /// Logical operator keyword `and` (`45`).
-    kw_and = 45,
-    /// Logical operator keyword `or` (`46`).
-    kw_or = 46,
-    /// Logical operator keyword `not` (`47`).
-    kw_not = 47,
-    /// Value receiver keyword `self` (`48`).
-    kw_self_val = 48,
-    /// Type receiver keyword `Self` (`49`).
-    kw_self_type = 49,
-    /// Built-in primitive type keyword (`i8`..`f64`, `bool`, `char`, `str`, `never`, `unit`, `opaque`) (`50`).
-    prim_type = 50,
-    /// Lowercase `snake_case` value/function/module identifier (`51`).
-    ident = 51,
-    /// `PascalCase` type, trait, or enum variant identifier (`52`).
-    type_ident = 52,
-    /// `SCREAMING_SNAKE_CASE` compile-time constant identifier (`53`).
-    const_ident = 53,
-    /// Integer literal token (`54`).
-    int_lit = 54,
-    /// Floating-point literal token (`55`).
-    float_lit = 55,
-    /// Plain or raw UTF-8 string literal token (`"…"`, `r"…"`, `r#"…"#`) (`56`).
-    string_lit = 56,
-    /// Unicode scalar character literal token (`57`).
-    char_lit = 57,
-    /// ASCII byte character literal token `b'…'` (`58`).
-    byte_lit = 58,
-    /// Raw or escaped byte string literal token (`b"…"`, `br"…"`, `br#"…"#`) (`59`).
-    byte_string_lit = 59,
-    /// Interpolated format string literal token (`f"…"`, `f#"…"#`) (`60`).
-    fmt_string_lit = 60,
-    /// Left curly brace `{` (`61`).
-    lbrace = 61,
-    /// Right curly brace `}` (`62`).
-    rbrace = 62,
-    /// Left parenthesis `(` (`63`).
-    lparen = 63,
-    /// Right parenthesis `)` (`64`).
-    rparen = 64,
-    /// Left square bracket `[` (`65`).
-    lbracket = 65,
-    /// Right square bracket `]` (`66`).
-    rbracket = 66,
-    /// Semicolon `;` (`67`).
-    semi = 67,
-    /// Comma `,` (`68`).
-    comma = 68,
-    /// Colon `:` (`69`).
-    colon = 69,
-    /// Unified path, member, and contextual variant period `.` (`70`).
-    dot = 70,
-    /// Exclusive range or struct spread operator `..` (`71`).
-    dotdot = 71,
-    /// Inclusive range operator `..=` (`72`).
-    dotdoteq = 72,
-    /// C variadic parameter ellipsis `...` (`73`).
-    dotdotdot = 73,
-    /// Thin return arrow `->` (`74`).
-    arrow = 74,
-    /// Match arm and inline conditional fat arrow `=>` (`75`).
-    fat_arrow = 75,
-    /// Pipeline operator `|>` (`76`).
-    pipe_gt = 76,
-    /// Attribute or pattern-binding introducer `@` (`77`).
-    at = 77,
-    /// Structure-of-Arrays directive `#soa` (`78`).
-    hash_soa = 78,
-    /// Error propagation / optional postfix `?` (`79`).
-    question = 79,
-    /// Wildcard underscore `_` (`80`).
-    underscore = 80,
-    /// Condition binding operator `:=` (`81`).
-    colon_eq = 81,
-    /// Slice/array length sentinel `$` (`82`).
-    dollar = 82,
-    /// Addition operator `+` (`83`).
-    plus = 83,
-    /// Subtraction / negation operator `-` (`84`).
-    minus = 84,
-    /// Multiplication / raw pointer / keyword-only zone / postfix `.*` operator `*` (`85`).
-    star = 85,
-    /// Division / positional-only zone operator `/` (`86`).
-    slash = 86,
-    /// Remainder operator `%` (`87`).
-    percent = 87,
-    /// Wrapping addition operator `+%` (`88`).
-    plus_percent = 88,
-    /// Wrapping subtraction operator `-%` (`89`).
-    minus_percent = 89,
-    /// Wrapping multiplication operator `*%` (`90`).
-    star_percent = 90,
-    /// Saturating addition operator `+|` (`91`).
-    plus_pipe = 91,
-    /// Saturating subtraction operator `-|` (`92`).
-    minus_pipe = 92,
-    /// Saturating multiplication operator `*|` (`93`).
-    star_pipe = 93,
-    /// Equality comparison operator `==` (`94`).
-    eqeq = 94,
-    /// Inequality comparison operator `!=` (`95`).
-    bang_eq = 95,
-    /// Less-than operator `<` (`96`).
-    lt = 96,
-    /// Less-than-or-equal operator `<=` (`97`).
-    le = 97,
-    /// Greater-than operator `>` (`98`).
-    gt = 98,
-    /// Greater-than-or-equal operator `>=` (`99`).
-    ge = 99,
-    /// Bitwise AND / borrow operator `&` (`100`).
-    amp = 100,
-    /// Bitwise OR / closure / union bound delimiter `|` (`101`).
-    pipe = 101,
-    /// Zero-parameter closure delimiter `||` (`102`).
-    pipepipe = 102,
-    /// Bitwise XOR operator `^` (`103`).
-    caret = 103,
-    /// Payload-first result type operator `!` (`T!E`) (`104`).
-    bang = 104,
-    /// Bitwise complement / distinct unwrap operator `~` (`105`).
-    tilde = 105,
-    /// Bitwise shift-left operator `<<` (`106`).
-    shl = 106,
-    /// Bitwise shift-right operator `>>` (`107`).
-    shr = 107,
-    /// Assignment operator `=` (`108`).
-    eq = 108,
-    /// Addition-assignment operator `+=` (`109`).
-    plus_eq = 109,
-    /// Subtraction-assignment operator `-=` (`110`).
-    minus_eq = 110,
-    /// Multiplication-assignment operator `*=` (`111`).
-    star_eq = 111,
-    /// Division-assignment operator `/=` (`112`).
-    slash_eq = 112,
-    /// Remainder-assignment operator `%=` (`113`).
-    percent_eq = 113,
-    /// Bitwise AND-assignment operator `&=` (`114`).
-    amp_eq = 114,
-    /// Bitwise OR-assignment operator `|=` (`115`).
-    pipe_eq = 115,
-    /// Bitwise XOR-assignment operator `^=` (`116`).
-    caret_eq = 116,
-    /// Shift-left-assignment operator `<<=` (`117`).
-    shl_eq = 117,
-    /// Shift-right-assignment operator `>>=` (`118`).
-    shr_eq = 118,
-    /// Lexer error recovery token (`119`).
-    invalid_token = 119,
-    /// End-of-file sentinel token (`120`).
-    eof = 120,
+    /// Keyword `use` (`1`).
+    kw_use = 1,
+    /// Keyword `as` (`2`).
+    kw_as = 2,
+    /// Keyword `fn` (`3`).
+    kw_fn = 3,
+    /// Keyword `struct` (`4`).
+    kw_struct = 4,
+    /// Keyword `enum` (`5`).
+    kw_enum = 5,
+    /// Keyword `union` (`6`).
+    kw_union = 6,
+    /// Keyword `trait` (`7`).
+    kw_trait = 7,
+    /// Keyword `impl` (`8`).
+    kw_impl = 8,
+    /// Keyword `type` (`9`).
+    kw_type = 9,
+    /// Keyword `const` (`10`).
+    kw_const = 10,
+    /// Keyword `let` (`11`).
+    kw_let = 11,
+    /// Keyword `var` (`12`).
+    kw_var = 12,
+    /// Keyword `bit_field` (`13`).
+    kw_bit_field = 13,
+    /// Keyword `comptime` (`14`).
+    kw_comptime = 14,
+    /// Keyword `subscript` (`15`).
+    kw_subscript = 15,
+    /// Keyword `mut` (`16`).
+    kw_mut = 16,
+    /// Keyword `own` (`17`).
+    kw_own = 17,
+    /// Match arm guard keyword `where` (`18`).
+    kw_where = 18,
+    /// Keyword `extern` (`19`).
+    kw_extern = 19,
+    /// Keyword `async` (`20`).
+    kw_async = 20,
+    /// Keyword `await` (`21`).
+    kw_await = 21,
+    /// Keyword `unsafe` (`22`).
+    kw_unsafe = 22,
+    /// Keyword `defer` (`23`).
+    kw_defer = 23,
+    /// Keyword `errdefer` (`24`).
+    kw_errdefer = 24,
+    /// Keyword `is` (`25`).
+    kw_is = 25,
+    /// Keyword `with` (`26`).
+    kw_with = 26,
+    /// Keyword `context` (`27`).
+    kw_context = 27,
+    /// Keyword `if` (`28`).
+    kw_if = 28,
+    /// Keyword `else` (`29`).
+    kw_else = 29,
+    /// Keyword `match` (`30`).
+    kw_match = 30,
+    /// Keyword `for` (`31`).
+    kw_for = 31,
+    /// Keyword `in` (`32`).
+    kw_in = 32,
+    /// Keyword `while` (`33`).
+    kw_while = 33,
+    /// Keyword `loop` (`34`).
+    kw_loop = 34,
+    /// Keyword `return` (`35`).
+    kw_return = 35,
+    /// Keyword `break` (`36`).
+    kw_break = 36,
+    /// Keyword `continue` (`37`).
+    kw_continue = 37,
+    /// Keyword `catch` (`38`).
+    kw_catch = 38,
+    /// Keyword `orelse` (`39`).
+    kw_orelse = 39,
+    /// Keyword `unreachable` (`40`).
+    kw_unreachable = 40,
+    /// Keyword `yield` (`41`).
+    kw_yield = 41,
+    /// Boolean literal keyword `true` (`42`).
+    kw_true = 42,
+    /// Boolean literal keyword `false` (`43`).
+    kw_false = 43,
+    /// Logical operator keyword `and` (`44`).
+    kw_and = 44,
+    /// Logical operator keyword `or` (`45`).
+    kw_or = 45,
+    /// Logical operator keyword `not` (`46`).
+    kw_not = 46,
+    /// Value receiver keyword `self` (`47`).
+    kw_self_val = 47,
+    /// Type receiver keyword `Self` (`48`).
+    kw_self_type = 48,
+    /// Built-in primitive type keyword (`i8`..`f64`, `bool`, `char`, `str`, `never`, `unit`, `opaque`) (`49`).
+    prim_type = 49,
+    /// Lowercase `snake_case` value/function/module identifier (`50`).
+    ident = 50,
+    /// `PascalCase` type, trait, or enum variant identifier (`51`).
+    type_ident = 51,
+    /// `SCREAMING_SNAKE_CASE` compile-time constant identifier (`52`).
+    const_ident = 52,
+    /// Integer literal token (`53`).
+    int_lit = 53,
+    /// Floating-point literal token (`54`).
+    float_lit = 54,
+    /// Plain or raw UTF-8 string literal token (`"…"`, `r"…"`, `r#"…"#`) (`55`).
+    string_lit = 55,
+    /// Unicode scalar character literal token (`56`).
+    char_lit = 56,
+    /// ASCII byte character literal token `b'…'` (`57`).
+    byte_lit = 57,
+    /// Raw or escaped byte string literal token (`b"…"`, `br"…"`, `br#"…"#`) (`58`).
+    byte_string_lit = 58,
+    /// Interpolated format string literal token (`f"…"`, `f#"…"#`) (`59`).
+    fmt_string_lit = 59,
+    /// Left curly brace `{` (`60`).
+    lbrace = 60,
+    /// Right curly brace `}` (`61`).
+    rbrace = 61,
+    /// Left parenthesis `(` (`62`).
+    lparen = 62,
+    /// Right parenthesis `)` (`63`).
+    rparen = 63,
+    /// Left square bracket `[` (`64`).
+    lbracket = 64,
+    /// Right square bracket `]` (`65`).
+    rbracket = 65,
+    /// Semicolon `;` (`66`).
+    semi = 66,
+    /// Comma `,` (`67`).
+    comma = 67,
+    /// Universal type and return-type colon `:` (`68`).
+    colon = 68,
+    /// Unified path, member, and contextual variant period `.` (`69`).
+    dot = 69,
+    /// Exclusive range or struct/slice rest spread operator `..` (`70`).
+    dotdot = 70,
+    /// Inclusive range operator `..=` (`71`).
+    dotdoteq = 71,
+    /// C variadic parameter ellipsis `...` (`72`).
+    dotdotdot = 72,
+    /// Single-expression callable, match arm, and inline conditional fat arrow `=>` (`73`).
+    fat_arrow = 73,
+    /// Attribute or compiler intrinsic introducer `@` (`74`).
+    at = 74,
+    /// Error propagation / optional postfix `?` (`75`).
+    question = 75,
+    /// Wildcard underscore `_` (`76`).
+    underscore = 76,
+    /// Inline condition and sub-pattern binding operator `:=` (`77`).
+    colon_eq = 77,
+    /// Slice/array length sentinel `$` (`78`).
+    dollar = 78,
+    /// Addition operator `+` (`79`).
+    plus = 79,
+    /// Subtraction / negation operator `-` (`80`).
+    minus = 80,
+    /// Multiplication / raw pointer / keyword-only zone / postfix `.*` operator `*` (`81`).
+    star = 81,
+    /// Division / module path / positional-only zone operator `/` (`82`).
+    slash = 82,
+    /// Remainder operator `%` (`83`).
+    percent = 83,
+    /// Wrapping addition operator `+%` (`84`).
+    plus_percent = 84,
+    /// Wrapping subtraction operator `-%` (`85`).
+    minus_percent = 85,
+    /// Wrapping multiplication operator `*%` (`86`).
+    star_percent = 86,
+    /// Saturating addition operator `+|` (`87`).
+    plus_pipe = 87,
+    /// Saturating subtraction operator `-|` (`88`).
+    minus_pipe = 88,
+    /// Saturating multiplication operator `*|` (`89`).
+    star_pipe = 89,
+    /// Equality comparison operator `==` (`90`).
+    eqeq = 90,
+    /// Inequality comparison operator `!=` (`91`).
+    bang_eq = 91,
+    /// Less-than operator `<` (`92`).
+    lt = 92,
+    /// Less-than-or-equal operator `<=` (`93`).
+    le = 93,
+    /// Greater-than operator `>` (`94`).
+    gt = 94,
+    /// Greater-than-or-equal operator `>=` (`95`).
+    ge = 95,
+    /// Bitwise AND / borrow / trait intersection bound operator `&` (`96`).
+    amp = 96,
+    /// Bitwise OR / closure / union bound delimiter `|` (`97`).
+    pipe = 97,
+    /// Zero-parameter closure delimiter `||` (`98`).
+    pipepipe = 98,
+    /// Bitwise XOR / symmetric `^label` control-flow label introducer `^` (`99`).
+    caret = 99,
+    /// Payload-first result type operator `!` (`T!E`) (`100`).
+    bang = 100,
+    /// Bitwise complement operator `~` (`101`).
+    tilde = 101,
+    /// Bitwise shift-left operator `<<` (`102`).
+    shl = 102,
+    /// Bitwise shift-right operator `>>` (`103`).
+    shr = 103,
+    /// Assignment operator `=` (`104`).
+    eq = 104,
+    /// Addition-assignment operator `+=` (`105`).
+    plus_eq = 105,
+    /// Subtraction-assignment operator `-=` (`106`).
+    minus_eq = 106,
+    /// Multiplication-assignment operator `*=` (`107`).
+    star_eq = 107,
+    /// Division-assignment operator `/=` (`108`).
+    slash_eq = 108,
+    /// Remainder-assignment operator `%=` (`109`).
+    percent_eq = 109,
+    /// Bitwise AND-assignment operator `&=` (`110`).
+    amp_eq = 110,
+    /// Bitwise OR-assignment operator `|=` (`111`).
+    pipe_eq = 111,
+    /// Bitwise XOR-assignment operator `^=` (`112`).
+    caret_eq = 112,
+    /// Shift-left-assignment operator `<<=` (`113`).
+    shl_eq = 113,
+    /// Shift-right-assignment operator `>>=` (`114`).
+    shr_eq = 114,
+    /// Wrapping addition-assignment operator `+%=` (`115`).
+    plus_percent_eq = 115,
+    /// Wrapping subtraction-assignment operator `-%=` (`116`).
+    minus_percent_eq = 116,
+    /// Wrapping multiplication-assignment operator `*%=` (`117`).
+    star_percent_eq = 117,
+    /// Saturating addition-assignment operator `+|=` (`118`).
+    plus_pipe_eq = 118,
+    /// Saturating subtraction-assignment operator `-|=` (`119`).
+    minus_pipe_eq = 119,
+    /// Saturating multiplication-assignment operator `*|=` (`120`).
+    star_pipe_eq = 120,
+    /// Lexer error recovery token (`121`).
+    invalid_token = 121,
+    /// End-of-file sentinel token (`122`).
+    eof = 122,
 
     /// Alias for `.lbrace`.
     pub const l_brace: TokenKind = .lbrace;
@@ -299,9 +303,9 @@ pub const TokenKind = enum(u8) {
     /// Alias for `.invalid_token`.
     pub const invalid: TokenKind = .invalid_token;
 
-    /// Returns `true` if `self` is one of the 50 reserved CoreX language keywords (`0..49`).
+    /// Returns `true` if `self` is one of the 49 reserved CoreX language keywords (`0..48`).
     pub inline fn isKeyword(self: TokenKind) bool {
-        return @backingInt(self) <= 49;
+        return @backingInt(self) <= @backingInt(TokenKind.kw_self_type);
     }
 
     /// Returns `true` if `self` is a lexical identifier token (`.ident`, `.type_ident`, or `.const_ident`).
@@ -313,7 +317,6 @@ pub const TokenKind = enum(u8) {
     pub inline fn asSymbolText(self: TokenKind) ?[]const u8 {
         return switch (self) {
             .kw_pub => "pub",
-            .kw_mod => "mod",
             .kw_use => "use",
             .kw_as => "as",
             .kw_fn => "fn",
@@ -375,11 +378,8 @@ pub const TokenKind = enum(u8) {
             .dotdot => "..",
             .dotdoteq => "..=",
             .dotdotdot => "...",
-            .arrow => "->",
             .fat_arrow => "=>",
-            .pipe_gt => "|>",
             .at => "@",
-            .hash_soa => "#soa",
             .question => "?",
             .underscore => "_",
             .colon_eq => ":=",
@@ -420,6 +420,12 @@ pub const TokenKind = enum(u8) {
             .caret_eq => "^=",
             .shl_eq => "<<=",
             .shr_eq => ">>=",
+            .plus_percent_eq => "+%=",
+            .minus_percent_eq => "-%=",
+            .star_percent_eq => "*%=",
+            .plus_pipe_eq => "+|=",
+            .minus_pipe_eq => "-|=",
+            .star_pipe_eq => "*|=",
             .prim_type,
             .ident,
             .type_ident,
@@ -529,18 +535,20 @@ pub const CstNodeKind = enum(u8) {
     file_start = 0,
     /// End bracket of a source file (`source_file` root).
     file_end,
+    /// File-top `@cfg(expr);` conditional compilation directive (`DR-30` `ADR-30A`).
+    file_cfg_directive,
     /// Start of an `@attribute` annotation.
     attribute_start,
     /// Complete `@attribute` annotation node.
     attribute,
-    /// Visibility modifier (`pub`).
+    /// Visibility modifier (`pub`, `pub(pkg)`, `pub(super)`).
     visibility_modifier,
-    /// Module declaration introducer (`mod`).
-    mod_introducer,
-    /// Complete `mod` declaration item.
-    mod_item,
     /// Import declaration introducer (`use`).
     use_introducer,
+    /// Slash-separated module specifier inside `use` (`./`, `../`, `pkg/`, `cx/`, or `"url@ver"`).
+    use_module_spec,
+    /// Dot-projected symbol or enum-variant tree inside `use`.
+    use_symbol_tree,
     /// Import path tree inside `use`.
     use_tree,
     /// Complete `use` declaration item.
@@ -577,6 +585,8 @@ pub const CstNodeKind = enum(u8) {
     trait_item,
     /// Implementation block introducer (`impl`).
     impl_introducer,
+    /// Pipe-separated closed target type list (`T1 | T2 | …`) on an `impl` header (`DR-26` `ADR-26B`).
+    impl_target_list,
     /// Member declaration inside an `impl` block.
     impl_member,
     /// Complete `impl` declaration item.
@@ -589,7 +599,7 @@ pub const CstNodeKind = enum(u8) {
     bit_field_item,
     /// Subscript declaration introducer (`subscript`).
     subscript_introducer,
-    /// Accessor arm (`let { … }` or `inout { … }`) inside a `subscript` item.
+    /// Accessor arm (`& => …` / `&mut => …` or braced `& { … }` / `&mut { … }`) inside a `subscript` item.
     subscript_arm,
     /// Complete `subscript` declaration item.
     subscript_item,
@@ -613,11 +623,11 @@ pub const CstNodeKind = enum(u8) {
     variadic_param,
     /// Complete function parameter list.
     param_list,
-    /// Function return type annotation (`-> Type`).
+    /// Universal colon return-type annotation (`: Type`).
     return_type,
     /// Complete function signature header.
     fn_sig,
-    /// Single-expression function body (`= expr;`).
+    /// Single-expression function body (`=> expr;`).
     fn_expr_body,
     /// Complete `fn` declaration item.
     fn_item,
@@ -651,19 +661,19 @@ pub const CstNodeKind = enum(u8) {
     slice_or_array_type,
     /// Tuple type `(T1, T2)`.
     tuple_type,
-    /// Function pointer/closure type `fn(T) -> U`.
+    /// Function pointer type `fn(T): U`.
     fn_type,
     /// Postfix optional type `T?`.
     optional_type,
     /// Payload-first result type `T!E`.
     result_type,
-    /// Refined type (`Type where Pred` / `Type is Range`).
+    /// Refined type recovery subtree.
     refined_type,
-    /// Closure type (`|T| -> U`).
+    /// Closure type (`|T|: U`).
     closure_type,
     /// Trait intersection bound (`TraitA & TraitB`).
     intersect_bound_type,
-    /// Error-set union bound (`ErrA | ErrB`).
+    /// Error-set or constraint union bound (`ErrA | ErrB`).
     union_bound_type,
     /// Opening brace `{` of a statement block.
     block_start,
@@ -671,8 +681,6 @@ pub const CstNodeKind = enum(u8) {
     block,
     /// Introducer of a local `let` or `var` binding.
     local_decl_introducer,
-    /// Diverging `else` block of a `let … else` statement.
-    let_else_branch,
     /// Complete local variable declaration statement.
     local_decl_stmt,
     /// Introducer of a `defer` or `errdefer` statement.
@@ -691,7 +699,7 @@ pub const CstNodeKind = enum(u8) {
     break_stmt,
     /// Complete `continue` statement.
     continue_stmt,
-    /// Loop label definition (`label:`) or jump target (`:label`).
+    /// Symmetric caret control-flow label (`^label`) at declaration or jump site.
     loop_label,
     /// Introducer of a `for` loop.
     for_introducer,
@@ -739,9 +747,9 @@ pub const CstNodeKind = enum(u8) {
     struct_pat,
     /// Disjunctive `|` pattern.
     or_pat,
-    /// Subpattern binding (`ident @ subpat`).
+    /// Subpattern binding (`[var | & | &mut] ident := subpat`, formerly `ident @ subpat`).
     at_pat,
-    /// Array or slice destructuring pattern (`[a, ..rest, b]`).
+    /// Array or slice destructuring pattern (`[a, ..&rest, b]`).
     slice_pat,
     /// Scalar literal expression (`int`, `float`, `string`, `char`, `bool`).
     literal_expr,
@@ -777,7 +785,9 @@ pub const CstNodeKind = enum(u8) {
     match_introducer,
     /// Start of a single `match` arm.
     match_arm_start,
-    /// Complete `match` arm (`pattern => expr`).
+    /// Match arm guard clause (`where CondExpr`).
+    match_guard,
+    /// Complete `match` arm (`pattern [where cond] => expr`).
     match_arm,
     /// Complete `match` expression.
     match_expr,
@@ -803,7 +813,7 @@ pub const CstNodeKind = enum(u8) {
     call_expr,
     /// Opening brace of a struct literal initializer.
     struct_lit_start,
-    /// Single `.field = value` initializer inside a struct literal.
+    /// Single `field: value` initializer inside a struct literal.
     field_init,
     /// Complete struct literal expression.
     struct_lit_expr,
@@ -827,9 +837,9 @@ pub const CstNodeKind = enum(u8) {
     invalid_parse_start,
     /// Complete bracketed syntax error recovery subtree (`DR-12` Section 1.4).
     invalid_parse_subtree,
-    /// Foreign ABI declaration block (`extern ["C"] { fn …; static [mut] …; const …; }`).
+    /// Foreign ABI declaration block (`extern ["C"] { fn …; let …; var …; const …; }`).
     extern_block_item,
-    /// Foreign static symbol declaration (`[extern ["C"]] static [mut] name: Type;`).
+    /// Foreign static/global symbol declaration.
     extern_static_item,
 
     /// Alias for `.file_end` representing the root source file CST node.
@@ -856,6 +866,8 @@ pub const CstNodeKind = enum(u8) {
     pub const field_expr: CstNodeKind = .field_or_method_expr;
     /// Alias for `.ident_pat`.
     pub const ident_expr: CstNodeKind = .ident_pat;
+    /// Alias for `.at_pat` matching `AstTag.bind_sub_pat` (`DR-32` `ADR-32B`).
+    pub const bind_sub_pat: CstNodeKind = .at_pat;
     /// Alias for `.named_type`.
     pub const type_ref: CstNodeKind = .named_type;
     /// Alias for `.fn_param`.
@@ -866,7 +878,6 @@ pub const CstNodeKind = enum(u8) {
     /// Returns `true` if this CST node represents a declaration item or member that accepts `/|` outer docstrings (`DR-24` §2.2).
     pub fn isDocumentable(self: CstNodeKind) bool {
         return switch (self) {
-            .mod_item,
             .const_item,
             .type_alias_item,
             .struct_item,
@@ -1009,11 +1020,12 @@ pub const ParseState = extern struct {
 
 /// Abstract Syntax Tree (AST) node discriminant tag, including fault-tolerant semantic hole variants.
 pub const AstTag = enum(u8) {
-    /// Root compilation unit node (`0`).
+    /// Root compilation unit node (`0`: `lhs = Extra(items_start)`, `rhs = Extra(items_len)`).
     root = 0,
-    /// Module declaration (`mod`).
-    mod_decl,
-    /// Import declaration (`use`).
+    /// Top-of-file `@cfg(expr);` directive (`main_token = at_tok`, `lhs = Node(cfg_pred_expr)`, `rhs = .NONE`).
+    file_cfg_decl,
+    /// Header `use` import (`main_token = use_tok`, `lhs = Token(mod_alias_tok_or_none)`, `rhs = .NONE`;
+    /// `ast_to_cst` maps to `.use_item` wrapping `.use_module_spec` and optional `.use_symbol_tree`).
     use_decl,
     /// Compile-time constant declaration (`const`).
     const_decl,
@@ -1027,7 +1039,11 @@ pub const AstTag = enum(u8) {
     union_decl,
     /// Trait interface declaration (`trait`).
     trait_decl,
-    /// Trait or inherent implementation block (`impl`).
+    /// Trait or inherent implementation block (`main_token = impl_tok`).
+    /// Single-target inherent `impl T { members }`: `lhs = Node(T)`, `rhs = Extra(members_start)` (`.NONE` if 0 members).
+    /// Single-target trait `impl Trait for T { members }` or multi-target `impl [Trait for] T1 | T2 | … { members }`:
+    /// `lhs = Extra(extra_start)` of `[trait_node_or_none, target_count, target_0..target_{K-1}, member_0..member_{M-1}]`,
+    /// `rhs = Extra(total_words)` where `total_words = 2 + target_count + member_count` (decode via `AstArena.getImplDeclView`).
     impl_decl,
     /// Hardware bit-field declaration (`bit_field`).
     bit_field_decl,
@@ -1057,17 +1073,17 @@ pub const AstTag = enum(u8) {
     slice_type,
     /// Tuple type node (`(T1, T2)`).
     tuple_type,
-    /// Function type node (`fn(T) -> U`).
+    /// Function type node (`fn(T): U`).
     fn_type,
     /// Postfix optional type node (`T?`).
     optional_type,
     /// Payload-first result type node (`main_token = bang_tok`, `lhs = ok_node`, `rhs = err_node`).
     result_type,
-    /// Inline refinement type node (`main_token = is_or_where_tok`, `lhs = base_type`, `rhs = pred_node`).
+    /// Inline refinement type recovery node (`main_token = is_or_where_tok`, `lhs = base_type`, `rhs = pred_node`).
     refined_type,
-    /// Closure type node (`|T| -> U`).
+    /// Closure type node (`|T|: U`).
     closure_type,
-    /// Error-set union bound type node (`ErrA | ErrB`).
+    /// Error-set or constraint union bound type node (`ErrA | ErrB`).
     union_bound_type,
     /// Trait intersection bound type node (`TraitA & TraitB`).
     intersect_bound_type,
@@ -1121,7 +1137,7 @@ pub const AstTag = enum(u8) {
     unary_expr,
     /// Binary infix operation expression.
     binary_expr,
-    /// Pipeline `|>` expression.
+    /// Retired pipeline `|>` recovery expression (`E0264`).
     pipe_expr,
     /// Explicit `as` cast expression.
     cast_expr,
@@ -1183,8 +1199,9 @@ pub const AstTag = enum(u8) {
     tuple_pat,
     /// Disjunctive `|` pattern.
     or_pat,
-    /// Subpattern binding `ident @ subpat` (`main_token = ident_tok`, `lhs = flags_or_none`, `rhs = subpat_node`).
-    at_pat,
+    /// Subpattern binding `[var | & | &mut] ident := subpat` (`main_token = ident_tok`,
+    /// `lhs = Token(modifier_tok_or_none)`, `rhs = Node(sub_pat)`).
+    bind_sub_pat,
     /// Slice or array pattern `[…]` (`main_token = lbracket_tok`, `lhs = extra_start`, `rhs = extra_count`).
     slice_pat,
     /// Fault-tolerant top-level item hole membrane (`PLAN.md` Section 2.4 & `DR-12` Section 2.3).
@@ -1310,8 +1327,41 @@ pub const ExternStaticExtra = struct {
     attr_len: u32 = 0,
 };
 
+/// Decoded zero-allocation view over a single-target or multi-target `AstTag.impl_decl` node (`DR-26` `ADR-26B`).
+pub const ImplDeclView = struct {
+    /// Optional implemented `Trait` type node (`NodeIndex.none` for inherent `impl` blocks).
+    trait_node: NodeIndex = .none,
+    /// Direct target type node for single-target inherent `impl T` (`NodeIndex.none` when `extra_targets` is used).
+    single_target: NodeIndex = .none,
+    /// Contiguous target `Type` `NodeIndex` words (`[T_0, …, T_{K-1}]`) when `lhs.tag == .extra`.
+    extra_targets: []const u32 = &.{},
+    /// Contiguous member item `NodeIndex` words (`[member_0, …, member_{M-1}]`).
+    members: []const u32 = &.{},
+
+    /// Returns `true` when this `impl` implements a trait (`impl Trait for …`) rather than inherent methods.
+    pub inline fn isTraitImpl(self: ImplDeclView) bool {
+        return !self.trait_node.isNone();
+    }
+
+    /// Returns the number of target types (`K >= 1`) in this `impl` header (`0` on malformed recovery nodes).
+    pub inline fn countTargets(self: ImplDeclView) usize {
+        return if (!self.single_target.isNone()) 1 else self.extra_targets.len;
+    }
+
+    /// Returns the `index`-th target `Type` `NodeIndex` (`0 .. self.countTargets()`).
+    pub inline fn getTarget(self: ImplDeclView, index: usize) NodeIndex {
+        if (!self.single_target.isNone()) {
+            std.debug.assert(index == 0);
+            return self.single_target;
+        }
+        return NodeIndex.fromInt(self.extra_targets[index]);
+    }
+};
+
 // --------------------------------------- CONSTS ----------------------------------------
 
+/// Number of leading `u32` header words (`[trait_node_or_none, target_count]`) in extended `AstTag.impl_decl` payloads.
+pub const IMPL_EXTRA_HEADER_WORDS: usize = 2;
 /// Number of leading `u32` header words before member `NodeIndex` items in `AstTag.extern_block_decl`.
 pub const EXTERN_BLOCK_HEADER_WORDS: usize = 4;
 /// Number of `u32` payload words stored at `rhs` in `AstTag.extern_static_decl`.
@@ -1379,20 +1429,32 @@ fn appendTriviaSliceCoalesced(
 }
 
 comptime {
-    std.debug.assert(@typeInfo(TokenKind).@"enum".field_names.len == 121);
-    std.debug.assert(@backingInt(TokenKind.kw_subscript) == 16);
-    std.debug.assert(@backingInt(TokenKind.kw_yield) == 42);
-    std.debug.assert(@backingInt(TokenKind.kw_self_type) == 49);
-    std.debug.assert(@backingInt(TokenKind.prim_type) == 50);
-    std.debug.assert(@backingInt(TokenKind.byte_lit) == 58);
-    std.debug.assert(@backingInt(TokenKind.byte_string_lit) == 59);
-    std.debug.assert(@backingInt(TokenKind.fmt_string_lit) == 60);
-    std.debug.assert(@backingInt(TokenKind.dotdotdot) == 73);
-    std.debug.assert(@backingInt(TokenKind.colon_eq) == 81);
-    std.debug.assert(@backingInt(TokenKind.dollar) == 82);
-    std.debug.assert(@backingInt(TokenKind.eof) == 120);
+    std.debug.assert(@typeInfo(TokenKind).@"enum".field_names.len == 123);
+    std.debug.assert(@backingInt(TokenKind.kw_use) == 1);
+    std.debug.assert(@backingInt(TokenKind.kw_as) == 2);
+    std.debug.assert(@backingInt(TokenKind.kw_subscript) == 15);
+    std.debug.assert(@backingInt(TokenKind.kw_where) == 18);
+    std.debug.assert(@backingInt(TokenKind.kw_yield) == 41);
+    std.debug.assert(@backingInt(TokenKind.kw_self_type) == 48);
+    std.debug.assert(@backingInt(TokenKind.prim_type) == 49);
+    std.debug.assert(@backingInt(TokenKind.byte_lit) == 57);
+    std.debug.assert(@backingInt(TokenKind.byte_string_lit) == 58);
+    std.debug.assert(@backingInt(TokenKind.fmt_string_lit) == 59);
+    std.debug.assert(@backingInt(TokenKind.dotdotdot) == 72);
+    std.debug.assert(@backingInt(TokenKind.fat_arrow) == 73);
+    std.debug.assert(@backingInt(TokenKind.at) == 74);
+    std.debug.assert(@backingInt(TokenKind.colon_eq) == 77);
+    std.debug.assert(@backingInt(TokenKind.dollar) == 78);
+    std.debug.assert(@backingInt(TokenKind.plus) == 79);
+    std.debug.assert(@backingInt(TokenKind.shr) == 103);
+    std.debug.assert(@backingInt(TokenKind.eq) == 104);
+    std.debug.assert(@backingInt(TokenKind.shr_eq) == 114);
+    std.debug.assert(@backingInt(TokenKind.plus_percent_eq) == 115);
+    std.debug.assert(@backingInt(TokenKind.star_pipe_eq) == 120);
+    std.debug.assert(@backingInt(TokenKind.invalid_token) == 121);
+    std.debug.assert(@backingInt(TokenKind.eof) == 122);
     std.debug.assert(@typeInfo(TriviaKind).@"enum".field_names.len == 9);
-    std.debug.assert(@typeInfo(CstNodeKind).@"enum".field_names.len == 153);
+    std.debug.assert(@typeInfo(CstNodeKind).@"enum".field_names.len == 155);
     std.debug.assert(@typeInfo(AstTag).@"enum".field_names.len == 98);
     std.debug.assert(@sizeOf(TokenKind) == 1);
     std.debug.assert(@sizeOf(TokenFlags) == 1);
@@ -1404,11 +1466,13 @@ comptime {
     std.debug.assert(@alignOf(TokenRecord) == 4);
     std.debug.assert(@sizeOf(CstNodeKind) == 1);
     std.debug.assert(@sizeOf(CstNodeFlags) == 1);
+    std.debug.assert(@sizeOf(CstNodeKind) + @sizeOf(CstNodeFlags) + @sizeOf(TokenIndex) + @sizeOf(u32) == 10);
     std.debug.assert(@sizeOf(CstNodeRecord) == 12);
     std.debug.assert(@sizeOf(ParseStateKind) == 1);
     std.debug.assert(@sizeOf(ParseState) == 8);
     std.debug.assert(@alignOf(ParseState) == 4);
     std.debug.assert(@sizeOf(AstTag) == 1);
+    std.debug.assert(@sizeOf(AstTag) + @sizeOf(TokenIndex) + @sizeOf(PackedOperand) + @sizeOf(PackedOperand) == 13);
     std.debug.assert(@sizeOf(AstNode) == 16);
     std.debug.assert(@alignOf(AstNode) == 4);
 }
@@ -1799,6 +1863,77 @@ pub const AstArena = struct {
             .attr_len = words[4],
         };
     }
+
+    /// Decodes single-target inherent, single-target trait, or multi-target `AstTag.impl_decl` payloads.
+    pub fn getImplDeclView(
+        self: *const AstArena,
+        node_id: NodeIndex,
+        opt_extra_ends: ?[]const u32,
+    ) ImplDeclView {
+        const node = self.getNode(node_id);
+        std.debug.assert(node.tag == .impl_decl);
+        const extra_len = self.extra_data.items.len;
+
+        if (node.lhs.tag == .extra and node.rhs.tag == .extra) {
+            const start_pos: usize = node.lhs.payload;
+            const end_pos: usize = @min(start_pos +| @as(usize, node.rhs.payload), extra_len);
+            if (start_pos + IMPL_EXTRA_HEADER_WORDS > end_pos) return .{};
+            const trait_raw = self.extra_data.items[start_pos];
+            const target_count: usize = self.extra_data.items[start_pos + 1];
+            const targets_start = start_pos + IMPL_EXTRA_HEADER_WORDS;
+            const targets_end = @min(targets_start +| target_count, end_pos);
+            return .{
+                .trait_node = NodeIndex.fromInt(trait_raw),
+                .extra_targets = self.extra_data.items[targets_start..targets_end],
+                .members = self.extra_data.items[targets_end..end_pos],
+            };
+        }
+
+        const single_target: NodeIndex = if (node.lhs.tag == .node)
+            NodeIndex.fromInt(node.lhs.payload)
+        else
+            .none;
+        if (node.rhs.tag != .extra) {
+            return .{ .single_target = single_target };
+        }
+        const members_start: usize = node.rhs.payload;
+        if (members_start >= extra_len) {
+            return .{ .single_target = single_target };
+        }
+        if (opt_extra_ends) |extra_ends| {
+            if (node_id.asInt() < extra_ends.len) {
+                const members_end = @min(@as(usize, extra_ends[node_id.asInt()]), extra_len);
+                if (members_start < members_end) {
+                    return .{
+                        .single_target = single_target,
+                        .members = self.extra_data.items[members_start..members_end],
+                    };
+                }
+                return .{ .single_target = single_target };
+            }
+        }
+        var best_end: usize = extra_len;
+        const total_nodes = self.countNodes();
+        for (0..total_nodes) |cand_idx| {
+            const cand_node = self.getNode(NodeIndex.fromInt(@intCast(cand_idx)));
+            if (cand_node.lhs.tag == .extra and cand_node.rhs.tag == .extra) {
+                const s_pos: usize = cand_node.lhs.payload;
+                const e_pos: usize = s_pos +| @as(usize, cand_node.rhs.payload);
+                if (cand_node.rhs.payload > 0 and s_pos > members_start and s_pos < best_end) best_end = s_pos;
+                if (e_pos > members_start and e_pos < best_end) best_end = e_pos;
+            } else if (cand_node.lhs.tag == .extra) {
+                const s_pos: usize = cand_node.lhs.payload;
+                if (s_pos > members_start and s_pos < best_end) best_end = s_pos;
+            } else if (cand_node.rhs.tag == .extra) {
+                const s_pos: usize = cand_node.rhs.payload;
+                if (s_pos > members_start and s_pos < best_end) best_end = s_pos;
+            }
+        }
+        return .{
+            .single_target = single_target,
+            .members = self.extra_data.items[members_start..best_end],
+        };
+    }
 };
 
 /// Canonical alias for `AstArena` (`DR-01` Section 4.1).
@@ -2086,6 +2221,9 @@ test "test_append_token_coalesces_overflow_trivia_into_slot_14" {
 
 test "test_dr21_dr22_token_kind_helpers_and_symbol_text_exhaustiveness" {
     try std.testing.expect(TokenKind.kw_pub.isKeyword());
+    try std.testing.expect(TokenKind.kw_use.isKeyword());
+    try std.testing.expect(TokenKind.kw_as.isKeyword());
+    try std.testing.expect(TokenKind.kw_where.isKeyword());
     try std.testing.expect(TokenKind.kw_subscript.isKeyword());
     try std.testing.expect(TokenKind.kw_yield.isKeyword());
     try std.testing.expect(TokenKind.kw_self_type.isKeyword());
@@ -2097,22 +2235,80 @@ test "test_dr21_dr22_token_kind_helpers_and_symbol_text_exhaustiveness" {
     try std.testing.expectEqualStrings("subscript", TokenKind.kw_subscript.asSymbolText().?);
     try std.testing.expectEqualStrings("yield", TokenKind.kw_yield.asSymbolText().?);
     try std.testing.expectEqualStrings("...", TokenKind.dotdotdot.asSymbolText().?);
+    try std.testing.expectEqualStrings("=>", TokenKind.fat_arrow.asSymbolText().?);
     try std.testing.expectEqualStrings(":=", TokenKind.colon_eq.asSymbolText().?);
     try std.testing.expectEqualStrings("$", TokenKind.dollar.asSymbolText().?);
+    try std.testing.expectEqualStrings("+%=", TokenKind.plus_percent_eq.asSymbolText().?);
+    try std.testing.expectEqualStrings("-%=", TokenKind.minus_percent_eq.asSymbolText().?);
+    try std.testing.expectEqualStrings("*%=", TokenKind.star_percent_eq.asSymbolText().?);
+    try std.testing.expectEqualStrings("+|=", TokenKind.plus_pipe_eq.asSymbolText().?);
+    try std.testing.expectEqualStrings("-|=", TokenKind.minus_pipe_eq.asSymbolText().?);
+    try std.testing.expectEqualStrings("*|=", TokenKind.star_pipe_eq.asSymbolText().?);
     try std.testing.expect(TokenKind.byte_lit.asSymbolText() == null);
     try std.testing.expect(TokenKind.byte_string_lit.asSymbolText() == null);
     try std.testing.expect(TokenKind.fmt_string_lit.asSymbolText() == null);
 
     var raw_idx: u8 = 0;
-    while (raw_idx < 121) : (raw_idx += 1) {
+    while (raw_idx < 123) : (raw_idx += 1) {
         const tok_kind: TokenKind = @fromBackingInt(@intCast(raw_idx));
         const maybe_text = tok_kind.asSymbolText();
-        if (raw_idx <= 49 or (raw_idx >= 61 and raw_idx <= 118)) {
+        if (raw_idx <= 48 or (raw_idx >= 60 and raw_idx <= 120)) {
             try std.testing.expect(maybe_text != null and maybe_text.?.len >= 1);
         } else {
             try std.testing.expect(maybe_text == null);
         }
     }
+}
+
+test "test_impl_decl_view_single_and_multi_target_encodings" {
+    var ast_arena = AstArena.init(std.testing.allocator);
+    defer ast_arena.deinit();
+
+    const ty_u16 = try ast_arena.appendNode(.{ .tag = .prim_type, .main_token = TokenIndex.fromInt(1) });
+    const ty_u32 = try ast_arena.appendNode(.{ .tag = .prim_type, .main_token = TokenIndex.fromInt(2) });
+    const trait_hash = try ast_arena.appendNode(.{ .tag = .named_type, .main_token = TokenIndex.fromInt(3) });
+    const fn_mem = try ast_arena.appendNode(.{ .tag = .fn_decl, .main_token = TokenIndex.fromInt(4) });
+
+    // [1] Single-target inherent `impl u16 { fn_mem }`:
+    const single_members = try ast_arena.appendExtraSlice(&.{fn_mem.asInt()});
+    const inherent_impl = try ast_arena.appendNode(.{
+        .tag = .impl_decl,
+        .main_token = TokenIndex.fromInt(0),
+        .lhs = PackedOperand.initNode(ty_u16),
+        .rhs = PackedOperand.initExtra(single_members),
+    });
+
+    // [2] Multi-target trait `impl Hash for u16 | u32 { fn_mem }`:
+    const multi_payload = [_]u32{
+        trait_hash.asInt(),
+        2,
+        ty_u16.asInt(),
+        ty_u32.asInt(),
+        fn_mem.asInt(),
+    };
+    const multi_extra = try ast_arena.appendExtraSlice(&multi_payload);
+    const multi_impl = try ast_arena.appendNode(.{
+        .tag = .impl_decl,
+        .main_token = TokenIndex.fromInt(5),
+        .lhs = PackedOperand.initExtra(multi_extra),
+        .rhs = .{ .tag = .extra, .payload = multi_payload.len },
+    });
+
+    const extra_ends = try computeAstNodeExtraEnds(std.testing.allocator, &ast_arena);
+    defer std.testing.allocator.free(extra_ends);
+
+    const view1 = ast_arena.getImplDeclView(inherent_impl, extra_ends);
+    try std.testing.expect(view1.trait_node.isNone());
+    try std.testing.expectEqual(@as(usize, 1), view1.countTargets());
+    try std.testing.expectEqual(ty_u16, view1.getTarget(0));
+    try std.testing.expectEqualSlices(u32, &.{fn_mem.asInt()}, view1.members);
+
+    const view2 = ast_arena.getImplDeclView(multi_impl, extra_ends);
+    try std.testing.expectEqual(trait_hash, view2.trait_node);
+    try std.testing.expectEqual(@as(usize, 2), view2.countTargets());
+    try std.testing.expectEqual(ty_u16, view2.getTarget(0));
+    try std.testing.expectEqual(ty_u32, view2.getTarget(1));
+    try std.testing.expectEqualSlices(u32, &.{fn_mem.asInt()}, view2.members);
 }
 
 test "test_extern_block_and_extern_static_ast_extra_payload_helpers" {

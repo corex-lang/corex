@@ -24,13 +24,13 @@ const TargetSpec = corex.TargetSpec;
 
 // ---------------------------------------- TYPES ----------------------------------------
 
-/// Mounted `FileId` handles for `core/**/*.cx`, `stdlib/cx/*.cx`, and `cx.__std03_fuzz_probe`.
+/// Mounted `FileId` handles for `STD_CORE_CANONICAL_MODULES` (`53`) and `src/probe.cx`.
 const FuzzStdBundle = struct {
-    /// Fixed storage for `31` mounted `FileId`s (`14` `core` + `16` `cx` + `1` probe).
-    storage: [CORE_MODULE_PATHS.len + CX_STDLIB_PATHS.len + 1]FileId = undefined,
-    /// Active `FileId` count (`31`).
+    /// Fixed storage for `54` mounted `FileId`s (`53` `.std_core` + `1` probe).
+    storage: [corex.query_db.STD_CORE_CANONICAL_MODULES.len + 1]FileId = undefined,
+    /// Active `FileId` count (`54`).
     count: usize = 0,
-    /// `FileId` of `stdlib/cx/__std03_fuzz_probe.cx`.
+    /// `FileId` of `src/probe.cx`.
     probe_fid: FileId = .none,
 
     /// Returns the active slice of mounted `FileId`s for `extra_file_ids`.
@@ -41,48 +41,6 @@ const FuzzStdBundle = struct {
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Canonical Stage-1 `core` source file paths (`14` files).
-const CORE_MODULE_PATHS = [_][]const u8{
-    "core/root.cx",
-    "core/primitives.cx",
-    "core/mem.cx",
-    "core/atomic.cx",
-    "core/simd.cx",
-    "core/panic.cx",
-    "core/runtime.cx",
-    "core/sys/mod.cx",
-    "core/sys/linux.cx",
-    "core/sys/macos.cx",
-    "core/sys/windows.cx",
-    "core/sys/wasi.cx",
-    "core/ffi.cx",
-    "core/async.cx",
-};
-
-/// Canonical mounted `stdlib/cx/` source file paths (`20` files).
-const CX_STDLIB_PATHS = [_][]const u8{
-    "stdlib/cx/mod.cx",
-    "stdlib/cx/async.cx",
-    "stdlib/cx/col.cx",
-    "stdlib/cx/crypto.cx",
-    "stdlib/cx/env.cx",
-    "stdlib/cx/fs.cx",
-    "stdlib/cx/http.cx",
-    "stdlib/cx/io.cx",
-    "stdlib/cx/math.cx",
-    "stdlib/cx/mem.cx",
-    "stdlib/cx/net.cx",
-    "stdlib/cx/path.cx",
-    "stdlib/cx/process.cx",
-    "stdlib/cx/str.cx",
-    "stdlib/cx/sync.cx",
-    "stdlib/cx/time.cx",
-    "stdlib/cx/bench.cx",
-    "stdlib/cx/cli.cx",
-    "stdlib/cx/serde.cx",
-    "stdlib/cx/test.cx",
-};
-
 /// Monotonic atomic counter guaranteeing collision-free `.zig-cache/std03_fuzz_tmp_*` directories.
 var next_fuzz_tmp_seq: std.atomic.Value(u32) = .init(1);
 
@@ -90,127 +48,57 @@ var next_fuzz_tmp_seq: std.atomic.Value(u32) = .init(1);
 
 // --------------- CompilerDb Mounting & Helpers ----------------
 
-/// Normalizes CRLF line endings in `raw_bytes` to LF.
-fn normalizeLfAlloc(allocator: std.mem.Allocator, raw_bytes: []const u8) ![]u8 {
-    var out_buf = try std.ArrayList(u8).initCapacity(allocator, raw_bytes.len);
-    errdefer out_buf.deinit(allocator);
-    for (raw_bytes) |byte_val| {
-        if (byte_val != '\r') {
-            out_buf.appendAssumeCapacity(byte_val);
-        }
-    }
-    return out_buf.toOwnedSlice(allocator);
-}
-
-/// Mounts `core`, `stdlib/cx`, and `probe_src` (`cx.__std03_fuzz_probe`) into `db`.
+/// Mounts `STD_CORE_CANONICAL_MODULES` and `probe_src` (`src/probe.cx`) into `db`.
 fn mountStdAndFuzzProbeIntoDb(
-    allocator: std.mem.Allocator,
     io: std.Io,
     db: *CompilerDb,
-    base_file_id: u32,
+    vfs_map: *corex.VfsSourceMap,
     probe_src: []const u8,
 ) !FuzzStdBundle {
     var bundle: FuzzStdBundle = .{};
-    for (CORE_MODULE_PATHS, 0..) |mod_path, i| {
-        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
-            io,
-            mod_path,
-            allocator,
-            .limited(2 * 1024 * 1024),
-        );
-        defer allocator.free(raw_bytes);
-        const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
-        defer allocator.free(norm_bytes);
-
-        const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(i)));
-        bundle.storage[i] = fid;
+    const canonical_modules = corex.query_db.STD_CORE_CANONICAL_MODULES;
+    for (canonical_modules, 0..) |mod_path, idx| {
+        const fid = try vfs_map.resolveOrCreatePath(io, mod_path, .std_core);
+        _ = vfs_map.getLineIndex(fid) catch {};
+        const raw_bytes = vfs_map.getFileSource(fid) orelse return error.MissingStdCoreSource;
+        bundle.storage[idx] = fid;
         try db.setFilePackageId(fid, .std_core);
-        try db.setFilePath(fid, mod_path);
-        _ = try db.setInput(fid, norm_bytes, .high);
-    }
-
-    const core_root_fid = bundle.storage[0];
-    try db.registerRootModule("core", core_root_fid);
-    try db.bindExternalModule(core_root_fid, "primitives", bundle.storage[1]);
-    try db.bindExternalModule(core_root_fid, "mem", bundle.storage[2]);
-    try db.bindExternalModule(core_root_fid, "atomic", bundle.storage[3]);
-    try db.bindExternalModule(core_root_fid, "simd", bundle.storage[4]);
-    try db.bindExternalModule(core_root_fid, "panic", bundle.storage[5]);
-    try db.bindExternalModule(core_root_fid, "runtime", bundle.storage[6]);
-    try db.bindExternalModule(core_root_fid, "sys", bundle.storage[7]);
-    try db.bindExternalModule(core_root_fid, "ffi", bundle.storage[12]);
-    try db.bindExternalModule(core_root_fid, "async", bundle.storage[13]);
-
-    const sys_mod_fid = bundle.storage[7];
-    try db.bindExternalModule(sys_mod_fid, "linux", bundle.storage[8]);
-    try db.bindExternalModule(sys_mod_fid, "macos", bundle.storage[9]);
-    try db.bindExternalModule(sys_mod_fid, "windows", bundle.storage[10]);
-    try db.bindExternalModule(sys_mod_fid, "wasi", bundle.storage[11]);
-    try db.markCoreKernelSubtree(core_root_fid);
-
-    for (CX_STDLIB_PATHS, 0..) |cx_path, i| {
-        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
-            io,
-            cx_path,
-            allocator,
-            .limited(4 * 1024 * 1024),
-        );
-        defer allocator.free(raw_bytes);
-        const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
-        defer allocator.free(norm_bytes);
-
-        const slot_idx = CORE_MODULE_PATHS.len + i;
-        const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(slot_idx)));
-        bundle.storage[slot_idx] = fid;
-        try db.setFilePackageId(fid, .std_core);
-        try db.setFilePath(fid, cx_path);
-
-        if (i == 0) {
-            const augmented_mod = try std.fmt.allocPrint(
-                allocator,
-                "{s}\npub mod __std03_fuzz_probe;\n",
-                .{norm_bytes},
-            );
-            defer allocator.free(augmented_mod);
-            _ = try db.setInput(fid, augmented_mod, .high);
-        } else {
-            _ = try db.setInput(fid, norm_bytes, .high);
+        if (std.mem.startsWith(u8, mod_path, "core/")) {
+            try db.symbol_table.markCoreKernelFile(fid);
         }
+        try db.setFilePath(fid, mod_path);
+        _ = try db.setInput(fid, raw_bytes, .high);
     }
 
-    const cx_base = CORE_MODULE_PATHS.len;
-    const cx_mod_fid = bundle.storage[cx_base];
-    try db.registerRootModule("cx", cx_mod_fid);
-    try db.registerCxStdlibPreludeRoot(cx_mod_fid);
-    try db.bindExternalModule(cx_mod_fid, "async", bundle.storage[cx_base + 1]);
-    try db.bindExternalModule(cx_mod_fid, "col", bundle.storage[cx_base + 2]);
-    try db.bindExternalModule(cx_mod_fid, "crypto", bundle.storage[cx_base + 3]);
-    try db.bindExternalModule(cx_mod_fid, "env", bundle.storage[cx_base + 4]);
-    try db.bindExternalModule(cx_mod_fid, "fs", bundle.storage[cx_base + 5]);
-    try db.bindExternalModule(cx_mod_fid, "http", bundle.storage[cx_base + 6]);
-    try db.bindExternalModule(cx_mod_fid, "io", bundle.storage[cx_base + 7]);
-    try db.bindExternalModule(cx_mod_fid, "math", bundle.storage[cx_base + 8]);
-    try db.bindExternalModule(cx_mod_fid, "mem", bundle.storage[cx_base + 9]);
-    try db.bindExternalModule(cx_mod_fid, "net", bundle.storage[cx_base + 10]);
-    try db.bindExternalModule(cx_mod_fid, "path", bundle.storage[cx_base + 11]);
-    try db.bindExternalModule(cx_mod_fid, "process", bundle.storage[cx_base + 12]);
-    try db.bindExternalModule(cx_mod_fid, "str", bundle.storage[cx_base + 13]);
-    try db.bindExternalModule(cx_mod_fid, "sync", bundle.storage[cx_base + 14]);
-    try db.bindExternalModule(cx_mod_fid, "time", bundle.storage[cx_base + 15]);
-    try db.bindExternalModule(cx_mod_fid, "bench", bundle.storage[cx_base + 16]);
-    try db.bindExternalModule(cx_mod_fid, "cli", bundle.storage[cx_base + 17]);
-    try db.bindExternalModule(cx_mod_fid, "serde", bundle.storage[cx_base + 18]);
-    try db.bindExternalModule(cx_mod_fid, "test", bundle.storage[cx_base + 19]);
+    try db.registerRootModule("core", bundle.storage[0]);
+    try db.registerRootModule("cx", bundle.storage[14]);
+    try db.registerCxStdlibPreludeRoot(bundle.storage[14]);
+    try db.discoverAndMountReachableUseGraph(bundle.storage[0..canonical_modules.len], .{
+        .io = io,
+        .vfs_map = vfs_map,
+        .default_durability = .high,
+    });
 
-    const probe_idx = CORE_MODULE_PATHS.len + CX_STDLIB_PATHS.len;
-    const probe_fid = FileId.fromInt(base_file_id + @as(u32, @intCast(probe_idx)));
+    const probe_idx = canonical_modules.len;
+    const probe_fid = try vfs_map.setOverlay("src/probe.cx", probe_src, .root);
     bundle.storage[probe_idx] = probe_fid;
     bundle.probe_fid = probe_fid;
     bundle.count = probe_idx + 1;
-    try db.setFilePackageId(probe_fid, .std_core);
-    try db.setFilePath(probe_fid, "stdlib/cx/__std03_fuzz_probe.cx");
+    try db.setPackageSourceRoot(.root, "src");
+    try db.setFilePackageId(probe_fid, .root);
+    try db.setFilePath(probe_fid, "src/probe.cx");
     _ = try db.setInput(probe_fid, probe_src, .low);
-    try db.bindExternalModule(cx_mod_fid, "__std03_fuzz_probe", probe_fid);
+    try db.discoverAndMountReachableUseGraph(&.{probe_fid}, .{
+        .io = io,
+        .vfs_map = vfs_map,
+        .default_durability = .low,
+    });
+    for (bundle.storage[0..canonical_modules.len]) |std_fid| {
+        _ = try db.parseCst(std_fid);
+    }
+    for (bundle.storage[0..canonical_modules.len]) |std_fid| {
+        _ = try db.resolveSignatures(std_fid);
+    }
     return bundle;
 }
 
@@ -225,14 +113,16 @@ fn runFuzzProbeFourTier(
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
-    const bundle = try mountStdAndFuzzProbeIntoDb(allocator, io, &db, 10, probe_src);
+    var vfs_map = corex.VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+    const bundle = try mountStdAndFuzzProbeIntoDb(io, &db, &vfs_map, probe_src);
 
-    const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(
-        app_fid,
-        "pub fn main() -> i32 {\n    cx.__std03_fuzz_probe.run_fuzz()\n}\n",
-        .low,
-    );
+    const app_src = "use ./probe.run_fuzz;\n\npub fn main(): i32 => run_fuzz();\n";
+    const app_fid = try vfs_map.setOverlay("src/main.cx", app_src, .root);
+    try db.setFilePackageId(app_fid, .root);
+    try db.setFilePath(app_fid, "src/main.cx");
+    _ = try db.setInput(app_fid, app_src, .low);
+    try db.discoverAndMountReachableUseGraph(&.{app_fid}, .{ .io = io, .vfs_map = &vfs_map });
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -283,6 +173,7 @@ fn runFuzzProbeFourTier(
         app_fid,
         .{
             .io = io,
+            .vfs_source_map = &vfs_map,
             .extra_file_ids = bundle.asSlice(),
             .comptime_step_limit = 2_000_000_000,
             .comptime_mem_limit = 512 * 1024 * 1024,
@@ -314,14 +205,16 @@ fn runFuzzProbeNativeHostDevAndRelease(
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
+    var vfs_map = corex.VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
 
-    const bundle = try mountStdAndFuzzProbeIntoDb(allocator, io, &db, 1, probe_src);
-    const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(
-        app_fid,
-        "pub fn main() -> i32 {\n    cx.__std03_fuzz_probe.run_fuzz_native()\n}\n",
-        .low,
-    );
+    const bundle = try mountStdAndFuzzProbeIntoDb(io, &db, &vfs_map, probe_src);
+    const app_src = "use ./probe.run_fuzz_native;\n\npub fn main(): i32 => run_fuzz_native();\n";
+    const app_fid = try vfs_map.setOverlay("src/main.cx", app_src, .root);
+    try db.setFilePackageId(app_fid, .root);
+    try db.setFilePath(app_fid, "src/main.cx");
+    _ = try db.setInput(app_fid, app_src, .low);
+    try db.discoverAndMountReachableUseGraph(&.{app_fid}, .{ .io = io, .vfs_map = &vfs_map });
 
     const tmp_dir = try std.fmt.allocPrint(
         allocator,
@@ -396,6 +289,7 @@ fn runFuzzProbeNativeHostDevAndRelease(
                 .artifact_kind = .executable,
                 .output_path = cfg.path,
                 .extra_file_ids = bundle.asSlice(),
+                .vfs_source_map = &vfs_map,
                 .io = io,
                 .diagnostic_sink = &native_sink,
             },
@@ -416,8 +310,8 @@ fn runFuzzProbeNativeHostDevAndRelease(
 
 test "test_phase11_std03_fuzz_net_ipv4_ipv6_and_socket_addr_parsers" {
     const fuzz_net_addr_src =
-        "use cx.col.Vec;\n" ++
-        "use cx.net.{\n" ++
+        "use cx/col.Vec;\n" ++
+        "use cx/net.{\n" ++
         "    IpAddr,\n" ++
         "    Ipv4Addr,\n" ++
         "    Ipv6Addr,\n" ++
@@ -425,15 +319,15 @@ test "test_phase11_std03_fuzz_net_ipv4_ipv6_and_socket_addr_parsers" {
         "    SocketAddrV4,\n" ++
         "    SocketAddrV6,\n" ++
         "};\n" ++
-        "use cx.str.{String, from_utf8};\n\n" ++
-        "fn next_rng(state: &mut u64, /) -> u64 {\n" ++
-        "    state.* = state.* +% 0x9E37_79B9_7F4A_7C15_u64;\n" ++
+        "use cx/str.{String, from_utf8};\n\n" ++
+        "fn next_rng(state: &mut u64, /): u64 {\n" ++
+        "    state.* +%= 0x9E37_79B9_7F4A_7C15_u64;\n" ++
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
         "    z_val ^ (z_val >> 31_u64)\n" ++
         "}\n\n" ++
-        "fn has_leading_zero_octet(text: str, /) -> bool {\n" ++
+        "fn has_leading_zero_octet(text: str, /): bool {\n" ++
         "    let raw: &[u8] = text.as_bytes();\n" ++
         "    var pos: usize = 0;\n" ++
         "    while pos < raw.len() {\n" ++
@@ -448,7 +342,7 @@ test "test_phase11_std03_fuzz_net_ipv4_ipv6_and_socket_addr_parsers" {
         "    }\n" ++
         "    false\n" ++
         "}\n\n" ++
-        "pub fn run_fuzz() -> i32 {\n" ++
+        "pub fn run_fuzz(): i32 {\n" ++
         "    var rng = 0x57D0_3F01_A11CE001_u64;\n\n" ++
         "    // [1] 160 random valid IPv4/IPv6/SocketAddr round-trips (`Display -> parse`):\n" ++
         "    var round: usize = 0;\n" ++
@@ -548,11 +442,11 @@ test "test_phase11_std03_fuzz_net_ipv4_ipv6_and_socket_addr_parsers" {
 
 test "test_phase11_std03_fuzz_x509_der_chain_mutations" {
     const fuzz_x509_src =
-        "use cx.col.Vec;\n" ++
-        "use cx.crypto.ed25519;\n" ++
-        "use cx.net.{CertBundle, verify_x509_chain};\n\n" ++
-        "fn next_rng(state: &mut u64, /) -> u64 {\n" ++
-        "    state.* = state.* +% 0x9E37_79B9_7F4A_7C15_u64;\n" ++
+        "use cx/col.Vec;\n" ++
+        "use cx/crypto/ed25519;\n" ++
+        "use cx/net.{CertBundle, verify_x509_chain};\n\n" ++
+        "fn next_rng(state: &mut u64, /): u64 {\n" ++
+        "    state.* +%= 0x9E37_79B9_7F4A_7C15_u64;\n" ++
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
@@ -575,7 +469,7 @@ test "test_phase11_std03_fuzz_x509_der_chain_mutations" {
         "    push_der_len(out, content.len());\n" ++
         "    out.extend_from_slice(content);\n" ++
         "}\n\n" ++
-        "fn build_cn_name(cn: str) -> Vec[u8] {\n" ++
+        "fn build_cn_name(cn: str): Vec[u8] {\n" ++
         "    var attr = Vec[u8].new();\n" ++
         "    push_der_tlv(&mut attr, 0x06_u8, &[0x55_u8, 0x04_u8, 0x03_u8]);\n" ++
         "    push_der_tlv(&mut attr, 0x0C_u8, cn.as_bytes());\n" ++
@@ -587,7 +481,15 @@ test "test_phase11_std03_fuzz_x509_der_chain_mutations" {
         "    push_der_tlv(&mut seq, 0x30_u8, set_v.as_slice());\n" ++
         "    own seq\n" ++
         "}\n\n" ++
-        "fn build_seed_cert(serial: u8, iss: str, sub: str, sub_s: &[u8; 32], iss_s: &[u8; 32], is_ca: bool, san: &[u8]) -> Vec[u8] {\n" ++
+        "fn build_seed_cert(\n" ++
+        "    serial: u8,\n" ++
+        "    iss: str,\n" ++
+        "    sub: str,\n" ++
+        "    sub_s: &[u8; 32],\n" ++
+        "    iss_s: &[u8; 32],\n" ++
+        "    is_ca: bool,\n" ++
+        "    san: &[u8],\n" ++
+        "): Vec[u8] {\n" ++
         "    let ed_alg: [u8; 7] = [0x30_u8, 0x05_u8, 0x06_u8, 0x03_u8, 0x2B_u8, 0x65_u8, 0x70_u8];\n" ++
         "    let pub32: [u8; 32] = ed25519.public_key_from_seed(sub_s);\n" ++
         "    var tbs = Vec[u8].new();\n" ++
@@ -641,7 +543,7 @@ test "test_phase11_std03_fuzz_x509_der_chain_mutations" {
         "    push_der_tlv(&mut cert_out, 0x30_u8, cert_in.as_slice());\n" ++
         "    own cert_out\n" ++
         "}\n\n" ++
-        "fn run_x509_fuzz_rounds(round_count: usize, /) -> i32 {\n" ++
+        "fn run_x509_fuzz_rounds(round_count: usize, /): i32 {\n" ++
         "    var rng = 0x57D0_3F02_CE87_9902_u64;\n" ++
         "    let root_s: [u8; 32] = [0xA1_u8; 32];\n" ++
         "    let inter_s: [u8; 32] = [0xB2_u8; 32];\n" ++
@@ -693,10 +595,10 @@ test "test_phase11_std03_fuzz_x509_der_chain_mutations" {
         "    }\n" ++
         "    62\n" ++
         "}\n\n" ++
-        "pub fn run_fuzz() -> i32 {\n" ++
+        "pub fn run_fuzz(): i32 {\n" ++
         "    run_x509_fuzz_rounds(12_usize)\n" ++
         "}\n\n" ++
-        "pub fn run_fuzz_native() -> i32 {\n" ++
+        "pub fn run_fuzz_native(): i32 {\n" ++
         "    run_x509_fuzz_rounds(256_usize)\n" ++
         "}\n";
 
@@ -720,8 +622,8 @@ test "test_phase11_std03_fuzz_x509_der_chain_mutations" {
 
 test "test_phase11_std03_fuzz_http_head_chunked_and_url_parsers" {
     const fuzz_http_src =
-        "use cx.col.Vec;\n" ++
-        "use cx.http.{\n" ++
+        "use cx/col.Vec;\n" ++
+        "use cx/http.{\n" ++
         "    ChunkDecoder,\n" ++
         "    HeaderSpan,\n" ++
         "    Method,\n" ++
@@ -732,9 +634,9 @@ test "test_phase11_std03_fuzz_http_head_chunked_and_url_parsers" {
         "    parse_url,\n" ++
         "    resolve_redirect_url,\n" ++
         "};\n" ++
-        "use cx.str.{String, from_utf8};\n\n" ++
-        "fn next_rng(state: &mut u64, /) -> u64 {\n" ++
-        "    state.* = state.* +% 0x9E37_79B9_7F4A_7C15_u64;\n" ++
+        "use cx/str.{String, from_utf8};\n\n" ++
+        "fn next_rng(state: &mut u64, /): u64 {\n" ++
+        "    state.* +%= 0x9E37_79B9_7F4A_7C15_u64;\n" ++
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
@@ -759,7 +661,7 @@ test "test_phase11_std03_fuzz_http_head_chunked_and_url_parsers" {
         "        out.push(tmp[cnt]);\n" ++
         "    }\n" ++
         "}\n\n" ++
-        "pub fn run_fuzz() -> i32 {\n" ++
+        "pub fn run_fuzz(): i32 {\n" ++
         "    var rng = 0x57D0_3F03_4770_1103_u64;\n\n" ++
         "    // [1] 300 mutated `parse_response_head` buffers asserting `Span16` in-bounds safety:\n" ++
         "    let head_seeds: [&[u8]; 4] = [\n" ++
@@ -790,23 +692,21 @@ test "test_phase11_std03_fuzz_http_head_chunked_and_url_parsers" {
         "            e_i += 1_usize;\n" ++
         "        }\n" ++
         "        var parsed_h: ResponseHead;\n" ++
-        "        if parse_response_head(raw.as_slice(), .Get, &out parsed_h) is .Ok(is_complete) {\n" ++
-        "            if is_complete {\n" ++
-        "                let h_end = parsed_h.header_bytes_len as usize;\n" ++
-        "                if h_end > raw.len() or (parsed_h.header_count as usize) > 64_usize {\n" ++
-        "                    return 10;\n" ++
+        "        if parse_response_head(raw.as_slice(), .Get, &out parsed_h) is .Ok(true) {\n" ++
+        "            let h_end = parsed_h.header_bytes_len as usize;\n" ++
+        "            if h_end > raw.len() or (parsed_h.header_count as usize) > 64_usize {\n" ++
+        "                return 10;\n" ++
+        "            }\n" ++
+        "            var c_i: usize = 0;\n" ++
+        "            while c_i < (parsed_h.header_count as usize) {\n" ++
+        "                let sp: HeaderSpan = parsed_h.headers[c_i];\n" ++
+        "                if (sp.name.off as usize) +% (sp.name.len as usize) > h_end {\n" ++
+        "                    return 11;\n" ++
         "                }\n" ++
-        "                var c_i: usize = 0;\n" ++
-        "                while c_i < (parsed_h.header_count as usize) {\n" ++
-        "                    let sp: HeaderSpan = parsed_h.headers[c_i];\n" ++
-        "                    if (sp.name.off as usize) +% (sp.name.len as usize) > h_end {\n" ++
-        "                        return 11;\n" ++
-        "                    }\n" ++
-        "                    if (sp.value.off as usize) +% (sp.value.len as usize) > h_end {\n" ++
-        "                        return 12;\n" ++
-        "                    }\n" ++
-        "                    c_i += 1_usize;\n" ++
+        "                if (sp.value.off as usize) +% (sp.value.len as usize) > h_end {\n" ++
+        "                    return 12;\n" ++
         "                }\n" ++
+        "                c_i += 1_usize;\n" ++
         "            }\n" ++
         "        }\n" ++
         "        h_iter += 1_usize;\n" ++
@@ -892,12 +792,12 @@ test "test_phase11_std03_fuzz_http_head_chunked_and_url_parsers" {
         "            u_buf.as_mut_slice()[pos] = ch;\n" ++
         "        }\n" ++
         "        if from_utf8(u_buf.as_slice()) is .Ok(u_str) {\n" ++
-        "            if parse_url(u_str) is .Ok(parsed_u) {\n" ++
-        "                if parsed_u.host.is_empty() { return 31; }\n" ++
+        "            if parse_url(u_str) is .Ok(parsed_u) and parsed_u.host.is_empty() {\n" ++
+        "                return 31;\n" ++
         "            }\n" ++
         "            var out_redir = String.new();\n" ++
-        "            if resolve_redirect_url(&base_https, u_str, &mut out_redir) is .Ok(res_u) {\n" ++
-        "                if res_u.scheme != .Https { return 32; }\n" ++
+        "            if resolve_redirect_url(&base_https, u_str, &mut out_redir) is .Ok(res_u) and res_u.scheme != .Https {\n" ++
+        "                return 32;\n" ++
         "            }\n" ++
         "        }\n" ++
         "        u_iter += 1_usize;\n" ++
@@ -918,20 +818,17 @@ test "test_phase11_std03_fuzz_http_head_chunked_and_url_parsers" {
 
 test "test_phase11_std03_fuzz_bao_streaming_verifier_mutations" {
     const fuzz_bao_src =
-        "use cx.col.Vec;\n" ++
-        "use cx.crypto.blake3;\n\n" ++
-        "fn next_rng(state: &mut u64, /) -> u64 {\n" ++
-        "    state.* = state.* +% 0x9E37_79B9_7F4A_7C15_u64;\n" ++
+        "use cx/col.Vec;\n" ++
+        "use cx/crypto/blake3;\n\n" ++
+        "fn next_rng(state: &mut u64, /): u64 {\n" ++
+        "    state.* +%= 0x9E37_79B9_7F4A_7C15_u64;\n" ++
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
         "    z_val ^ (z_val >> 31_u64)\n" ++
         "}\n\n" ++
-        "fn is_stream_verified(payload: &[u8], obao: &[u8], root: [u8; 32]) -> bool {\n" ++
-        "    var ver = match blake3.BaoVerifier.new(obao, root) {\n" ++
-        "        .Ok(v) => v,\n" ++
-        "        .Err(_) => return false,\n" ++
-        "    };\n" ++
+        "fn is_stream_verified(payload: &[u8], obao: &[u8], root: [u8; 32]): bool {\n" ++
+        "    var ver = blake3.BaoVerifier.new(obao, root) catch return false;\n" ++
         "    var out_plain: [u8; 1_024] = [0xCC_u8; 1_024];\n" ++
         "    if payload.is_empty() {\n" ++
         "        if ver.verify_chunk(obao, b\"\", &mut out_plain) is .Err(_) { return false; }\n" ++
@@ -965,7 +862,7 @@ test "test_phase11_std03_fuzz_bao_streaming_verifier_mutations" {
         "    }\n" ++
         "    (ver.finish(obao) catch return false) == (payload.len() as u64)\n" ++
         "}\n\n" ++
-        "pub fn run_fuzz() -> i32 {\n" ++
+        "pub fn run_fuzz(): i32 {\n" ++
         "    var rng = 0x57D0_3F04_BA00_7704_u64;\n" ++
         "    let sizes: [usize; 8] = [0, 1, 64, 1_024, 1_025, 2_048, 2_049, 4_097];\n\n" ++
         "    var s_idx: usize = 0;\n" ++

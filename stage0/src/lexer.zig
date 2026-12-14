@@ -1,7 +1,7 @@
 //! High-Speed Deterministic Lexer & Lossless Trivia Scanner
 //!
 //! Scans UTF-8 source buffers into a contiguous Structure-of-Arrays (SoA) `TokenBuffer` in a single
-//! non-backtracking $O(N)$ linear pass while enforcing the `DR-03`, `DR-21`, `DR-22`, & `DR-24` 121-token lexical taxonomy.
+//! non-backtracking $O(N)$ linear pass while enforcing the `DR-03`–`DR-32` 123-token lexical taxonomy.
 //!
 //! Preserves 100% of source bytes across leading/trailing `TriviaPiece` slices (`<= 65,535`-byte chunking,
 //! slot-14 coalescing, carrier token flushing past `983,025` trivia bytes, and `E0104` tail preservation)
@@ -441,7 +441,7 @@ pub const CHAR_CLASS_TABLE: [256]u8 = blk: {
     break :blk table;
 };
 
-/// Authoritative compile-time lookup map for all 50 language keywords and 20 primitive types (`DR-03`, `DR-21`, & `DR-22`).
+/// Authoritative compile-time lookup map for all 49 language keywords and 20 primitive types (`DR-03`–`DR-32`).
 pub const KEYWORD_OR_PRIM_MAP = std.StaticStringMap(TokenKind).initComptime(.{
     .{ "Self", .kw_self_type },
     .{ "and", .kw_and },
@@ -480,7 +480,6 @@ pub const KEYWORD_OR_PRIM_MAP = std.StaticStringMap(TokenKind).initComptime(.{
     .{ "let", .kw_let },
     .{ "loop", .kw_loop },
     .{ "match", .kw_match },
-    .{ "mod", .kw_mod },
     .{ "mut", .kw_mut },
     .{ "never", .prim_type },
     .{ "not", .kw_not },
@@ -1158,7 +1157,7 @@ fn isIdentifierWordBoundary(trimmed_ident: []const u8, index: usize) bool {
 }
 
 comptime {
-    std.debug.assert(KEYWORD_OR_PRIM_MAP.keys().len == 70);
+    std.debug.assert(KEYWORD_OR_PRIM_MAP.keys().len == 69);
     std.debug.assert(NUMERIC_SUFFIX_MAP.keys().len == 14);
     std.debug.assert(@sizeOf(FmtSpec) == 8);
     std.debug.assert(@alignOf(FmtSpec) == 4);
@@ -1168,7 +1167,7 @@ comptime {
 
 // --------------------- Identifier Casing ----------------------
 
-/// Looks up `lexeme` in the compile-time table of 50 language keywords and 20 primitive types.
+/// Looks up `lexeme` in the compile-time table of 49 language keywords and 20 primitive types.
 pub inline fn lookupKeywordOrPrim(lexeme: []const u8) ?TokenKind {
     return KEYWORD_OR_PRIM_MAP.get(lexeme);
 }
@@ -3220,10 +3219,18 @@ pub const Lexer = struct {
                 if (self.cursor + 1 < self.source.len) {
                     switch (self.source[self.cursor + 1]) {
                         '%' => {
+                            if (self.cursor + 2 < self.source.len and self.source[self.cursor + 2] == '=') {
+                                self.cursor += 3;
+                                break :blk .plus_percent_eq;
+                            }
                             self.cursor += 2;
                             break :blk .plus_percent;
                         },
                         '|' => {
+                            if (self.cursor + 2 < self.source.len and self.source[self.cursor + 2] == '=') {
+                                self.cursor += 3;
+                                break :blk .plus_pipe_eq;
+                            }
                             self.cursor += 2;
                             break :blk .plus_pipe;
                         },
@@ -3240,15 +3247,19 @@ pub const Lexer = struct {
             '-' => blk: {
                 if (self.cursor + 1 < self.source.len) {
                     switch (self.source[self.cursor + 1]) {
-                        '>' => {
-                            self.cursor += 2;
-                            break :blk .arrow;
-                        },
                         '%' => {
+                            if (self.cursor + 2 < self.source.len and self.source[self.cursor + 2] == '=') {
+                                self.cursor += 3;
+                                break :blk .minus_percent_eq;
+                            }
                             self.cursor += 2;
                             break :blk .minus_percent;
                         },
                         '|' => {
+                            if (self.cursor + 2 < self.source.len and self.source[self.cursor + 2] == '=') {
+                                self.cursor += 3;
+                                break :blk .minus_pipe_eq;
+                            }
                             self.cursor += 2;
                             break :blk .minus_pipe;
                         },
@@ -3266,10 +3277,18 @@ pub const Lexer = struct {
                 if (self.cursor + 1 < self.source.len) {
                     switch (self.source[self.cursor + 1]) {
                         '%' => {
+                            if (self.cursor + 2 < self.source.len and self.source[self.cursor + 2] == '=') {
+                                self.cursor += 3;
+                                break :blk .star_percent_eq;
+                            }
                             self.cursor += 2;
                             break :blk .star_percent;
                         },
                         '|' => {
+                            if (self.cursor + 2 < self.source.len and self.source[self.cursor + 2] == '=') {
+                                self.cursor += 3;
+                                break :blk .star_pipe_eq;
+                            }
                             self.cursor += 2;
                             break :blk .star_pipe;
                         },
@@ -3380,10 +3399,6 @@ pub const Lexer = struct {
             '|' => blk: {
                 if (self.cursor + 1 < self.source.len) {
                     switch (self.source[self.cursor + 1]) {
-                        '>' => {
-                            self.cursor += 2;
-                            break :blk .pipe_gt;
-                        },
                         '|' => {
                             self.cursor += 2;
                             break :blk .pipepipe;
@@ -5186,7 +5201,7 @@ pub const Lexer = struct {
         }
     }
 
-    /// Scans `#soa` (`TokenKind.hash_soa` = `74`) or emits `.invalid_token` on unknown `#` directives.
+    /// Diagnoses retired `#soa` (`E0257`, `@soa` autofix) or emits `.invalid_token` on unknown `#` directives.
     fn scanHashDirectiveOrInvalid(self: *Lexer, has_lexer_error: *bool) !TokenKind {
         const start_offset = self.cursor;
         if (self.cursor + 4 <= self.source.len and
@@ -5194,7 +5209,47 @@ pub const Lexer = struct {
             (self.cursor + 4 == self.source.len or !isIdentContinue(self.source[self.cursor + 4])))
         {
             self.cursor += 4;
-            return .hash_soa;
+            has_lexer_error.* = true;
+            if (self.diagnostic_sink) |sink| {
+                const soa_span = Span.init(self.file_id, @intCast(start_offset), @intCast(self.cursor));
+                const labels = [_]LabeledSpan{.{
+                    .span = soa_span,
+                    .label = "retired `#soa` token; write `@soa` here",
+                    .style = .primary,
+                }};
+                const headline = "`#soa` token has been retired; write `@soa` instead";
+                if (self.interner) |str_interner| {
+                    const fix_edits = [_]TextEdit{.{
+                        .file_id = self.file_id,
+                        .start_byte = soa_span.start_byte,
+                        .end_byte = soa_span.end_byte,
+                        .replacement_id = try str_interner.intern("@soa"),
+                    }};
+                    const fixes = [_]SuggestedFix{.{
+                        .message = "replace `#soa` with `@soa`",
+                        .applicability = .machine_applicable,
+                        .priority = .syntax_canonicalization,
+                        .edits = &fix_edits,
+                    }};
+                    try sink.emit(.{
+                        .code = .e0257_retired_soa_syntax,
+                        .severity = .err,
+                        .primary_span = soa_span,
+                        .message = headline,
+                        .labels = &labels,
+                        .suggestions = &fixes,
+                    });
+                } else {
+                    try sink.emit(.{
+                        .code = .e0257_retired_soa_syntax,
+                        .severity = .err,
+                        .primary_span = soa_span,
+                        .message = headline,
+                        .labels = &labels,
+                    });
+                }
+            }
+            return .invalid_token;
         }
 
         self.cursor += 1;
@@ -5205,7 +5260,7 @@ pub const Lexer = struct {
         try self.emitSimpleError(
             .e0201_unexpected_token,
             Span.init(self.file_id, @intCast(start_offset), @intCast(self.cursor)),
-            "unrecognized `#` directive; only `#soa` is valid in CoreX",
+            "unrecognized `#` directive; use `@attribute` syntax instead",
             "unexpected directive token",
         );
         return .invalid_token;
@@ -6122,7 +6177,8 @@ pub const lexFile = tokenize;
 
 // ------------------------- Unit Tests -------------------------
 
-test "test_all_50_keywords_20_prim_types_and_disjoint_casing" {
+test "test_all_49_keywords_20_prim_types_and_disjoint_casing" {
+    try std.testing.expectEqual(@as(usize, 69), KEYWORD_OR_PRIM_MAP.keys().len);
     try std.testing.expectEqual(@as(?TokenKind, .kw_pub), lookupKeywordOrPrim("pub"));
     try std.testing.expectEqual(@as(?TokenKind, .kw_self_val), lookupKeywordOrPrim("self"));
     try std.testing.expectEqual(@as(?TokenKind, .kw_self_type), lookupKeywordOrPrim("Self"));
@@ -6138,6 +6194,7 @@ test "test_all_50_keywords_20_prim_types_and_disjoint_casing" {
     try std.testing.expectEqual(@as(?TokenKind, .prim_type), lookupKeywordOrPrim("never"));
     try std.testing.expectEqual(@as(?TokenKind, .prim_type), lookupKeywordOrPrim("unit"));
     try std.testing.expectEqual(@as(?TokenKind, .prim_type), lookupKeywordOrPrim("opaque"));
+    try std.testing.expectEqual(@as(?TokenKind, null), lookupKeywordOrPrim("mod"));
     try std.testing.expectEqual(@as(?TokenKind, null), lookupKeywordOrPrim("ref"));
     try std.testing.expectEqual(@as(?TokenKind, null), lookupKeywordOrPrim("custom_ident"));
 
@@ -6236,7 +6293,7 @@ test "test_numeric_range_disambiguation_and_string_interpolation_roundtrip" {
         \\    for i in 0..10 {
         \\        let m = 10.max(20);
         \\        let msg = f"val={if i > 0 => "ok }}" else r#"raw } str"#}\n";
-        \\        let arr: #soa [u32] = [];
+        \\        let arr: &@soa [u32] = &[];
         \\    }
         \\}
     ;
@@ -7084,4 +7141,76 @@ test "test_adr24b_plain_braces_retired_triple_quotes_hard_tabs_and_w0119" {
         "    let s_val = \"a\\tb\"; // cmt    tab\nlet rm = r\"\n    \tdata\n    \";",
         bt_patch.patched_source,
     );
+}
+
+test "test_phase11_4a_123_token_dfa_compound_overflow_ops_and_retired_hash_soa" {
+    var interner = try StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+
+    // [1] 3-byte compound overflow/saturating assignments + 2-token `->` (`.minus` + `.gt`) and `|>` (`.pipe` + `.gt`):
+    const ops_source = "mod +%= -%= *%= +|= -|= *|= -> |> -= -% -| || |=";
+    var ops_buf = TokenBuffer.init(std.testing.allocator);
+    defer ops_buf.deinit();
+    var ops_sink = DiagnosticSink.init(std.testing.allocator);
+    defer ops_sink.deinit();
+    try tokenize(ops_source, FileId.fromInt(0), &ops_buf, &ops_sink, &interner);
+    try std.testing.expectEqual(@as(u32, 0), ops_sink.error_count);
+    try std.testing.expectEqual(@as(u32, 0), ops_sink.warning_count);
+
+    const expected_kinds = [_]TokenKind{
+        .ident,
+        .plus_percent_eq,
+        .minus_percent_eq,
+        .star_percent_eq,
+        .plus_pipe_eq,
+        .minus_pipe_eq,
+        .star_pipe_eq,
+        .minus,
+        .gt,
+        .pipe,
+        .gt,
+        .minus_eq,
+        .minus_percent,
+        .minus_pipe,
+        .pipepipe,
+        .pipe_eq,
+        .eof,
+    };
+    try std.testing.expectEqual(expected_kinds.len, ops_buf.countTokens());
+    for (expected_kinds, 0..) |exp_kind, idx| {
+        try std.testing.expectEqual(exp_kind, ops_buf.getToken(TokenIndex.fromInt(@intCast(idx))).kind);
+    }
+    // Verify byte adjacency of split `->` and `|>` token pairs:
+    const minus_rec = ops_buf.getToken(TokenIndex.fromInt(7));
+    const gt1_rec = ops_buf.getToken(TokenIndex.fromInt(8));
+    try std.testing.expectEqual(minus_rec.byte_offset + minus_rec.byte_len, gt1_rec.byte_offset);
+    const pipe_rec = ops_buf.getToken(TokenIndex.fromInt(9));
+    const gt2_rec = ops_buf.getToken(TokenIndex.fromInt(10));
+    try std.testing.expectEqual(pipe_rec.byte_offset + pipe_rec.byte_len, gt2_rec.byte_offset);
+
+    // [2] Retired `#soa` emits `E0257` + `@soa` autofix + 4-byte `.invalid_token`, while `#soak` emits `E0201`:
+    const soa_source = "let buf: &#soa [u32] = #soak;";
+    var soa_buf = TokenBuffer.init(std.testing.allocator);
+    defer soa_buf.deinit();
+    var soa_sink = DiagnosticSink.init(std.testing.allocator);
+    defer soa_sink.deinit();
+    try tokenize(soa_source, FileId.fromInt(1), &soa_buf, &soa_sink, &interner);
+    try std.testing.expectEqual(@as(u32, 2), soa_sink.error_count);
+    try std.testing.expectEqual(DiagnosticCode.e0257_retired_soa_syntax, soa_sink.asSlice()[0].code);
+    try std.testing.expectEqual(DiagnosticCode.e0201_unexpected_token, soa_sink.asSlice()[1].code);
+
+    const retired_soa_tok = soa_buf.getToken(TokenIndex.fromInt(4));
+    try std.testing.expectEqual(TokenKind.invalid_token, retired_soa_tok.kind);
+    try std.testing.expectEqual(@as(u16, 4), retired_soa_tok.byte_len);
+
+    const fixes = [_]SuggestedFix{soa_sink.asSlice()[0].suggestions[0]};
+    const patched = try diagnostic.TransactionalPatcher.apply(
+        std.testing.allocator,
+        soa_source,
+        FileId.fromInt(1),
+        &fixes,
+        &interner,
+    );
+    defer std.testing.allocator.free(patched.patched_source);
+    try std.testing.expectEqualStrings("let buf: &@soa [u32] = #soak;", patched.patched_source);
 }

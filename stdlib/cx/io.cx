@@ -7,14 +7,15 @@
 /# Every `IoError` packs into a single non-zero `u64` (`bit[0] == 0`, `swifterror`-ready with zero heap
 /# allocations), and standard streams initialize lazily from zeroed `.tbss`/`.bss` memory with zero pre-`main` code.
 
-use core.async.{
+use core/async.{
     IoSubmission,
     SIM_OP_STDIO_RW,
     SIM_UNHANDLED_SENTINEL,
 };
-use core.sys;
-use cx.col.Vec;
-use cx.fs.{
+use core/sys;
+
+use ./col.Vec;
+use ./fs.{
     file_sentinel_flush,
     file_sentinel_read_out,
     file_sentinel_read_vectored,
@@ -22,8 +23,8 @@ use cx.fs.{
     file_sentinel_write,
     file_sentinel_write_vectored,
 };
-use cx.mem.{Arena, Layout, System, enter_alloc_exempt, exit_alloc_exempt};
-use cx.str.{String, is_valid_utf8};
+use ./mem.{Arena, Layout, System, enter_alloc_exempt, exit_alloc_exempt};
+use ./str.{String, is_valid_utf8};
 
 // ---------------------------------------- TYPES ----------------------------------------
 // ------------------ IoError & Error Domains -------------------
@@ -209,7 +210,7 @@ struct PosixIoSliceRaw {
 type ActiveIoSliceRaw = WinIoSliceRaw;
 
 /| Active target ABI layout for `IoSlice` (`PosixIoSliceRaw` on POSIX and WASI).
-@cfg(not (target.os == "windows"))
+@cfg(target.os != "windows")
 type ActiveIoSliceRaw = PosixIoSliceRaw;
 
 /| Scatter-gather immutable byte slice ABI-identical to Win64 `WSABUF`, POSIX `iovec`, and WASI `ciovec`.
@@ -244,7 +245,7 @@ struct PosixIoSliceMutRaw {
 type ActiveIoSliceMutRaw = WinIoSliceMutRaw;
 
 /| Active target ABI layout for `IoSliceMut` (`PosixIoSliceMutRaw` on POSIX and WASI).
-@cfg(not (target.os == "windows"))
+@cfg(target.os != "windows")
 type ActiveIoSliceMutRaw = PosixIoSliceMutRaw;
 
 /| Scatter-gather mutable byte slice ABI-identical to Win64 `WSABUF` and POSIX/WASI `iovec` (non-`Copy`).
@@ -270,7 +271,7 @@ pub enum SeekFrom {
 @repr(C)
 pub struct SeekVTable {
     /| Repositions `ctx` according to `pos` and returns the resulting absolute byte offset.
-    pub seek: fn(*mut opaque, SeekFrom) -> u64!IoError,
+    pub seek: fn(*mut opaque, SeekFrom): u64!IoError,
 }
 
 /| Type-erased `Copy` stream seeker (`16 B` on 64-bit, `8 B` on `wasm32`; `sizeof(Seek?) == sizeof(Seek)`).
@@ -287,11 +288,11 @@ pub struct Seek {
 @repr(C)
 pub struct ReaderVTable {
     /| Reads available bytes into uninitialized `out`, advancing `out` and returning bytes read (`0` on EOF).
-    pub read_out: fn(*mut opaque, &mut OutBuf) -> usize!IoError,
+    pub read_out: fn(*mut opaque, &mut OutBuf): usize!IoError,
     /| Optional scatter read implementation (`read_vectored` falls back to first non-empty buffer when `.None`).
-    pub read_vectored: (fn(*mut opaque, &mut [IoSliceMut]) -> usize!IoError)? = .None,
+    pub read_vectored: (fn(*mut opaque, &mut [IoSliceMut]): usize!IoError)? = .None,
     /| Optional fast skip/seek implementation (`discard` falls back to stack `OutBuf` draining when `.None`).
-    pub discard: (fn(*mut opaque, u64) -> u64!IoError)? = .None,
+    pub discard: (fn(*mut opaque, u64): u64!IoError)? = .None,
 }
 
 /| Type-erased `Copy` input stream (`16 B` on 64-bit, `8 B` on `wasm32`; `sizeof(Reader?) == sizeof(Reader)`).
@@ -308,11 +309,11 @@ pub struct Reader {
 @repr(C)
 pub struct WriterVTable {
     /| Writes a non-empty prefix of `buf` into `ctx` and returns the byte count accepted.
-    pub write: fn(*mut opaque, &[u8]) -> usize!IoError,
+    pub write: fn(*mut opaque, &[u8]): usize!IoError,
     /| Optional gather write implementation (`write_vectored` writes first non-empty slice when `.None`).
-    pub write_vectored: (fn(*mut opaque, &[IoSlice]) -> usize!IoError)? = .None,
+    pub write_vectored: (fn(*mut opaque, &[IoSlice]): usize!IoError)? = .None,
     /| Optional buffered or device flush callback (`.Ok(())` no-op when `.None`).
-    pub flush: (fn(*mut opaque) -> unit!IoError)? = .None,
+    pub flush: (fn(*mut opaque): unit!IoError)? = .None,
 }
 
 /| Type-erased `Copy` output stream (`16 B` on 64-bit, `8 B` on `wasm32`; `sizeof(Writer?) == sizeof(Writer)`).
@@ -407,7 +408,7 @@ pub struct SliceWriter {
 
 // ------------------ Locked Standard Streams -------------------
 /| C-ABI callback signature for `ReactorVTable.submit_io` (`slot 3` of `ReactorVTable`).
-type ReactorSubmitFn = extern "C" fn(ctx: *mut opaque, sub: *IoSubmission) -> i64;
+type ReactorSubmitFn = extern "C" fn(ctx: *mut opaque, sub: *IoSubmission): i64;
 
 /| Lazily mapped `24 KiB` standard-stream buffer slab (`0` pre-`main` constructors, `0` cost when unused).
 @repr(C, align: 16)
@@ -558,7 +559,7 @@ pub(super) const SEEK_SENTINEL_FILE: usize = 5_usize;
 // ------------- Target IoSlice Layout Projections --------------
 impl WinIoSliceRaw {
     /| Constructs a Win64 `WSABUF`-compatible descriptor clamping `slice.len()` to `u32.MAX`.
-    fn from_slice(slice: &[u8], /) -> WinIoSliceRaw {
+    fn from_slice(slice: &[u8], /): WinIoSliceRaw {
         let clamped_len: u32 = if slice.len() > (u32.MAX as usize) => u32.MAX
             else slice.len() as u32;
         WinIoSliceRaw {
@@ -569,15 +570,15 @@ impl WinIoSliceRaw {
     }
 
     /| Returns the underlying read-only byte pointer.
-    fn raw_ptr(self) -> *u8 = self.ptr;
+    fn raw_ptr(self): *u8 => self.ptr;
 
     /| Returns the clamped byte length as `usize`.
-    fn raw_len(self) -> usize = self.len_u32 as usize;
+    fn raw_len(self): usize => self.len_u32 as usize;
 }
 
 impl PosixIoSliceRaw {
     /| Constructs a POSIX `iovec` / WASI `ciovec`-compatible descriptor.
-    fn from_slice(slice: &[u8], /) -> PosixIoSliceRaw {
+    fn from_slice(slice: &[u8], /): PosixIoSliceRaw {
         PosixIoSliceRaw {
             ptr: slice.as_ptr(),
             len_usize: slice.len(),
@@ -585,15 +586,15 @@ impl PosixIoSliceRaw {
     }
 
     /| Returns the underlying read-only byte pointer.
-    fn raw_ptr(self) -> *u8 = self.ptr;
+    fn raw_ptr(self): *u8 => self.ptr;
 
     /| Returns the byte length as `usize`.
-    fn raw_len(self) -> usize = self.len_usize;
+    fn raw_len(self): usize => self.len_usize;
 }
 
 impl WinIoSliceMutRaw {
     /| Constructs a Win64 `WSABUF`-compatible mutable descriptor clamping `slice.len()` to `u32.MAX`.
-    fn from_slice(slice: &mut [u8], /) -> WinIoSliceMutRaw {
+    fn from_slice(slice: &mut [u8], /): WinIoSliceMutRaw {
         let clamped_len: u32 = if slice.len() > (u32.MAX as usize) => u32.MAX
             else slice.len() as u32;
         WinIoSliceMutRaw {
@@ -604,15 +605,15 @@ impl WinIoSliceMutRaw {
     }
 
     /| Returns the underlying mutable byte pointer.
-    fn raw_ptr(&self) -> *mut u8 = self.ptr;
+    fn raw_ptr(&self): *mut u8 => self.ptr;
 
     /| Returns the clamped byte length as `usize`.
-    fn raw_len(&self) -> usize = self.len_u32 as usize;
+    fn raw_len(&self): usize => self.len_u32 as usize;
 }
 
 impl PosixIoSliceMutRaw {
     /| Constructs a POSIX / WASI `iovec`-compatible mutable descriptor.
-    fn from_slice(slice: &mut [u8], /) -> PosixIoSliceMutRaw {
+    fn from_slice(slice: &mut [u8], /): PosixIoSliceMutRaw {
         PosixIoSliceMutRaw {
             ptr: slice.as_mut_ptr(),
             len_usize: slice.len(),
@@ -620,17 +621,17 @@ impl PosixIoSliceMutRaw {
     }
 
     /| Returns the underlying mutable byte pointer.
-    fn raw_ptr(&self) -> *mut u8 = self.ptr;
+    fn raw_ptr(&self): *mut u8 => self.ptr;
 
     /| Returns the byte length as `usize`.
-    fn raw_len(&self) -> usize = self.len_usize;
+    fn raw_len(&self): usize => self.len_usize;
 }
 
 // ------------------ SIMD & SWAR Byte Search -------------------
 /| Scans `haystack` for the first `needle` byte using `16 B` SIMD (`x86_64` / `aarch64`) + `8 B` SWAR tail.
 @cfg(target.arch == "x86_64" or target.arch == "aarch64")
 @std_cap_boundary(clears: [unsafe_op, may_panic])
-fn find_byte_fast(haystack: &[u8], needle: u8, /) -> usize? {
+fn find_byte_fast(haystack: &[u8], needle: u8, /): usize? {
     let total: usize = haystack.len();
     if total == 0_usize {
         return .None;
@@ -647,7 +648,7 @@ fn find_byte_fast(haystack: &[u8], needle: u8, /) -> usize? {
             if mask_bits != 0_u16 {
                 return .Some(idx +% (mask_bits.trailing_zeros() as usize));
             }
-            idx = idx +% 16_usize;
+            idx +%= 16_usize;
         }
     }
     find_byte_swar_tail(haystack, needle, idx)
@@ -656,13 +657,13 @@ fn find_byte_fast(haystack: &[u8], needle: u8, /) -> usize? {
 /| Scans `haystack` for the first `needle` byte on `wasm32` and portable targets using `8 B` SWAR.
 @cfg(not (target.arch == "x86_64" or target.arch == "aarch64"))
 @std_cap_boundary(clears: [unsafe_op, may_panic])
-fn find_byte_fast(haystack: &[u8], needle: u8, /) -> usize? {
+fn find_byte_fast(haystack: &[u8], needle: u8, /): usize? {
     find_byte_swar_tail(haystack, needle, 0_usize)
 }
 
 /| Shared 8-byte SWAR + scalar tail scanner locating `needle` in `haystack[idx..]`.
 @std_cap_boundary(clears: [unsafe_op, may_panic])
-fn find_byte_swar_tail(haystack: &[u8], needle: u8, var idx: usize, /) -> usize? {
+fn find_byte_swar_tail(haystack: &[u8], needle: u8, var idx: usize, /): usize? {
     let total: usize = haystack.len();
     let base_ptr: *u8 = haystack.as_ptr();
     if idx +% 8_usize <= total {
@@ -677,7 +678,7 @@ fn find_byte_swar_tail(haystack: &[u8], needle: u8, var idx: usize, /) -> usize?
             if zero_mask != 0_u64 {
                 return .Some(idx +% ((zero_mask.trailing_zeros() >> 3_u32) as usize));
             }
-            idx = idx +% 8_usize;
+            idx +%= 8_usize;
         }
     }
     while idx < total {
@@ -691,7 +692,7 @@ fn find_byte_swar_tail(haystack: &[u8], needle: u8, var idx: usize, /) -> usize?
 
 /| Scans `haystack` from the end and returns the index of the last occurrence of `needle`.
 @std_cap_boundary(clears: [may_panic])
-fn rfind_byte(haystack: &[u8], needle: u8, /) -> usize? {
+fn rfind_byte(haystack: &[u8], needle: u8, /): usize? {
     let total: usize = haystack.len();
     var idx: usize = total;
     while idx > 0_usize {
@@ -703,8 +704,8 @@ fn rfind_byte(haystack: &[u8], needle: u8, /) -> usize? {
     .None
 }
 
-/| Packs `IoErrorBits` into a range-refined `IoError` (`tag == 0b10` -> `packed_repr >= 2`, `@no_panic`).
-fn pack_io_error_bits(bits: IoErrorBits, /) -> IoError {
+/| Packs `IoErrorBits` into a range-refined `IoError` (`tag == 0b10` → `packed_repr >= 2`, `@no_panic`).
+fn pack_io_error_bits(bits: IoErrorBits, /): IoError {
     let raw_word: u64 = (@bit_cast[u64](bits) & ~3_u64) | 2_u64;
     IoError {
         packed_repr: raw_word.narrow[u64 is 2..=u64.MAX](),
@@ -712,7 +713,7 @@ fn pack_io_error_bits(bits: IoErrorBits, /) -> IoError {
 }
 
 /| Maps canonical Linux/POSIX fault numbers to `IoErrorKind` identically across all host and target OSes.
-fn map_sim_fault_code(code: i32, /) -> IoErrorKind {
+fn map_sim_fault_code(code: i32, /): IoErrorKind {
     match code {
         1 => .PermissionDenied,
         2 => .NotFound,
@@ -748,7 +749,7 @@ fn map_sim_fault_code(code: i32, /) -> IoErrorKind {
 }
 
 /| Computes the new stream cursor offset for `SeekFrom` against `(cur_pos, end_len)` with overflow checks.
-fn compute_seek_offset(cur_pos: u64, end_len: u64, origin: SeekFrom, /) -> u64!IoError {
+fn compute_seek_offset(cur_pos: u64, end_len: u64, origin: SeekFrom, /): u64!IoError {
     match origin {
         .Start(abs_off) => .Ok(abs_off),
         .Current(rel_delta) => apply_signed_seek_delta(cur_pos, rel_delta),
@@ -757,7 +758,7 @@ fn compute_seek_offset(cur_pos: u64, end_len: u64, origin: SeekFrom, /) -> u64!I
 }
 
 /| Adds signed `delta` to `base`, failing with `IoErrorKind.InvalidInput` on negative or `u64` overflow.
-fn apply_signed_seek_delta(base: u64, delta: i64, /) -> u64!IoError {
+fn apply_signed_seek_delta(base: u64, delta: i64, /): u64!IoError {
     if delta >= 0_i64 {
         let add_u64 = delta as u64;
         if add_u64 > u64.MAX -% base {
@@ -773,27 +774,27 @@ fn apply_signed_seek_delta(base: u64, delta: i64, /) -> u64!IoError {
 }
 
 /| Clamps a `u64` byte budget down to `usize` without truncating on `32`-bit `wasm32`.
-fn clamp_u64_to_usize(val: u64, /) -> usize {
+fn clamp_u64_to_usize(val: u64, /): usize {
     if val > (usize.MAX as u64) => usize.MAX else val as usize
 }
 
 // ----------------- VTable Callbacks & Bridges -----------------
 /| `Reader.empty()` `read_out` callback always returning `0` (EOF).
-fn empty_read_out_cb(ctx: *mut opaque, out: &mut OutBuf) -> usize!IoError {
+fn empty_read_out_cb(ctx: *mut opaque, out: &mut OutBuf): usize!IoError {
     _ = ctx;
     _ = out;
     .Ok(0_usize)
 }
 
 /| `Reader.empty()` `read_vectored` callback always returning `0` (EOF).
-fn empty_read_vectored_cb(ctx: *mut opaque, bufs: &mut [IoSliceMut]) -> usize!IoError {
+fn empty_read_vectored_cb(ctx: *mut opaque, bufs: &mut [IoSliceMut]): usize!IoError {
     _ = ctx;
     _ = bufs;
     .Ok(0_usize)
 }
 
 /| `Reader.empty()` `discard` callback always returning `0`.
-fn empty_discard_cb(ctx: *mut opaque, bytes: u64) -> u64!IoError {
+fn empty_discard_cb(ctx: *mut opaque, bytes: u64): u64!IoError {
     _ = ctx;
     _ = bytes;
     .Ok(0_u64)
@@ -801,7 +802,7 @@ fn empty_discard_cb(ctx: *mut opaque, bytes: u64) -> u64!IoError {
 
 /| `Reader.repeat(byte_val)` `read_out` callback filling `out` with `(ctx as usize) as u8`.
 @std_cap_boundary(clears: [unsafe_op])
-fn repeat_read_out_cb(ctx: *mut opaque, out: &mut OutBuf) -> usize!IoError {
+fn repeat_read_out_cb(ctx: *mut opaque, out: &mut OutBuf): usize!IoError {
     let (dst_ptr, rem_len) = out.unfilled_raw();
     if rem_len > 0_usize {
         let fill_byte = ((ctx as usize) & 0xFF_usize) as u8;
@@ -814,36 +815,36 @@ fn repeat_read_out_cb(ctx: *mut opaque, out: &mut OutBuf) -> usize!IoError {
 }
 
 /| `Reader.repeat(byte_val)` `discard` callback advancing `bytes` in `O(1)`.
-fn repeat_discard_cb(ctx: *mut opaque, bytes: u64) -> u64!IoError {
+fn repeat_discard_cb(ctx: *mut opaque, bytes: u64): u64!IoError {
     _ = ctx;
     .Ok(bytes)
 }
 
 /| `Writer.sink()` `write` callback accepting all `buf.len()` bytes.
-fn sink_write_cb(ctx: *mut opaque, buf: &[u8]) -> usize!IoError {
+fn sink_write_cb(ctx: *mut opaque, buf: &[u8]): usize!IoError {
     _ = ctx;
     .Ok(buf.len())
 }
 
 /| `Writer.sink()` `write_vectored` callback accepting the saturating sum of all `IoSlice` lengths.
-fn sink_write_vectored_cb(ctx: *mut opaque, bufs: &[IoSlice]) -> usize!IoError {
+fn sink_write_vectored_cb(ctx: *mut opaque, bufs: &[IoSlice]): usize!IoError {
     _ = ctx;
     var total = 0_usize;
     for slice in bufs {
-        total = total +| slice.len();
+        total +|= slice.len();
     }
     .Ok(total)
 }
 
 /| `Writer.sink()` `flush` no-op callback.
-fn sink_flush_cb(ctx: *mut opaque) -> unit!IoError {
+fn sink_flush_cb(ctx: *mut opaque): unit!IoError {
     _ = ctx;
     .Ok(())
 }
 
 /| `FmtWriter` callback batching formatted chunks into `WriterFmtBridge.scratch` (`512 B` stack buffer).
 @std_cap_boundary(clears: [unsafe_op])
-fn writer_fmt_bridge_cb(ctx: *mut opaque, chunk: &[u8]) -> unit!FmtError {
+fn writer_fmt_bridge_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {
     let bridge_ptr = ctx as *mut WriterFmtBridge;
     if bridge_ptr.is_null() {
         return .Ok(());
@@ -871,7 +872,7 @@ fn writer_fmt_bridge_cb(ctx: *mut opaque, chunk: &[u8]) -> unit!FmtError {
                 chunk_len,
             );
         }
-        bridge.filled = bridge.filled +% chunk_len;
+        bridge.filled +%= chunk_len;
         return .Ok(());
     }
     if bridge.filled > 0_usize {
@@ -900,7 +901,7 @@ fn writer_fmt_bridge_cb(ctx: *mut opaque, chunk: &[u8]) -> unit!FmtError {
 
 /| `FmtWriter` callback streaming formatted chunks directly into `BufWriter`.
 @std_cap_boundary(clears: [unsafe_op])
-fn buf_writer_fmt_bridge_cb(ctx: *mut opaque, chunk: &[u8]) -> unit!FmtError {
+fn buf_writer_fmt_bridge_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {
     let bridge_ptr = ctx as *mut BufWriterFmtBridge;
     if bridge_ptr.is_null() {
         return .Ok(());
@@ -927,7 +928,7 @@ fn buf_writer_fmt_bridge_cb(ctx: *mut opaque, chunk: &[u8]) -> unit!FmtError {
 
 /| `BufReader.as_reader()` `read_out` callback draining buffered bytes first and bypassing buffer on large reads.
 @std_cap_boundary(clears: [unsafe_op])
-fn buf_reader_read_out_cb(ctx: *mut opaque, out: &mut OutBuf) -> usize!IoError {
+fn buf_reader_read_out_cb(ctx: *mut opaque, out: &mut OutBuf): usize!IoError {
     let br_ptr = ctx as *mut BufReader;
     if br_ptr.is_null() {
         return .Ok(0_usize);
@@ -964,7 +965,7 @@ fn buf_reader_read_out_cb(ctx: *mut opaque, out: &mut OutBuf) -> usize!IoError {
 
 /| `BufReader.as_reader()` `discard` callback consuming buffered window before delegating to `upstream`.
 @std_cap_boundary(clears: [unsafe_op])
-fn buf_reader_discard_cb(ctx: *mut opaque, bytes: u64) -> u64!IoError {
+fn buf_reader_discard_cb(ctx: *mut opaque, bytes: u64): u64!IoError {
     let br_ptr = ctx as *mut BufReader;
     if br_ptr.is_null() {
         return .Ok(0_u64);
@@ -988,7 +989,7 @@ fn buf_reader_discard_cb(ctx: *mut opaque, bytes: u64) -> u64!IoError {
 
 /| `BufWriter.as_writer()` `write` callback forwarding to `BufWriter.write`.
 @std_cap_boundary(clears: [unsafe_op])
-fn buf_writer_write_cb(ctx: *mut opaque, data: &[u8]) -> usize!IoError {
+fn buf_writer_write_cb(ctx: *mut opaque, data: &[u8]): usize!IoError {
     let bw_ptr = ctx as *mut BufWriter;
     if bw_ptr.is_null() {
         return .Ok(0_usize);
@@ -1001,7 +1002,7 @@ fn buf_writer_write_cb(ctx: *mut opaque, data: &[u8]) -> usize!IoError {
 
 /| `BufWriter.as_writer()` `write_vectored` callback forwarding to `BufWriter.write_vectored`.
 @std_cap_boundary(clears: [unsafe_op])
-fn buf_writer_write_vectored_cb(ctx: *mut opaque, bufs: &[IoSlice]) -> usize!IoError {
+fn buf_writer_write_vectored_cb(ctx: *mut opaque, bufs: &[IoSlice]): usize!IoError {
     let bw_ptr = ctx as *mut BufWriter;
     if bw_ptr.is_null() {
         return .Ok(0_usize);
@@ -1014,7 +1015,7 @@ fn buf_writer_write_vectored_cb(ctx: *mut opaque, bufs: &[IoSlice]) -> usize!IoE
 
 /| `BufWriter.as_writer()` `flush` callback forwarding to `BufWriter.flush`.
 @std_cap_boundary(clears: [unsafe_op])
-fn buf_writer_flush_cb(ctx: *mut opaque) -> unit!IoError {
+fn buf_writer_flush_cb(ctx: *mut opaque): unit!IoError {
     let bw_ptr = ctx as *mut BufWriter;
     if bw_ptr.is_null() {
         return .Ok(());
@@ -1032,7 +1033,7 @@ fn flush_raw_buf_writer_parts(
     buf_ptr: *mut u8,
     filled: u32,
     /,
-) -> unit!IoError {
+): unit!IoError {
     if filled > 0_u32 and not buf_ptr.is_null() {
         let slice: &[u8] = unsafe {
             @slice_from_raw_parts(buf_ptr as *u8, filled as usize)
@@ -1044,7 +1045,7 @@ fn flush_raw_buf_writer_parts(
 
 /| `LimitReader.as_reader()` `read_out` callback forwarding to `LimitReader.read_out`.
 @std_cap_boundary(clears: [unsafe_op])
-fn limit_reader_read_out_cb(ctx: *mut opaque, out: &mut OutBuf) -> usize!IoError {
+fn limit_reader_read_out_cb(ctx: *mut opaque, out: &mut OutBuf): usize!IoError {
     let lr_ptr = ctx as *mut LimitReader;
     if lr_ptr.is_null() {
         return .Ok(0_usize);
@@ -1057,7 +1058,7 @@ fn limit_reader_read_out_cb(ctx: *mut opaque, out: &mut OutBuf) -> usize!IoError
 
 /| `LimitReader.as_reader()` `discard` callback capping skip count at `remaining_bytes`.
 @std_cap_boundary(clears: [unsafe_op])
-fn limit_reader_discard_cb(ctx: *mut opaque, bytes: u64) -> u64!IoError {
+fn limit_reader_discard_cb(ctx: *mut opaque, bytes: u64): u64!IoError {
     let lr_ptr = ctx as *mut LimitReader;
     if lr_ptr.is_null() {
         return .Ok(0_u64);
@@ -1073,13 +1074,13 @@ fn limit_reader_discard_cb(ctx: *mut opaque, bytes: u64) -> u64!IoError {
         return .Ok(0_u64);
     }
     let skipped: u64 = limit_ref.upstream.discard(capped)?;
-    limit_ref.remaining_bytes = limit_ref.remaining_bytes -| skipped;
+    limit_ref.remaining_bytes -|= skipped;
     .Ok(skipped)
 }
 
 /| `ByteReader.as_reader()` `read_out` callback forwarding to `ByteReader.read_out`.
 @std_cap_boundary(clears: [unsafe_op])
-fn byte_reader_read_out_cb(ctx: *mut opaque, out: &mut OutBuf) -> usize!IoError {
+fn byte_reader_read_out_cb(ctx: *mut opaque, out: &mut OutBuf): usize!IoError {
     let br_ptr = ctx as *mut ByteReader;
     if br_ptr.is_null() {
         return .Ok(0_usize);
@@ -1092,7 +1093,7 @@ fn byte_reader_read_out_cb(ctx: *mut opaque, out: &mut OutBuf) -> usize!IoError 
 
 /| `ByteReader.as_reader()` `read_vectored` callback copying across multiple `IoSliceMut` buffers in one call.
 @std_cap_boundary(clears: [unsafe_op, may_panic])
-fn byte_reader_read_vectored_cb(ctx: *mut opaque, bufs: &mut [IoSliceMut]) -> usize!IoError {
+fn byte_reader_read_vectored_cb(ctx: *mut opaque, bufs: &mut [IoSliceMut]): usize!IoError {
     let br_ptr = ctx as *mut ByteReader;
     if br_ptr.is_null() {
         return .Ok(0_usize);
@@ -1112,7 +1113,7 @@ fn byte_reader_read_vectored_cb(ctx: *mut opaque, bufs: &mut [IoSliceMut]) -> us
         if dst_len > 0_usize {
             var out = OutBuf.over_slice(dst_slice);
             let n: usize = cursor.read_out(&mut out)?;
-            total_copied = total_copied +% n;
+            total_copied +%= n;
             if n < dst_len {
                 break;
             }
@@ -1124,7 +1125,7 @@ fn byte_reader_read_vectored_cb(ctx: *mut opaque, bufs: &mut [IoSliceMut]) -> us
 
 /| `ByteReader.as_reader()` `discard` callback advancing `pos` in `O(1)`.
 @std_cap_boundary(clears: [unsafe_op])
-fn byte_reader_discard_cb(ctx: *mut opaque, bytes: u64) -> u64!IoError {
+fn byte_reader_discard_cb(ctx: *mut opaque, bytes: u64): u64!IoError {
     let br_ptr = ctx as *mut ByteReader;
     if br_ptr.is_null() {
         return .Ok(0_u64);
@@ -1137,13 +1138,13 @@ fn byte_reader_discard_cb(ctx: *mut opaque, bytes: u64) -> u64!IoError {
     };
     let avail = cursor.remaining() as u64;
     let skip_u64: u64 = if bytes < avail => bytes else avail;
-    cursor.pos = cursor.pos +% (skip_u64 as usize);
+    cursor.pos +%= (skip_u64 as usize);
     .Ok(skip_u64)
 }
 
 /| `ByteReader.as_seeker()` `seek` callback forwarding to `ByteReader.seek`.
 @std_cap_boundary(clears: [unsafe_op])
-fn byte_reader_seek_cb(ctx: *mut opaque, pos: SeekFrom) -> u64!IoError {
+fn byte_reader_seek_cb(ctx: *mut opaque, pos: SeekFrom): u64!IoError {
     let br_ptr = ctx as *mut ByteReader;
     if br_ptr.is_null() {
         return .Ok(0_u64);
@@ -1156,7 +1157,7 @@ fn byte_reader_seek_cb(ctx: *mut opaque, pos: SeekFrom) -> u64!IoError {
 
 /| `SliceWriter.as_writer()` `write` callback forwarding to `SliceWriter.write`.
 @std_cap_boundary(clears: [unsafe_op])
-fn slice_writer_write_cb(ctx: *mut opaque, data: &[u8]) -> usize!IoError {
+fn slice_writer_write_cb(ctx: *mut opaque, data: &[u8]): usize!IoError {
     let sw_ptr = ctx as *mut SliceWriter;
     if sw_ptr.is_null() {
         return .Ok(0_usize);
@@ -1169,7 +1170,7 @@ fn slice_writer_write_cb(ctx: *mut opaque, data: &[u8]) -> usize!IoError {
 
 /| `SliceWriter.as_writer()` `write_vectored` callback copying scatter slices sequentially into `SliceWriter`.
 @std_cap_boundary(clears: [unsafe_op])
-fn slice_writer_write_vectored_cb(ctx: *mut opaque, bufs: &[IoSlice]) -> usize!IoError {
+fn slice_writer_write_vectored_cb(ctx: *mut opaque, bufs: &[IoSlice]): usize!IoError {
     let sw_ptr = ctx as *mut SliceWriter;
     if sw_ptr.is_null() {
         return .Ok(0_usize);
@@ -1182,7 +1183,7 @@ fn slice_writer_write_vectored_cb(ctx: *mut opaque, bufs: &[IoSlice]) -> usize!I
         let bytes: &[u8] = slice.as_slice();
         if not bytes.is_empty() {
             let n: usize = cursor.write(bytes)?;
-            total_written = total_written +% n;
+            total_written +%= n;
             if n < bytes.len() {
                 break;
             }
@@ -1193,7 +1194,7 @@ fn slice_writer_write_vectored_cb(ctx: *mut opaque, bufs: &[IoSlice]) -> usize!I
 
 /| `SliceWriter.as_seeker()` `seek` callback forwarding to `SliceWriter.seek`.
 @std_cap_boundary(clears: [unsafe_op])
-fn slice_writer_seek_cb(ctx: *mut opaque, pos: SeekFrom) -> u64!IoError {
+fn slice_writer_seek_cb(ctx: *mut opaque, pos: SeekFrom): u64!IoError {
     let sw_ptr = ctx as *mut SliceWriter;
     if sw_ptr.is_null() {
         return .Ok(0_u64);
@@ -1206,7 +1207,7 @@ fn slice_writer_seek_cb(ctx: *mut opaque, pos: SeekFrom) -> u64!IoError {
 
 /| Copies all non-empty `bufs` sequentially into `buf_ptr[filled..]` and returns the updated `filled` count.
 @std_cap_boundary(clears: [unsafe_op])
-fn copy_io_slices_to_buf(buf_ptr: *mut u8, var filled: u32, bufs: &[IoSlice], /) -> u32 {
+fn copy_io_slices_to_buf(buf_ptr: *mut u8, var filled: u32, bufs: &[IoSlice], /): u32 {
     for slice in bufs {
         let bytes: &[u8] = slice.as_slice();
         if not bytes.is_empty() {
@@ -1217,7 +1218,7 @@ fn copy_io_slices_to_buf(buf_ptr: *mut u8, var filled: u32, bufs: &[IoSlice], /)
                     bytes.len(),
                 );
             }
-            filled = filled +% (bytes.len() as u32);
+            filled +%= (bytes.len() as u32);
         }
     }
     filled
@@ -1231,7 +1232,7 @@ fn write_vectored_tail_batch(
     bufs: &[IoSlice],
     next_idx: usize,
     /,
-) -> usize!IoError {
+): usize!IoError {
     var batch: [IoSlice; 16] = [IoSlice.new(EMPTY_BYTES); 16];
     batch[0] = IoSlice.new(tail_part);
     let total_bufs: usize = bufs.len();
@@ -1256,7 +1257,7 @@ fn write_vectored_tail_batch(
 // --------------- Host & Reactor Stdio Dispatch ----------------
 /| Returns pointer to the `24 B` zero-initialized `StdioTlsHeader` at `@tls_alloc_state() + 224` (`224..248`).
 @std_cap_boundary(clears: [unsafe_op])
-fn stdio_tls_header() -> *mut StdioTlsHeader {
+fn stdio_tls_header(): *mut StdioTlsHeader {
     let raw_tls = @tls_alloc_state() as *mut u8;
     if raw_tls.is_null() {
         return @default_init[*mut StdioTlsHeader]();
@@ -1266,7 +1267,7 @@ fn stdio_tls_header() -> *mut StdioTlsHeader {
     }
 }
 
-/| Acquires an atomic `u8` spin lock (`0 -> 1`, Acquire), aborting on same-thread reentrant deadlock.
+/| Acquires an atomic `u8` spin lock (`0 → 1`, Acquire), aborting on same-thread reentrant deadlock.
 @std_cap_boundary(clears: [unsafe_op])
 fn acquire_stdio_lock(lock_ptr: *mut u8, /) {
     if lock_ptr.is_null() {
@@ -1280,14 +1281,14 @@ fn acquire_stdio_lock(lock_ptr: *mut u8, /) {
         if is_acquired {
             return;
         }
-        spins = spins +% 1_u32;
+        spins +%= 1_u32;
         if spins > 1_000_000_u32 {
             panic("cx.io: reentrant deadlock on locked standard stream");
         }
     }
 }
 
-/| Releases an atomic `u8` lock (`1 -> 0`, Release).
+/| Releases an atomic `u8` lock (`1 → 0`, Release).
 @std_cap_boundary(clears: [unsafe_op])
 fn release_stdio_lock(lock_ptr: *mut u8, /) {
     if not lock_ptr.is_null() {
@@ -1299,7 +1300,7 @@ fn release_stdio_lock(lock_ptr: *mut u8, /) {
 
 /| Lazily maps the `StdioSlab` (`24 KiB` inside one `64 KiB` OS page) on first `stdio` lock acquisition.
 @std_cap_boundary(clears: [unsafe_op, alloc])
-fn ensure_stdio_slab(hdr: &mut StdioTlsHeader, /) -> *mut StdioSlab {
+fn ensure_stdio_slab(hdr: &mut StdioTlsHeader, /): *mut StdioSlab {
     if not hdr.slab_ptr.is_null() {
         return hdr.slab_ptr;
     }
@@ -1315,7 +1316,7 @@ fn ensure_stdio_slab(hdr: &mut StdioTlsHeader, /) -> *mut StdioSlab {
 
 /| Returns `true` when `stdout` (`fd = 1`) is attached to an interactive terminal (cached after first probe).
 @std_cap_boundary(clears: [ffi, unsafe_op, indirect_opaque])
-fn is_stdout_tty_cached(hdr: &mut StdioTlsHeader, /) -> bool {
+fn is_stdout_tty_cached(hdr: &mut StdioTlsHeader, /): bool {
     let reactor_slot = context.reactor;
     let vt_raw: *opaque = unsafe {
         (&raw reactor_slot as **opaque).*
@@ -1345,7 +1346,7 @@ fn try_reactor_stdio_rw(
     buf_ptr: *mut u8,
     buf_len: usize,
     /,
-) -> (usize!IoError)? {
+): (usize!IoError)? {
     let reactor_slot = context.reactor;
     let vt_ptr: *u8 = unsafe {
         (&raw reactor_slot as **u8).*
@@ -1394,9 +1395,9 @@ fn try_reactor_stdio_rw(
     .Some(.Err(IoError.from_raw_os(fault_code, domain: .SimFault, op: io_op)))
 }
 
-/| Raw `stdin` (`fd = 0`) `ReaderVTable.read_out` callback routing `context.reactor` -> host OS.
+/| Raw `stdin` (`fd = 0`) `ReaderVTable.read_out` callback routing `context.reactor` → host OS.
 @std_cap_boundary(clears: [ffi, unsafe_op, indirect_opaque])
-fn raw_stdin_read_out_cb(ctx: *mut opaque, out: &mut OutBuf) -> usize!IoError {
+fn raw_stdin_read_out_cb(ctx: *mut opaque, out: &mut OutBuf): usize!IoError {
     _ = ctx;
     let (dst_ptr, rem_len) = out.unfilled_raw();
     if rem_len == 0_usize {
@@ -1416,9 +1417,9 @@ fn raw_stdin_read_out_cb(ctx: *mut opaque, out: &mut OutBuf) -> usize!IoError {
     .Ok(host_n)
 }
 
-/| Raw `stdout`/`stderr` (`ctx` encodes `1` or `2`) `WriterVTable.write` callback routing `context.reactor` -> host OS.
+/| Raw `stdout`/`stderr` (`ctx` encodes `1` or `2`) `WriterVTable.write` callback routing `context.reactor` → host OS.
 @std_cap_boundary(clears: [ffi, unsafe_op, indirect_opaque])
-fn raw_stdio_write_cb(ctx: *mut opaque, data: &[u8]) -> usize!IoError {
+fn raw_stdio_write_cb(ctx: *mut opaque, data: &[u8]): usize!IoError {
     if data.is_empty() {
         return .Ok(0_usize);
     }
@@ -1431,7 +1432,7 @@ fn raw_stdio_write_cb(ctx: *mut opaque, data: &[u8]) -> usize!IoError {
 
 /| Linux host `isatty(STDOUT_FILENO)` predicate.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn is_host_stdout_tty() -> bool {
+fn is_host_stdout_tty(): bool {
     unsafe {
         sys.linux.linux_isatty(sys.linux.STDOUT_FILENO) != 0
     }
@@ -1439,7 +1440,7 @@ fn is_host_stdout_tty() -> bool {
 
 /| Linux host `read(STDIN_FILENO, dst_ptr, cap)` wrapper.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn host_stdin_read(dst_ptr: *mut u8, cap: usize, /) -> usize!IoError {
+fn host_stdin_read(dst_ptr: *mut u8, cap: usize, /): usize!IoError {
     let rc: isize = unsafe {
         sys.linux.linux_posix_read(sys.linux.STDIN_FILENO, dst_ptr, cap)
     };
@@ -1461,7 +1462,7 @@ fn host_stdin_read(dst_ptr: *mut u8, cap: usize, /) -> usize!IoError {
 
 /| Linux host `write(fd_num, data)` wrapper.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn host_stdio_write(fd_num: i32, data: &[u8], /) -> usize!IoError {
+fn host_stdio_write(fd_num: i32, data: &[u8], /): usize!IoError {
     let rc: isize = unsafe {
         sys.linux.linux_posix_write(fd_num, data.as_ptr(), data.len())
     };
@@ -1483,7 +1484,7 @@ fn host_stdio_write(fd_num: i32, data: &[u8], /) -> usize!IoError {
 
 /| macOS Darwin host `isatty(STDOUT_FILENO)` predicate.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn is_host_stdout_tty() -> bool {
+fn is_host_stdout_tty(): bool {
     unsafe {
         sys.macos.darwin_isatty(sys.macos.STDOUT_FILENO) != 0
     }
@@ -1491,7 +1492,7 @@ fn is_host_stdout_tty() -> bool {
 
 /| macOS Darwin host `read(STDIN_FILENO, dst_ptr, cap)` wrapper.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn host_stdin_read(dst_ptr: *mut u8, cap: usize, /) -> usize!IoError {
+fn host_stdin_read(dst_ptr: *mut u8, cap: usize, /): usize!IoError {
     let rc: isize = unsafe {
         sys.macos.darwin_read(sys.macos.STDIN_FILENO, dst_ptr, cap)
     };
@@ -1513,7 +1514,7 @@ fn host_stdin_read(dst_ptr: *mut u8, cap: usize, /) -> usize!IoError {
 
 /| macOS Darwin host `write(fd_num, data)` wrapper.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn host_stdio_write(fd_num: i32, data: &[u8], /) -> usize!IoError {
+fn host_stdio_write(fd_num: i32, data: &[u8], /): usize!IoError {
     let rc: isize = unsafe {
         sys.macos.darwin_write(fd_num, data.as_ptr(), data.len())
     };
@@ -1535,7 +1536,7 @@ fn host_stdio_write(fd_num: i32, data: &[u8], /) -> usize!IoError {
 
 /| Windows host `GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE))` TTY predicate.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn is_host_stdout_tty() -> bool {
+fn is_host_stdout_tty(): bool {
     let handle: *mut opaque = unsafe {
         sys.windows.win32_get_std_handle(sys.windows.STD_OUTPUT_HANDLE)
     };
@@ -1550,7 +1551,7 @@ fn is_host_stdout_tty() -> bool {
 
 /| Windows host `ReadFile(STD_INPUT_HANDLE)` wrapper normalizing pipe closure (`ERROR_BROKEN_PIPE`) to EOF (`0`).
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn host_stdin_read(dst_ptr: *mut u8, cap: usize, /) -> usize!IoError {
+fn host_stdin_read(dst_ptr: *mut u8, cap: usize, /): usize!IoError {
     let handle: *mut opaque = unsafe {
         sys.windows.win32_get_std_handle(sys.windows.STD_INPUT_HANDLE)
     };
@@ -1582,7 +1583,7 @@ fn host_stdin_read(dst_ptr: *mut u8, cap: usize, /) -> usize!IoError {
 
 /| Windows host `WriteFile(STD_OUTPUT_HANDLE / STD_ERROR_HANDLE)` wrapper.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn host_stdio_write(fd_num: i32, data: &[u8], /) -> usize!IoError {
+fn host_stdio_write(fd_num: i32, data: &[u8], /): usize!IoError {
     let std_id: u32 = if fd_num == 2 => sys.windows.STD_ERROR_HANDLE
         else sys.windows.STD_OUTPUT_HANDLE;
     let handle: *mut opaque = unsafe {
@@ -1613,7 +1614,7 @@ fn host_stdio_write(fd_num: i32, data: &[u8], /) -> usize!IoError {
 
 /| WASI Preview 1 `fd_fdstat_get(1)` TTY predicate (`WASI_FILETYPE_CHARACTER_DEVICE`).
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn is_host_stdout_tty() -> bool {
+fn is_host_stdout_tty(): bool {
     var stat_out = @default_init[sys.wasi.WasiFdstat]();
     let rc: u16 = unsafe {
         sys.wasi.wasi_fd_fdstat_get(sys.wasi.WASI_STDOUT_FD, &raw mut stat_out)
@@ -1623,7 +1624,7 @@ fn is_host_stdout_tty() -> bool {
 
 /| WASI Preview 1 `fd_read(0)` wrapper.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn host_stdin_read(dst_ptr: *mut u8, cap: usize, /) -> usize!IoError {
+fn host_stdin_read(dst_ptr: *mut u8, cap: usize, /): usize!IoError {
     let iov = sys.wasi.WasiIovec {
         buf_ptr: dst_ptr,
         buf_len: cap,
@@ -1640,7 +1641,7 @@ fn host_stdin_read(dst_ptr: *mut u8, cap: usize, /) -> usize!IoError {
 
 /| WASI Preview 1 `fd_write(fd_num)` wrapper.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn host_stdio_write(fd_num: i32, data: &[u8], /) -> usize!IoError {
+fn host_stdio_write(fd_num: i32, data: &[u8], /): usize!IoError {
     let ciov = sys.wasi.WasiCiovec {
         buf_ptr: data.as_ptr(),
         buf_len: data.len(),
@@ -1659,13 +1660,13 @@ fn host_stdio_write(fd_num: i32, data: &[u8], /) -> usize!IoError {
 @cfg(not (
     target.os == "linux" or target.os == "macos" or target.os == "windows" or target.os == "wasi"
 ))
-fn is_host_stdout_tty() -> bool = false;
+fn is_host_stdout_tty(): bool => false;
 
 /| Freestanding target `stdin` stub returning immediate EOF (`0`).
 @cfg(not (
     target.os == "linux" or target.os == "macos" or target.os == "windows" or target.os == "wasi"
 ))
-fn host_stdin_read(dst_ptr: *mut u8, cap: usize, /) -> usize!IoError {
+fn host_stdin_read(dst_ptr: *mut u8, cap: usize, /): usize!IoError {
     _ = dst_ptr;
     _ = cap;
     .Ok(0_usize)
@@ -1675,14 +1676,14 @@ fn host_stdin_read(dst_ptr: *mut u8, cap: usize, /) -> usize!IoError {
 @cfg(not (
     target.os == "linux" or target.os == "macos" or target.os == "windows" or target.os == "wasi"
 ))
-fn host_stdio_write(fd_num: i32, data: &[u8], /) -> usize!IoError {
+fn host_stdio_write(fd_num: i32, data: &[u8], /): usize!IoError {
     _ = fd_num;
     .Ok(data.len())
 }
 
 /| Acquires locked buffered `stdout` (`is_stderr == false`) or `stderr` (`is_stderr == true`).
 @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, indirect_opaque])
-fn lock_stdio_output_stream(is_stderr: bool, /) -> StdoutLock {
+fn lock_stdio_output_stream(is_stderr: bool, /): StdoutLock {
     let fd_usize: usize = if is_stderr => 2_usize else 1_usize;
     let raw_writer = Writer {
         ctx: fd_usize as *mut opaque,
@@ -1776,7 +1777,7 @@ fn finish_stdout_lock_token(lock_token: usize, remaining_filled: u32, /) {
 impl ErrDomain {
     /| Encodes `self` into its compact 6-bit integer discriminant (`0..=5`).
     @expect(unused-pkg-visibility, reason: "used by cx.fs, cx.env, and cx.process in Phase 11.2b")
-    pub(pkg) fn to_code(self) -> u8 {
+    pub(pkg) fn to_code(self): u8 {
         match self {
             .Generic => 0_u8,
             .PosixErrno => 1_u8,
@@ -1789,7 +1790,7 @@ impl ErrDomain {
 
     /| Decodes a 6-bit integer discriminant back into `ErrDomain` (defaulting unknown codes to `.Generic`).
     @expect(unused-pkg-visibility, reason: "used by cx.fs, cx.env, and cx.process in Phase 11.2b")
-    pub(pkg) fn from_code(code: u8, /) -> ErrDomain {
+    pub(pkg) fn from_code(code: u8, /): ErrDomain {
         match code {
             1_u8 => .PosixErrno,
             2_u8 => .Win32Error,
@@ -1804,7 +1805,7 @@ impl ErrDomain {
 impl IoErrorKind {
     /| Encodes `self` into its 8-bit `IoErrorBits.kind` wire code (`0..=26`, `255` for `.Other`).
     @expect(unused-pkg-visibility, reason: "used by cx.fs, cx.env, and cx.process in Phase 11.2b")
-    pub(pkg) fn to_code(self) -> u8 {
+    pub(pkg) fn to_code(self): u8 {
         match self {
             .NotFound => 0_u8,
             .PermissionDenied => 1_u8,
@@ -1839,7 +1840,7 @@ impl IoErrorKind {
 
     /| Decodes an 8-bit `IoErrorBits.kind` wire code into `IoErrorKind` (mapping unknown codes to `.Other`).
     @expect(unused-pkg-visibility, reason: "used by cx.fs, cx.env, and cx.process in Phase 11.2b")
-    pub(pkg) fn from_code(code: u8, /) -> IoErrorKind {
+    pub(pkg) fn from_code(code: u8, /): IoErrorKind {
         match code {
             0_u8 => .NotFound,
             1_u8 => .PermissionDenied,
@@ -1876,7 +1877,7 @@ impl IoErrorKind {
 impl IoOp {
     /| Encodes `self` into its 8-bit `IoErrorBits.op` wire code (`0..=18`).
     @expect(unused-pkg-visibility, reason: "used by cx.fs, cx.env, and cx.process in Phase 11.2b")
-    pub(pkg) fn to_code(self) -> u8 {
+    pub(pkg) fn to_code(self): u8 {
         match self {
             .None => 0_u8,
             .Read => 1_u8,
@@ -1902,7 +1903,7 @@ impl IoOp {
 
     /| Decodes an 8-bit `IoErrorBits.op` wire code into `IoOp` (mapping unknown codes to `.None`).
     @expect(unused-pkg-visibility, reason: "used by cx.fs, cx.env, and cx.process in Phase 11.2b")
-    pub(pkg) fn from_code(code: u8, /) -> IoOp {
+    pub(pkg) fn from_code(code: u8, /): IoOp {
         match code {
             1_u8 => .Read,
             2_u8 => .Write,
@@ -1932,7 +1933,7 @@ impl TrivialDrop for IoError {}
 impl IoError {
     /| Constructs a zero-allocation `IoError` from `kind` and optional `op` (`ErrDomain.Generic`).
     @inline @no_alloc @no_panic
-    pub fn from_kind(kind: IoErrorKind, /, *, op: IoOp = .None) -> IoError {
+    pub fn from_kind(kind: IoErrorKind, /, *, op: IoOp = .None): IoError {
         pack_io_error_bits(
             IoErrorBits {
                 tag: IO_ERR_INLINE_TAG,
@@ -1947,7 +1948,7 @@ impl IoError {
 
     /| Constructs a zero-allocation `IoError` classifying `raw_code` according to `domain`.
     @inline @no_alloc @no_panic
-    pub fn from_raw_os(raw_code: i32, /, *, domain: ErrDomain, op: IoOp = .None) -> IoError {
+    pub fn from_raw_os(raw_code: i32, /, *, domain: ErrDomain, op: IoOp = .None): IoError {
         IoError.from_raw_os_with_slot(raw_code, domain: domain, op: op, diag_slot: 0_u8)
     }
 
@@ -1960,7 +1961,7 @@ impl IoError {
         domain: ErrDomain,
         op: IoOp = .None,
         diag_slot: u8 = 0_u8,
-    ) -> IoError {
+    ): IoError {
         let mapped_kind: IoErrorKind = match domain {
             .PosixErrno => IoError.map_posix_errno(raw_code),
             .Win32Error => IoError.map_win32_error(@bit_cast[u32](raw_code)),
@@ -1983,7 +1984,7 @@ impl IoError {
 
     /| Classifies a Darwin (`macos`) POSIX `errno` into `IoErrorKind` (`EAGAIN = 35`, `EDEADLK = 11`, `ELOOP = 62`).
     @cfg(target.os == "macos") @no_alloc @no_panic
-    pub fn map_posix_errno(errno_code: i32, /) -> IoErrorKind {
+    pub fn map_posix_errno(errno_code: i32, /): IoErrorKind {
         match errno_code {
             1 => .PermissionDenied,
             2 => .NotFound,
@@ -2020,12 +2021,12 @@ impl IoError {
     }
 
     /| Classifies a Linux / standard POSIX `errno` into `IoErrorKind` (`EAGAIN = 11`, `EDEADLK = 35`, `ELOOP = 40`).
-    @cfg(not (target.os == "macos")) @no_alloc @no_panic
-    pub fn map_posix_errno(errno_code: i32, /) -> IoErrorKind = map_sim_fault_code(errno_code);
+    @cfg(target.os != "macos") @no_alloc @no_panic
+    pub fn map_posix_errno(errno_code: i32, /): IoErrorKind => map_sim_fault_code(errno_code);
 
     /| Classifies a Win32 `GetLastError` `DWORD` into `IoErrorKind`.
     @no_alloc @no_panic
-    pub fn map_win32_error(win32_code: u32, /) -> IoErrorKind {
+    pub fn map_win32_error(win32_code: u32, /): IoErrorKind {
         match win32_code {
             1_u32 | 50_u32 | 120_u32 => .Unsupported,
             2_u32 | 3_u32 | 15_u32 | 53_u32 | 67_u32 => .NotFound,
@@ -2055,7 +2056,7 @@ impl IoError {
 
     /| Classifies a Windows Native `NTSTATUS` code into `IoErrorKind`.
     @no_alloc @no_panic
-    pub fn map_ntstatus(nt_status: i32, /) -> IoErrorKind {
+    pub fn map_ntstatus(nt_status: i32, /): IoErrorKind {
         match @bit_cast[u32](nt_status) {
             0xC000_0002_u32 | 0xC000_00BB_u32 => .Unsupported,
             0xC000_0008_u32 | 0xC000_000D_u32 | 0xC000_0275_u32 => .InvalidInput,
@@ -2083,7 +2084,7 @@ impl IoError {
 
     /| Classifies a WASI Preview 1 `__wasi_errno_t` code (`u16`) into `IoErrorKind`.
     @no_alloc @no_panic
-    pub fn map_wasi_errno(wasi_code: u16, /) -> IoErrorKind {
+    pub fn map_wasi_errno(wasi_code: u16, /): IoErrorKind {
         match wasi_code {
             1_u16 => .ArgumentListTooLong,
             2_u16 | 63_u16 | 76_u16 => .PermissionDenied,
@@ -2114,35 +2115,35 @@ impl IoError {
 
     /| Extracts the normalized `IoErrorKind` of `self`.
     @inline @no_alloc @no_panic
-    pub fn kind(self) -> IoErrorKind {
+    pub fn kind(self): IoErrorKind {
         let bits = @bit_cast[IoErrorBits](self.packed_repr as u64);
         IoErrorKind.from_code(bits.kind)
     }
 
     /| Extracts the `IoOp` operation context recorded on `self`.
     @inline @no_alloc @no_panic
-    pub fn op(self) -> IoOp {
+    pub fn op(self): IoOp {
         let bits = @bit_cast[IoErrorBits](self.packed_repr as u64);
         IoOp.from_code(bits.op)
     }
 
     /| Extracts the `ErrDomain` origin recorded on `self`.
     @inline @no_alloc @no_panic
-    pub fn domain(self) -> ErrDomain {
+    pub fn domain(self): ErrDomain {
         let bits = @bit_cast[IoErrorBits](self.packed_repr as u64);
         ErrDomain.from_code(bits.domain)
     }
 
     /| Extracts the optional thread-local `Context.diagnostics` path-ring index (`0` when unset).
     @expect(unused-pkg-visibility, reason: "reserved for cx.fs diagnostic path ring in Phase 11.2a")
-    pub(pkg) fn diag_slot(self) -> u8 {
+    pub(pkg) fn diag_slot(self): u8 {
         let bits = @bit_cast[IoErrorBits](self.packed_repr as u64);
         bits.diag_slot
     }
 
     /| Returns the raw 32-bit OS or `--sim` error code when `domain != .Generic`, or `.None` otherwise.
     @inline @no_alloc @no_panic
-    pub fn os_error(self) -> i32? {
+    pub fn os_error(self): i32? {
         let bits = @bit_cast[IoErrorBits](self.packed_repr as u64);
         if ErrDomain.from_code(bits.domain) == .Generic {
             return .None;
@@ -2152,11 +2153,11 @@ impl IoError {
 
     /| Returns `true` when `self.kind() == .Interrupted` (`EINTR` retry predicate).
     @no_alloc @no_panic
-    pub fn is_interrupted(self) -> bool = self.kind() == .Interrupted;
+    pub fn is_interrupted(self): bool => self.kind() == .Interrupted;
 
     /| Returns a static `.rodata` human-readable description for `self.kind()` (`0` heap allocations).
     @no_alloc @no_panic
-    pub fn message(self) -> str {
+    pub fn message(self): str {
         match self.kind() {
             .NotFound => "entity not found",
             .PermissionDenied => "permission denied",
@@ -2193,7 +2194,7 @@ impl IoError {
 impl Display for IoError {
     /| Formats `self.message()` (plus `(os error <code>)` when present) into `out`.
     @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         _ = spec;
         let msg: str = self.*.message();
         if self.*.os_error() is .Some(code) {
@@ -2206,7 +2207,7 @@ impl Display for IoError {
 impl Debug for IoError {
     /| Formats structural `IoError` fields (`kind`, `op`, `domain`, `os_error`) into `out`.
     @no_alloc
-    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         _ = spec;
         let err_val: IoError = self.*;
         @fmt_write(
@@ -2220,7 +2221,7 @@ impl Debug for IoError {
 impl OutBuf {
     /| Wraps uninitialized stack/array storage `buf` (`&out [u8; N]`) with `0` `memset` cost (`STD-02` §2.1).
     @no_alloc @no_panic
-    pub fn over_uninit[const N: usize](buf: &out [u8; N], /) -> OutBuf {
+    pub fn over_uninit[const N: usize](buf: &out [u8; N], /): OutBuf {
         OutBuf {
             ptr: (&raw mut buf.*) as *mut u8,
             cap: N,
@@ -2230,7 +2231,7 @@ impl OutBuf {
 
     /| Wraps an initialized mutable slice `buf` with `filled_len()` reset to `0`.
     @inline @no_alloc @no_panic
-    pub fn over_slice(buf: &mut [u8], /) -> OutBuf {
+    pub fn over_slice(buf: &mut [u8], /): OutBuf {
         OutBuf {
             ptr: buf.as_mut_ptr(),
             cap: buf.len(),
@@ -2240,7 +2241,7 @@ impl OutBuf {
 
     /| Constructs an `OutBuf` over caller-proven writable `ptr[0..cap]` (`filled_len() = 0`).
     @inline @no_alloc @no_panic
-    pub unsafe fn from_raw_parts(ptr: *mut u8, cap: usize, /) -> OutBuf {
+    pub unsafe fn from_raw_parts(ptr: *mut u8, cap: usize, /): OutBuf {
         OutBuf {
             ptr,
             cap,
@@ -2250,27 +2251,27 @@ impl OutBuf {
 
     /| Returns the total byte capacity of `self`.
     @no_alloc @no_panic
-    pub fn capacity(&self) -> usize = self.cap;
+    pub fn capacity(&self): usize => self.cap;
 
     /| Returns the count of initialized bytes written into `self` so far.
     @no_alloc @no_panic
-    pub fn filled_len(&self) -> usize = self.filled_bytes;
+    pub fn filled_len(&self): usize => self.filled_bytes;
 
     /| Returns the remaining uninitialized capacity (`capacity() - filled_len()`).
     @no_alloc @no_panic
-    pub fn remaining(&self) -> usize = self.cap -| self.filled_bytes;
+    pub fn remaining(&self): usize => self.cap -| self.filled_bytes;
 
     /| Returns `true` when zero bytes have been written to `self`.
     @no_alloc @no_panic
-    pub fn is_empty(&self) -> bool = self.filled_bytes == 0_usize;
+    pub fn is_empty(&self): bool => self.filled_bytes == 0_usize;
 
     /| Returns `true` when `filled_len() == capacity()`.
     @no_alloc @no_panic
-    pub fn is_full(&self) -> bool = self.filled_bytes >= self.cap;
+    pub fn is_full(&self): bool => self.filled_bytes >= self.cap;
 
     /| Borrows the initialized prefix `0..filled_len()` as `&[u8]`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn filled(&self) -> &[u8] {
+    pub fn filled(&self): &[u8] {
         if self.filled_bytes == 0_usize or self.ptr.is_null() {
             return EMPTY_BYTES;
         }
@@ -2287,7 +2288,7 @@ impl OutBuf {
 
     /| Copies `min(src.len(), remaining())` bytes into `self`, advancing `filled_len()` and returning copied count.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn append(&mut self, src: &[u8], /) -> usize {
+    pub fn append(&mut self, src: &[u8], /): usize {
         let rem: usize = self.remaining();
         let copy_n: usize = if src.len() < rem => src.len() else rem;
         if copy_n > 0_usize and not self.ptr.is_null() {
@@ -2298,14 +2299,14 @@ impl OutBuf {
                     copy_n,
                 );
             }
-            self.filled_bytes = self.filled_bytes +% copy_n;
+            self.filled_bytes +%= copy_n;
         }
         copy_n
     }
 
     /| Returns `(unfilled_base_ptr, remaining_len)` for FFI / syscall read wrappers.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn unfilled_raw(&mut self) -> (*mut u8, usize) {
+    pub fn unfilled_raw(&mut self): (*mut u8, usize) {
         let rem: usize = self.remaining();
         if self.ptr.is_null() {
             return (self.ptr, rem);
@@ -2322,18 +2323,16 @@ impl OutBuf {
         let rem: usize = self.remaining();
         debug_assert(n <= rem, "OutBuf.advance_init exceeded remaining capacity");
         let step: usize = if n <= rem => n else rem;
-        self.filled_bytes = self.filled_bytes +% step;
+        self.filled_bytes +%= step;
     }
 }
 
-impl TrivialDrop for IoSlice {}
-
-impl TrivialDrop for IoSliceMut {}
+impl TrivialDrop for IoSlice | IoSliceMut {}
 
 impl IoSlice {
     /| Wraps `slice` in a target-ABI `IoSlice` (`WSABUF` on Windows, `iovec` / `ciovec` on POSIX / WASI).
     @inline @no_alloc @no_panic
-    pub fn new(slice: &[u8], /) -> IoSlice {
+    pub fn new(slice: &[u8], /): IoSlice {
         IoSlice {
             raw: ActiveIoSliceRaw.from_slice(slice),
         }
@@ -2341,7 +2340,7 @@ impl IoSlice {
 
     /| Projects `self` back as `&[u8]`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn as_slice(self) -> &[u8] {
+    pub fn as_slice(self): &[u8] {
         let byte_len: usize = self.raw.raw_len();
         if byte_len == 0_usize {
             return EMPTY_BYTES;
@@ -2353,11 +2352,11 @@ impl IoSlice {
 
     /| Returns the byte length of `self`.
     @no_alloc @no_panic
-    pub fn len(self) -> usize = self.raw.raw_len();
+    pub fn len(self): usize => self.raw.raw_len();
 
     /| Returns `true` when `self.len() == 0`.
     @no_alloc @no_panic
-    pub fn is_empty(self) -> bool = self.raw.raw_len() == 0_usize;
+    pub fn is_empty(self): bool => self.raw.raw_len() == 0_usize;
 
     /| Advances `slices` past `n` consumed bytes, trimming the leading partial `IoSlice` in place when needed.
     @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
@@ -2374,7 +2373,7 @@ impl IoSlice {
                 slices.* = slices.*[idx..total_slices];
                 return;
             }
-            n = n -% cur_len;
+            n -%= cur_len;
             idx += 1_usize;
         }
         slices.* = slices.*[total_slices..total_slices];
@@ -2384,7 +2383,7 @@ impl IoSlice {
 impl IoSliceMut {
     /| Wraps mutable `slice` in a target-ABI `IoSliceMut` (`WSABUF` on Windows, `iovec` on POSIX / WASI).
     @inline @no_alloc @no_panic
-    pub fn new(slice: &mut [u8], /) -> IoSliceMut {
+    pub fn new(slice: &mut [u8], /): IoSliceMut {
         IoSliceMut {
             raw: ActiveIoSliceMutRaw.from_slice(slice),
         }
@@ -2392,7 +2391,7 @@ impl IoSliceMut {
 
     /| Borrows `self` immutably as `&[u8]`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn as_slice(&self) -> &[u8] {
+    pub fn as_slice(&self): &[u8] {
         let byte_len: usize = self.raw.raw_len();
         if byte_len == 0_usize {
             return EMPTY_BYTES;
@@ -2404,7 +2403,7 @@ impl IoSliceMut {
 
     /| Borrows `self` mutably as `&mut [u8]`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub fn as_mut_slice(&mut self): &mut [u8] {
         let byte_len: usize = self.raw.raw_len();
         unsafe {
             @slice_from_raw_parts_mut(self.raw.raw_ptr(), byte_len)
@@ -2413,11 +2412,11 @@ impl IoSliceMut {
 
     /| Returns the byte length of `self`.
     @no_alloc @no_panic
-    pub fn len(&self) -> usize = self.raw.raw_len();
+    pub fn len(&self): usize => self.raw.raw_len();
 
     /| Returns `true` when `self.len() == 0`.
     @no_alloc @no_panic
-    pub fn is_empty(&self) -> bool = self.raw.raw_len() == 0_usize;
+    pub fn is_empty(&self): bool => self.raw.raw_len() == 0_usize;
 
     /| Advances `slices` past `n` filled bytes, trimming the leading partial `IoSliceMut` in place when needed.
     @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
@@ -2440,7 +2439,7 @@ impl IoSliceMut {
                 slices.* = slices.*[idx..total_slices];
                 return;
             }
-            n = n -% cur_len;
+            n -%= cur_len;
             idx += 1_usize;
         }
         slices.* = slices.*[total_slices..total_slices];
@@ -2451,14 +2450,14 @@ impl IoSliceMut {
 impl Seek {
     /| Constructs a `Seek` handle from a raw context pointer and non-null `SeekVTable`.
     @no_alloc @no_panic
-    pub unsafe fn from_raw(ctx: *mut opaque, vtable: *SeekVTable, /) -> Seek = Seek {
+    pub unsafe fn from_raw(ctx: *mut opaque, vtable: *SeekVTable, /): Seek => Seek {
         ctx,
         vtable,
     };
 
     /| Repositions the stream cursor according to `pos` and returns the new byte offset from start.
     @std_cap_boundary(clears: [fs, blocking_sync, ffi, unsafe_op])
-    pub fn seek(&mut self, pos: SeekFrom, /) -> u64!IoError {
+    pub fn seek(&mut self, pos: SeekFrom, /): u64!IoError {
         let vt_addr = self.vtable as usize;
         if (vt_addr & 1_usize) != 0_usize {
             return match vt_addr {
@@ -2475,13 +2474,13 @@ impl Seek {
 
     /| Queries the current stream byte offset (`seek(.Current(0))`).
     @inline
-    pub fn stream_position(&mut self) -> u64!IoError {
+    pub fn stream_position(&mut self): u64!IoError {
         self.seek(.Current(0_i64))
     }
 
     /| Rewinds the stream cursor to byte `0` (`seek(.Start(0))`).
     @inline
-    pub fn rewind(&mut self) -> unit!IoError {
+    pub fn rewind(&mut self): unit!IoError {
         _ = self.seek(.Start(0_u64))?;
         .Ok(())
     }
@@ -2490,20 +2489,20 @@ impl Seek {
 impl Reader {
     /| Constructs a `Reader` handle from a raw context pointer and non-null `ReaderVTable`.
     @no_alloc @no_panic
-    pub unsafe fn from_raw(ctx: *mut opaque, vtable: *ReaderVTable, /) -> Reader = Reader {
+    pub unsafe fn from_raw(ctx: *mut opaque, vtable: *ReaderVTable, /): Reader => Reader {
         ctx,
         vtable,
     };
 
     /| Borrows a `ByteReader` cursor as a `Reader`.
     @inline @no_alloc @no_panic
-    pub fn from_bytes(cursor: &mut ByteReader, /) -> Reader {
+    pub fn from_bytes(cursor: &mut ByteReader, /): Reader {
         cursor.as_reader()
     }
 
     /| Returns a stateless `Reader` that immediately yields `0` bytes (EOF) on every read.
     @inline @no_alloc @no_panic
-    pub fn empty() -> Reader {
+    pub fn empty(): Reader {
         Reader {
             ctx: @default_init[*mut opaque](),
             vtable: READER_SENTINEL_EMPTY as *ReaderVTable,
@@ -2512,7 +2511,7 @@ impl Reader {
 
     /| Returns a stateless `Reader` yielding an infinite stream of `byte_val` with zero allocations.
     @inline @no_alloc @no_panic
-    pub fn repeat(byte_val: u8, /) -> Reader {
+    pub fn repeat(byte_val: u8, /): Reader {
         Reader {
             ctx: (byte_val as usize) as *mut opaque,
             vtable: READER_SENTINEL_REPEAT as *ReaderVTable,
@@ -2521,7 +2520,7 @@ impl Reader {
 
     /| Reads available bytes into uninitialized `out` (`0` = EOF) without zero-initializing `out`.
     @std_cap_boundary(clears: [fs, blocking_sync, ffi, unsafe_op])
-    pub fn read_out(&mut self, out: &mut OutBuf, /) -> usize!IoError {
+    pub fn read_out(&mut self, out: &mut OutBuf, /): usize!IoError {
         let vt_addr = self.vtable as usize;
         if (vt_addr & 1_usize) != 0_usize {
             return match vt_addr {
@@ -2542,7 +2541,7 @@ impl Reader {
 
     /| Reads available bytes into `buf` (`0` = EOF).
     @inline
-    pub fn read(&mut self, buf: &mut [u8], /) -> usize!IoError {
+    pub fn read(&mut self, buf: &mut [u8], /): usize!IoError {
         if buf.is_empty() {
             return .Ok(0_usize);
         }
@@ -2552,7 +2551,7 @@ impl Reader {
 
     /| Reads into scatter-gather `bufs`, falling back to the first non-empty slice when `vtable.read_vectored` is `.None`.
     @std_cap_boundary(clears: [fs, blocking_sync, ffi, unsafe_op, may_panic])
-    pub fn read_vectored(&mut self, bufs: &mut [IoSliceMut], /) -> usize!IoError {
+    pub fn read_vectored(&mut self, bufs: &mut [IoSliceMut], /): usize!IoError {
         let vt_addr = self.vtable as usize;
         if (vt_addr & 1_usize) != 0_usize {
             if vt_addr == READER_SENTINEL_EMPTY {
@@ -2595,7 +2594,7 @@ impl Reader {
 
     /| Fills `buf` completely (retrying on `.Interrupted`), or returns `.Err(.UnexpectedEof)` on premature EOF.
     @std_cap_boundary(clears: [may_panic])
-    pub fn read_exact(&mut self, buf: &mut [u8], /) -> unit!IoError {
+    pub fn read_exact(&mut self, buf: &mut [u8], /): unit!IoError {
         var filled = 0_usize;
         let target_len: usize = buf.len();
         while filled < target_len {
@@ -2608,14 +2607,14 @@ impl Reader {
             if n == 0_usize {
                 return .Err(IoError.from_kind(.UnexpectedEof, op: .Read));
             }
-            filled = filled +% n;
+            filled +%= n;
         }
         .Ok(())
     }
 
     /| Appends exactly `exact_len` bytes into `out` without `memset`, failing with `.UnexpectedEof` on short stream.
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn read_exact_out(&mut self, out: &mut OutBuf, exact_len: usize, /) -> unit!IoError {
+    pub fn read_exact_out(&mut self, out: &mut OutBuf, exact_len: usize, /): unit!IoError {
         if exact_len > out.remaining() {
             return .Err(IoError.from_kind(.InvalidInput, op: .Read));
         }
@@ -2638,7 +2637,7 @@ impl Reader {
             unsafe {
                 out.advance_init(n);
             }
-            got = got +% n;
+            got +%= n;
         }
         .Ok(())
     }
@@ -2651,7 +2650,7 @@ impl Reader {
         /,
         *,
         max_bytes: usize = usize.MAX,
-    ) -> usize!IoError {
+    ): usize!IoError {
         var total_read = 0_usize;
         var raw_chunk: [u8; 4_096];
         while true {
@@ -2690,7 +2689,7 @@ impl Reader {
                 return .Err(IoError.from_kind(.OutOfMemory, op: .Read));
             };
             dst.extend_from_slice(bounded_out.filled());
-            total_read = total_read +% n;
+            total_read +%= n;
         }
         .Ok(total_read)
     }
@@ -2703,7 +2702,7 @@ impl Reader {
         /,
         *,
         max_bytes: usize = usize.MAX,
-    ) -> usize!IoError {
+    ): usize!IoError {
         var raw_vec = Vec[u8].new();
         let count: usize = self.read_to_end(&mut raw_vec, max_bytes: max_bytes)?;
         if count == 0_usize {
@@ -2737,7 +2736,7 @@ impl Reader {
         /,
         *,
         max_bytes: usize = usize.MAX,
-    ) -> (&[u8])!IoError {
+    ): (&[u8])!IoError {
         var buf = Vec[u8].in_arena(arena);
         _ = self.read_to_end(&mut buf, max_bytes: max_bytes)?;
         let (ptr, len, _, _) = (own buf).into_raw_parts();
@@ -2753,7 +2752,7 @@ impl Reader {
 
     /| Skips up to `bytes` from `self`, using `vtable.discard` when available or draining into a stack `OutBuf`.
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn discard(&mut self, bytes: u64, /) -> u64!IoError {
+    pub fn discard(&mut self, bytes: u64, /): u64!IoError {
         if bytes == 0_u64 {
             return .Ok(0_u64);
         }
@@ -2820,7 +2819,7 @@ impl Reader {
             if n == 0_usize {
                 break;
             }
-            skipped = skipped +% (n as u64);
+            skipped +%= (n as u64);
         }
         .Ok(skipped)
     }
@@ -2829,14 +2828,14 @@ impl Reader {
 impl Writer {
     /| Constructs a `Writer` handle from a raw context pointer and non-null `WriterVTable`.
     @no_alloc @no_panic
-    pub unsafe fn from_raw(ctx: *mut opaque, vtable: *WriterVTable, /) -> Writer = Writer {
+    pub unsafe fn from_raw(ctx: *mut opaque, vtable: *WriterVTable, /): Writer => Writer {
         ctx,
         vtable,
     };
 
     /| Returns a stateless null sink `Writer` that discards all written bytes in `O(1)`.
     @inline @no_alloc @no_panic
-    pub fn sink() -> Writer {
+    pub fn sink(): Writer {
         Writer {
             ctx: @default_init[*mut opaque](),
             vtable: WRITER_SENTINEL_SINK as *WriterVTable,
@@ -2845,13 +2844,13 @@ impl Writer {
 
     /| Borrows a `SliceWriter` cursor as a `Writer`.
     @inline @no_alloc @no_panic
-    pub fn over_slice(cursor: &mut SliceWriter, /) -> Writer {
+    pub fn over_slice(cursor: &mut SliceWriter, /): Writer {
         cursor.as_writer()
     }
 
     /| Writes a prefix of `buf` into the underlying sink and returns the byte count accepted.
     @std_cap_boundary(clears: [fs, blocking_sync, ffi, unsafe_op])
-    pub fn write(&mut self, buf: &[u8], /) -> usize!IoError {
+    pub fn write(&mut self, buf: &[u8], /): usize!IoError {
         let vt_addr = self.vtable as usize;
         if (vt_addr & 1_usize) != 0_usize {
             return match vt_addr {
@@ -2870,7 +2869,7 @@ impl Writer {
 
     /| Writes all of `buf` (retrying on `.Interrupted`), returning `.Err(.WriteZero)` if progress stalls.
     @std_cap_boundary(clears: [may_panic])
-    pub fn write_all(&mut self, buf: &[u8], /) -> unit!IoError {
+    pub fn write_all(&mut self, buf: &[u8], /): unit!IoError {
         let total: usize = buf.len();
         var written = 0_usize;
         while written < total {
@@ -2883,20 +2882,20 @@ impl Writer {
             if n == 0_usize {
                 return .Err(IoError.from_kind(.WriteZero, op: .Write));
             }
-            written = written +| n;
+            written +|= n;
         }
         .Ok(())
     }
 
     /| Writes a single byte `byte_val` into `self`.
     @inline
-    pub fn write_byte(&mut self, byte_val: u8, /) -> unit!IoError {
+    pub fn write_byte(&mut self, byte_val: u8, /): unit!IoError {
         self.write_all(&[byte_val])
     }
 
     /| Writes `count` repetitions of `byte_val` in `256 B` stack-batched chunks (`0` heap allocations).
     @std_cap_boundary(clears: [may_panic])
-    pub fn write_splat(&mut self, byte_val: u8, var count: usize, /) -> unit!IoError {
+    pub fn write_splat(&mut self, byte_val: u8, var count: usize, /): unit!IoError {
         if count == 0_usize {
             return .Ok(());
         }
@@ -2913,7 +2912,7 @@ impl Writer {
 
     /| Writes scatter-gather `bufs`, falling back to the first non-empty `IoSlice` when `vtable.write_vectored` is `.None`.
     @std_cap_boundary(clears: [fs, blocking_sync, ffi, unsafe_op])
-    pub fn write_vectored(&mut self, bufs: &[IoSlice], /) -> usize!IoError {
+    pub fn write_vectored(&mut self, bufs: &[IoSlice], /): usize!IoError {
         let vt_addr = self.vtable as usize;
         if (vt_addr & 1_usize) != 0_usize {
             if vt_addr == WRITER_SENTINEL_SINK {
@@ -2943,7 +2942,7 @@ impl Writer {
 
     /| Writes every byte across `bufs` (retrying on `.Interrupted` and handling partial mid-slice progress).
     @std_cap_boundary(clears: [may_panic])
-    pub fn write_all_vectored(&mut self, bufs: &[IoSlice], /) -> unit!IoError {
+    pub fn write_all_vectored(&mut self, bufs: &[IoSlice], /): unit!IoError {
         let total_slices: usize = bufs.len();
         var slice_idx = 0_usize;
         var head_skip = 0_usize;
@@ -2971,10 +2970,10 @@ impl Writer {
                     return .Err(IoError.from_kind(.WriteZero, op: .Write));
                 }
                 if wrote < tail_part.len() {
-                    head_skip = head_skip +% wrote;
+                    head_skip +%= wrote;
                     continue;
                 }
-                wrote = wrote -% tail_part.len();
+                wrote -%= tail_part.len();
                 head_skip = 0_usize;
                 slice_idx += 1_usize;
                 while slice_idx < total_slices {
@@ -2982,7 +2981,7 @@ impl Writer {
                     if wrote < step_len {
                         break;
                     }
-                    wrote = wrote -% step_len;
+                    wrote -%= step_len;
                     slice_idx += 1_usize;
                 }
                 head_skip = wrote;
@@ -3002,7 +3001,7 @@ impl Writer {
                 if wrote_direct < step_len {
                     break;
                 }
-                wrote_direct = wrote_direct -% step_len;
+                wrote_direct -%= step_len;
                 slice_idx += 1_usize;
             }
             head_skip = wrote_direct;
@@ -3012,7 +3011,7 @@ impl Writer {
 
     /| Streams `args` (`SE-12` `FmtArgs`) via a `512 B` stack coalescing bridge with `0` heap allocations.
     @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
-    pub fn print(&mut self, args: FmtArgs, /) -> unit!IoError {
+    pub fn print(&mut self, args: FmtArgs, /): unit!IoError {
         var bridge = WriterFmtBridge {
             target: &raw mut self.*,
             scratch: [0_u8; 512],
@@ -3037,7 +3036,7 @@ impl Writer {
 
     /| Flushes buffered downstream state when `vtable.flush` is present (retrying on `.Interrupted`).
     @std_cap_boundary(clears: [fs, blocking_sync, ffi, unsafe_op])
-    pub fn flush(&mut self) -> unit!IoError {
+    pub fn flush(&mut self): unit!IoError {
         let vt_addr = self.vtable as usize;
         if (vt_addr & 1_usize) != 0_usize {
             return match vt_addr {
@@ -3090,13 +3089,13 @@ impl Writer {
 // ---------------- Buffered Streams & Adapters -----------------
 impl BufReader {
     /| Allocates an `8 KiB` (`DEFAULT_IO_BUF_SIZE`) `BufReader` backed by `cx.mem.System` (`AutoDrop` frees on exit).
-    pub fn new(upstream: Reader, /) -> BufReader {
+    pub fn new(upstream: Reader, /): BufReader {
         BufReader.with_capacity(upstream, DEFAULT_IO_BUF_SIZE)
     }
 
     /| Allocates a `cap`-byte `BufReader` backed by `cx.mem.System` (`cap == 0` defaults to `DEFAULT_IO_BUF_SIZE`).
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn with_capacity(upstream: Reader, cap: usize, /) -> BufReader {
+    pub fn with_capacity(upstream: Reader, cap: usize, /): BufReader {
         let eff_cap: usize = if cap == 0_usize => DEFAULT_IO_BUF_SIZE
             else (cap & BUF_READER_CAP_MASK);
         let raw_ptr: *mut u8 = System
@@ -3117,7 +3116,7 @@ impl BufReader {
 
     /| Wraps uninitialized stack/array storage `backing` (`0` heap allocations, `0` `memset`).
     @no_alloc @no_panic
-    pub fn over_uninit[const N: usize](upstream: Reader, backing: &out [u8; N], /) -> BufReader {
+    pub fn over_uninit[const N: usize](upstream: Reader, backing: &out [u8; N], /): BufReader {
         BufReader {
             upstream,
             buf_ptr: (&raw mut backing.*) as *mut u8,
@@ -3129,7 +3128,7 @@ impl BufReader {
 
     /| Wraps caller-provided mutable slice `backing` (`0` heap allocations).
     @inline @no_alloc @no_panic
-    pub fn over_slice(upstream: Reader, backing: &mut [u8], /) -> BufReader {
+    pub fn over_slice(upstream: Reader, backing: &mut [u8], /): BufReader {
         BufReader {
             upstream,
             buf_ptr: backing.as_mut_ptr(),
@@ -3146,7 +3145,7 @@ impl BufReader {
         /,
         *,
         cap: usize = DEFAULT_IO_BUF_SIZE,
-    ) -> BufReader {
+    ): BufReader {
         let eff_cap: usize = if cap == 0_usize => DEFAULT_IO_BUF_SIZE
             else (cap & BUF_READER_CAP_MASK);
         let slice: &mut [u8] = arena.alloc_slice[u8](eff_cap, zeroed: false);
@@ -3161,15 +3160,15 @@ impl BufReader {
 
     /| Returns the unconsumed byte count currently buffered (`filled - pos`).
     @no_alloc @no_panic
-    pub fn available(&self) -> usize = self.filled -| self.pos;
+    pub fn available(&self): usize => self.filled -| self.pos;
 
     /| Returns the backing buffer capacity in bytes.
     @no_alloc @no_panic
-    pub fn capacity(&self) -> usize = self.cap_and_flag & BUF_READER_CAP_MASK;
+    pub fn capacity(&self): usize => self.cap_and_flag & BUF_READER_CAP_MASK;
 
     /| Borrows the active unread window `buf[pos..filled]` as `&[u8]`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn buffered(&self) -> &[u8] {
+    pub fn buffered(&self): &[u8] {
         let avail: usize = self.available();
         if avail == 0_usize or self.buf_ptr.is_null() {
             return EMPTY_BYTES;
@@ -3181,7 +3180,7 @@ impl BufReader {
 
     /| Ensures at least `min_bytes` are buffered (or `&[]` at clean EOF), returning `.UnexpectedEof` on short tail.
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn peek(&mut self, min_bytes: usize = 1_usize, /) -> (&[u8])!IoError {
+    pub fn peek(&mut self, min_bytes: usize = 1_usize, /): (&[u8])!IoError {
         let cap: usize = self.capacity();
         if min_bytes > cap {
             return .Err(IoError.from_kind(.InvalidInput, op: .Read));
@@ -3218,7 +3217,7 @@ impl BufReader {
                 }
                 return .Err(IoError.from_kind(.UnexpectedEof, op: .Read));
             }
-            self.filled = self.filled +% n;
+            self.filled +%= n;
         }
         .Ok(self.buffered())
     }
@@ -3229,7 +3228,7 @@ impl BufReader {
         let avail: usize = self.available();
         debug_assert(n <= avail, "BufReader.consume exceeded buffered byte count");
         let step: usize = if n <= avail => n else avail;
-        self.pos = self.pos +% step;
+        self.pos +%= step;
         if self.pos >= self.filled {
             self.pos = 0_usize;
             self.filled = 0_usize;
@@ -3238,7 +3237,7 @@ impl BufReader {
 
     /| Scans for `delim` via SIMD/SWAR + lazy tail rebase, returning slice excluding `delim` (or `.None` at EOF).
     @std_cap_boundary(clears: [unsafe_op, may_panic])
-    pub fn read_until(&mut self, delim: u8, /) -> (&[u8])?!IoError {
+    pub fn read_until(&mut self, delim: u8, /): (&[u8])?!IoError {
         let cap: usize = self.capacity();
         var scanned_offset = 0_usize;
         while true {
@@ -3303,7 +3302,7 @@ impl BufReader {
                     ),
                 );
             }
-            self.filled = self.filled +% n;
+            self.filled +%= n;
         }
         .Ok(.None)
     }
@@ -3317,7 +3316,7 @@ impl BufReader {
         /,
         *,
         max_bytes: usize = DEFAULT_READ_UNTIL_MAX,
-    ) -> usize!IoError {
+    ): usize!IoError {
         let cap: usize = self.capacity();
         if cap == 0_usize {
             return .Err(IoError.from_kind(.InvalidInput, op: .Read));
@@ -3364,7 +3363,7 @@ impl BufReader {
                 return .Err(IoError.from_kind(.OutOfMemory, op: .Read));
             };
             dst.extend_from_slice(window);
-            total_appended = total_appended +% win_len;
+            total_appended +%= win_len;
             self.consume(win_len);
         }
         .Ok(total_appended)
@@ -3372,7 +3371,7 @@ impl BufReader {
 
     /| Reads the next UTF-8 line stripped of `\n` / `\r\n`, returning `.None` on EOF or `.Err(.InvalidData)` on bad UTF-8.
     @std_cap_boundary(clears: [unsafe_op, may_panic])
-    pub fn next_line(&mut self) -> str?!IoError {
+    pub fn next_line(&mut self): str?!IoError {
         let opt_raw: (&[u8])? = self.read_until(b'\n')?;
         let raw_line: &[u8] = opt_raw orelse return .Ok(.None);
         let raw_len: usize = raw_line.len();
@@ -3395,7 +3394,7 @@ impl BufReader {
 
     /| Borrows `self` as a type-erased `Reader`.
     @inline @no_alloc @no_panic
-    pub fn as_reader(&mut self) -> Reader {
+    pub fn as_reader(&mut self): Reader {
         Reader {
             ctx: (&raw mut self.*) as *mut opaque,
             vtable: READER_SENTINEL_BUF as *ReaderVTable,
@@ -3424,7 +3423,7 @@ impl AutoDrop for BufReader {
 
 impl BufWriter {
     /| Allocates an `8 KiB` (`DEFAULT_IO_BUF_SIZE`) `@linear BufWriter` via `cx.mem.System`.
-    pub fn new(downstream: Writer, /, *, line_buffered: bool = false) -> BufWriter {
+    pub fn new(downstream: Writer, /, *, line_buffered: bool = false): BufWriter {
         BufWriter.with_capacity(downstream, DEFAULT_IO_BUF_SIZE, line_buffered: line_buffered)
     }
 
@@ -3436,7 +3435,7 @@ impl BufWriter {
         /,
         *,
         line_buffered: bool = false,
-    ) -> BufWriter {
+    ): BufWriter {
         let clamped_u32: u32 = if cap == 0_usize => DEFAULT_IO_BUF_SIZE as u32
             else if cap > (BUF_WRITER_CAP_MASK as usize) => BUF_WRITER_CAP_MASK
             else cap as u32;
@@ -3464,7 +3463,7 @@ impl BufWriter {
         /,
         *,
         line_buffered: bool = false,
-    ) -> BufWriter {
+    ): BufWriter {
         let cap_u32: u32 = if N > (BUF_WRITER_CAP_MASK as usize) => BUF_WRITER_CAP_MASK
             else N as u32;
         let line_bit: u32 = if line_buffered => BUF_WRITER_LINE_BUF_FLAG else 0_u32;
@@ -3484,7 +3483,7 @@ impl BufWriter {
         /,
         *,
         line_buffered: bool = false,
-    ) -> BufWriter {
+    ): BufWriter {
         let cap_u32: u32 = if backing.len() > (BUF_WRITER_CAP_MASK as usize) => BUF_WRITER_CAP_MASK
             else backing.len() as u32;
         let line_bit: u32 = if line_buffered => BUF_WRITER_LINE_BUF_FLAG else 0_u32;
@@ -3504,7 +3503,7 @@ impl BufWriter {
         *,
         cap: u32 = 8_192_u32,
         line_buffered: bool = false,
-    ) -> BufWriter {
+    ): BufWriter {
         let eff_u32: u32 = if cap == 0_u32 => 8_192_u32 else (cap & BUF_WRITER_CAP_MASK);
         let slice: &mut [u8] = arena.alloc_slice[u8](eff_u32 as usize, zeroed: false);
         let line_bit: u32 = if line_buffered => BUF_WRITER_LINE_BUF_FLAG else 0_u32;
@@ -3518,24 +3517,24 @@ impl BufWriter {
 
     /| Returns the count of unflushed bytes currently buffered in `self`.
     @no_alloc @no_panic
-    pub fn buffered_len(&self) -> usize = self.filled as usize;
+    pub fn buffered_len(&self): usize => self.filled as usize;
 
     /| Returns the total byte capacity of `self`'s internal buffer.
     @no_alloc @no_panic
-    pub fn capacity(&self) -> usize = (self.cap_and_flags & BUF_WRITER_CAP_MASK) as usize;
+    pub fn capacity(&self): usize => (self.cap_and_flags & BUF_WRITER_CAP_MASK) as usize;
 
     /| Returns the remaining free buffer capacity (`capacity() - buffered_len()`).
     @no_alloc @no_panic
-    pub fn spare_capacity(&self) -> usize = self.capacity() -| self.buffered_len();
+    pub fn spare_capacity(&self): usize => self.capacity() -| self.buffered_len();
 
     /| Returns `true` when automatic newline (`b'\n'`) flushing is enabled on `self`.
     @no_alloc @no_panic
-    pub fn is_line_buffered(&self) -> bool =
+    pub fn is_line_buffered(&self): bool =>
         (self.cap_and_flags & BUF_WRITER_LINE_BUF_FLAG) != 0_u32;
 
     /| Drains `buf_ptr[0..filled]` into `downstream`, preserving any unwritten suffix on partial failure.
     @std_cap_boundary(clears: [unsafe_op, may_panic])
-    fn flush_buffer_only(&mut self) -> unit!IoError {
+    fn flush_buffer_only(&mut self): unit!IoError {
         let total_buf = self.filled as usize;
         if total_buf == 0_usize or self.buf_ptr.is_null() {
             self.filled = 0_u32;
@@ -3563,7 +3562,7 @@ impl BufWriter {
                         }
                         return .Err(IoError.from_kind(.WriteZero, op: .Write));
                     }
-                    written = written +% n;
+                    written +%= n;
                 },
                 .Err(err) => {
                     if err.is_interrupted() {
@@ -3590,7 +3589,7 @@ impl BufWriter {
 
     /| Appends `data` to `self` (flushing or bypassing when full, and honoring `is_line_buffered()`).
     @std_cap_boundary(clears: [unsafe_op, may_panic])
-    pub fn write(&mut self, data: &[u8], /) -> usize!IoError {
+    pub fn write(&mut self, data: &[u8], /): usize!IoError {
         let data_len: usize = data.len();
         if data_len == 0_usize {
             return .Ok(0_usize);
@@ -3610,7 +3609,7 @@ impl BufWriter {
                             prefix_len,
                         );
                     }
-                    self.filled = self.filled +% (prefix_len as u32);
+                    self.filled +%= (prefix_len as u32);
                     self.flush()?;
                 } else {
                     self.flush_buffer_only()?;
@@ -3645,7 +3644,7 @@ impl BufWriter {
                     data_len,
                 );
             }
-            self.filled = self.filled +% (data_len as u32);
+            self.filled +%= (data_len as u32);
             return .Ok(data_len);
         }
         self.flush_buffer_only()?;
@@ -3661,7 +3660,7 @@ impl BufWriter {
 
     /| Writes all bytes of `data` into `self` (coalescing in `buf_ptr` and honoring `is_line_buffered()`).
     @std_cap_boundary(clears: [may_panic])
-    pub fn write_all(&mut self, data: &[u8], /) -> unit!IoError {
+    pub fn write_all(&mut self, data: &[u8], /): unit!IoError {
         let total: usize = data.len();
         var written = 0_usize;
         while written < total {
@@ -3674,14 +3673,14 @@ impl BufWriter {
             if n == 0_usize {
                 return .Err(IoError.from_kind(.WriteZero, op: .Write));
             }
-            written = written +| n;
+            written +|= n;
         }
         .Ok(())
     }
 
     /| Appends a single byte `byte_val` to `self` without slice loop overhead when buffer space remains.
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn write_byte(&mut self, byte_val: u8, /) -> unit!IoError {
+    pub fn write_byte(&mut self, byte_val: u8, /): unit!IoError {
         if self.capacity() == 0_usize or self.buf_ptr.is_null() {
             return self.downstream.write_byte(byte_val);
         }
@@ -3696,7 +3695,7 @@ impl BufWriter {
                 write_ptr.* = byte_val;
             }
         }
-        self.filled = self.filled +% 1_u32;
+        self.filled +%= 1_u32;
         if byte_val == b'\n' and self.is_line_buffered() {
             return self.flush();
         }
@@ -3705,10 +3704,10 @@ impl BufWriter {
 
     /| Coalesces small scatter `bufs` into `self.buf_ptr` or forwards combined `IoSlice` vectors downstream.
     @std_cap_boundary(clears: [unsafe_op, may_panic])
-    pub fn write_vectored(&mut self, bufs: &[IoSlice], /) -> usize!IoError {
+    pub fn write_vectored(&mut self, bufs: &[IoSlice], /): usize!IoError {
         var total_incoming = 0_usize;
         for slice in bufs {
-            total_incoming = total_incoming +| slice.len();
+            total_incoming +|= slice.len();
         }
         if total_incoming == 0_usize {
             return .Ok(0_usize);
@@ -3719,7 +3718,7 @@ impl BufWriter {
                 let bytes: &[u8] = slice.as_slice();
                 if not bytes.is_empty() {
                     self.write_all(bytes)?;
-                    written_lb = written_lb +% bytes.len();
+                    written_lb +%= bytes.len();
                 }
             }
             return .Ok(written_lb);
@@ -3776,7 +3775,7 @@ impl BufWriter {
 
     /| Writes all bytes across `bufs` into `self` (coalescing small slices before flushing).
     @std_cap_boundary(clears: [may_panic])
-    pub fn write_all_vectored(&mut self, bufs: &[IoSlice], /) -> unit!IoError {
+    pub fn write_all_vectored(&mut self, bufs: &[IoSlice], /): unit!IoError {
         if self.is_line_buffered() {
             for slice in bufs {
                 let bytes: &[u8] = slice.as_slice();
@@ -3792,7 +3791,7 @@ impl BufWriter {
 
     /| Streams `args` (`FmtArgs`) directly into `self.buf_ptr` with `0` heap allocations.
     @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
-    pub fn print(&mut self, args: FmtArgs, /) -> unit!IoError {
+    pub fn print(&mut self, args: FmtArgs, /): unit!IoError {
         var bridge = BufWriterFmtBridge {
             target: &raw mut self.*,
             sticky_err: .None,
@@ -3808,14 +3807,14 @@ impl BufWriter {
     }
 
     /| Drains all buffered bytes to `downstream` and invokes `downstream.flush()`.
-    pub fn flush(&mut self) -> unit!IoError {
+    pub fn flush(&mut self): unit!IoError {
         self.flush_buffer_only()?;
         self.downstream.flush()
     }
 
     /| Borrows `self` as a type-erased `Writer`.
     @inline @no_alloc @no_panic
-    pub fn as_writer(&mut self) -> Writer {
+    pub fn as_writer(&mut self): Writer {
         Writer {
             ctx: (&raw mut self.*) as *mut opaque,
             vtable: WRITER_SENTINEL_BUF as *WriterVTable,
@@ -3823,7 +3822,7 @@ impl BufWriter {
     }
 
     /| Flushes `self`, always deallocating `System`-owned buffer storage even if `flush()` fails, and returns flush status.
-    pub fn close(own self) -> unit!IoError {
+    pub fn close(own self): unit!IoError {
         let BufWriter { downstream, buf_ptr, filled, cap_and_flags } = self;
         var target: Writer = downstream;
         let flush_res: unit!IoError = flush_raw_buf_writer_parts(&mut target, buf_ptr, filled);
@@ -3862,18 +3861,18 @@ impl BufWriter {
 impl LimitReader {
     /| Wraps `upstream` so at most `limit` bytes can be read before synthetic EOF (`0`).
     @no_alloc @no_panic
-    pub fn new(upstream: Reader, limit: u64, /) -> LimitReader = LimitReader {
+    pub fn new(upstream: Reader, limit: u64, /): LimitReader => LimitReader {
         upstream,
         remaining_bytes: limit,
     };
 
     /| Returns the unread byte budget remaining on `self`.
     @no_alloc @no_panic
-    pub fn remaining(&self) -> u64 = self.remaining_bytes;
+    pub fn remaining(&self): u64 => self.remaining_bytes;
 
     /| Reads at most `min(out.remaining(), self.remaining())` bytes from `upstream` into `out`.
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn read_out(&mut self, out: &mut OutBuf, /) -> usize!IoError {
+    pub fn read_out(&mut self, out: &mut OutBuf, /): usize!IoError {
         if self.remaining_bytes == 0_u64 or out.is_full() {
             return .Ok(0_usize);
         }
@@ -3887,13 +3886,13 @@ impl LimitReader {
         unsafe {
             out.advance_init(n);
         }
-        self.remaining_bytes = self.remaining_bytes -| (n as u64);
+        self.remaining_bytes -|= (n as u64);
         .Ok(n)
     }
 
     /| Borrows `self` as a type-erased `Reader`.
     @inline @no_alloc @no_panic
-    pub fn as_reader(&mut self) -> Reader {
+    pub fn as_reader(&mut self): Reader {
         Reader {
             ctx: (&raw mut self.*) as *mut opaque,
             vtable: READER_SENTINEL_LIMIT as *ReaderVTable,
@@ -3904,38 +3903,38 @@ impl LimitReader {
 impl ByteReader {
     /| Constructs a `ByteReader` positioned at offset `0` of `data`.
     @no_alloc @no_panic
-    pub fn new(data: &[u8], /) -> ByteReader = ByteReader {
+    pub fn new(data: &[u8], /): ByteReader => ByteReader {
         data,
         pos: 0_usize,
     };
 
     /| Returns the unread byte count remaining from `position()` to `data.len()`.
     @no_alloc @no_panic
-    pub fn remaining(&self) -> usize = self.data.len() -| self.pos;
+    pub fn remaining(&self): usize => self.data.len() -| self.pos;
 
     /| Returns the current cursor byte offset.
     @no_alloc @no_panic
-    pub fn position(&self) -> u64 = self.pos as u64;
+    pub fn position(&self): u64 => self.pos as u64;
 
     /| Returns `true` when zero unread bytes remain (`pos >= data.len()`).
     @no_alloc @no_panic
-    pub fn is_empty(&self) -> bool = self.pos >= self.data.len();
+    pub fn is_empty(&self): bool => self.pos >= self.data.len();
 
     /| Copies `min(remaining(), out.remaining())` bytes into `out` and advances `pos`.
     @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
-    pub fn read_out(&mut self, out: &mut OutBuf, /) -> usize!IoError {
+    pub fn read_out(&mut self, out: &mut OutBuf, /): usize!IoError {
         if self.pos >= self.data.len() or out.is_full() {
             return .Ok(0_usize);
         }
         let unread: &[u8] = self.data[self.pos..self.data.len()];
         let copied: usize = out.append(unread);
-        self.pos = self.pos +% copied;
+        self.pos +%= copied;
         .Ok(copied)
     }
 
     /| Repositions `self.pos` according to `pos` (failing with `.InvalidInput` on negative or `> usize.MAX` offset).
     @no_alloc @no_panic
-    pub fn seek(&mut self, pos: SeekFrom, /) -> u64!IoError {
+    pub fn seek(&mut self, pos: SeekFrom, /): u64!IoError {
         let next_u64: u64 = compute_seek_offset(self.pos as u64, self.data.len() as u64, pos)?;
         if next_u64 > (usize.MAX as u64) {
             return .Err(IoError.from_kind(.InvalidInput, op: .Seek));
@@ -3946,7 +3945,7 @@ impl ByteReader {
 
     /| Borrows `self` as a `Reader`.
     @inline @no_alloc @no_panic
-    pub fn as_reader(&mut self) -> Reader {
+    pub fn as_reader(&mut self): Reader {
         Reader {
             ctx: (&raw mut self.*) as *mut opaque,
             vtable: READER_SENTINEL_BYTES as *ReaderVTable,
@@ -3955,7 +3954,7 @@ impl ByteReader {
 
     /| Borrows `self` as a `Seek` handle.
     @inline @no_alloc @no_panic
-    pub fn as_seeker(&mut self) -> Seek {
+    pub fn as_seeker(&mut self): Seek {
         Seek {
             ctx: (&raw mut self.*) as *mut opaque,
             vtable: SEEK_SENTINEL_BYTES as *SeekVTable,
@@ -3966,7 +3965,7 @@ impl ByteReader {
 impl SliceWriter {
     /| Constructs a `SliceWriter` writing from index `0` of `buf`.
     @inline @no_alloc @no_panic
-    pub fn new(buf: &mut [u8], /) -> SliceWriter {
+    pub fn new(buf: &mut [u8], /): SliceWriter {
         SliceWriter {
             ptr: buf.as_mut_ptr(),
             cap: buf.len(),
@@ -3976,7 +3975,7 @@ impl SliceWriter {
 
     /| Borrows the slice prefix `0..position()` written up to the current cursor.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn written(&self) -> &[u8] {
+    pub fn written(&self): &[u8] {
         let len: usize = if self.pos <= self.cap => self.pos else self.cap;
         if len == 0_usize or self.ptr.is_null() {
             return EMPTY_BYTES;
@@ -3988,23 +3987,23 @@ impl SliceWriter {
 
     /| Returns the current write cursor offset in `0..=cap`.
     @no_alloc @no_panic
-    pub fn position(&self) -> u64 = self.pos as u64;
+    pub fn position(&self): u64 => self.pos as u64;
 
     /| Returns the remaining writable capacity (`cap - pos`).
     @no_alloc @no_panic
-    pub fn remaining(&self) -> usize = self.cap -| self.pos;
+    pub fn remaining(&self): usize => self.cap -| self.pos;
 
     /| Returns `true` when the cursor sits at offset `0`.
     @no_alloc @no_panic
-    pub fn is_empty(&self) -> bool = self.pos == 0_usize;
+    pub fn is_empty(&self): bool => self.pos == 0_usize;
 
     /| Returns `true` when `remaining() == 0`.
     @no_alloc @no_panic
-    pub fn is_full(&self) -> bool = self.pos >= self.cap;
+    pub fn is_full(&self): bool => self.pos >= self.cap;
 
     /| Copies `min(data.len(), remaining())` bytes into `self` and returns bytes written (`0` when full).
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    pub fn write(&mut self, data: &[u8], /) -> usize!IoError {
+    pub fn write(&mut self, data: &[u8], /): usize!IoError {
         if data.is_empty() {
             return .Ok(0_usize);
         }
@@ -4018,14 +4017,14 @@ impl SliceWriter {
                     copy_n,
                 );
             }
-            self.pos = self.pos +% copy_n;
+            self.pos +%= copy_n;
         }
         .Ok(copy_n)
     }
 
     /| Repositions `self.pos` within `0..=cap` (failing with `.InvalidInput` if `< 0` or `> cap`).
     @no_alloc @no_panic
-    pub fn seek(&mut self, pos: SeekFrom, /) -> u64!IoError {
+    pub fn seek(&mut self, pos: SeekFrom, /): u64!IoError {
         let next_u64: u64 = compute_seek_offset(self.pos as u64, self.cap as u64, pos)?;
         if next_u64 > (self.cap as u64) {
             return .Err(IoError.from_kind(.InvalidInput, op: .Seek));
@@ -4036,7 +4035,7 @@ impl SliceWriter {
 
     /| Borrows `self` as a `Writer`.
     @inline @no_alloc @no_panic
-    pub fn as_writer(&mut self) -> Writer {
+    pub fn as_writer(&mut self): Writer {
         Writer {
             ctx: (&raw mut self.*) as *mut opaque,
             vtable: WRITER_SENTINEL_SLICE as *WriterVTable,
@@ -4045,7 +4044,7 @@ impl SliceWriter {
 
     /| Borrows `self` as a `Seek` handle.
     @inline @no_alloc @no_panic
-    pub fn as_seeker(&mut self) -> Seek {
+    pub fn as_seeker(&mut self): Seek {
         Seek {
             ctx: (&raw mut self.*) as *mut opaque,
             vtable: SEEK_SENTINEL_SLICE as *SeekVTable,
@@ -4061,7 +4060,7 @@ pub fn copy_stream(
     /,
     *,
     max_bytes: u64 = u64.MAX,
-) -> u64!IoError {
+): u64!IoError {
     var total_copied = 0_u64;
     var raw_buf: [u8; DEFAULT_IO_BUF_SIZE];
     while true {
@@ -4097,7 +4096,7 @@ pub fn copy_stream(
             return .Ok(total_copied);
         }
         dst.write_all(bounded_out.filled())?;
-        total_copied = total_copied +% (n as u64);
+        total_copied +%= (n as u64);
     }
     .Ok(total_copied)
 }
@@ -4106,7 +4105,7 @@ pub fn copy_stream(
 impl StdinLock {
     /| Borrows the inner `8 KiB` `BufReader` over standard input (`fd = 0`).
     @no_alloc @no_panic
-    pub fn reader(&mut self) -> &mut BufReader = &mut self.inner_reader;
+    pub fn reader(&mut self): &mut BufReader => &mut self.inner_reader;
 
     /| Saves any unread lookahead window back to `StdioSlab` and releases the `stdin` lock.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
@@ -4134,30 +4133,30 @@ impl StdinLock {
 impl StdoutLock {
     /| Borrows the inner `8 KiB` `BufWriter` over `stdout` / `stderr`.
     @no_alloc @no_panic
-    pub fn writer(&mut self) -> &mut BufWriter = &mut self.inner_writer;
+    pub fn writer(&mut self): &mut BufWriter => &mut self.inner_writer;
 
     /| Writes all of `data` into the locked buffered standard stream.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn write_all(&mut self, data: &[u8], /) -> unit!IoError {
+    pub fn write_all(&mut self, data: &[u8], /): unit!IoError {
         self.inner_writer.write_all(data)
     }
 
     /| Formats `args` (`FmtArgs`) into the locked buffered standard stream with `0` heap allocations.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, alloc, indirect_opaque])
     @no_alloc
-    pub fn print(&mut self, args: FmtArgs, /) -> unit!IoError {
+    pub fn print(&mut self, args: FmtArgs, /): unit!IoError {
         self.inner_writer.print(args)
     }
 
     /| Flushes buffered bytes to `context.reactor` or the host OS descriptor.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn flush(&mut self) -> unit!IoError {
+    pub fn flush(&mut self): unit!IoError {
         self.inner_writer.flush()
     }
 
     /| Flushes all buffered bytes, releases the stream lock, and propagates any flush `IoError`.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn flush_and_release(own self) -> unit!IoError {
+    pub fn flush_and_release(own self): unit!IoError {
         let StdoutLock { var inner_writer, lock_token } = self;
         let flush_res: unit!IoError = inner_writer.flush();
         let rem_filled: u32 = inner_writer.filled;
@@ -4185,7 +4184,7 @@ impl StdoutLock {
     may_panic,
     indirect_opaque,
 ])
-pub fn stdin_locked() -> StdinLock {
+pub fn stdin_locked(): StdinLock {
     let raw_reader = Reader {
         ctx: @default_init[*mut opaque](),
         vtable: READER_SENTINEL_STDIN as *ReaderVTable,
@@ -4244,7 +4243,7 @@ pub fn stdin_locked() -> StdinLock {
     may_panic,
     indirect_opaque,
 ])
-pub fn stdout_locked() -> StdoutLock {
+pub fn stdout_locked(): StdoutLock {
     lock_stdio_output_stream(false)
 }
 
@@ -4256,7 +4255,7 @@ pub fn stdout_locked() -> StdoutLock {
     may_panic,
     indirect_opaque,
 ])
-pub fn stderr_locked() -> StderrLock {
+pub fn stderr_locked(): StderrLock {
     lock_stdio_output_stream(true)
 }
 
@@ -4336,7 +4335,7 @@ struct FailingTestSink {
 impl FailingTestSink {
     /| `WriterVTable.write` callback for `FailingTestSink`.
     @std_cap_boundary(clears: [unsafe_op, may_panic])
-    fn write_cb(ctx: *mut opaque, data: &[u8]) -> usize!IoError {
+    fn write_cb(ctx: *mut opaque, data: &[u8]): usize!IoError {
         let sink_ptr = ctx as *mut FailingTestSink;
         if sink_ptr.is_null() {
             return .Ok(0_usize);
@@ -4357,14 +4356,14 @@ impl FailingTestSink {
                     take_n,
                 );
             }
-            sink.len = sink.len +% take_n;
+            sink.len +%= take_n;
         }
         .Ok(take_n)
     }
 
     /| `WriterVTable.flush` callback for `FailingTestSink`.
     @std_cap_boundary(clears: [unsafe_op])
-    fn flush_cb(ctx: *mut opaque) -> unit!IoError {
+    fn flush_cb(ctx: *mut opaque): unit!IoError {
         let sink_ptr = ctx as *mut FailingTestSink;
         if sink_ptr.is_null() {
             return .Ok(());
@@ -4372,7 +4371,7 @@ impl FailingTestSink {
         let sink: &mut FailingTestSink = unsafe {
             &mut sink_ptr.*
         };
-        sink.flushes = sink.flushes +% 1_usize;
+        sink.flushes +%= 1_usize;
         if sink.fail_all {
             return .Err(IoError.from_kind(.StorageFull, op: .Flush));
         }
@@ -4411,7 +4410,7 @@ struct MockSimStdio {
 
 /| C-ABI `ReactorVTable.submit_io` handler intercepting `SIM_OP_STDIO_RW` in unit tests.
 @std_cap_boundary(clears: [unsafe_op])
-extern "C" fn mock_sim_submit_io(ctx: *mut opaque, sub_ptr: *IoSubmission) -> i64 {
+extern "C" fn mock_sim_submit_io(ctx: *mut opaque, sub_ptr: *IoSubmission): i64 {
     if ctx.is_null() {
         return SIM_UNHANDLED_SENTINEL;
     }
@@ -4447,7 +4446,7 @@ extern "C" fn mock_sim_submit_io(ctx: *mut opaque, sub_ptr: *IoSubmission) -> i6
                     copy_n,
                 );
             }
-            state.stdin_pos = state.stdin_pos +% copy_n;
+            state.stdin_pos +%= copy_n;
         }
         return copy_n as i64;
     }
@@ -4463,7 +4462,7 @@ extern "C" fn mock_sim_submit_io(ctx: *mut opaque, sub_ptr: *IoSubmission) -> i6
                         copy_out,
                     );
                 }
-                state.stdout_len = state.stdout_len +% copy_out;
+                state.stdout_len +%= copy_out;
             }
         } else {
             let avail_err: usize = 64_usize -| state.stderr_len;
@@ -4476,7 +4475,7 @@ extern "C" fn mock_sim_submit_io(ctx: *mut opaque, sub_ptr: *IoSubmission) -> i6
                         copy_err,
                     );
                 }
-                state.stderr_len = state.stderr_len +% copy_err;
+                state.stderr_len +%= copy_err;
             }
         }
         return req_len as i64;
@@ -4592,7 +4591,7 @@ test "BufReader peek, consume, SIMD/SWAR read_until, and CRLF next_line" {
     let line2: str? = br.next_line() catch unreachable;
     assert(line2 == .Some("beta"));
 
-    // `"gamma-tail"` is 10 bytes > 8-byte buffer -> `read_until` returns `StreamTooLong`,
+    // `"gamma-tail"` is 10 bytes > 8-byte buffer → `read_until` returns `StreamTooLong`,
     // whereas `read_until_into` streams across multiple refills cleanly!
     if br.read_until(b'\n') is .Err(err) {
         assert(err.kind() == .StreamTooLong);

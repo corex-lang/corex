@@ -1,0 +1,107 @@
+/# Constant-Time RFC 7748 X25519 Diffie-Hellman Key Exchange (`cx.crypto.x25519`)
+/#
+/# Implements the 255-step constant-time RFC 7748 Montgomery ladder over `GF(2^255 - 19)`
+/# with scalar clamping and low-order all-zero shared-secret rejection (`STD-03` §2.1.2).
+
+use ../crypto.{CryptoError, constant_time_eq, zeroize};
+use ./ed25519.{
+    FE_ONE,
+    FE_ZERO,
+    Fe25519,
+    fe_add,
+    fe_from_bytes_masked,
+    fe_invert,
+    fe_mul,
+    fe_mul_small,
+    fe_sqr,
+    fe_sub,
+    fe_to_bytes,
+};
+
+// -------------------------------------- INTERNALS --------------------------------------
+/| Constant-time conditional swap of `lhs` and `rhs` when `swap_bit == 1`.
+fn fe_cswap(swap_bit: u64, lhs: &mut Fe25519, rhs: &mut Fe25519, /) {
+    let mask: u64 = 0_u64 -% (swap_bit & 1_u64);
+    var i: usize = 0;
+    while i < 5 {
+        let diff: u64 = (lhs[i] ^ rhs[i]) & mask;
+        lhs[i] ^= diff;
+        rhs[i] ^= diff;
+        i += 1;
+    }
+}
+
+/| Executes the 255-step RFC 7748 §5 constant-time Montgomery ladder with scalar clamping.
+fn x25519_ladder(secret: &[u8; 32], u_bytes: &[u8; 32], /): [u8; 32] {
+    var clamped: [u8; 32] = secret.*;
+    clamped[0] &= 248_u8;
+    clamped[31] &= 127_u8;
+    clamped[31] |= 64_u8;
+
+    let x_1: Fe25519 = fe_from_bytes_masked(u_bytes);
+    var x_2: Fe25519 = FE_ONE;
+    var z_2: Fe25519 = FE_ZERO;
+    var x_3: Fe25519 = x_1;
+    var z_3: Fe25519 = FE_ONE;
+    var swap_prev: u64 = 0;
+
+    var pos: usize = 255;
+    while pos > 0 {
+        pos -%= 1;
+        let byte_idx: usize = pos >> 3;
+        let bit_shift: u8 = ((pos & 7) as u8) & 7_u8;
+        let k_bit: u64 = if byte_idx < 32 => ((clamped[byte_idx] >> bit_shift) & 1_u8) as u64
+            else 0_u64;
+        let do_swap: u64 = swap_prev ^ k_bit;
+        fe_cswap(do_swap, &mut x_2, &mut x_3);
+        fe_cswap(do_swap, &mut z_2, &mut z_3);
+        swap_prev = k_bit;
+
+        let sum_a: Fe25519 = fe_add(&x_2, &z_2);
+        let sq_aa: Fe25519 = fe_sqr(&sum_a);
+        let diff_b: Fe25519 = fe_sub(&x_2, &z_2);
+        let sq_bb: Fe25519 = fe_sqr(&diff_b);
+        let diff_e: Fe25519 = fe_sub(&sq_aa, &sq_bb);
+        let sum_c: Fe25519 = fe_add(&x_3, &z_3);
+        let diff_d: Fe25519 = fe_sub(&x_3, &z_3);
+        let prod_da: Fe25519 = fe_mul(&diff_d, &sum_a);
+        let prod_cb: Fe25519 = fe_mul(&sum_c, &diff_b);
+        x_3 = fe_sqr(&fe_add(&prod_da, &prod_cb));
+        z_3 = fe_mul(&x_1, &fe_sqr(&fe_sub(&prod_da, &prod_cb)));
+        x_2 = fe_mul(&sq_aa, &sq_bb);
+        let a24_e: Fe25519 = fe_mul_small(&diff_e, 121_665_u64);
+        z_2 = fe_mul(&diff_e, &fe_add(&sq_aa, &a24_e));
+    }
+    fe_cswap(swap_prev, &mut x_2, &mut x_3);
+    fe_cswap(swap_prev, &mut z_2, &mut z_3);
+    zeroize(&mut clamped);
+
+    let z_inv: Fe25519 = fe_invert(&z_2);
+    let shared_fe: Fe25519 = fe_mul(&x_2, &z_inv);
+    fe_to_bytes(&shared_fe)
+}
+
+// ------------------------------------- PUBLIC API --------------------------------------
+/| Derives the 32-byte X25519 public key `[clamp(secret)] * 9`.
+@no_alloc @no_panic @no_block
+pub fn public_from_secret(secret: &[u8; 32], /): [u8; 32] {
+    let base_nine: [u8; 32] = [
+        9_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+        0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+        0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+        0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+    ];
+    x25519_ladder(secret, &base_nine)
+}
+
+/| Computes the RFC 7748 X25519 shared secret, rejecting all-zero low-order outputs (`.InvalidPublicKey`).
+@no_alloc @no_panic @no_block
+pub fn diffie_hellman(secret: &[u8; 32], peer_pub: &[u8; 32], /): [u8; 32]!CryptoError {
+    var shared: [u8; 32] = x25519_ladder(secret, peer_pub);
+    let zeros32: [u8; 32] = [0; 32];
+    if constant_time_eq(&shared, &zeros32) {
+        zeroize(&mut shared);
+        return .Err(.InvalidPublicKey);
+    }
+    .Ok(shared)
+}

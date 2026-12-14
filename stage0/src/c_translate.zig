@@ -615,7 +615,7 @@ const CTranslator = struct {
         };
     }
 
-    /// Formats `extern "C" fn(arg0: T0, …) [-> Ret]` for function-pointer types.
+    /// Formats `extern "C" fn(arg0: T0, …)[: Ret]` for function-pointer types.
     fn lowerBareFnSignature(
         self: *CTranslator,
         return_type: CTypeId,
@@ -648,12 +648,12 @@ const CTranslator = struct {
         try sig_buf.append(self.allocator, ')');
 
         if (is_noreturn) {
-            try sig_buf.appendSlice(self.allocator, " -> never");
+            try sig_buf.appendSlice(self.allocator, ": never");
         } else {
             const ret_unwrapped = self.unit.getType(self.unit.unwrapTypedefs(return_type));
             if (!(ret_unwrapped == .primitive and ret_unwrapped.primitive == .c_void)) {
                 try sig_writer.writeSlices(&.{
-                    " -> ",
+                    ": ",
                     try self.lowerType(return_type, .unspecified, false, depth + 1),
                 });
             }
@@ -1326,7 +1326,7 @@ const CTranslator = struct {
             else
                 (@as(u64, 1) << @intCast(acc.bit_width)) - 1;
 
-            // Getter (`pub fn <field>(&self) -> <FieldTy>`):
+            // Getter (`pub fn <field>(&self): <FieldTy>`):
             if (!isCanonicalSnakeValueIdent(acc.field_cx_name)) {
                 try writer.writeAll("    @allow(non-canonical-case, reason: \"C FFI binding\")\n");
             }
@@ -1334,7 +1334,7 @@ const CTranslator = struct {
             try writer.writeSlices(&.{
                 "    pub fn ",
                 acc.field_cx_name,
-                "(&self) -> ",
+                "(&self): ",
                 acc.field_cx_type,
                 " {\n        let raw_bits: u64 = (",
             });
@@ -1720,14 +1720,14 @@ const CTranslator = struct {
         try writer.writeByte(')');
 
         if (fd.is_noreturn) {
-            try writer.writeAll(" -> never;\n\n");
+            try writer.writeAll(": never;\n\n");
         } else {
             const ret_unwrapped = self.unit.getType(self.unit.unwrapTypedefs(fd.return_type));
             if (ret_unwrapped == .primitive and ret_unwrapped.primitive == .c_void) {
                 try writer.writeAll(";\n\n");
             } else {
                 try writer.writeSlices(&.{
-                    " -> ",
+                    ": ",
                     try self.lowerType(fd.return_type, fd.ret_contract.nullability, false, 0),
                     ";\n\n",
                 });
@@ -1852,7 +1852,7 @@ const CTranslator = struct {
         }
     }
 
-    /// Assembles the complete `.cx` source buffer (header + `use cx.ffi.{…};` + declarations).
+    /// Assembles the complete `.cx` source buffer (header + `use cx/ffi.{…};` + declarations).
     fn assembleFinalSource(self: *CTranslator) ![]u8 {
         var full_out: std.ArrayListUnmanaged(u8) = .empty;
         errdefer full_out.deinit(self.allocator);
@@ -1868,10 +1868,10 @@ const CTranslator = struct {
             );
         }
 
-        // Emit exact-fit `use cx.ffi` / `use core.ffi` ONLY for referenced symbols:
+        // Emit exact-fit `use cx/ffi` / `use core/ffi` ONLY for referenced symbols:
         const import_count = self.ffi_imports.count();
         if (import_count > 0) {
-            const pkg_prefix = if (self.options.is_internal_core) "core.ffi" else "cx.ffi";
+            const pkg_prefix = if (self.options.is_internal_core) "core/ffi" else "cx/ffi";
             if (import_count == 1) {
                 for (FFI_SYMBOL_TABLE) |entry| {
                     if (self.ffi_imports.has(entry.kind)) {
@@ -2328,7 +2328,7 @@ test "test_c_translate_sysv_vs_msvc_bitfield_layout_and_comptime_accessors" {
         \\pub type c_int = i32;
         \\pub type c_short = i16;
         \\{s}
-        \\pub comptime fn verify_sysv() -> bool {{
+        \\pub comptime fn verify_sysv(): bool {{
         \\    var s2_val: S2 = @default_init[S2]();
         \\    s2_val.set_a(-300);
         \\    s2_val.set_b(255);
@@ -2360,7 +2360,7 @@ test "test_c_translate_sysv_vs_msvc_bitfield_layout_and_comptime_accessors" {
         \\pub type c_int = i32;
         \\pub type c_short = i16;
         \\{s}
-        \\pub comptime fn verify_msvc() -> bool {{
+        \\pub comptime fn verify_msvc(): bool {{
         \\    var s2_val: S2 = @default_init[S2]();
         \\    s2_val.set_a(-512);
         \\    s2_val.set_b(-123);
@@ -2443,8 +2443,8 @@ test "test_c_translate_pointers_opaque_structs_sal_contracts_and_fmt_idempotency
     try std.testing.expect(!re_fmt.has_syntax_errors);
     try std.testing.expect(!re_fmt.is_changed);
 
-    // [2] Verify exact-fit `use cx.ffi.{VaListParam, c_char, c_int};` (zero unused `VaList` / `c_long` / `c_uint`):
-    try std.testing.expect(std.mem.indexOf(u8, cx_out, "use cx.ffi.{VaListParam, c_char, c_int};") != null);
+    // [2] Verify exact-fit `use cx/ffi.{VaListParam, c_char, c_int};` (zero unused `VaList` / `c_long` / `c_uint`):
+    try std.testing.expect(std.mem.indexOf(u8, cx_out, "use cx/ffi.{VaListParam, c_char, c_int};") != null);
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "args: VaListParam") != null);
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "c_ulong") == null);
 
@@ -2455,7 +2455,7 @@ test "test_c_translate_pointers_opaque_structs_sal_contracts_and_fmt_idempotency
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "pub extern \"C\" fn match_(") != null);
 
     // [4] Verify `ADR-22F` pointer & callback lowering + SAL / `malloc` contracts:
-    try std.testing.expect(std.mem.indexOf(u8, cx_out, "(extern \"C\" fn(ctx: *mut opaque, col_count: c_int) -> c_int)?") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cx_out, "(extern \"C\" fn(ctx: *mut opaque, col_count: c_int): c_int)?") != null);
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "@free_with(sqlite3_free)") != null);
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "@owned_by_caller") != null);
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "@null_terminated") != null);
@@ -2502,13 +2502,13 @@ test "test_c_translate_c23_enums_duplicate_discriminants_nested_unions_and_core_
     defer allocator.free(cx_out);
     try std.testing.expectEqual(@as(u32, 0), sink.error_count);
 
-    // Verify `use core.ffi.` and `@link(name: "SDL_Init")` on normalized `sdl_init`:
-    try std.testing.expect(std.mem.indexOf(u8, cx_out, "use core.ffi.{c_int, c_uint};") != null);
+    // Verify `use core/ffi.` and `@link(name: "SDL_Init")` on normalized `sdl_init`:
+    try std.testing.expect(std.mem.indexOf(u8, cx_out, "use core/ffi.{c_int, c_uint};") != null);
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "@link(name: \"SDL_Init\")") != null);
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "pub extern \"C\" fn sdl_init(") != null);
 
     // Verify the emitted enum + duplicate-discriminant constant alias + nested union typecheck cleanly:
-    const body_after_use = cx_out[std.mem.indexOf(u8, cx_out, "use core.ffi").?..];
+    const body_after_use = cx_out[std.mem.indexOf(u8, cx_out, "use core/ffi").?..];
     const after_semi = body_after_use[std.mem.indexOfScalar(u8, body_after_use, ';').? + 1 ..];
     const tc_harness = try std.fmt.allocPrint(
         allocator,
@@ -2596,7 +2596,7 @@ test "test_c_translate_va_list_parameter_decay_across_sysv_aapcs64_and_msvc" {
         );
         defer allocator.free(fn_cx);
         try std.testing.expectEqual(@as(u32, 0), fn_sink.error_count);
-        try std.testing.expect(std.mem.indexOf(u8, fn_cx, "use cx.ffi.{VaListParam, c_char, c_int};") != null);
+        try std.testing.expect(std.mem.indexOf(u8, fn_cx, "use cx/ffi.{VaListParam, c_char, c_int};") != null);
         try std.testing.expect(std.mem.indexOf(u8, fn_cx, "ap: VaListParam") != null);
 
         // [2] Struct field keeps `VaList` while function parameter decays to `VaListParam`:
@@ -2614,7 +2614,7 @@ test "test_c_translate_va_list_parameter_decay_across_sysv_aapcs64_and_msvc" {
         defer allocator.free(mix_cx);
         try std.testing.expectEqual(@as(u32, 0), mix_sink.error_count);
         try std.testing.expect(
-            std.mem.indexOf(u8, mix_cx, "use cx.ffi.{VaList, VaListParam, c_char, c_int};") != null,
+            std.mem.indexOf(u8, mix_cx, "use cx/ffi.{VaList, VaListParam, c_char, c_int};") != null,
         );
         try std.testing.expect(std.mem.indexOf(u8, mix_cx, "pub stored: VaList,") != null);
         try std.testing.expect(std.mem.indexOf(u8, mix_cx, "ap: VaListParam") != null);
@@ -2786,7 +2786,7 @@ test "test_c_translate_enum_and_union_bitfields_msvc_win_hdr_and_packed_zero_wid
         \\pub type c_int = i32;
         \\pub type c_uint = u32;
         \\{s}
-        \\pub comptime fn verify_enum_and_union_bitfields() -> bool {{
+        \\pub comptime fn verify_enum_and_union_bitfields(): bool {{
         \\    var eb: EnumBits = @default_init[EnumBits]();
         \\    eb.set_kind_val(3);
         \\    eb.set_signed_kind(-1);
@@ -2842,7 +2842,7 @@ test "test_c_translate_enum_and_union_bitfields_msvc_win_hdr_and_packed_zero_wid
     );
     defer allocator.free(msvc_cx);
     try std.testing.expectEqual(@as(u32, 0), msvc_sink.error_count);
-    try std.testing.expect(std.mem.indexOf(u8, msvc_cx, "pub extern \"C\" fn sinl(val: f64) -> f64;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msvc_cx, "pub extern \"C\" fn sinl(val: f64): f64;") != null);
 
     const msvc_harness = try std.fmt.allocPrint(
         allocator,
@@ -2987,7 +2987,7 @@ test "test_dr24_c_translate_consolidated_repr_link_doc_header_and_literal_braces
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "pub const JSON_TEMPLATE: str = \"{\\\"ok\\\":1}\";") != null);
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "{{") == null);
 
-    const body_after_use = cx_out[std.mem.indexOf(u8, cx_out, "use cx.ffi").?..];
+    const body_after_use = cx_out[std.mem.indexOf(u8, cx_out, "use cx/ffi").?..];
     const after_semi = body_after_use[std.mem.indexOfScalar(u8, body_after_use, ';').? + 1 ..];
     const tc_harness = try std.fmt.allocPrint(
         allocator,

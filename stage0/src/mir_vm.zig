@@ -704,6 +704,10 @@ const VmCallFrame = struct {
     owned_stack_allocs: []ComptimeAllocId,
     /// Dynamic frame-scoped stack allocations (e.g., `FmtArgs` buffers) invalidated on frame exit.
     extra_stack_allocs: std.ArrayListUnmanaged(ComptimeAllocId) = .empty,
+    /// `MirVm.allocations.items.len` checkpoint captured before pushing this stack frame.
+    alloc_cp: usize = 0,
+    /// `true` if a pointer to an allocation `>= alloc_cp` was stored into an older allocation `< alloc_cp`.
+    has_escaped_frame_alloc: bool = false,
     /// Currently executing basic block in this frame.
     cur_bb: MirBlockId = .fromInt(0),
     /// Call-site `Span` in caller that invoked this frame (for stack-trace `LabeledSpan` notes).
@@ -1444,6 +1448,8 @@ pub const MirVm = struct {
     context_slot_types: [10]TypeId = @splat(.unit_ty),
     /// Monotonic counter incremented on any `Context` read/write/region operation (`SE-08` memo guard).
     context_op_counter: u64 = 0,
+    /// Monotonic counter incremented whenever a coroutine frame is created, polled, or canceled.
+    coro_op_counter: u64 = 0,
     /// Process exit code recorded when `@sys_exit(code)` runs under `is_oracle_runtime_mode`.
     exited_with_code: ?i32 = null,
     /// Suspended/unpolled stackless coroutine frames indexed by `handle_id - 1`.
@@ -2031,6 +2037,29 @@ pub const MirVm = struct {
         try alloc_rec.provenance.insert(self.allocator, low, entry);
     }
 
+    /// Marks enclosing stack frames non-rewindable when a `.vm_alloc` pointer escapes into an older allocation.
+    inline fn noteProvenanceStore(
+        self: *MirVm,
+        dest_alloc_id: ComptimeAllocId,
+        target_alloc_id: ComptimeAllocId,
+    ) void {
+        if (dest_alloc_id.domain() != .vm_alloc or target_alloc_id.domain() != .vm_alloc) return;
+        if (dest_alloc_id.isNullOrNone() or target_alloc_id.isNullOrNone()) return;
+        const dest_idx = dest_alloc_id.payloadIndex();
+        const target_idx = target_alloc_id.payloadIndex();
+        if (dest_idx >= target_idx) return;
+        var frame_cursor = self.call_stack.items.len;
+        while (frame_cursor > 0) {
+            frame_cursor -= 1;
+            const frame_ptr = &self.call_stack.items[frame_cursor];
+            if (frame_ptr.alloc_cp == 0) continue;
+            if (frame_ptr.alloc_cp <= dest_idx) break;
+            if (target_idx >= frame_ptr.alloc_cp) {
+                frame_ptr.has_escaped_frame_alloc = true;
+            }
+        }
+    }
+
     /// Looks up an exact `ProvenanceEntry` at `byte_offset` in $O(\log P)$ time.
     fn findExactProvenance(
         alloc_rec: *const ComptimeAllocation,
@@ -2421,6 +2450,7 @@ pub const MirVm = struct {
             .byte_offset = dest_ptr.byte_offset,
             .alloc_id = sym_ptr.alloc_id,
         }) catch return error.OutOfMemory;
+        self.noteProvenanceStore(dest_ptr.alloc_id, sym_ptr.alloc_id);
     }
 
     /// Loads a `SymbolicPtr` from `src_ptr`, requiring `init_mask` all `1`s (`E0505`) and exact provenance (`E0503`).
@@ -2672,6 +2702,7 @@ pub const MirVm = struct {
                 .byte_offset = shifted_ptr.byte_offset,
                 .alloc_id = rel_entry.alloc_id,
             }) catch return error.OutOfMemory;
+            self.noteProvenanceStore(dst_ptr.alloc_id, rel_entry.alloc_id);
         }
     }
 
@@ -4174,28 +4205,74 @@ pub const MirVm = struct {
             /// Resolves `target_def` (disambiguated by `name_id`) to a registered `callables` index.
             fn search(vm: *MirVm, target_def: DefId, target_sym: SymbolIndex, name_id: SymbolId) ?u32 {
                 if (target_def.isNone()) return null;
-                if (name_id == .empty) return vm.def_to_callable.get(target_def.asInt());
+                if (name_id == .empty and target_sym.isNone()) return vm.def_to_callable.get(target_def.asInt());
                 if (vm.def_to_callable.get(target_def.asInt())) |fast_idx| {
                     if (vm.callables.items[fast_idx].body) |fast_b| {
-                        if (fast_b.name == name_id) return fast_idx;
+                        const is_sym_ok = target_sym.isNone() or fast_b.symbol_index.isNone() or
+                            fast_b.symbol_index == target_sym;
+                        if (is_sym_ok and (name_id == .empty or fast_b.name == name_id)) return fast_idx;
                     }
                 }
                 var def_body_count: u32 = 0;
                 var last_for_def: ?u32 = null;
+                var name_only_match: ?u32 = null;
                 for (vm.callables.items, 0..) |cand, c_i| {
                     if (cand.def_id == target_def and cand.body != null) {
                         def_body_count += 1;
                         last_for_def = @intCast(c_i);
-                        if (cand.body.?.name == name_id) {
-                            const matched: u32 = @intCast(c_i);
-                            if (!target_sym.isNone()) {
+                        const cand_body = cand.body.?;
+                        if (!target_sym.isNone() and !cand_body.symbol_index.isNone()) {
+                            if (cand_body.symbol_index == target_sym) {
+                                const matched: u32 = @intCast(c_i);
                                 vm.sym_to_callable.put(vm.allocator, target_sym.asInt(), matched) catch {};
+                                return matched;
                             }
-                            return matched;
+                        }
+                        if (name_id != .empty and name_only_match == null) {
+                            var is_name_match = cand_body.name == name_id;
+                            if (!is_name_match) {
+                                if (!cand_body.symbol_index.isNone() and
+                                    cand_body.symbol_index.asInt() < vm.sym_table.symbols.items.len)
+                                {
+                                    if (vm.sym_table.getSymbol(cand_body.symbol_index).name == name_id) {
+                                        is_name_match = target_sym.isNone() or
+                                            (vm.sym_table.impl_member_target_ord.get(
+                                                cand_body.symbol_index.asInt(),
+                                            ) orelse 0) ==
+                                                (vm.sym_table.impl_member_target_ord.get(
+                                                    target_sym.asInt(),
+                                                ) orelse 0);
+                                    }
+                                } else {
+                                    const wanted_str = vm.interner.get(name_id);
+                                    const cand_str = vm.interner.get(cand_body.name);
+                                    if (wanted_str.len > 0 and cand_str.len > wanted_str.len + 1 and
+                                        cand_str[cand_str.len - wanted_str.len - 1] == '.' and
+                                        std.mem.eql(u8, cand_str[cand_str.len - wanted_str.len ..], wanted_str))
+                                    {
+                                        is_name_match = true;
+                                    }
+                                }
+                            }
+                            if (is_name_match) {
+                                name_only_match = @intCast(c_i);
+                            }
                         }
                     }
                 }
-                return if (def_body_count == 1) last_for_def else null;
+                if (name_only_match) |matched| {
+                    if (!target_sym.isNone()) {
+                        vm.sym_to_callable.put(vm.allocator, target_sym.asInt(), matched) catch {};
+                    }
+                    return matched;
+                }
+                if (def_body_count == 1) {
+                    if (!target_sym.isNone() and last_for_def != null) {
+                        vm.sym_to_callable.put(vm.allocator, target_sym.asInt(), last_for_def.?) catch {};
+                    }
+                    return last_for_def;
+                }
+                return null;
             }
         }.search;
 
@@ -4255,11 +4332,19 @@ pub const MirVm = struct {
                         return error.OutOfMemory;
                     try self.recordObservedQueryDep(query_db.QueryKey.forDef(.build_def_mir, resolved_def));
                     for (bodies_slice) |*body_item| {
+                        const cur_def_sym = db.symbol_table.def_to_symbol.get(body_item.def_id.asInt()) orelse .none;
                         const item_sym = if (!body_item.symbol_index.isNone())
                             body_item.symbol_index
                         else
-                            db.symbol_table.def_to_symbol.get(body_item.def_id.asInt()) orelse .none;
-                        _ = self.registerBody(body_item, item_sym) catch return error.OutOfMemory;
+                            cur_def_sym;
+                        const reg_id = self.registerBody(body_item, item_sym) catch return error.OutOfMemory;
+                        if (!cur_def_sym.isNone() and cur_def_sym != item_sym) {
+                            self.sym_to_callable.put(
+                                self.allocator,
+                                cur_def_sym.asInt(),
+                                reg_id.payloadIndex(),
+                            ) catch return error.OutOfMemory;
+                        }
                     }
                     if (!sym_idx.isNone()) {
                         if (self.sym_to_callable.get(sym_idx.asInt())) |loaded_sym_idx| {
@@ -4826,24 +4911,43 @@ pub const MirVm = struct {
         const drop_trace_cp = self.drop_trace.items.len;
         const heap_cp = self.live_heap_allocs;
         const ctx_op_cp = self.context_op_counter;
+        const coro_op_cp = self.coro_op_counter;
+        const vaddr_cp = self.vaddr_spans.items.len;
+        const task_cp = self.task_nodes.items.len;
+        const timeout_cp = self.timeout_states.items.len;
+        const park_cp = self.park_states.items.len;
+        const tls_scratch_cp = self.tls_scratch_alloc;
+        const tls_alloc_cp = self.tls_alloc_state_alloc;
 
         if (is_pure_call and !body_owner_def.isNone() and self.db_backed_defs.contains(body_owner_def.asInt())) {
             try self.recordObservedQueryDep(query_db.QueryKey.forDef(.build_def_mir, body_owner_def));
         }
 
-        const raw_ret_slot = try self.executeStackFrame(body, arg_slots, alias_places, call_site_span);
+        var has_escaped_frame_alloc = false;
+        const raw_ret_slot = try self.executeStackFrame(
+            body,
+            arg_slots,
+            alias_places,
+            call_site_span,
+            alloc_cp,
+            &has_escaped_frame_alloc,
+        );
 
-        var has_heap_or_drop_effect = self.drop_trace.items.len != drop_trace_cp or
-            self.live_heap_allocs != heap_cp or
-            self.context_op_counter != ctx_op_cp;
-        if (!has_heap_or_drop_effect) {
-            for (self.allocations.items[alloc_cp..]) |alloc_item| {
-                if (alloc_item.is_heap_alloc) {
-                    has_heap_or_drop_effect = true;
-                    break;
-                }
+        var has_frame_heap_alloc = false;
+        var has_persistent_nonstack_alloc = false;
+        for (self.allocations.items[alloc_cp..]) |alloc_item| {
+            if (alloc_item.is_heap_alloc) {
+                has_frame_heap_alloc = true;
+            }
+            if (!alloc_item.is_stack_frame and alloc_item.is_mutable) {
+                has_persistent_nonstack_alloc = true;
             }
         }
+        const has_heap_or_drop_effect = self.drop_trace.items.len != drop_trace_cp or
+            self.live_heap_allocs != heap_cp or
+            self.context_op_counter != ctx_op_cp or
+            has_frame_heap_alloc or
+            has_persistent_nonstack_alloc;
 
         if (is_pure_call and !has_heap_or_drop_effect) {
             var maybe_memo: ?MemoCachedResult = null;
@@ -4893,6 +4997,7 @@ pub const MirVm = struct {
                     const snap_idx = raw_ret_slot.sym_ptr.alloc_id.payloadIndex();
                     const snap_rec = &self.allocations.items[snap_idx];
                     const saved_align = snap_rec.align_log2;
+                    const saved_is_mut = snap_rec.is_mutable;
                     const saved_offset = raw_ret_slot.sym_ptr.byte_offset;
                     const tmp_bytes = self.allocator.dupe(u8, snap_rec.bytes) catch return error.OutOfMemory;
                     defer self.allocator.free(tmp_bytes);
@@ -4909,7 +5014,7 @@ pub const MirVm = struct {
                     const fresh_id = try self.allocMemory(
                         tmp_bytes.len,
                         saved_align,
-                        false,
+                        saved_is_mut,
                         false,
                         false,
                         0,
@@ -4932,6 +5037,91 @@ pub const MirVm = struct {
             return final_slot;
         }
 
+        // Rewind dead frame-local stack `BumpArena` bytes on non-memoized calls when zero pointers escaped:
+        const can_consider_frame_rewind = !has_escaped_frame_alloc and
+            !has_frame_heap_alloc and
+            !has_persistent_nonstack_alloc and
+            self.live_heap_allocs == heap_cp and
+            self.context_op_counter == ctx_op_cp and
+            self.coro_op_counter == coro_op_cp and
+            self.vaddr_spans.items.len == vaddr_cp and
+            self.task_nodes.items.len == task_cp and
+            self.timeout_states.items.len == timeout_cp and
+            self.park_states.items.len == park_cp and
+            self.tls_scratch_alloc == tls_scratch_cp and
+            self.tls_alloc_state_alloc == tls_alloc_cp;
+        if (can_consider_frame_rewind) {
+            var is_frame_rewindable = false;
+            switch (ret_repr) {
+                .inline_scalar => is_frame_rewindable = true,
+                .inline_ptr => {
+                    const ret_aid = raw_ret_slot.sym_ptr.alloc_id;
+                    is_frame_rewindable = ret_aid.domain() != .vm_alloc or
+                        ret_aid == .null_ptr or
+                        ret_aid.payloadIndex() < alloc_cp;
+                },
+                .by_value_snapshot => {
+                    const ret_aid = raw_ret_slot.sym_ptr.alloc_id;
+                    if (ret_aid.domain() == .vm_alloc and ret_aid != .null_ptr and
+                        ret_aid.payloadIndex() < self.allocations.items.len)
+                    {
+                        var has_frame_prov = false;
+                        for (self.allocations.items[ret_aid.payloadIndex()].provenance.items) |prov| {
+                            if (prov.alloc_id.domain() == .vm_alloc and
+                                prov.alloc_id != .null_ptr and
+                                prov.alloc_id.payloadIndex() >= alloc_cp)
+                            {
+                                has_frame_prov = true;
+                                break;
+                            }
+                        }
+                        is_frame_rewindable = !has_frame_prov;
+                    } else if (ret_aid.domain() == .rodata_blob or ret_aid.domain() == .string_lit) {
+                        is_frame_rewindable = true;
+                    }
+                },
+            }
+            if (is_frame_rewindable) {
+                if (ret_repr == .by_value_snapshot and
+                    raw_ret_slot.sym_ptr.alloc_id.domain() == .vm_alloc and
+                    raw_ret_slot.sym_ptr.alloc_id.payloadIndex() >= alloc_cp)
+                {
+                    const snap_idx = raw_ret_slot.sym_ptr.alloc_id.payloadIndex();
+                    const snap_rec = &self.allocations.items[snap_idx];
+                    const saved_align = snap_rec.align_log2;
+                    const saved_is_mut = snap_rec.is_mutable;
+                    const saved_offset = raw_ret_slot.sym_ptr.byte_offset;
+                    const tmp_bytes = self.allocator.dupe(u8, snap_rec.bytes) catch return error.OutOfMemory;
+                    defer self.allocator.free(tmp_bytes);
+                    const tmp_init = self.allocator.dupe(u64, snap_rec.init_mask) catch return error.OutOfMemory;
+                    defer self.allocator.free(tmp_init);
+                    const tmp_prov = self.allocator.dupe(
+                        ProvenanceEntry,
+                        snap_rec.provenance.items,
+                    ) catch return error.OutOfMemory;
+                    defer self.allocator.free(tmp_prov);
+
+                    self.restoreVmArenaCheckpoint(arena_cp, alloc_cp, bytes_cp);
+
+                    const fresh_id = try self.allocMemory(
+                        tmp_bytes.len,
+                        saved_align,
+                        saved_is_mut,
+                        false,
+                        false,
+                        0,
+                        self.active_inst_span,
+                    );
+                    const fresh_rec = &self.allocations.items[fresh_id.payloadIndex()];
+                    @memcpy(fresh_rec.bytes, tmp_bytes);
+                    @memcpy(fresh_rec.init_mask, tmp_init);
+                    fresh_rec.provenance.appendSlice(self.allocator, tmp_prov) catch return error.OutOfMemory;
+                    return .{ .sym_ptr = .{ .alloc_id = fresh_id, .byte_offset = saved_offset } };
+                }
+                self.restoreVmArenaCheckpoint(arena_cp, alloc_cp, bytes_cp);
+            }
+        }
+
         return raw_ret_slot;
     }
 
@@ -4943,6 +5133,8 @@ pub const MirVm = struct {
         arg_slots: []const RegSlot,
         alias_places: []const SymbolicPtr,
         call_site_span: Span,
+        alloc_cp: usize,
+        has_escaped_out: *bool,
     ) VmEvalError!RegSlot {
         const reg_count = body.insts.len;
         const local_count = body.locals.items.len;
@@ -4996,6 +5188,7 @@ pub const MirVm = struct {
             .regs = regs,
             .local_ptrs = local_ptrs,
             .owned_stack_allocs = owned_stack_allocs,
+            .alloc_cp = alloc_cp,
             .call_site_span = call_site_span,
         }) catch {
             if (owned_stack_allocs.len > 0) self.allocator.free(owned_stack_allocs);
@@ -5005,6 +5198,7 @@ pub const MirVm = struct {
         };
         defer {
             var popped = self.call_stack.pop().?;
+            has_escaped_out.* = popped.has_escaped_frame_alloc;
             for (popped.owned_stack_allocs) |owned_aid| {
                 if (owned_aid != .none and owned_aid.domain() == .vm_alloc) {
                     const slot_i = owned_aid.payloadIndex();
@@ -11616,6 +11810,7 @@ pub const MirVm = struct {
         }
 
         const coro_id: u32 = @intCast(self.coro_frames.items.len);
+        self.coro_op_counter += 1;
         self.coro_frames.append(self.allocator, .{
             .body = body,
             .state = .unpolled,
@@ -12307,6 +12502,7 @@ pub const MirVm = struct {
         if (coro_id >= self.coro_frames.items.len) return;
         const cur_state = self.coro_frames.items[coro_id].state;
         if (cur_state == .completed or cur_state == .canceled or self.coro_frames.items[coro_id].is_released) return;
+        self.coro_op_counter += 1;
 
         const body = self.coro_frames.items[coro_id].body;
         if (cur_state == .unpolled) {
@@ -12815,6 +13011,7 @@ pub const MirVm = struct {
         if (coro_id >= self.coro_frames.items.len) return .{ .ready = .{ .scalar_u64 = 0 } };
         const cur_state = self.coro_frames.items[coro_id].state;
         if (cur_state == .completed or cur_state == .canceled) return .{ .ready = .{ .scalar_u64 = 0 } };
+        self.coro_op_counter += 1;
 
         var entry_bb = MirBlockId.fromInt(0);
         if (cur_state.isSuspended()) {
@@ -17267,7 +17464,7 @@ test "test_mir_vm_loops_inout_mutation_aggregates_memoization_and_rodata" {
         \\    acc.* = acc.* + step;
         \\}
         \\
-        \\pub fn build_pair(limit: i64) -> Pair {
+        \\pub fn build_pair(limit: i64): Pair {
         \\    var sum: i64 = 0;
         \\    var idx: i64 = 1;
         \\    while idx <= limit {
@@ -17336,7 +17533,7 @@ test "test_mir_vm_loops_inout_mutation_aggregates_memoization_and_rodata" {
 test "test_mir_vm_target_layout_native64_vs_wasm32_and_provenance_traps" {
     const allocator = std.testing.allocator;
     const source =
-        \\pub fn max_plus_wrap() -> usize {
+        \\pub fn max_plus_wrap(): usize {
         \\    let base: usize = 4294967295;
         \\    return base +% 1;
         \\}
@@ -17402,7 +17599,7 @@ test "test_mir_vm_target_layout_native64_vs_wasm32_and_provenance_traps" {
 test "test_mir_vm_traps_step_budget_overflow_div_zero_assert_and_reflection" {
     const allocator = std.testing.allocator;
     const trap_source =
-        \\pub fn spin_inner(count: i64) -> i64 {
+        \\pub fn spin_inner(count: i64): i64 {
         \\    var cur: i64 = count;
         \\    while cur > 0 {
         \\        cur = cur + 1;
@@ -17410,15 +17607,15 @@ test "test_mir_vm_traps_step_budget_overflow_div_zero_assert_and_reflection" {
         \\    return cur;
         \\}
         \\
-        \\pub fn spin_outer() -> i64 {
+        \\pub fn spin_outer(): i64 {
         \\    return spin_inner(1);
         \\}
         \\
-        \\pub fn trigger_overflow(val: i64) -> i64 {
+        \\pub fn trigger_overflow(val: i64): i64 {
         \\    return val + 1;
         \\}
         \\
-        \\pub fn trigger_div_zero(num: i64, den: i64) -> i64 {
+        \\pub fn trigger_div_zero(num: i64, den: i64): i64 {
         \\    return num / den;
         \\}
     ;
@@ -17549,23 +17746,23 @@ test "test_mir_vm_traps_step_budget_overflow_div_zero_assert_and_reflection" {
 test "test_mir_vm_pure_call_memo_pointer_offset_rodata_fn_ptr_and_slot_recycling" {
     const allocator = std.testing.allocator;
     const source =
-        \\pub fn read_elem(ptr: &i64) -> i64 {
+        \\pub fn read_elem(ptr: &i64): i64 {
         \\    return ptr.*;
         \\}
         \\
-        \\pub fn inc_one(val: i64) -> i64 {
+        \\pub fn inc_one(val: i64): i64 {
         \\    return val + 1;
         \\}
         \\
-        \\pub fn inc_ten(val: i64) -> i64 {
+        \\pub fn inc_ten(val: i64): i64 {
         \\    return val + 10;
         \\}
         \\
-        \\pub fn apply_cb(cb: fn(i64) -> i64, val: i64) -> i64 {
+        \\pub fn apply_cb(cb: fn(i64): i64, val: i64): i64 {
         \\    return cb(val);
         \\}
         \\
-        \\pub fn pure_double(val: i64) -> i64 {
+        \\pub fn pure_double(val: i64): i64 {
         \\    return val * 2;
         \\}
     ;
@@ -17750,7 +17947,7 @@ test "test_mir_vm_embed_bytes_rejects_dot_windows_devices_and_prefix_escapes" {
 test "test_mir_vm_array_repeat_provenance_linear_time_and_step_budget_e0501" {
     const allocator = std.testing.allocator;
     const source =
-        \\pub fn build_repeated_refs() -> i64 {
+        \\pub fn build_repeated_refs(): i64 {
         \\    let target_val: i64 = 77;
         \\    let big_refs: [&i64; 50000] = [&target_val; 50000];
         \\    return big_refs[49999].*;
@@ -17814,7 +18011,7 @@ test "test_mir_vm_advance_symbolic_ptr_u32_overflow_loop_uaf_e0506_and_alias_imp
     const source =
         \\type CounterAlias = i32;
         \\
-        \\pub fn loop_uaf() -> i64 {
+        \\pub fn loop_uaf(): i64 {
         \\    var outer_val: i64 = 100;
         \\    var saved_ref: &i64 = &outer_val;
         \\    var iter: i64 = 0;
@@ -17830,7 +18027,7 @@ test "test_mir_vm_advance_symbolic_ptr_u32_overflow_loop_uaf_e0506_and_alias_imp
         \\    return saved_ref.*;
         \\}
         \\
-        \\pub fn check_alias_implements() -> bool {
+        \\pub fn check_alias_implements(): bool {
         \\    return @implements[CounterAlias, Number]();
         \\}
     ;
@@ -18029,16 +18226,16 @@ test "test_mir_vm_narrow_wire_zero_pad_drops_subscript_defer_and_e0326" {
         \\        @drop_trace(900);
         \\    }
         \\}
-        \\pub fn run_narrow(val: i32) -> u8 {
+        \\pub fn run_narrow(val: i32): u8 {
         \\    return val.narrow[u8]();
         \\}
-        \\pub fn run_try_narrow(val: i32) -> i32 {
+        \\pub fn run_try_narrow(val: i32): i32 {
         \\    return match val.try_narrow[u8]() {
         \\        .Some(converted) => converted as i32,
         \\        .None => -1,
         \\    };
         \\}
-        \\pub fn run_wire_roundtrip(tag_in: u8, pay_in: u32) -> u32 {
+        \\pub fn run_wire_roundtrip(tag_in: u8, pay_in: u32): u32 {
         \\    let pkt = WirePacket { tag: tag_in, payload: pay_in };
         \\    let raw_slice: &[u8] = pkt.as_bytes();
         \\    let pad_sum: u32 = (raw_slice[1] as u32) + (raw_slice[2] as u32) + (raw_slice[3] as u32);
@@ -18061,7 +18258,7 @@ test "test_mir_vm_narrow_wire_zero_pad_drops_subscript_defer_and_e0326" {
         \\        .None => 7777,
         \\    };
         \\}
-        \\pub fn fallible_probe(should_fail: bool) -> i32!i32 {
+        \\pub fn fallible_probe(should_fail: bool): i32!i32 {
         \\    if should_fail { return .Err(77); }
         \\    return .Ok(5);
         \\}
@@ -18069,7 +18266,7 @@ test "test_mir_vm_narrow_wire_zero_pad_drops_subscript_defer_and_e0326" {
         \\    pub arr: [i32; 2],
         \\}
         \\impl LoggedArr {
-        \\    pub subscript(log_ptr: *mut i32, idx: usize) -> i32 {
+        \\    pub subscript(log_ptr: *mut i32, idx: usize): i32 {
         \\        let {
         \\            unsafe { log_ptr.* = log_ptr.* * 10 + 1; }
         \\            defer { unsafe { log_ptr.* = log_ptr.* * 10 + 2; } }
@@ -18077,7 +18274,7 @@ test "test_mir_vm_narrow_wire_zero_pad_drops_subscript_defer_and_e0326" {
         \\        }
         \\    }
         \\}
-        \\pub fn test_subscript_defer_before_errdefer(out_obs: &mut i32) -> i32!i32 {
+        \\pub fn test_subscript_defer_before_errdefer(out_obs: &mut i32): i32!i32 {
         \\    let holder = LoggedArr { arr: [10, 20] };
         \\    var trace_acc: i32 = 0;
         \\    errdefer { out_obs.* = trace_acc; }
@@ -18085,7 +18282,7 @@ test "test_mir_vm_narrow_wire_zero_pad_drops_subscript_defer_and_e0326" {
         \\    let probed: i32 = fallible_probe(true)?;
         \\    return .Ok(elem_ref.* + probed);
         \\}
-        \\pub fn check_subscript_error_order() -> i32 {
+        \\pub fn check_subscript_error_order(): i32 {
         \\    var observed_in_errdefer: i32 = -1;
         \\    let outcome: i32 = match test_subscript_defer_before_errdefer(&mut observed_in_errdefer) {
         \\        .Ok(val) => val,
@@ -18093,7 +18290,7 @@ test "test_mir_vm_narrow_wire_zero_pad_drops_subscript_defer_and_e0326" {
         \\    };
         \\    return observed_in_errdefer + outcome;
         \\}
-        \\pub fn make_tracked_pair() -> i64 {
+        \\pub fn make_tracked_pair(): i64 {
         \\    var pair = TrackedPair {
         \\        first: TrackedLeaf { id: 10 },
         \\        second: TrackedLeaf { id: 20 },
@@ -18245,21 +18442,21 @@ test "test_mir_vm_source_loc_fmt_atomics_bytes_and_simd_bit_not" {
         \\    pub val: u32,
         \\}
         \\impl AtomicBox {
-        \\    pub fn fetch_add(&self, delta: u32, order: MemoryOrder) -> u32 {
+        \\    pub fn fetch_add(&self, delta: u32, order: MemoryOrder): u32 {
         \\        return unsafe { @atomic_rmw_add((&raw self.val) as *mut u32, delta, order as u8) };
         \\    }
-        \\    pub fn load(&self, order: MemoryOrder) -> u32 {
+        \\    pub fn load(&self, order: MemoryOrder): u32 {
         \\        return unsafe { @atomic_load(&raw self.val, order as u8) };
         \\    }
         \\}
-        \\pub fn probe_source_loc(loc: SourceLoc = @caller_location()) -> u32 {
+        \\pub fn probe_source_loc(loc: SourceLoc = @caller_location()): u32 {
         \\    let file_len: u32 = loc.file.len() as u32;
         \\    return loc.line * 100 + (@caller_location().col) + file_len;
         \\}
-        \\pub fn call_source_loc() -> u32 {
+        \\pub fn call_source_loc(): u32 {
         \\    return probe_source_loc();
         \\}
-        \\pub fn static_fmt_args() -> FmtArgs {
+        \\pub fn static_fmt_args(): FmtArgs {
         \\    let msg: FmtArgs = "static-ok";
         \\    return msg;
         \\}
@@ -18267,13 +18464,13 @@ test "test_mir_vm_source_loc_fmt_atomics_bytes_and_simd_bit_not" {
         \\    Low = -5,
         \\    High = 9,
         \\}
-        \\pub fn render_specs(num: u32, label: str) -> str {
+        \\pub fn render_specs(num: u32, label: str): str {
         \\    let neg: i32 = -1;
         \\    let sk: SignedKind = .Low;
         \\    let dyn_fa: FmtArgs = f"k={num:02x},{sk:?}";
         \\    return f"{num:08x}|{label:>6}|{num=}|{neg:x}|{dyn_fa}";
         \\}
-        \\pub fn run_atomic_and_raw_and_bytes() -> u32 {
+        \\pub fn run_atomic_and_raw_and_bytes(): u32 {
         \\    let counter = AtomicBox { val: 10 };
         \\    let prev0: u32 = counter.fetch_add(5, .Relaxed);
         \\    let prev1: u32 = counter.fetch_add(7, .Consume);
@@ -18368,9 +18565,9 @@ test "test_mir_vm_zero_env_own_closure_uaf_cmpxchg_and_float_fmt" {
         \\        @drop_trace(self.tag_id);
         \\    }
         \\}
-        \\pub fn eval_zero_env_own_closure_niche() -> i32 {
-        \\    let some_cb: (own |i32| -> i32)? = .Some(own |val: i32| -> i32 { return val + 40; });
-        \\    let none_cb: (own |i32| -> i32)? = .None;
+        \\pub fn eval_zero_env_own_closure_niche(): i32 {
+        \\    let some_cb: (own |i32|: i32)? = .Some(own |val: i32|: i32 { return val + 40; });
+        \\    let none_cb: (own |i32|: i32)? = .None;
         \\    let hit_val: i32 = match some_cb {
         \\        .Some(cb_fn) => cb_fn(2),
         \\        .None => -100,
@@ -18381,17 +18578,17 @@ test "test_mir_vm_zero_env_own_closure_uaf_cmpxchg_and_float_fmt" {
         \\    };
         \\    return hit_val + miss_val;
         \\}
-        \\pub fn make_heap_own_closure(seed: i64) -> own |i64| -> i64 {
+        \\pub fn make_heap_own_closure(seed: i64): (own |i64|: i64) {
         \\    let guard = DropCounter { tag_id: seed };
-        \\    return own |delta: i64| -> i64 {
+        \\    return own |delta: i64|: i64 {
         \\        return guard.tag_id + delta;
         \\    };
         \\}
-        \\pub fn run_heap_own_closure_scope() -> i64 {
-        \\    let heap_cb: own |i64| -> i64 = make_heap_own_closure(30);
+        \\pub fn run_heap_own_closure_scope(): i64 {
+        \\    let heap_cb: own |i64|: i64 = make_heap_own_closure(30);
         \\    return heap_cb(12);
         \\}
-        \\pub fn probe_cmpxchg_six_arg(weak_flag: u8) -> u32 {
+        \\pub fn probe_cmpxchg_six_arg(weak_flag: u8): u32 {
         \\    var cell: u32 = 10;
         \\    let (prev_val, is_ok) = unsafe {
         \\        @atomic_cmpxchg(&raw mut cell, 10_u32, 25_u32, 5_u8, 5_u8, weak_flag != 0)
@@ -18401,7 +18598,7 @@ test "test_mir_vm_zero_env_own_closure_uaf_cmpxchg_and_float_fmt" {
         \\    }
         \\    return cell;
         \\}
-        \\pub fn render_float_parity(seed_five: f64) -> str {
+        \\pub fn render_float_parity(seed_five: f64): str {
         \\    let f_tiny: f64 = 1.0e-13;
         \\    let f_small: f64 = 1.0e-5;
         \\    let f_big: f64 = 1.0e16;
@@ -18521,7 +18718,7 @@ test "test_dr24_mir_vm_packed_cap_align_plain_braces_and_inline_if" {
         \\    pub tag: u8,
         \\    pub word: u32,
         \\}
-        \\pub fn eval_packed_and_inline_if(flag: bool, val: u32) -> u32 {
+        \\pub fn eval_packed_and_inline_if(flag: bool, val: u32): u32 {
         \\    let hdr = PackedHeader { tag: 3, word: val };
         \\    let json_len: u32 = "{\"ok\": true}".len() as u32;
         \\    let picked: u32 = if flag => hdr.word + (hdr.tag as u32) else 99;

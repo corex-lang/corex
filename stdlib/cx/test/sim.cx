@@ -1,0 +1,2321 @@
+/# Deterministic Single-Process `Context` Simulation Harness (`cx.test.sim`)
+/#
+/# Implements FoundationDB-style deterministic virtual-clock, Burckhardt PCT task scheduling,
+/# hermetic `SimVfs`/`SimNet`/`SimEnv` fault injection, and `0..N_alloc` OOM countdown sweeps (`STD-04` §3.2, `DR-18`).
+
+use core/async.{
+    IoSubmission,
+    Reactor,
+    ReactorCtx,
+    ReactorVTable,
+    SIM_OP_CLOSE,
+    SIM_OP_CONNECT,
+    SIM_OP_ENV_OP,
+    SIM_OP_FS_CLOSE,
+    SIM_OP_FS_DIR_OP,
+    SIM_OP_FS_MMAP,
+    SIM_OP_FS_OPEN,
+    SIM_OP_FS_OP_BENEATH,
+    SIM_OP_FS_RENAME_ATOMIC,
+    SIM_OP_FS_RESOLVE,
+    SIM_OP_FS_RW,
+    SIM_OP_FS_SEEK,
+    SIM_OP_FS_STAT,
+    SIM_OP_FS_SYNC,
+    SIM_OP_FUTEX,
+    SIM_OP_NET_BIND,
+    SIM_OP_NET_LISTEN,
+    SIM_OP_NET_RECVFROM,
+    SIM_OP_NET_SENDTO,
+    SIM_OP_NET_SOCKET,
+    SIM_OP_NET_SOCKOPT,
+    SIM_OP_NOP,
+    SIM_OP_READ,
+    SIM_OP_SLEEP_NS,
+    SIM_OP_TIMER,
+    SIM_OP_WRITE,
+    SIM_UNHANDLED_SENTINEL,
+};
+
+use ../async.{SimCqe, SimReactor};
+use ../col.Vec;
+use ../env.{SimEnvKvPair, SimEnvPayload, SimEnvSlice, SimEnvSubOp};
+use ../fs.Metadata;
+use ../mem.{
+    AllocStats,
+    configure_sim_fault_allocator,
+    disable_alloc_telemetry,
+    enter_alloc_exempt,
+    exit_alloc_exempt,
+    snapshot_alloc_telemetry,
+};
+use ../str.String;
+use ../test.{
+    TestHarnessSlab,
+    TestHarnessTlsHeader,
+    deref_initialized_slab,
+    ensure_harness_slab,
+    harness_tls_header_ptr,
+    reset_and_release_tls_scratch_arenas,
+    str_from_valid_utf8,
+};
+use ../time.Duration;
+
+// ---------------------------------------- TYPES ----------------------------------------
+/| Task priority and interleaving exploration strategy inside `SimWorld`.
+@derive(Copy, Equatable, Clone, Debug)
+pub enum ScheduleMode: u8 {
+    /| Burckhardt Probabilistic Concurrency Testing (`d`-depth priority drops, `0`).
+    Pct = 0,
+    /| Uniform `SimPrng` task selection on every step (`1`).
+    SwarmRandom = 1,
+    /| Deterministic LIFO/DFS task exploration order (`2`).
+    ExhaustiveDfs = 2,
+}
+
+/| Memory-allocation fault injection mode inside `SimWorld`.
+@derive(Copy, Equatable, Clone, Debug)
+pub enum OomMode: u8 {
+    /| Calibration pass `0` followed by exhaustive `0..N_alloc` OOM countdown passes (`0`).
+    ExhaustiveCountdown = 0,
+    /| Single-pass probabilistic OOM fault injection driven by `SimPrng` (`1`).
+    SwarmProbabilistic = 1,
+    /| Allocation telemetry and leak verification only (`fail_alloc_idx = u64.MAX`, `2`).
+    Off = 2,
+}
+
+/| Seeded configuration controlling `sim.run_with_seed` (`STD-04` §3.5).
+@derive(Copy, Equatable, Clone, Debug)
+pub struct SimConfig {
+    /| Master 64-bit seed expanded via `SplitMix64` into `SimPrng` (`Xoshiro256**`).
+    pub seed: u64,
+    /| Task scheduling discipline (`Pct` by default).
+    pub schedule_mode: ScheduleMode = .Pct,
+    /| Bug-depth parameter `d` (`1..=4`) for Burckhardt PCT (`2` by default).
+    pub pct_depth: u8 = 2,
+    /| Allocation OOM fault policy (`ExhaustiveCountdown` by default).
+    pub oom_mode: OomMode = .ExhaustiveCountdown,
+    /| Upper bound on scheduler steps before returning `SimViolation.StepBudgetExceeded`.
+    pub max_steps: u64 = DEFAULT_MAX_SIM_STEPS,
+    /| Re-runs calibration and verifies bit-identical `ExecutionDigest` replay when `true`.
+    pub check_determinism: bool = true,
+}
+
+/| `SplitMix64 → Xoshiro256**` deterministic PRNG driving all `--sim` decisions (`STD-04` §3.2).
+@derive(Copy, Equatable, Clone, Debug)
+pub struct SimPrng {
+    /| Four-word 256-bit `Xoshiro256**` state vector.
+    state: [u64; 4],
+    /| Total number of 64-bit pseudo-random draws consumed from `self`.
+    pub draw_count: u64 = 0,
+}
+
+/| Structured invariant failure surfaced by `sim.run_with_seed` (`STD-04` §3.5).
+@derive(Equatable, Clone, Debug)
+pub enum SimViolation {
+    /| User assertion or panic triggered during simulation.
+    AssertionOrPanic {
+        /| Failure diagnostic text.
+        message: str,
+    },
+    /| Live tasks remained blocked when both the runnable queue and timer heap emptied.
+    Deadlock {
+        /| Count of durably parked tasks unable to make progress.
+        blocked_tasks: u32,
+        /| Virtual monotonic timestamp (ns) at deadlock detection.
+        virtual_ns: u64,
+    },
+    /| Simulation exceeded `SimConfig.max_steps` without reaching quiescence.
+    StepBudgetExceeded {
+        /| Configured step budget that was exceeded.
+        max_steps: u64,
+    },
+    /| Unfreed `System` heap blocks, `Arena` slabs, or simulated descriptors leaked on exit.
+    LinearOrMemoryLeak {
+        /| Leaked `System` general-heap block count.
+        live_system_blocks: usize,
+        /| Leaked `Arena` / `Pool` OS virtual page slab count.
+        live_arena_slabs: usize,
+        /| Unclosed simulated file or socket descriptor count.
+        unclosed_fds: u32,
+    },
+    /| Execution trace diverged from calibration at identical seed prior to fault injection.
+    NondeterminismDetected {
+        /| Allocation or scheduler step index where divergence was observed.
+        alloc_or_step_idx: u64,
+        /| Expected 64-bit FNV/Wyhash streaming execution digest.
+        expected_digest: u64,
+        /| Observed 64-bit streaming execution digest.
+        actual_digest: u64,
+    },
+}
+
+/| `24 B` timer event ordered by `(deadline_ns, tie_order)` inside `SimWorld`.
+@repr(C) @derive(Copy, Equatable, Clone, Debug)
+pub struct SimTimerEvent {
+    /| Virtual monotonic nanosecond deadline at which `wake_task_id` becomes runnable.
+    pub deadline_ns: u64,
+    /| `SimPrng`-drawn tie-breaker ordering simultaneous deadlines deterministically.
+    pub tie_order: u64,
+    /| Task identifier awakened when this timer fires.
+    pub wake_task_id: u32,
+    /| Reserved alignment padding (`0`).
+    _pad: u32 = 0,
+}
+
+/| Two-phase per-callsite `should_buggify` activation slot (`16 B`).
+@repr(C) @derive(Copy)
+struct BuggifySiteSlot {
+    /| Non-zero 64-bit callsite hash (`0` when slot is unoccupied).
+    site_hash: u64 = 0,
+    /| `1` when Phase-1 seed activation enabled fault draws at this callsite, else `0`.
+    is_enabled: u8 = 0,
+    /| `1` when occupied.
+    is_occupied: u8 = 0,
+    /| Alignment padding (`0`).
+    _pad: [u8; 6] = [0_u8; 6],
+}
+
+/| Typed 8-slot C-ABI `ReactorVTable` binding `SimWorld` to `context.reactor` (`DR-18` §2.1).
+@repr(C)
+struct SimWorldReactorVTable {
+    /| Slot `0`: virtual monotonic nanosecond clock callback.
+    monotonic_ns: (extern "C" fn(*mut opaque): u64)?,
+    /| Slot `1`: virtual Unix-epoch wall clock callback.
+    wall_epoch_ns: (extern "C" fn(*mut opaque): i64)?,
+    /| Slot `2`: deterministic `SimPrng` byte-fill callback.
+    fill_rng: (extern "C" fn(*mut opaque, *mut u8, usize): i32)?,
+    /| Slot `3`: `SimVfs`, `SimNet`, `SimEnv`, and `SimReactor` I/O submission callback.
+    submit_io: (extern "C" fn(*mut opaque, *IoSubmission): i64)?,
+    /| Slot `4`: virtual timer and proactor cancellation callback.
+    cancel_io: (extern "C" fn(*mut opaque, u32, u16))?,
+    /| Slot `5`: CQE drain and quiescent virtual-clock advance callback.
+    poll_or_park: (extern "C" fn(*mut opaque, *mut SimCqe, usize, bool): usize)?,
+    /| Slot `6`: cooperative task yield and PCT step budget callback.
+    yield_task: (extern "C" fn(*mut opaque, u8))?,
+    /| Slot `7`: two-phase `should_buggify` fault-injection callback.
+    buggify_gate: (extern "C" fn(*mut opaque, u64, u32): bool)?,
+}
+
+/| Mirror of `cx.fs` `SimPathOpReq` C-ABI request payload (`SIM_OP_FS_OPEN` / `SIM_OP_FS_RENAME_ATOMIC`).
+@repr(C) @derive(Copy)
+struct SimFsPathReq {
+    /| Primary UTF-8 path bytes pointer.
+    path_ptr: *u8,
+    /| Primary path byte length.
+    path_len: usize,
+    /| Secondary destination path pointer (`rename_atomic`).
+    dst_ptr: *u8,
+    /| Secondary destination path byte length.
+    dst_len: usize,
+    /| Open flags (`read = bit 0`, `write = bit 1`, `append = bit 2`, `create = bit 3`, `truncate = bit 5`).
+    aux_flags: u32,
+    /| POSIX mode bits or `DurabilityMode`.
+    mode_bits: u32,
+}
+
+/| Mirror of `cx.fs` `SimResolveReq` C-ABI request payload (`SIM_OP_FS_RESOLVE`).
+@repr(C)
+struct SimFsResolveReq {
+    /| Input path bytes pointer.
+    path_ptr: *u8,
+    /| Input path byte length.
+    path_len: usize,
+    /| Destination canonical path buffer.
+    out_ptr: *mut u8,
+    /| Destination buffer capacity.
+    out_cap: usize,
+    /| Populated output length.
+    written_len: usize,
+}
+
+/| Mirror of `cx.fs` `SimMmapReq` C-ABI request payload (`SIM_OP_FS_MMAP`).
+@repr(C)
+struct SimFsMmapReq {
+    /| Populated read-only snapshot pointer.
+    mapped_ptr: *u8,
+    /| Populated snapshot byte length.
+    mapped_len: usize,
+}
+
+/| In-memory simulated file inode separating durable `synced_bytes` from volatile `page_cache`.
+struct SimVfsInode {
+    /| Normalized virtual path key.
+    path: String,
+    /| Crash-consistent bytes committed via `File.sync` or `write_atomic` (`CrashSafe` / `PowerSafe`).
+    synced_bytes: Vec[u8],
+    /| Volatile page-cache bytes written since the last durability barrier.
+    unflushed_page_cache: Vec[u8],
+    /| `true` once at least one `sync` or durable `publish` committed this inode to simulated disk.
+    is_synced_created: bool,
+    /| `true` when `unflushed_page_cache` differs from `synced_bytes`.
+    has_unflushed: bool,
+    /| `true` when unlinked.
+    is_deleted: bool,
+}
+
+/| Simulated open file or staged-atomic descriptor inside `SimWorld`.
+struct SimVfsOpenFd {
+    /| Backing `SimVfsInode` index inside `SimWorld.vfs_inodes`.
+    inode_idx: usize,
+    /| Current sequential read/write byte cursor.
+    cursor: u64,
+    /| Target publish path when opened via `StagedAtomicFile.create`.
+    staged_dst_path: String,
+    /| `true` while descriptor remains open (unclosed descriptors fail leak check!).
+    is_open: bool,
+    /| `true` when opened in append mode.
+    is_append: bool,
+    /| `true` when backing a `StagedAtomicFile` temporary handle.
+    is_staged_atomic: bool,
+}
+
+/| Simulated one-way network port partition rule `(from_port → to_port)`.
+@derive(Copy, Equatable)
+struct SimNetPartition {
+    /| Source virtual port (`u16`).
+    from_port: u16,
+    /| Blocked destination virtual port (`u16`).
+    to_port: u16,
+}
+
+/| Simulated virtual socket port binding record indexed by `SimReactor` endpoint FD.
+@derive(Copy)
+struct SimSocketMeta {
+    /| Virtual local port bound to this endpoint (`0` if unbound, ephemeral `40000 + fd` default).
+    local_port: u16 = 0,
+    /| Connected peer virtual port (`0` if unconnected).
+    peer_port: u16 = 0,
+    /| `true` while socket descriptor remains open.
+    is_open: bool = false,
+}
+
+/| Simulated virtual environment `(key, val)` entry for isolated `SIM_OP_ENV_OP` execution.
+struct SimEnvEntry {
+    /| Environment variable key.
+    key: String,
+    /| Environment variable value.
+    val: String,
+}
+
+/| Task priority entry stored inside `SimWorld` for Burckhardt PCT scheduling.
+@derive(Copy)
+struct SimTaskPrio {
+    /| Logical task identifier.
+    task_id: u32,
+    /| Current signed PCT priority (`higher` runs first).
+    priority: i32,
+}
+
+/| Unified deterministic `Context` simulation world extending `cx.async.SimReactor` (`STD-04` §3.2).
+pub struct SimWorld {
+    /| Embedded C-ABI `ReactorVTable` bound to `context.reactor`.
+    vtable: SimWorldReactorVTable,
+    /| Underlying `cx.async.SimReactor` handling timers, futexes, loopback pipes, and `CompletionReaper`.
+    base: SimReactor,
+    /| Master `Xoshiro256**` deterministic pseudo-random stream.
+    pub prng: SimPrng,
+    /| Active `SimConfig` governing scheduling, PCT depth, OOM mode, and step budget.
+    pub cfg: SimConfig,
+    /| Current virtual monotonic clock in nanoseconds (`starts at 1_000_000_000`).
+    pub monotonic_ns: u64,
+    /| Current virtual Unix-epoch wall clock in nanoseconds.
+    pub wall_ns: u64,
+    /| Binary min-heap / sorted queue of pending `SimTimerEvent` wakeups.
+    timers: Vec[SimTimerEvent],
+    /| Currently runnable task identifiers.
+    runnable: Vec[u32],
+    /| Per-task PCT priority assignments.
+    task_prios: Vec[SimTaskPrio],
+    /| Count of spawned tasks currently parked waiting on a timer or synchronization primitive.
+    blocked_tasks: u32,
+    /| Pre-drawn PCT priority-drop step indices (`d - 1` active slots).
+    drop_steps: [u64; 8],
+    /| Executed scheduler / cooperative-yield step count.
+    pub step_count: u64,
+    /| `true` once `step_count > cfg.max_steps`.
+    step_budget_exceeded: bool,
+    /| Streaming 64-bit FNV-1a execution digest folded at every schedule, timer, I/O, and alloc event.
+    pub exec_digest: u64,
+    /| Recorded pre-allocation `exec_digest` checkpoints during calibration or replay.
+    prefix_digests: Vec[u64],
+    /| Reference calibration digests checked during `0..N_alloc` OOM sweeps (`empty` on pass `0`).
+    expected_digests: Vec[u64],
+    /| Target `alloc_seq` failing with `OutOfMemory` (`u64.MAX` during calibration).
+    fail_alloc_idx: u64,
+    /| Observed pre-fault digest mismatch `(alloc_idx, expected, actual)` when `has_digest_mismatch` is `true`.
+    mismatch_idx: u64,
+    /| Expected digest at `mismatch_idx`.
+    mismatch_expected: u64,
+    /| Actual digest at `mismatch_idx`.
+    mismatch_actual: u64,
+    /| `true` if pre-fault execution diverged from `expected_digests`.
+    has_digest_mismatch: bool,
+    /| Simulated `SimVfs` `EIO` / `ENOSPC` fault probability in parts per million (`0..=1_000_000`).
+    vfs_io_err_ppm: u32,
+    /| Simulated `SimVfs` partial `1..len` read/write slicing probability in parts per million.
+    vfs_partial_rw_ppm: u32,
+    /| Simulated `SimVfs` in-memory inode table.
+    vfs_inodes: Vec[SimVfsInode],
+    /| Simulated `SimVfs` open file descriptor table (virtual FDs `SIM_VFS_FD_BASE + idx`).
+    vfs_fds: Vec[SimVfsOpenFd],
+    /| Simulated `SimNet` minimum link latency (ns).
+    net_delay_min_ns: u64,
+    /| Simulated `SimNet` maximum link latency (ns).
+    net_delay_max_ns: u64,
+    /| Simulated `SimNet` packet drop / `ETIMEDOUT` probability in parts per million.
+    net_drop_ppm: u32,
+    /| Active one-way `(from_port → to_port)` network partition rules.
+    net_partitions: Vec[SimNetPartition],
+    /| Virtual socket port metadata indexed by `SimReactor` endpoint FD.
+    net_sockets: Vec[SimSocketMeta],
+    /| Simulated isolated environment variables for `SIM_OP_ENV_OP`.
+    env_vars: Vec[SimEnvEntry],
+    /| Scratch `SimEnvKvPair` buffer backing `SIM_OP_ENV_OP` `ListVars`.
+    env_kv_scratch: Vec[SimEnvKvPair],
+    /| Simulated current working directory path (`/sim/work` default).
+    env_cwd: String,
+    /| Fixed `@no_alloc` 64-slot table tracking two-phase `should_buggify` site activation.
+    buggify_sites: [BuggifySiteSlot; 64],
+}
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| Default number of deterministic seeds swept under `corex test --sim` (`1,000`).
+pub const DEFAULT_SIM_SEEDS: u32 = 1_000;
+
+/| Default per-seed scheduler step ceiling (`250,000`).
+pub const DEFAULT_MAX_SIM_STEPS: u64 = 250_000;
+
+/| Non-zero initial virtual monotonic timestamp (`1.0 s`) catching zero-init timestamp bugs.
+pub const SIM_INITIAL_MONO_NS: u64 = 1_000_000_000;
+
+/| Initial virtual Unix-epoch wall timestamp (`2026-01-01T00:00:00Z`).
+const SIM_INITIAL_WALL_NS: u64 = 1_767_225_600_000_000_000_u64;
+
+/| Virtual file descriptor base distinguishing `SimVfs` FDs from `SimReactor` loopback FDs.
+const SIM_VFS_FD_BASE: i32 = 10_000;
+
+/| Maximum byte size (`64 MiB`) permitted per virtual `SimVfs` file before returning `ENOSPC`.
+pub const MAX_SIM_VFS_FILE_BYTES: usize = 67_108_864_usize;
+
+/| FNV-1a 64-bit offset basis initializing `SimWorld.exec_digest`.
+const FNV64_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325_u64;
+
+/| FNV-1a 64-bit prime multiplier for `SimWorld.fold_digest`.
+const FNV64_PRIME: u64 = 0x0000_0100_0000_01B3_u64;
+
+/| Linux-normalized `.SimFault` errno constants (`ENOENT=2`, `EIO=5`, `EBADF=9`, `ENOSPC=28`, `ETIMEDOUT=110`).
+const SIM_FAULT_ENOENT: i64 = -2_i64;
+/| Simulated `.SimFault` I/O device error (`-5`).
+const SIM_FAULT_EIO: i64 = -5_i64;
+/| Simulated `.SimFault` bad file descriptor (`-9`).
+const SIM_FAULT_EBADF: i64 = -9_i64;
+/| Simulated `.SimFault` storage full error (`-28`).
+const SIM_FAULT_ENOSPC: i64 = -28_i64;
+/| Simulated `.SimFault` network timeout / partition error (`-110`).
+const SIM_FAULT_ETIMEDOUT: i64 = -110_i64;
+
+// -------------------------------------- INTERNALS --------------------------------------
+/| Rotates `val` left by `shift` bits (`shift & 63`).
+fn rotl64(val: u64, shift: u32, /): u64 {
+    let lo_s: u64 = (shift as u64) & 63_u64;
+    let hi_s: u64 = (64_u64 -% lo_s) & 63_u64;
+    (val << lo_s) | (val >> hi_s)
+}
+
+/| Returns a mutable pointer to the thread-local active `SimWorld` (`null` when outside `run_with_seed`).
+@std_cap_boundary(clears: [unsafe_op])
+fn active_sim_world_ptr(): *mut SimWorld {
+    let hdr_ptr: *mut TestHarnessTlsHeader = harness_tls_header_ptr();
+    if hdr_ptr.is_null() {
+        return @default_init[*mut SimWorld]();
+    }
+    let slab_raw: *mut TestHarnessSlab = unsafe {
+        hdr_ptr.*.slab_ptr
+    };
+    if deref_initialized_slab(slab_raw) is .Some(slab) {
+        return slab.active_sim_world as *mut SimWorld;
+    }
+    @default_init[*mut SimWorld]()
+}
+
+/| Installs `world_ptr` as the active thread-local `SimWorld` inside `TestHarnessSlab`.
+@std_cap_boundary(clears: [unsafe_op])
+fn set_active_sim_world_ptr(world_ptr: *mut SimWorld, /) {
+    if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
+        slab.active_sim_world = world_ptr as *mut opaque;
+    }
+}
+
+/| Computes a 64-bit `@no_alloc @no_panic` callsite hash from `SourceLoc` for `should_buggify`.
+fn hash_buggify_loc(loc: SourceLoc, /): u64 {
+    let file_bytes: &[u8] = loc.file.as_bytes();
+    var hash_val: u64 = FNV64_OFFSET_BASIS;
+    var i: usize = 0;
+    while i < file_bytes.len() {
+        hash_val = (hash_val ^ (file_bytes[i] as u64)) *% FNV64_PRIME;
+        i += 1;
+    }
+    hash_val = (hash_val ^ (loc.line as u64)) *% FNV64_PRIME;
+    hash_val = (hash_val ^ (loc.col as u64)) *% FNV64_PRIME;
+    if hash_val == 0_u64 => 1_u64 else hash_val
+}
+
+/| Pre-allocation telemetry callback enforcing prefix-digest determinism and OOM injection.
+@std_cap_boundary(clears: [unsafe_op])
+fn sim_alloc_event_cb(ctx_raw: *mut opaque, source_kind: u8, cur_seq: u64, byte_len: usize): bool {
+    let world_ptr = ctx_raw as *mut SimWorld;
+    if world_ptr.is_null() {
+        return true;
+    }
+    let world: &mut SimWorld = unsafe {
+        &mut world_ptr.*
+    };
+    let pre_digest: u64 = world.exec_digest;
+    let exp_slice: &[u64] = world.expected_digests.as_slice();
+    let seq_idx = cur_seq as usize;
+    if not exp_slice.is_empty() and cur_seq <= world.fail_alloc_idx and seq_idx < exp_slice.len() {
+        let expected_val: u64 = exp_slice[seq_idx];
+        if expected_val != pre_digest and not world.has_digest_mismatch {
+            world.has_digest_mismatch = true;
+            world.mismatch_idx = cur_seq;
+            world.mismatch_expected = expected_val;
+            world.mismatch_actual = pre_digest;
+        }
+    }
+    world.prefix_digests.push(pre_digest);
+    world.fold_digest(
+        0x000A_110C_u64,
+        cur_seq,
+        (byte_len as u64) ^ ((source_kind as u64) << 56_u64),
+    );
+    if cur_seq == world.fail_alloc_idx {
+        return false;
+    }
+    if world.cfg.oom_mode == .SwarmProbabilistic
+        and world.fail_alloc_idx != u64.MAX -% 1_u64
+        and world.prng.hit_ppm(50_000_u32) {
+        return false;
+    }
+    true
+}
+
+/| C-ABI `ReactorVTable.monotonic_ns` (`slot 0`) returning `SimWorld.monotonic_ns`.
+extern "C" fn world_cb_monotonic_ns(ctx_raw: *mut opaque): u64 {
+    let world_ptr = ctx_raw as *SimWorld;
+    if world_ptr.is_null() {
+        return SIM_INITIAL_MONO_NS;
+    }
+    unsafe {
+        world_ptr.*.monotonic_ns
+    }
+}
+
+/| C-ABI `ReactorVTable.wall_epoch_ns` (`slot 1`) returning `SimWorld.wall_ns as i64`.
+extern "C" fn world_cb_wall_epoch_ns(ctx_raw: *mut opaque): i64 {
+    let world_ptr = ctx_raw as *SimWorld;
+    if world_ptr.is_null() {
+        return SIM_INITIAL_WALL_NS as i64;
+    }
+    unsafe {
+        world_ptr.*.wall_ns as i64
+    }
+}
+
+/| C-ABI `ReactorVTable.fill_rng` (`slot 2`) drawing deterministic bytes from `SimWorld.prng`.
+extern "C" fn world_cb_fill_rng(ctx_raw: *mut opaque, out_ptr: *mut u8, out_len: usize): i32 {
+    let world_ptr = ctx_raw as *mut SimWorld;
+    if world_ptr.is_null() {
+        return -1;
+    }
+    if out_len == 0_usize {
+        return 0;
+    }
+    if out_ptr.is_null() {
+        return -1;
+    }
+    enter_alloc_exempt();
+    defer exit_alloc_exempt();
+    let world: &mut SimWorld = unsafe {
+        &mut world_ptr.*
+    };
+    let out_slice: &mut [u8] = unsafe {
+        @slice_from_raw_parts_mut(out_ptr, out_len)
+    };
+    var offset: usize = 0;
+    while offset < out_slice.len() {
+        let word: u64 = world.prng.next_u64();
+        world.fold_digest(0x524E_4700_u64, offset as u64, word);
+        let le_bytes: [u8; 8] = @to_le_bytes(word);
+        var lane: usize = 0;
+        while lane < 8_usize {
+            let dst_idx: usize = offset +% lane;
+            if dst_idx >= out_slice.len() {
+                break;
+            }
+            out_slice[dst_idx] = le_bytes[lane];
+            lane += 1;
+        }
+        offset +%= lane;
+    }
+    0
+}
+
+/| C-ABI `ReactorVTable.submit_io` (`slot 3`) routing `SimVfs`, `SimEnv`, `SimNet`, and `SimReactor` ops.
+extern "C" fn world_cb_submit_io(ctx_raw: *mut opaque, sub_ptr: *IoSubmission): i64 {
+    let world_ptr = ctx_raw as *mut SimWorld;
+    if world_ptr.is_null() {
+        return SIM_UNHANDLED_SENTINEL;
+    }
+    if sub_ptr.is_null() {
+        return SIM_UNHANDLED_SENTINEL;
+    }
+    enter_alloc_exempt();
+    defer exit_alloc_exempt();
+    let world: &mut SimWorld = unsafe {
+        &mut world_ptr.*
+    };
+    let sub_ref: &IoSubmission = unsafe {
+        &sub_ptr.*
+    };
+    world.handle_submit_io(sub_ref)
+}
+
+/| C-ABI `ReactorVTable.cancel_io` (`slot 4`) forwarding timer/op cancellation to `SimWorld.base`.
+extern "C" fn world_cb_cancel_io(ctx_raw: *mut opaque, slot_or_timer: u32, gen_tag: u16) {
+    let world_ptr = ctx_raw as *mut SimWorld;
+    if world_ptr.is_null() {
+        return;
+    }
+    enter_alloc_exempt();
+    defer exit_alloc_exempt();
+    let world: &mut SimWorld = unsafe {
+        &mut world_ptr.*
+    };
+    world.fold_digest(0xCA4C_u64, slot_or_timer as u64, gen_tag as u64);
+    let base_reactor: Reactor = world.base.as_reactor();
+    let base_ctx: ReactorCtx = world.base.as_reactor_ctx();
+    let base_vt = base_reactor.vtable as *SimWorldReactorVTable;
+    if not base_vt.is_null() {
+        let cancel_opt = unsafe {
+            base_vt.*.cancel_io
+        };
+        if cancel_opt is .Some(cancel_fn) {
+            cancel_fn(base_ctx.state, slot_or_timer, gen_tag);
+        }
+    }
+}
+
+/| C-ABI `ReactorVTable.poll_or_park` (`slot 5`) draining `SimReactor` CQEs and advancing `SimWorld` clock.
+extern "C" fn world_cb_poll_or_park(
+    ctx_raw: *mut opaque,
+    cqes_ptr: *mut SimCqe,
+    cqes_cap: usize,
+    is_blocking: bool,
+): usize {
+    let world_ptr = ctx_raw as *mut SimWorld;
+    if world_ptr.is_null() {
+        return 0_usize;
+    }
+    enter_alloc_exempt();
+    defer exit_alloc_exempt();
+    let world: &mut SimWorld = unsafe {
+        &mut world_ptr.*
+    };
+    world.base.advance_to(world.monotonic_ns);
+    let base_reactor: Reactor = world.base.as_reactor();
+    let base_ctx: ReactorCtx = world.base.as_reactor_ctx();
+    let base_vt = base_reactor.vtable as *SimWorldReactorVTable;
+    var count: usize = 0;
+    if not base_vt.is_null() {
+        let poll_opt = unsafe {
+            base_vt.*.poll_or_park
+        };
+        if poll_opt is .Some(poll_fn) {
+            count = poll_fn(base_ctx.state, cqes_ptr, cqes_cap, is_blocking);
+        }
+    }
+    let updated_mono: u64 = world.base.monotonic_ns();
+    if updated_mono > world.monotonic_ns {
+        let delta: u64 = updated_mono -% world.monotonic_ns;
+        world.monotonic_ns = updated_mono;
+        world.wall_ns +|= delta;
+    }
+    world.fold_digest(0x9011_u64, count as u64, if is_blocking => 1_u64 else 0_u64);
+    count
+}
+
+/| C-ABI `ReactorVTable.yield_task` (`slot 6`) tracking cooperative reschedule steps against `max_steps`.
+extern "C" fn world_cb_yield_task(ctx_raw: *mut opaque, reason_tag: u8) {
+    let world_ptr = ctx_raw as *mut SimWorld;
+    if world_ptr.is_null() {
+        return;
+    }
+    let world: &mut SimWorld = unsafe {
+        &mut world_ptr.*
+    };
+    world.step_count +|= 1_u64;
+    if world.step_count > world.cfg.max_steps {
+        world.step_budget_exceeded = true;
+    }
+    world.fold_digest(0x71E1_D000_u64, world.step_count, reason_tag as u64);
+}
+
+/| C-ABI `ReactorVTable.buggify_gate` (`slot 7`) implementing two-phase per-site activation + hit draw.
+extern "C" fn world_cb_buggify_gate(ctx_raw: *mut opaque, site_hash: u64, prob_ppm: u32): bool {
+    if prob_ppm == 0_u32 {
+        return false;
+    }
+    let world_ptr = ctx_raw as *mut SimWorld;
+    if world_ptr.is_null() {
+        return false;
+    }
+    let world: &mut SimWorld = unsafe {
+        &mut world_ptr.*
+    };
+    let fired: bool = world.eval_two_phase_buggify(site_hash, prob_ppm);
+    world.fold_digest(0xB066_1F70_u64, site_hash, if fired => 1_u64 else 0_u64);
+    fired
+}
+
+/| Copies `src` bytes into raw destination `dst_ptr[0..dst_cap]` and returns bytes copied.
+@std_cap_boundary(clears: [unsafe_op])
+fn copy_bytes_to_raw(dst_ptr: *mut u8, dst_cap: usize, src: &[u8], /): usize {
+    if dst_ptr.is_null() or dst_cap == 0_usize or src.is_empty() {
+        return 0_usize;
+    }
+    let n: usize = if src.len() < dst_cap => src.len() else dst_cap;
+    unsafe {
+        @memcpy(dst_ptr as *mut opaque, src.as_ptr() as *opaque, n);
+    }
+    n
+}
+
+/| Borrows a raw `(ptr, len)` byte pair as `&[u8]` (`&[]` when `ptr` is null or `len == 0`).
+@std_cap_boundary(clears: [unsafe_op])
+fn raw_bytes_view(ptr: *u8, len: usize, /): &[u8] {
+    if ptr.is_null() or len == 0_usize {
+        return &[];
+    }
+    unsafe {
+        @slice_from_raw_parts(ptr, len)
+    }
+}
+
+// ------------------------------------- PUBLIC API --------------------------------------
+impl SimPrng {
+    /| Expands `seed` via 4 `SplitMix64` rounds into a non-zero 256-bit `Xoshiro256**` generator.
+    @no_alloc @no_panic
+    pub fn from_seed(seed: u64, /): SimPrng {
+        var mixed: u64 = seed;
+        var words: [u64; 4] = [0_u64; 4];
+        var i: usize = 0;
+        while i < words.len() {
+            mixed +%= 0x9E37_79B9_7F4A_7C15_u64;
+            var w: u64 = mixed;
+            w = (w ^ (w >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;
+            w = (w ^ (w >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;
+            words[i] = w ^ (w >> 31_u64);
+            i += 1;
+        }
+        if words[0] == 0_u64 and words[1] == 0_u64 and words[2] == 0_u64 and words[3] == 0_u64 {
+            words[0] = 1_u64;
+        }
+        SimPrng {
+            state: words,
+            draw_count: 0_u64,
+        }
+    }
+
+    /| Advances `self` by one `Xoshiro256**` step and returns the 64-bit pseudo-random output.
+    @no_alloc @no_panic
+    pub fn next_u64(&mut self): u64 {
+        self.draw_count +%= 1_u64;
+        let result: u64 = rotl64(self.state[1] *% 5_u64, 7_u32) *% 9_u64;
+        let shifted: u64 = self.state[1] << 17_u64;
+        self.state[2] ^= self.state[0];
+        self.state[3] ^= self.state[1];
+        self.state[1] ^= self.state[2];
+        self.state[0] ^= self.state[3];
+        self.state[2] ^= shifted;
+        self.state[3] = rotl64(self.state[3], 45_u32);
+        result
+    }
+
+    /| Returns `true` with probability `prob_ppm / 1,000,000` (`0 → false`, `>= 1,000,000 → true`).
+    @inline @no_alloc @no_panic
+    pub fn hit_ppm(&mut self, prob_ppm: u32, /): bool {
+        if prob_ppm == 0_u32 {
+            return false;
+        }
+        if prob_ppm >= 1_000_000_u32 {
+            return true;
+        }
+        (self.next_u64() % 1_000_000_u64) < (prob_ppm as u64)
+    }
+
+    /| Draws a deterministic integer in `0..bound` (`0` when `bound <= 1`).
+    @no_alloc @no_panic
+    pub fn next_range(&mut self, bound: u64, /): u64 {
+        if bound == 0_u64 {
+            return 0_u64;
+        }
+        if bound == 1_u64 {
+            return 0_u64;
+        }
+        self.next_u64() % bound
+    }
+}
+
+impl SimWorld {
+    /| Constructs an isolated `SimWorld` seeded from `cfg` with PCT priority-drop points initialized.
+    pub fn new(cfg: SimConfig, /, *, est_steps: u64 = 256, fail_alloc_idx: u64 = u64.MAX): SimWorld {
+        enter_alloc_exempt();
+        defer exit_alloc_exempt();
+        var prng = SimPrng.from_seed(cfg.seed);
+        let clamped_depth: u8 = if cfg.pct_depth == 0_u8 => 1_u8
+            else if cfg.pct_depth > 4_u8 => 4_u8
+            else cfg.pct_depth;
+        var drops: [u64; 8] = [u64.MAX; 8];
+        let drop_n = (clamped_depth -| 1_u8) as usize;
+        let step_window: u64 = if est_steps == 0_u64 => 1_u64 else est_steps;
+        var d_idx: usize = 0;
+        while d_idx < drop_n and d_idx < drops.len() {
+            drops[d_idx] = (prng.next_u64() % step_window) +% 1_u64;
+            d_idx += 1;
+        }
+        var default_cwd = String.new();
+        default_cwd.push_str("/sim/work");
+        var init_env_vars = Vec[SimEnvEntry].new();
+        var upd_buf: [u8; 8] = [0_u8; 8];
+        if cx.env.get_var_buf("COREX_UPDATE_SNAPSHOTS", &mut upd_buf) is .Ok(upd_val)
+            and not upd_val.is_empty() {
+            var key_s = String.new();
+            key_s.push_str("COREX_UPDATE_SNAPSHOTS");
+            var val_s = String.new();
+            val_s.push_str(upd_val);
+            init_env_vars.push(SimEnvEntry { key: own key_s, val: own val_s });
+        }
+        var norm_cfg: SimConfig = cfg;
+        norm_cfg.pct_depth = clamped_depth;
+        SimWorld {
+            vtable: SimWorldReactorVTable {
+                monotonic_ns: .Some(world_cb_monotonic_ns),
+                wall_epoch_ns: .Some(world_cb_wall_epoch_ns),
+                fill_rng: .Some(world_cb_fill_rng),
+                submit_io: .Some(world_cb_submit_io),
+                cancel_io: .Some(world_cb_cancel_io),
+                poll_or_park: .Some(world_cb_poll_or_park),
+                yield_task: .Some(world_cb_yield_task),
+                buggify_gate: .Some(world_cb_buggify_gate),
+            },
+            base: SimReactor.new(cfg.seed),
+            prng,
+            cfg: norm_cfg,
+            monotonic_ns: SIM_INITIAL_MONO_NS,
+            wall_ns: SIM_INITIAL_WALL_NS,
+            timers: Vec[SimTimerEvent].new(),
+            runnable: Vec[u32].new(),
+            task_prios: Vec[SimTaskPrio].new(),
+            blocked_tasks: 0_u32,
+            drop_steps: drops,
+            step_count: 0_u64,
+            step_budget_exceeded: false,
+            exec_digest: FNV64_OFFSET_BASIS,
+            prefix_digests: Vec[u64].new(),
+            expected_digests: Vec[u64].new(),
+            fail_alloc_idx,
+            mismatch_idx: 0_u64,
+            mismatch_expected: 0_u64,
+            mismatch_actual: 0_u64,
+            has_digest_mismatch: false,
+            vfs_io_err_ppm: 0_u32,
+            vfs_partial_rw_ppm: 0_u32,
+            vfs_inodes: Vec[SimVfsInode].new(),
+            vfs_fds: Vec[SimVfsOpenFd].new(),
+            net_delay_min_ns: 0_u64,
+            net_delay_max_ns: 0_u64,
+            net_drop_ppm: 0_u32,
+            net_partitions: Vec[SimNetPartition].new(),
+            net_sockets: Vec[SimSocketMeta].new(),
+            env_vars: own init_env_vars,
+            env_kv_scratch: Vec[SimEnvKvPair].new(),
+            env_cwd: own default_cwd,
+            buggify_sites: [BuggifySiteSlot { .. }; 64],
+        }
+    }
+
+    /| Borrows `self`'s composite `Reactor` vtable capability for `with context.reactor = …`.
+    @no_alloc @no_panic
+    pub fn as_reactor(&self): Reactor {
+        Reactor { vtable: (&raw self.vtable) as *ReactorVTable }
+    }
+
+    /| Borrows `self`'s mutable `ReactorCtx` pointer for `with context.reactor_ctx = …`.
+    @no_alloc @no_panic
+    pub fn as_reactor_ctx(&mut self): ReactorCtx {
+        ReactorCtx { state: (&raw mut self.*) as *mut opaque }
+    }
+
+    /| Mutably borrows the underlying `cx.async.SimReactor`.
+    @no_alloc @no_panic
+    pub fn as_mut_base_reactor(&mut self): &mut SimReactor => &mut self.base;
+
+    /| Folds `(tag, arg_a, arg_b, monotonic_ns)` into `self.exec_digest` (`STD-04` §3.6).
+    @no_alloc @no_panic
+    pub fn fold_digest(&mut self, tag: u64, arg_a: u64, arg_b: u64, /) {
+        let words: [u64; 4] = [tag, arg_a, arg_b, self.monotonic_ns];
+        var i: usize = 0;
+        while i < words.len() {
+            self.exec_digest = (self.exec_digest ^ words[i]) *% FNV64_PRIME;
+            i += 1;
+        }
+    }
+
+    /| Registers `task_id` in the PCT priority table (`d + task_index`) and appends it to `runnable`.
+    pub fn spawn_task(&mut self, task_id: u32, /) {
+        enter_alloc_exempt();
+        defer exit_alloc_exempt();
+        let initial_prio: i32 = (self.cfg.pct_depth as i32) + (self.task_prios.len() as i32);
+        self.set_task_prio(task_id, initial_prio);
+        self.runnable.push(task_id);
+        self.fold_digest(0x50A4_u64, task_id as u64, initial_prio as u64);
+    }
+
+    /| Parks `task_id` until `monotonic_ns + delay_ns` inside the deterministic `(deadline_ns, tie_order)` queue.
+    pub fn schedule_sleep_ns(&mut self, task_id: u32, delay_ns: u64, /) {
+        enter_alloc_exempt();
+        defer exit_alloc_exempt();
+        let deadline: u64 = self.monotonic_ns +| delay_ns;
+        let tie_ord: u64 = self.prng.next_u64();
+        self.timers.push(
+            SimTimerEvent { deadline_ns: deadline, tie_order: tie_ord, wake_task_id: task_id, .. },
+        );
+        self.blocked_tasks +|= 1_u32;
+        self.fold_digest(0x51EE_u64, task_id as u64, deadline);
+    }
+
+    /| Marks `task_id` durably parked on a non-timer synchronization primitive (for deadlock detection).
+    @no_alloc @no_panic
+    pub fn park_task(&mut self, task_id: u32, /) {
+        self.blocked_tasks +|= 1_u32;
+        self.fold_digest(0x9A2B_u64, task_id as u64, self.blocked_tasks as u64);
+    }
+
+    /| Wakes a parked `task_id` back onto the runnable queue.
+    pub fn wake_task(&mut self, task_id: u32, /) {
+        enter_alloc_exempt();
+        defer exit_alloc_exempt();
+        self.blocked_tasks -|= 1_u32;
+        self.runnable.push(task_id);
+        self.fold_digest(0x7A4E_u64, task_id as u64, self.blocked_tasks as u64);
+    }
+
+    /| Dispatches the next runnable task via PCT / Swarm / DFS, advancing virtual time only on quiescence.
+    pub fn next_runnable_task(&mut self): u32?!SimViolation {
+        enter_alloc_exempt();
+        defer exit_alloc_exempt();
+        while self.runnable.is_empty() {
+            if self.timers.is_empty() {
+                if self.blocked_tasks > 0_u32 {
+                    return .Err(
+                        .Deadlock {
+                            blocked_tasks: self.blocked_tasks,
+                            virtual_ns: self.monotonic_ns,
+                        },
+                    );
+                }
+                return .Ok(.None);
+            }
+            let first_ev: SimTimerEvent = self.pop_earliest_timer();
+            if first_ev.deadline_ns > self.monotonic_ns {
+                let delta_ns: u64 = first_ev.deadline_ns -% self.monotonic_ns;
+                self.monotonic_ns = first_ev.deadline_ns;
+                self.wall_ns +|= delta_ns;
+                self.base.advance_to(self.monotonic_ns);
+            }
+            self.blocked_tasks -|= 1_u32;
+            self.runnable.push(first_ev.wake_task_id);
+
+            while not self.timers.is_empty() {
+                let peek_deadline: u64 = self.peek_earliest_timer_deadline();
+                if peek_deadline != first_ev.deadline_ns {
+                    break;
+                }
+                let co_ev: SimTimerEvent = self.pop_earliest_timer();
+                self.blocked_tasks -|= 1_u32;
+                self.runnable.push(co_ev.wake_task_id);
+            }
+        }
+
+        self.step_count +|= 1_u64;
+        if self.step_count > self.cfg.max_steps {
+            self.step_budget_exceeded = true;
+            return .Err(.StepBudgetExceeded { max_steps: self.cfg.max_steps });
+        }
+
+        let run_len: usize = self.runnable.len();
+        let chosen_idx: usize = match self.cfg.schedule_mode {
+            .SwarmRandom => self.prng.next_range(run_len as u64) as usize,
+            .ExhaustiveDfs => run_len -| 1_usize,
+            .Pct => self.pick_highest_pct_index(),
+        };
+        let safe_idx: usize = if chosen_idx < self.runnable.len() => chosen_idx else 0_usize;
+        let chosen_tid: u32 = self.runnable.remove(safe_idx);
+
+        if self.cfg.schedule_mode == .Pct {
+            let drop_n = (self.cfg.pct_depth -| 1_u8) as usize;
+            var d_i: usize = 0;
+            while d_i < drop_n and d_i < self.drop_steps.len() {
+                if self.step_count == self.drop_steps[d_i] {
+                    let lowered: i32 = (self.cfg.pct_depth as i32) - 1 - (d_i as i32);
+                    self.set_task_prio(chosen_tid, lowered);
+                }
+                d_i += 1;
+            }
+        }
+        self.fold_digest(0x5CAE_D000_u64, chosen_tid as u64, self.step_count);
+        .Ok(.Some(chosen_tid))
+    }
+
+    /| Counts currently open unclosed `SimVfs` file descriptors and `SimNet` sockets.
+    @no_alloc @no_panic
+    pub fn count_unclosed_fds(&self): u32 {
+        var count: u32 = 0;
+        let fd_slice: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
+        var i: usize = 0;
+        while i < fd_slice.len() {
+            if fd_slice[i].is_open {
+                count +|= 1_u32;
+            }
+            i += 1;
+        }
+        let sock_slice: &[SimSocketMeta] = self.net_sockets.as_slice();
+        var j: usize = 0;
+        while j < sock_slice.len() {
+            if sock_slice[j].is_open {
+                count +|= 1_u32;
+            }
+            j += 1;
+        }
+        count
+    }
+
+    /| Evaluates FoundationDB-style two-phase `should_buggify` activation and per-hit draw (`DR-18`).
+    fn eval_two_phase_buggify(&mut self, site_hash: u64, prob_ppm: u32, /): bool {
+        let nz_hash: u64 = if site_hash == 0_u64 => 1_u64 else site_hash;
+        var slot_idx = (nz_hash as usize) & 63_usize;
+        var probes: usize = 0;
+        while probes < 64_usize {
+            if slot_idx < self.buggify_sites.len() {
+                let entry: BuggifySiteSlot = self.buggify_sites[slot_idx];
+                if entry.is_occupied == 0_u8 {
+                    let enabled_for_seed: bool = self.prng.hit_ppm(500_000_u32);
+                    self.buggify_sites[slot_idx] = BuggifySiteSlot {
+                        site_hash: nz_hash,
+                        is_enabled: if enabled_for_seed => 1_u8 else 0_u8,
+                        is_occupied: 1_u8,
+                        _pad: [0_u8; 6],
+                    };
+                    return if enabled_for_seed => self.prng.hit_ppm(prob_ppm) else false;
+                }
+                if entry.site_hash == nz_hash {
+                    return if entry.is_enabled != 0_u8 => self.prng.hit_ppm(prob_ppm) else false;
+                }
+            }
+            slot_idx = (slot_idx +% 1_usize) & 63_usize;
+            probes += 1;
+        }
+        self.prng.hit_ppm(prob_ppm)
+    }
+
+    /| Sets or inserts `(task_id, priority)` inside `self.task_prios`.
+    fn set_task_prio(&mut self, task_id: u32, priority: i32, /) {
+        let prio_slice: &mut [SimTaskPrio] = self.task_prios.as_mut_slice();
+        var i: usize = 0;
+        while i < prio_slice.len() {
+            if prio_slice[i].task_id == task_id {
+                prio_slice[i].priority = priority;
+                return;
+            }
+            i += 1;
+        }
+        self.task_prios.push(SimTaskPrio { task_id, priority });
+    }
+
+    /| Looks up the current PCT priority of `task_id` (`0` default).
+    fn lookup_task_prio(&self, task_id: u32, /): i32 {
+        let prio_slice: &[SimTaskPrio] = self.task_prios.as_slice();
+        var i: usize = 0;
+        while i < prio_slice.len() {
+            if prio_slice[i].task_id == task_id {
+                return prio_slice[i].priority;
+            }
+            i += 1;
+        }
+        0
+    }
+
+    /| Returns the index in `self.runnable` holding the maximum PCT priority.
+    fn pick_highest_pct_index(&self): usize {
+        let run_slice: &[u32] = self.runnable.as_slice();
+        var best_idx: usize = 0;
+        var best_prio: i32 = i32.MIN;
+        var i: usize = 0;
+        while i < run_slice.len() {
+            let prio: i32 = self.lookup_task_prio(run_slice[i]);
+            if prio > best_prio {
+                best_prio = prio;
+                best_idx = i;
+            }
+            i += 1;
+        }
+        best_idx
+    }
+
+    /| Returns the minimum `deadline_ns` across `self.timers`.
+    fn peek_earliest_timer_deadline(&self): u64 {
+        let slice: &[SimTimerEvent] = self.timers.as_slice();
+        var best_ns: u64 = u64.MAX;
+        var i: usize = 0;
+        while i < slice.len() {
+            if slice[i].deadline_ns < best_ns {
+                best_ns = slice[i].deadline_ns;
+            }
+            i += 1;
+        }
+        best_ns
+    }
+
+    /| Removes and returns the minimum `(deadline_ns, tie_order)` timer from `self.timers`.
+    fn pop_earliest_timer(&mut self): SimTimerEvent {
+        let slice: &[SimTimerEvent] = self.timers.as_slice();
+        var best_idx: usize = 0;
+        var i: usize = 1;
+        while i < slice.len() {
+            if best_idx < slice.len() {
+                let cand: SimTimerEvent = slice[i];
+                let cur: SimTimerEvent = slice[best_idx];
+                if cand.deadline_ns < cur.deadline_ns
+                    or (cand.deadline_ns == cur.deadline_ns and cand.tie_order < cur.tie_order) {
+                    best_idx = i;
+                }
+            }
+            i += 1;
+        }
+        if best_idx < self.timers.len() {
+            return self.timers.swap_remove(best_idx);
+        }
+        SimTimerEvent { deadline_ns: self.monotonic_ns, tie_order: 0_u64, wake_task_id: 0_u32, .. }
+    }
+
+    /| Dispatches simulated `SIM_OP_*` requests across `SimVfs`, `SimEnv`, `SimNet`, and `SimReactor`.
+    @std_cap_boundary(clears: [unsafe_op])
+    fn handle_submit_io(&mut self, sub: &IoSubmission, /): i64 {
+        self.fold_digest(
+            0x1050_B000_u64 | (sub.kind as u64),
+            sub.fd_or_handle as u64,
+            sub.offset_or_ns,
+        );
+        match sub.kind {
+            SIM_OP_NOP => 0_i64,
+            SIM_OP_SLEEP_NS => {
+                self.monotonic_ns +|= sub.offset_or_ns;
+                self.wall_ns +|= sub.offset_or_ns;
+                self.base.advance_to(self.monotonic_ns);
+                0_i64
+            },
+            SIM_OP_ENV_OP => self.handle_sim_env_op(sub),
+            SIM_OP_FS_OPEN | SIM_OP_FS_OP_BENEATH => self.handle_sim_fs_open(sub),
+            SIM_OP_FS_RW => self.handle_sim_fs_rw(sub),
+            SIM_OP_FS_SEEK => self.handle_sim_fs_seek(sub),
+            SIM_OP_FS_SYNC => self.handle_sim_fs_sync(sub),
+            SIM_OP_FS_STAT => self.handle_sim_fs_stat(sub),
+            SIM_OP_FS_CLOSE => self.handle_sim_fs_close(sub.fd_or_handle),
+            SIM_OP_FS_RENAME_ATOMIC => self.handle_sim_fs_rename_atomic(sub),
+            SIM_OP_FS_RESOLVE => self.handle_sim_fs_resolve(sub),
+            SIM_OP_FS_MMAP => self.handle_sim_fs_mmap(sub),
+            SIM_OP_FS_DIR_OP => 0_i64,
+            SIM_OP_NET_SOCKET => self.handle_sim_net_socket(sub),
+            SIM_OP_NET_BIND => self.handle_sim_net_bind(sub),
+            SIM_OP_CONNECT => self.handle_sim_net_connect(sub),
+            SIM_OP_NET_SENDTO | SIM_OP_WRITE => self.handle_sim_net_or_pipe_write(sub),
+            SIM_OP_NET_RECVFROM | SIM_OP_READ => self.handle_sim_net_or_pipe_read(sub),
+            SIM_OP_CLOSE => self.handle_sim_close(sub),
+            SIM_OP_TIMER | SIM_OP_FUTEX | SIM_OP_NET_LISTEN | SIM_OP_NET_SOCKOPT => self.forward_to_base(
+                sub,
+            ),
+            _ => self.forward_to_base(sub),
+        }
+    }
+
+    /| Forwards `sub` to the underlying `cx.async.SimReactor` and synchronizes virtual clocks.
+    @std_cap_boundary(clears: [unsafe_op])
+    fn forward_to_base(&mut self, sub: &IoSubmission, /): i64 {
+        self.base.advance_to(self.monotonic_ns);
+        let base_reactor: Reactor = self.base.as_reactor();
+        let base_ctx: ReactorCtx = self.base.as_reactor_ctx();
+        let base_vt = base_reactor.vtable as *SimWorldReactorVTable;
+        if base_vt.is_null() {
+            return SIM_UNHANDLED_SENTINEL;
+        }
+        let submit_opt = unsafe {
+            base_vt.*.submit_io
+        };
+        var rc: i64 = SIM_UNHANDLED_SENTINEL;
+        if submit_opt is .Some(submit_fn) {
+            rc = submit_fn(base_ctx.state, &raw sub.*);
+        }
+        let base_mono: u64 = self.base.monotonic_ns();
+        if base_mono > self.monotonic_ns {
+            let delta: u64 = base_mono -% self.monotonic_ns;
+            self.monotonic_ns = base_mono;
+            self.wall_ns +|= delta;
+        }
+        rc
+    }
+
+    /| Handles `SIM_OP_ENV_OP` (`SimEnvSubOp` / `SimEnvPayload` / `SimEnvKvPair`) inside `SimWorld`.
+    @std_cap_boundary(clears: [unsafe_op])
+    fn handle_sim_env_op(&mut self, sub: &IoSubmission, /): i64 {
+        let pay_ptr = sub.buf_ptr as *mut SimEnvPayload;
+        if pay_ptr.is_null() {
+            return SIM_FAULT_EIO;
+        }
+        enter_alloc_exempt();
+        defer exit_alloc_exempt();
+        let payload: &mut SimEnvPayload = unsafe {
+            &mut pay_ptr.*
+        };
+        if sub.flags == (SimEnvSubOp.Args as u8) {
+            payload.out_items_ptr = 0 as *SimEnvSlice;
+            payload.out_count = 0_usize;
+            return 0_i64;
+        }
+        if sub.flags == (SimEnvSubOp.GetVar as u8) {
+            let key_bytes: &[u8] = raw_bytes_view(payload.in_primary.ptr, payload.in_primary.len);
+            let entries: &[SimEnvEntry] = self.env_vars.as_slice();
+            var i: usize = 0;
+            while i < entries.len() {
+                if entries[i].key.as_bytes() == key_bytes {
+                    let val_bytes: &[u8] = entries[i].val.as_bytes();
+                    payload.out_slice = SimEnvSlice {
+                        ptr: val_bytes.as_ptr(),
+                        len: val_bytes.len(),
+                    };
+                    return 1_i64;
+                }
+                i += 1;
+            }
+            return SIM_FAULT_ENOENT;
+        }
+        if sub.flags == (SimEnvSubOp.SetVar as u8) {
+            let key_bytes: &[u8] = raw_bytes_view(payload.in_primary.ptr, payload.in_primary.len);
+            let val_bytes: &[u8] = raw_bytes_view(
+                payload.in_secondary.ptr,
+                payload.in_secondary.len,
+            );
+            let key_str: str = str_from_valid_utf8(key_bytes) orelse return SIM_FAULT_EIO;
+            let val_str: str = str_from_valid_utf8(val_bytes) orelse return SIM_FAULT_EIO;
+            let entries_mut: &mut [SimEnvEntry] = self.env_vars.as_mut_slice();
+            var i: usize = 0;
+            while i < entries_mut.len() {
+                if entries_mut[i].key.as_str() == key_str {
+                    entries_mut[i].val.clear();
+                    entries_mut[i].val.push_str(val_str);
+                    return 0_i64;
+                }
+                i += 1;
+            }
+            var k_owned = String.with_capacity(key_str.len());
+            k_owned.push_str(key_str);
+            var v_owned = String.with_capacity(val_str.len());
+            v_owned.push_str(val_str);
+            self.env_vars.push(SimEnvEntry { key: own k_owned, val: own v_owned });
+            return 0_i64;
+        }
+        if sub.flags == (SimEnvSubOp.RemoveVar as u8) {
+            let key_bytes: &[u8] = raw_bytes_view(payload.in_primary.ptr, payload.in_primary.len);
+            let entries_view: &[SimEnvEntry] = self.env_vars.as_slice();
+            var found_idx: usize? = .None;
+            var i: usize = 0;
+            while i < entries_view.len() {
+                if entries_view[i].key.as_bytes() == key_bytes {
+                    found_idx = .Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            if found_idx is .Some(rm_idx) {
+                _ = self.env_vars.remove(rm_idx);
+            }
+            return 0_i64;
+        }
+        if sub.flags == (SimEnvSubOp.ListVars as u8) {
+            self.env_kv_scratch.clear();
+            let entries: &[SimEnvEntry] = self.env_vars.as_slice();
+            var i: usize = 0;
+            while i < entries.len() {
+                let kb: &[u8] = entries[i].key.as_bytes();
+                let vb: &[u8] = entries[i].val.as_bytes();
+                self.env_kv_scratch.push(
+                    SimEnvKvPair {
+                        key: SimEnvSlice { ptr: kb.as_ptr(), len: kb.len() },
+                        val: SimEnvSlice { ptr: vb.as_ptr(), len: vb.len() },
+                    },
+                );
+                i += 1;
+            }
+            let kv_slice: &[SimEnvKvPair] = self.env_kv_scratch.as_slice();
+            payload.out_pairs_ptr = kv_slice.as_ptr();
+            payload.out_count = kv_slice.len();
+            return 0_i64;
+        }
+        if sub.flags == (SimEnvSubOp.CurrentDir as u8)
+            or sub.flags == (SimEnvSubOp.CurrentExe as u8)
+            or sub.flags == (SimEnvSubOp.TempDir as u8)
+            or sub.flags == (SimEnvSubOp.HomeDir as u8)
+            or sub.flags == (SimEnvSubOp.CacheDir as u8)
+            or sub.flags == (SimEnvSubOp.ConfigDir as u8)
+            or sub.flags == (SimEnvSubOp.DataLocalDir as u8) {
+            let cwd_bytes: &[u8] = self.env_cwd.as_bytes();
+            payload.out_slice = SimEnvSlice {
+                ptr: cwd_bytes.as_ptr(),
+                len: cwd_bytes.len(),
+            };
+            return 1_i64;
+        }
+        if sub.flags == (SimEnvSubOp.SetCurrentDir as u8) {
+            let dir_bytes: &[u8] = raw_bytes_view(payload.in_primary.ptr, payload.in_primary.len);
+            if str_from_valid_utf8(dir_bytes) is .Some(dir_str) {
+                self.env_cwd.clear();
+                self.env_cwd.push_str(dir_str);
+                return 0_i64;
+            }
+            return SIM_FAULT_EIO;
+        }
+        if sub.flags == (SimEnvSubOp.ProcessId as u8) {
+            return 4_242_i64;
+        }
+        SIM_UNHANDLED_SENTINEL
+    }
+
+    /| Finds an existing `SimVfsInode` index for `path_bytes` (including deleted slots when `include_deleted`).
+    fn find_vfs_inode(&self, path_bytes: &[u8], include_deleted: bool, /): usize? {
+        let slice: &[SimVfsInode] = self.vfs_inodes.as_slice();
+        var i: usize = 0;
+        while i < slice.len() {
+            if slice[i].path.as_bytes() == path_bytes
+                and (include_deleted or not slice[i].is_deleted) {
+                return .Some(i);
+            }
+            i += 1;
+        }
+        .None
+    }
+
+    /| Ensures an active `SimVfsInode` exists for `path_str` and returns its index.
+    fn get_or_create_vfs_inode(&mut self, path_str: str, is_synced: bool, /): usize {
+        if self.find_vfs_inode(path_str.as_bytes(), true) is .Some(existing_idx) {
+            let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+            if existing_idx < inodes_mut.len() and inodes_mut[existing_idx].is_deleted {
+                inodes_mut[existing_idx].synced_bytes.clear();
+                inodes_mut[existing_idx].unflushed_page_cache.clear();
+                inodes_mut[existing_idx].is_synced_created = is_synced;
+                inodes_mut[existing_idx].has_unflushed = not is_synced;
+                inodes_mut[existing_idx].is_deleted = false;
+            }
+            return existing_idx;
+        }
+        let new_idx: usize = self.vfs_inodes.len();
+        var owned_path = String.new();
+        owned_path.push_str(path_str);
+        self.vfs_inodes.push(
+            SimVfsInode {
+                path: own owned_path,
+                synced_bytes: Vec[u8].new(),
+                unflushed_page_cache: Vec[u8].new(),
+                is_synced_created: is_synced,
+                has_unflushed: not is_synced,
+                is_deleted: false,
+            },
+        );
+        new_idx
+    }
+
+    /| Allocates a virtual `SimVfs` file descriptor (`SIM_VFS_FD_BASE + slot`) for `inode_idx`.
+    fn alloc_vfs_fd(
+        &mut self,
+        inode_idx: usize,
+        is_append: bool,
+        is_staged_atomic: bool,
+        dst_str: str,
+        /,
+    ): i64 {
+        let slot_idx: usize = self.vfs_fds.len();
+        var dst_owned = String.new();
+        dst_owned.push_str(dst_str);
+        var init_cursor: u64 = 0;
+        if is_append {
+            let inodes: &[SimVfsInode] = self.vfs_inodes.as_slice();
+            if inode_idx < inodes.len() {
+                init_cursor = inodes[inode_idx].unflushed_page_cache.len() as u64;
+            }
+        }
+        self.vfs_fds.push(
+            SimVfsOpenFd {
+                inode_idx,
+                cursor: init_cursor,
+                staged_dst_path: own dst_owned,
+                is_open: true,
+                is_append,
+                is_staged_atomic,
+            },
+        );
+        (SIM_VFS_FD_BASE + (slot_idx as i32)) as i64
+    }
+
+    /| Handles `SIM_OP_FS_OPEN` and `SIM_OP_FS_OP_BENEATH` against `SimVfs`.
+    @std_cap_boundary(clears: [unsafe_op])
+    fn handle_sim_fs_open(&mut self, sub: &IoSubmission, /): i64 {
+        if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+            return SIM_FAULT_EIO;
+        }
+        let req_ptr = sub.buf_ptr as *SimFsPathReq;
+        if req_ptr.is_null() {
+            return SIM_FAULT_EIO;
+        }
+        let req: SimFsPathReq = unsafe {
+            req_ptr.*
+        };
+        let path_bytes: &[u8] = raw_bytes_view(req.path_ptr, req.path_len);
+        let path_str: str = str_from_valid_utf8(path_bytes) orelse return SIM_FAULT_EIO;
+        let flags: u32 = req.aux_flags;
+        let is_append: bool = (flags & 0x04_u32) != 0_u32;
+        let is_create: bool = (flags & 0x08_u32) != 0_u32 or (flags & 0x10_u32) != 0_u32;
+        let is_truncate: bool = (flags & 0x20_u32) != 0_u32;
+
+        let inode_idx: usize = if self.find_vfs_inode(path_bytes, false) is .Some(found_idx) {
+            if is_truncate {
+                let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+                if found_idx < inodes_mut.len() {
+                    inodes_mut[found_idx].unflushed_page_cache.clear();
+                    inodes_mut[found_idx].has_unflushed = true;
+                }
+            }
+            found_idx
+        } else if is_create {
+            self.get_or_create_vfs_inode(path_str, false)
+        } else {
+            return SIM_FAULT_ENOENT;
+        };
+        self.alloc_vfs_fd(inode_idx, is_append, false, "")
+    }
+
+    /| Handles `SIM_OP_FS_RW` with partial `1..len` read/write slicing and `EIO`/`ENOSPC` injection.
+    @std_cap_boundary(clears: [unsafe_op])
+    fn handle_sim_fs_rw(&mut self, sub: &IoSubmission, /): i64 {
+        let raw_slot: i32 = sub.fd_or_handle - SIM_VFS_FD_BASE;
+        if raw_slot < 0 {
+            return SIM_FAULT_EBADF;
+        }
+        let fd_slot = raw_slot as usize;
+        var inode_idx: usize = 0;
+        var fd_cursor: usize = 0;
+        var is_append = false;
+        {
+            let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
+            if fd_slot >= fds_view.len() {
+                return SIM_FAULT_EBADF;
+            }
+            if not fds_view[fd_slot].is_open {
+                return SIM_FAULT_EBADF;
+            }
+            inode_idx = fds_view[fd_slot].inode_idx;
+            fd_cursor = fds_view[fd_slot].cursor as usize;
+            is_append = fds_view[fd_slot].is_append;
+        }
+        if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+            if (sub.flags == 1_u8 or sub.flags == 3_u8) and self.prng.hit_ppm(500_000_u32) {
+                return SIM_FAULT_ENOSPC;
+            }
+            return SIM_FAULT_EIO;
+        }
+        if inode_idx >= self.vfs_inodes.len() {
+            return SIM_FAULT_EBADF;
+        }
+
+        // `flags == 5`; `File.set_len(size)`:
+        if sub.flags == 5_u8 {
+            if sub.offset_or_ns > (MAX_SIM_VFS_FILE_BYTES as u64) {
+                return SIM_FAULT_ENOSPC;
+            }
+            let target_len = sub.offset_or_ns as usize;
+            if target_len > MAX_SIM_VFS_FILE_BYTES {
+                return SIM_FAULT_ENOSPC;
+            }
+            let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+            if inode_idx < inodes_mut.len() {
+                let cache_vec: &mut Vec[u8] = &mut inodes_mut[inode_idx].unflushed_page_cache;
+                if target_len > cache_vec.len() {
+                    cache_vec.reserve(target_len - cache_vec.len());
+                }
+                while cache_vec.len() > target_len {
+                    _ = cache_vec.pop();
+                }
+                while cache_vec.len() < target_len {
+                    cache_vec.push(0_u8);
+                }
+                inodes_mut[inode_idx].has_unflushed = true;
+            }
+            return 0_i64;
+        }
+
+        let req_len = sub.buf_len as usize;
+        if req_len == 0_usize {
+            return 0_i64;
+        }
+        var eff_len: usize = req_len;
+        if eff_len > 1_usize
+            and self.vfs_partial_rw_ppm > 0_u32
+            and self.prng.hit_ppm(self.vfs_partial_rw_ppm) {
+            eff_len = (self.prng.next_range(eff_len as u64) as usize) +% 1_usize;
+            if eff_len > req_len {
+                eff_len = req_len;
+            }
+        }
+
+        // Read (`0` sequential, `2` positional `pread`):
+        if sub.flags == 0_u8 or sub.flags == 2_u8 {
+            if sub.flags == 2_u8 and sub.offset_or_ns > (MAX_SIM_VFS_FILE_BYTES as u64) {
+                return 0_i64;
+            }
+            let start_off: usize = if sub.flags == 2_u8 => sub.offset_or_ns as usize else fd_cursor;
+            let inodes_ref: &[SimVfsInode] = self.vfs_inodes.as_slice();
+            if inode_idx >= inodes_ref.len() {
+                return SIM_FAULT_EBADF;
+            }
+            let data_slice: &[u8] = inodes_ref[inode_idx].unflushed_page_cache.as_slice();
+            if start_off >= data_slice.len() {
+                return 0_i64;
+            }
+            let avail: usize = data_slice.len() -% start_off;
+            let to_copy: usize = if avail < eff_len => avail else eff_len;
+            if not sub.buf_ptr.is_null() and (start_off +% to_copy) <= data_slice.len() {
+                unsafe {
+                    @memcpy(
+                        sub.buf_ptr as *mut opaque,
+                        data_slice.as_ptr().add(start_off) as *opaque,
+                        to_copy,
+                    );
+                }
+            }
+            if sub.flags == 0_u8 {
+                let fds_mut: &mut [SimVfsOpenFd] = self.vfs_fds.as_mut_slice();
+                if fd_slot < fds_mut.len() {
+                    fds_mut[fd_slot].cursor = (start_off +% to_copy) as u64;
+                }
+            }
+            return to_copy as i64;
+        }
+
+        // Write (`1` sequential, `3` positional `pwrite`):
+        let src_bytes: &[u8] = raw_bytes_view(sub.buf_ptr as *u8, eff_len);
+        var cur_len: usize = 0;
+        {
+            let inodes_ref: &[SimVfsInode] = self.vfs_inodes.as_slice();
+            if inode_idx < inodes_ref.len() {
+                cur_len = inodes_ref[inode_idx].unflushed_page_cache.len();
+            }
+        }
+        if sub.flags == 3_u8 and sub.offset_or_ns > (MAX_SIM_VFS_FILE_BYTES as u64) {
+            return SIM_FAULT_ENOSPC;
+        }
+        let write_off: usize = if sub.flags == 3_u8 => sub.offset_or_ns as usize
+            else if is_append => cur_len
+            else fd_cursor;
+        if write_off > MAX_SIM_VFS_FILE_BYTES
+            or src_bytes.len() > MAX_SIM_VFS_FILE_BYTES - write_off {
+            return SIM_FAULT_ENOSPC;
+        }
+        let end_off: usize = write_off + src_bytes.len();
+        {
+            let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+            if inode_idx < inodes_mut.len() {
+                let page_vec: &mut Vec[u8] = &mut inodes_mut[inode_idx].unflushed_page_cache;
+                if end_off > page_vec.len() {
+                    page_vec.reserve(end_off - page_vec.len());
+                }
+                while page_vec.len() < end_off {
+                    page_vec.push(0_u8);
+                }
+                let page_slice: &mut [u8] = page_vec.as_mut_slice();
+                var k: usize = 0;
+                while k < src_bytes.len() {
+                    let dst_i: usize = write_off + k;
+                    if dst_i < page_slice.len() {
+                        page_slice[dst_i] = src_bytes[k];
+                    }
+                    k += 1;
+                }
+                inodes_mut[inode_idx].has_unflushed = true;
+            }
+        }
+        if sub.flags == 1_u8 {
+            let fds_mut: &mut [SimVfsOpenFd] = self.vfs_fds.as_mut_slice();
+            if fd_slot < fds_mut.len() {
+                fds_mut[fd_slot].cursor = end_off as u64;
+            }
+        }
+        src_bytes.len() as i64
+    }
+
+    /| Handles `SIM_OP_FS_SEEK` (`0 = Start`, `1 = Current`, `2 = End`) on `SimVfs` descriptors.
+    fn handle_sim_fs_seek(&mut self, sub: &IoSubmission, /): i64 {
+        let raw_slot: i32 = sub.fd_or_handle - SIM_VFS_FD_BASE;
+        if raw_slot < 0 {
+            return SIM_FAULT_EBADF;
+        }
+        let fd_slot = raw_slot as usize;
+        var inode_idx: usize = 0;
+        var cur_pos: i64 = 0;
+        {
+            let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
+            if fd_slot >= fds_view.len() {
+                return SIM_FAULT_EBADF;
+            }
+            if not fds_view[fd_slot].is_open {
+                return SIM_FAULT_EBADF;
+            }
+            inode_idx = fds_view[fd_slot].inode_idx;
+            cur_pos = fds_view[fd_slot].cursor as i64;
+        }
+        var file_len: i64 = 0;
+        {
+            let inodes_view: &[SimVfsInode] = self.vfs_inodes.as_slice();
+            if inode_idx < inodes_view.len() {
+                file_len = inodes_view[inode_idx].unflushed_page_cache.len() as i64;
+            }
+        }
+        let next_pos: i64 = match sub.flags {
+            0_u8 => sub.offset_or_ns as i64,
+            1_u8 => cur_pos +% @bit_cast[i64](sub.offset_or_ns),
+            _ => file_len +% @bit_cast[i64](sub.offset_or_ns),
+        };
+        if next_pos < 0_i64 {
+            return SIM_FAULT_EIO;
+        }
+        let fds_mut: &mut [SimVfsOpenFd] = self.vfs_fds.as_mut_slice();
+        if fd_slot < fds_mut.len() {
+            fds_mut[fd_slot].cursor = next_pos as u64;
+        }
+        next_pos
+    }
+
+    /| Handles `SIM_OP_FS_SYNC`: commits `unflushed_page_cache → synced_bytes` when `mode >= CrashSafe`.
+    fn handle_sim_fs_sync(&mut self, sub: &IoSubmission, /): i64 {
+        if sub.fd_or_handle < 0 {
+            return SIM_FAULT_EBADF;
+        }
+        let raw_slot: i32 = sub.fd_or_handle - SIM_VFS_FD_BASE;
+        if raw_slot < 0 {
+            if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+                return SIM_FAULT_EIO;
+            }
+            return 0_i64;
+        }
+        let fd_slot = raw_slot as usize;
+        var inode_idx: usize = 0;
+        {
+            let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
+            if fd_slot >= fds_view.len() {
+                return SIM_FAULT_EBADF;
+            }
+            if not fds_view[fd_slot].is_open {
+                return SIM_FAULT_EBADF;
+            }
+            inode_idx = fds_view[fd_slot].inode_idx;
+        }
+        if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+            return SIM_FAULT_EIO;
+        }
+        if sub.flags >= 1_u8 {
+            let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+            if inode_idx < inodes_mut.len() {
+                inodes_mut[inode_idx].synced_bytes.clear();
+                inodes_mut[inode_idx]
+                    .synced_bytes
+                    .extend_from_slice(
+                        inodes_mut[inode_idx].unflushed_page_cache.as_slice(),
+                    );
+                inodes_mut[inode_idx].is_synced_created = true;
+                inodes_mut[inode_idx].has_unflushed = false;
+            }
+        }
+        0_i64
+    }
+
+    /| Handles `SIM_OP_FS_STAT` on `SimVfs` descriptors, populating `Metadata.size`.
+    @std_cap_boundary(clears: [unsafe_op])
+    fn handle_sim_fs_stat(&mut self, sub: &IoSubmission, /): i64 {
+        let raw_slot: i32 = sub.fd_or_handle - SIM_VFS_FD_BASE;
+        if raw_slot < 0 {
+            return SIM_FAULT_EBADF;
+        }
+        let fd_slot = raw_slot as usize;
+        var inode_idx: usize = 0;
+        {
+            let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
+            if fd_slot >= fds_view.len() {
+                return SIM_FAULT_EBADF;
+            }
+            if not fds_view[fd_slot].is_open {
+                return SIM_FAULT_EBADF;
+            }
+            inode_idx = fds_view[fd_slot].inode_idx;
+        }
+        let inodes_view: &[SimVfsInode] = self.vfs_inodes.as_slice();
+        if inode_idx >= inodes_view.len() {
+            return SIM_FAULT_EBADF;
+        }
+        if sub.flags == 0_u8 and (sub.buf_len as usize) >= @size_of[Metadata]() {
+            let meta_ptr = sub.buf_ptr as *mut Metadata;
+            if not meta_ptr.is_null() {
+                let size_val = inodes_view[inode_idx].unflushed_page_cache.len() as u64;
+                unsafe {
+                    meta_ptr.*.size = size_val;
+                    meta_ptr.*.inode_or_file_id = (inode_idx +% 1_usize) as u64;
+                }
+            }
+        }
+        0_i64
+    }
+
+    /| Closes a `SimVfs` or `SimReactor` descriptor on `SIM_OP_FS_CLOSE`.
+    fn handle_sim_fs_close(&mut self, fd_val: i32, /): i64 {
+        if fd_val >= SIM_VFS_FD_BASE {
+            let fd_slot = (fd_val - SIM_VFS_FD_BASE) as usize;
+            {
+                let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
+                if fd_slot >= fds_view.len() {
+                    return SIM_FAULT_EBADF;
+                }
+                if not fds_view[fd_slot].is_open {
+                    return SIM_FAULT_EBADF;
+                }
+            }
+            let fds_mut: &mut [SimVfsOpenFd] = self.vfs_fds.as_mut_slice();
+            if fd_slot < fds_mut.len() {
+                fds_mut[fd_slot].is_open = false;
+            }
+            return 0_i64;
+        }
+        let close_sub = IoSubmission {
+            kind: SIM_OP_FS_CLOSE,
+            flags: 0_u8,
+            worker_id: 0_u16,
+            fd_or_handle: fd_val,
+            offset_or_ns: 0_u64,
+            buf_ptr: @default_init[*mut u8](),
+            buf_len: 0_u32,
+            slot_index: 0_u32,
+        };
+        self.forward_to_base(&close_sub)
+    }
+
+    /| Handles `SIM_OP_FS_RENAME_ATOMIC` (`StagedAtomicFile.create`, `.publish`, `.abort`).
+    @std_cap_boundary(clears: [unsafe_op])
+    fn handle_sim_fs_rename_atomic(&mut self, sub: &IoSubmission, /): i64 {
+        // `flags == 0`; `StagedAtomicFile.create`:
+        if sub.flags == 0_u8 {
+            if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+                return SIM_FAULT_EIO;
+            }
+            let req_ptr = sub.buf_ptr as *SimFsPathReq;
+            if req_ptr.is_null() {
+                return SIM_FAULT_EIO;
+            }
+            let req: SimFsPathReq = unsafe {
+                req_ptr.*
+            };
+            let dst_bytes: &[u8] = raw_bytes_view(req.dst_ptr, req.dst_len);
+            let dst_str: str = str_from_valid_utf8(dst_bytes) orelse return SIM_FAULT_EIO;
+            let tmp_name = String.fmt(f"{dst_str}.__sim_tmp_{self.vfs_fds.len()}");
+            let tmp_inode: usize = self.get_or_create_vfs_inode(tmp_name.as_str(), false);
+            return self.alloc_vfs_fd(tmp_inode, false, true, dst_str);
+        }
+        // `flags == 1`; `StagedAtomicFile.publish`:
+        if sub.flags == 1_u8 {
+            let raw_slot: i32 = sub.fd_or_handle - SIM_VFS_FD_BASE;
+            if raw_slot < 0 {
+                return SIM_FAULT_EBADF;
+            }
+            let fd_slot = raw_slot as usize;
+            let req_ptr = sub.buf_ptr as *SimFsPathReq;
+            var durability_mode = 1_u32;
+            if not req_ptr.is_null() {
+                durability_mode = unsafe {
+                    req_ptr.*.aux_flags
+                };
+            }
+            var src_inode: usize = 0;
+            var dst_copy = String.new();
+            {
+                let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
+                if fd_slot >= fds_view.len() {
+                    return SIM_FAULT_EBADF;
+                }
+                if not fds_view[fd_slot].is_open {
+                    return SIM_FAULT_EBADF;
+                }
+                src_inode = fds_view[fd_slot].inode_idx;
+                dst_copy.push_str(fds_view[fd_slot].staged_dst_path.as_str());
+            }
+            if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+                return SIM_FAULT_EIO;
+            }
+            {
+                let fds_mut: &mut [SimVfsOpenFd] = self.vfs_fds.as_mut_slice();
+                if fd_slot < fds_mut.len() {
+                    fds_mut[fd_slot].is_open = false;
+                }
+            }
+            var staged_payload = Vec[u8].new();
+            {
+                let inodes_view: &[SimVfsInode] = self.vfs_inodes.as_slice();
+                if src_inode < inodes_view.len() {
+                    staged_payload.extend_from_slice(
+                        inodes_view[src_inode].unflushed_page_cache.as_slice(),
+                    );
+                }
+            }
+            {
+                let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+                if src_inode < inodes_mut.len() {
+                    inodes_mut[src_inode].is_deleted = true;
+                }
+            }
+            let is_durable: bool = durability_mode >= 1_u32;
+            let dst_inode: usize = self.get_or_create_vfs_inode(dst_copy.as_str(), is_durable);
+            let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+            if dst_inode < inodes_mut.len() {
+                inodes_mut[dst_inode].unflushed_page_cache.clear();
+                inodes_mut[dst_inode]
+                    .unflushed_page_cache
+                    .extend_from_slice(staged_payload.as_slice());
+                if is_durable {
+                    inodes_mut[dst_inode].synced_bytes.clear();
+                    inodes_mut[dst_inode]
+                        .synced_bytes
+                        .extend_from_slice(staged_payload.as_slice());
+                    inodes_mut[dst_inode].is_synced_created = true;
+                    inodes_mut[dst_inode].has_unflushed = false;
+                } else {
+                    inodes_mut[dst_inode].has_unflushed = true;
+                }
+            }
+            return 0_i64;
+        }
+        // `flags == 2`; `StagedAtomicFile.abort`:
+        if sub.flags == 2_u8 {
+            let raw_slot: i32 = sub.fd_or_handle - SIM_VFS_FD_BASE;
+            if raw_slot < 0 {
+                return SIM_FAULT_EBADF;
+            }
+            let fd_slot = raw_slot as usize;
+            var rm_inode: usize = 0;
+            {
+                let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
+                if fd_slot >= fds_view.len() {
+                    return SIM_FAULT_EBADF;
+                }
+                if not fds_view[fd_slot].is_open {
+                    return SIM_FAULT_EBADF;
+                }
+                rm_inode = fds_view[fd_slot].inode_idx;
+            }
+            {
+                let fds_mut: &mut [SimVfsOpenFd] = self.vfs_fds.as_mut_slice();
+                if fd_slot < fds_mut.len() {
+                    fds_mut[fd_slot].is_open = false;
+                }
+            }
+            let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+            if rm_inode < inodes_mut.len() {
+                inodes_mut[rm_inode].is_deleted = true;
+            }
+            return 0_i64;
+        }
+        if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
+            return SIM_FAULT_EIO;
+        }
+        0_i64
+    }
+
+    /| Handles `SIM_OP_FS_RESOLVE` by returning normalized virtual path bytes.
+    @std_cap_boundary(clears: [unsafe_op])
+    fn handle_sim_fs_resolve(&mut self, sub: &IoSubmission, /): i64 {
+        let req_ptr = sub.buf_ptr as *mut SimFsResolveReq;
+        if req_ptr.is_null() {
+            return SIM_FAULT_EIO;
+        }
+        let req: &mut SimFsResolveReq = unsafe {
+            &mut req_ptr.*
+        };
+        let in_bytes: &[u8] = raw_bytes_view(req.path_ptr, req.path_len);
+        req.written_len = copy_bytes_to_raw(req.out_ptr, req.out_cap, in_bytes);
+        0_i64
+    }
+
+    /| Handles `SIM_OP_FS_MMAP` by returning a borrowed slice into the inode's page cache.
+    @std_cap_boundary(clears: [unsafe_op])
+    fn handle_sim_fs_mmap(&mut self, sub: &IoSubmission, /): i64 {
+        let raw_slot: i32 = sub.fd_or_handle - SIM_VFS_FD_BASE;
+        if raw_slot < 0 {
+            return SIM_FAULT_EBADF;
+        }
+        let fd_slot = raw_slot as usize;
+        var inode_idx: usize = 0;
+        {
+            let fds_view: &[SimVfsOpenFd] = self.vfs_fds.as_slice();
+            if fd_slot >= fds_view.len() {
+                return SIM_FAULT_EBADF;
+            }
+            if not fds_view[fd_slot].is_open {
+                return SIM_FAULT_EBADF;
+            }
+            inode_idx = fds_view[fd_slot].inode_idx;
+        }
+        let inodes_view: &[SimVfsInode] = self.vfs_inodes.as_slice();
+        if inode_idx >= inodes_view.len() {
+            return SIM_FAULT_EBADF;
+        }
+        let req_ptr = sub.buf_ptr as *mut SimFsMmapReq;
+        if not req_ptr.is_null() {
+            let bytes: &[u8] = inodes_view[inode_idx].unflushed_page_cache.as_slice();
+            unsafe {
+                req_ptr.*.mapped_ptr = bytes.as_ptr();
+                req_ptr.*.mapped_len = bytes.len();
+            }
+        }
+        0_i64
+    }
+
+    /| Rollback operation executed by `crash_remount_vfs`: discards all unsynced `SimVfs` writes.
+    pub fn crash_remount(&mut self) {
+        enter_alloc_exempt();
+        defer exit_alloc_exempt();
+        let fds_mut: &mut [SimVfsOpenFd] = self.vfs_fds.as_mut_slice();
+        var fd_i: usize = 0;
+        while fd_i < fds_mut.len() {
+            fds_mut[fd_i].is_open = false;
+            fd_i += 1;
+        }
+        let inodes_mut: &mut [SimVfsInode] = self.vfs_inodes.as_mut_slice();
+        var idx: usize = 0;
+        while idx < inodes_mut.len() {
+            if not inodes_mut[idx].is_synced_created {
+                inodes_mut[idx].unflushed_page_cache.clear();
+                inodes_mut[idx].is_deleted = true;
+                inodes_mut[idx].has_unflushed = false;
+            } else if inodes_mut[idx].has_unflushed {
+                inodes_mut[idx].unflushed_page_cache.clear();
+                inodes_mut[idx]
+                    .unflushed_page_cache
+                    .extend_from_slice(
+                        inodes_mut[idx].synced_bytes.as_slice(),
+                    );
+                inodes_mut[idx].has_unflushed = false;
+            }
+            idx += 1;
+        }
+        self.fold_digest(0xC2A5_4000_u64, self.vfs_inodes.len() as u64, 0_u64);
+    }
+
+    /| Handles `SIM_OP_NET_SOCKET`, assigning an ephemeral virtual port (`40_000 + fd`).
+    fn handle_sim_net_socket(&mut self, sub: &IoSubmission, /): i64 {
+        let fd_rc: i64 = self.forward_to_base(sub);
+        if fd_rc >= 0_i64 {
+            let fd_idx = fd_rc as usize;
+            while self.net_sockets.len() <= fd_idx {
+                self.net_sockets.push(SimSocketMeta { .. });
+            }
+            let socks_mut: &mut [SimSocketMeta] = self.net_sockets.as_mut_slice();
+            if fd_idx < socks_mut.len() {
+                socks_mut[fd_idx] = SimSocketMeta {
+                    local_port: (40_000_usize +% (fd_idx & 16_383_usize)) as u16,
+                    peer_port: 0_u16,
+                    is_open: true,
+                };
+            }
+        }
+        fd_rc
+    }
+
+    /| Records explicit virtual port binding on `SIM_OP_NET_BIND` (`offset_or_ns` carries port when non-zero).
+    fn handle_sim_net_bind(&mut self, sub: &IoSubmission, /): i64 {
+        if sub.fd_or_handle >= 0 {
+            let fd_idx = sub.fd_or_handle as usize;
+            let socks_mut: &mut [SimSocketMeta] = self.net_sockets.as_mut_slice();
+            if fd_idx < socks_mut.len() and sub.offset_or_ns != 0_u64 {
+                socks_mut[fd_idx].local_port = (sub.offset_or_ns & 0xFFFF_u64) as u16;
+            }
+        }
+        0_i64
+    }
+
+    /| Connects two simulated sockets while checking `SimNet` one-way partitions and latency.
+    fn handle_sim_net_connect(&mut self, sub: &IoSubmission, /): i64 {
+        let client_fd: i32 = sub.fd_or_handle;
+        let server_fd = sub.slot_index as i32;
+        if client_fd >= 0 and server_fd >= 0 {
+            let c_idx = client_fd as usize;
+            let s_idx = server_fd as usize;
+            let socks_ref: &[SimSocketMeta] = self.net_sockets.as_slice();
+            if c_idx < socks_ref.len() and s_idx < socks_ref.len() {
+                let from_p: u16 = socks_ref[c_idx].local_port;
+                let to_p: u16 = socks_ref[s_idx].local_port;
+                if self.is_net_partitioned(from_p, to_p) {
+                    return SIM_FAULT_ETIMEDOUT;
+                }
+                let socks_mut: &mut [SimSocketMeta] = self.net_sockets.as_mut_slice();
+                if c_idx < socks_mut.len() and s_idx < socks_mut.len() {
+                    socks_mut[c_idx].peer_port = to_p;
+                    socks_mut[s_idx].peer_port = from_p;
+                }
+            }
+        }
+        self.apply_net_link_delay();
+        self.forward_to_base(sub)
+    }
+
+    /| Applies `SimNet` partition, packet-drop, and link-jitter policies before writing to `SimReactor`.
+    fn handle_sim_net_or_pipe_write(&mut self, sub: &IoSubmission, /): i64 {
+        if sub.fd_or_handle >= 0 {
+            let fd_idx = sub.fd_or_handle as usize;
+            let socks_ref: &[SimSocketMeta] = self.net_sockets.as_slice();
+            if fd_idx < socks_ref.len() and socks_ref[fd_idx].is_open {
+                let from_p: u16 = socks_ref[fd_idx].local_port;
+                let to_p: u16 = socks_ref[fd_idx].peer_port;
+                if self.is_net_partitioned(from_p, to_p) {
+                    return SIM_FAULT_ETIMEDOUT;
+                }
+                if self.net_drop_ppm > 0_u32 and self.prng.hit_ppm(self.net_drop_ppm) {
+                    return SIM_FAULT_ETIMEDOUT;
+                }
+                self.apply_net_link_delay();
+            }
+        }
+        self.forward_to_base(sub)
+    }
+
+    /| Applies `SimNet` reverse-link partition checks on socket reads before delegating to `SimReactor`.
+    fn handle_sim_net_or_pipe_read(&mut self, sub: &IoSubmission, /): i64 {
+        if sub.fd_or_handle >= 0 {
+            let fd_idx = sub.fd_or_handle as usize;
+            let socks_ref: &[SimSocketMeta] = self.net_sockets.as_slice();
+            if fd_idx < socks_ref.len() and socks_ref[fd_idx].is_open {
+                let peer_p: u16 = socks_ref[fd_idx].peer_port;
+                let local_p: u16 = socks_ref[fd_idx].local_port;
+                if peer_p != 0_u16 and self.is_net_partitioned(peer_p, local_p) {
+                    return SIM_FAULT_ETIMEDOUT;
+                }
+                self.apply_net_link_delay();
+            }
+        }
+        self.forward_to_base(sub)
+    }
+
+    /| Marks simulated socket or pipe closed on `SIM_OP_CLOSE`.
+    fn handle_sim_close(&mut self, sub: &IoSubmission, /): i64 {
+        if sub.fd_or_handle >= SIM_VFS_FD_BASE {
+            return self.handle_sim_fs_close(sub.fd_or_handle);
+        }
+        if sub.fd_or_handle >= 0 {
+            let fd_idx = sub.fd_or_handle as usize;
+            let socks_mut: &mut [SimSocketMeta] = self.net_sockets.as_mut_slice();
+            if fd_idx < socks_mut.len() {
+                socks_mut[fd_idx].is_open = false;
+            }
+        }
+        self.forward_to_base(sub)
+    }
+
+    /| Returns `true` when directed virtual link `(from_port → to_port)` is partitioned.
+    fn is_net_partitioned(&self, from_port: u16, to_port: u16, /): bool {
+        if from_port == 0_u16 or to_port == 0_u16 {
+            return false;
+        }
+        let parts: &[SimNetPartition] = self.net_partitions.as_slice();
+        var i: usize = 0;
+        while i < parts.len() {
+            if parts[i].from_port == from_port and parts[i].to_port == to_port {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /| Advances virtual time by a deterministic `SimPrng` jitter draw in `[net_delay_min_ns..=net_delay_max_ns]`.
+    fn apply_net_link_delay(&mut self) {
+        if self.net_delay_max_ns == 0_u64 {
+            return;
+        }
+        let min_ns: u64 = self.net_delay_min_ns;
+        let max_ns: u64 = if self.net_delay_max_ns < min_ns => min_ns else self.net_delay_max_ns;
+        let span_ns: u64 = (max_ns -% min_ns) +| 1_u64;
+        let jitter_ns: u64 = min_ns +| self.prng.next_range(span_ns);
+        self.monotonic_ns +|= jitter_ns;
+        self.wall_ns +|= jitter_ns;
+        self.base.advance_to(self.monotonic_ns);
+    }
+}
+
+/| Controlled fault-injection probe: two-phase `SimPrng` activation inside `SimWorld`, `false` outside `--sim`.
+@std_cap_boundary(clears: [unsafe_op, indirect_opaque, alloc, may_panic]) @no_alloc @no_panic
+pub fn should_buggify(*, prob_ppm: u32 = 250_000, loc: SourceLoc = @caller_location()): bool {
+    if prob_ppm == 0_u32 {
+        return false;
+    }
+    let reactor_slot = context.reactor;
+    let vt_raw: *opaque = unsafe {
+        (&raw reactor_slot as **opaque).*
+    };
+    if vt_raw.is_null() {
+        return false;
+    }
+    let vt_ptr = vt_raw as *SimWorldReactorVTable;
+    let gate_opt = unsafe {
+        vt_ptr.*.buggify_gate
+    };
+    if gate_opt is .Some(gate_cb) {
+        let ctx_slot = context.reactor_ctx;
+        let ctx_ptr: *mut opaque = unsafe {
+            (&raw ctx_slot as **mut opaque).*
+        };
+        return gate_cb(ctx_ptr, hash_buggify_loc(loc), prob_ppm);
+    }
+    false
+}
+
+/| Configures `SimVfs` `EIO`/`ENOSPC` and partial `1..len` read/write fault probabilities inside `SimWorld`.
+@std_cap_boundary(clears: [unsafe_op])
+pub fn set_vfs_fault_rate(io_err_ppm: u32, partial_rw_ppm: u32, /) {
+    let world_ptr: *mut SimWorld = active_sim_world_ptr();
+    if world_ptr.is_null() {
+        return;
+    }
+    let world: &mut SimWorld = unsafe {
+        &mut world_ptr.*
+    };
+    world.vfs_io_err_ppm = io_err_ppm;
+    world.vfs_partial_rw_ppm = partial_rw_ppm;
+    world.fold_digest(0x7F5F_A017_u64, io_err_ppm as u64, partial_rw_ppm as u64);
+}
+
+/| Simulates a power-loss crash + remount, discarding all `SimVfs` writes lacking `File.sync` / `write_atomic`.
+@std_cap_boundary(clears: [unsafe_op])
+pub fn crash_remount_vfs() {
+    let world_ptr: *mut SimWorld = active_sim_world_ptr();
+    if world_ptr.is_null() {
+        return;
+    }
+    let world: &mut SimWorld = unsafe {
+        &mut world_ptr.*
+    };
+    world.crash_remount();
+}
+
+/| Configures virtual network link latency jitter range and packet-drop rate (`ppm`) inside `SimWorld`.
+@std_cap_boundary(clears: [unsafe_op])
+pub fn set_net_link_policy(delay_range: (Duration, Duration), drop_ppm: u32, /) {
+    let world_ptr: *mut SimWorld = active_sim_world_ptr();
+    if world_ptr.is_null() {
+        return;
+    }
+    let world: &mut SimWorld = unsafe {
+        &mut world_ptr.*
+    };
+    let min_ns = delay_range.0.as_nanos() as u64;
+    let max_ns = delay_range.1.as_nanos() as u64;
+    world.net_delay_min_ns = min_ns;
+    world.net_delay_max_ns = if max_ns < min_ns => min_ns else max_ns;
+    world.net_drop_ppm = drop_ppm;
+    world.fold_digest(0x4E70_011C_u64, min_ns ^ max_ns, drop_ppm as u64);
+}
+
+/| Installs or removes a directed one-way network partition `(from_port → to_port)` inside `SimWorld`.
+@std_cap_boundary(clears: [unsafe_op])
+pub fn partition_net_oneway(from_port: u16, to_port: u16, blocked: bool, /) {
+    let world_ptr: *mut SimWorld = active_sim_world_ptr();
+    if world_ptr.is_null() {
+        return;
+    }
+    enter_alloc_exempt();
+    defer exit_alloc_exempt();
+    let world: &mut SimWorld = unsafe {
+        &mut world_ptr.*
+    };
+    let rule = SimNetPartition { from_port, to_port };
+    var found_idx: usize? = .None;
+    {
+        let parts_view: &[SimNetPartition] = world.net_partitions.as_slice();
+        var idx: usize = 0;
+        while idx < parts_view.len() {
+            if parts_view[idx] == rule {
+                found_idx = .Some(idx);
+                break;
+            }
+            idx += 1;
+        }
+    }
+    if found_idx is .Some(match_idx) {
+        if not blocked {
+            _ = world.net_partitions.remove(match_idx);
+        }
+        world.fold_digest(
+            0x9A27_1710_u64,
+            ((from_port as u64) << 16_u64) | (to_port as u64),
+            if blocked => 1_u64 else 0_u64,
+        );
+        return;
+    }
+    if blocked {
+        world.net_partitions.push(rule);
+    }
+    world.fold_digest(
+        0x9A27_1710_u64,
+        ((from_port as u64) << 16_u64) | (to_port as u64),
+        if blocked => 1_u64 else 0_u64,
+    );
+}
+
+/| Borrows the currently active `SimWorld` mutably when called inside `sim.run_with_seed`.
+@std_cap_boundary(clears: [unsafe_op])
+pub fn with_active_world[R](body: |&mut SimWorld|: R, /): R? {
+    let world_ptr: *mut SimWorld = active_sim_world_ptr();
+    if world_ptr.is_null() {
+        return .None;
+    }
+    let world: &mut SimWorld = unsafe {
+        &mut world_ptr.*
+    };
+    .Some(body(world))
+}
+
+/| Executes a single `SimWorld` pass and returns `(final_digest, alloc_count, prefix_digests)` or `SimViolation`.
+@std_cap_boundary(clears: [unsafe_op])
+fn execute_single_sim_pass(
+    cfg: SimConfig,
+    fail_alloc_idx: u64,
+    reference_digests: &[u64],
+    body: ||,
+    /,
+): (u64, u64, Vec[u64])!SimViolation {
+    reset_and_release_tls_scratch_arenas();
+    var world = SimWorld.new(cfg, fail_alloc_idx: fail_alloc_idx);
+    if not reference_digests.is_empty() {
+        enter_alloc_exempt();
+        world.expected_digests.extend_from_slice(reference_digests);
+        exit_alloc_exempt();
+    }
+
+    let prev_world: *mut SimWorld = active_sim_world_ptr();
+    set_active_sim_world_ptr(&raw mut world);
+    configure_sim_fault_allocator(
+        fail_alloc_idx,
+        hook_ctx: (&raw mut world) as *mut opaque,
+        on_alloc_event: .Some(sim_alloc_event_cb),
+    );
+    let sim_rng_seed: u64 = if cfg.seed == 0_u64 => 0x9E37_79B9_7F4A_7C15_u64 else cfg.seed;
+    with context.rng_seed = sim_rng_seed {
+        with context.reactor = world.as_reactor() {
+            with context.reactor_ctx = world.as_reactor_ctx() {
+                body();
+            }
+        }
+    }
+
+    reset_and_release_tls_scratch_arenas();
+    let stats: AllocStats = snapshot_alloc_telemetry();
+    disable_alloc_telemetry();
+    set_active_sim_world_ptr(prev_world);
+
+    if world.has_digest_mismatch {
+        return .Err(
+            .NondeterminismDetected {
+                alloc_or_step_idx: world.mismatch_idx,
+                expected_digest: world.mismatch_expected,
+                actual_digest: world.mismatch_actual,
+            },
+        );
+    }
+    if world.step_budget_exceeded {
+        return .Err(.StepBudgetExceeded { max_steps: cfg.max_steps });
+    }
+    if world.blocked_tasks > 0_u32 and world.runnable.is_empty() and world.timers.is_empty() {
+        return .Err(
+            .Deadlock {
+                blocked_tasks: world.blocked_tasks,
+                virtual_ns: world.monotonic_ns,
+            },
+        );
+    }
+    let unclosed_fds: u32 = world.count_unclosed_fds();
+    if stats.live_system_blocks != 0_u64 or stats.live_arena_slabs != 0_u64 or unclosed_fds != 0_u32 {
+        return .Err(
+            .LinearOrMemoryLeak {
+                live_system_blocks: stats.live_system_blocks as usize,
+                live_arena_slabs: stats.live_arena_slabs as usize,
+                unclosed_fds,
+            },
+        );
+    }
+
+    enter_alloc_exempt();
+    var captured_prefixes = Vec[u64].with_capacity(world.prefix_digests.len());
+    captured_prefixes.extend_from_slice(world.prefix_digests.as_slice());
+    exit_alloc_exempt();
+    .Ok((world.exec_digest, stats.alloc_seq, own captured_prefixes))
+}
+
+/| Runs `body` inside `SimWorld` with determinism replay and `0..N_alloc` countdown OOM verification.
+pub fn run_with_seed(cfg: SimConfig, body: ||, /): u64!SimViolation {
+    let sentinel_no_prob: u64 = if cfg.oom_mode == .SwarmProbabilistic => u64.MAX
+        else u64.MAX -% 1_u64;
+    let (cal_digest, total_allocs, cal_prefixes) = execute_single_sim_pass(
+        cfg,
+        sentinel_no_prob,
+        &[],
+        body,
+    )?;
+
+    if cfg.check_determinism and cfg.oom_mode != .SwarmProbabilistic {
+        let (replay_digest, _, _) = execute_single_sim_pass(
+            cfg,
+            sentinel_no_prob,
+            cal_prefixes.as_slice(),
+            body,
+        )?;
+        if replay_digest != cal_digest {
+            return .Err(
+                .NondeterminismDetected {
+                    alloc_or_step_idx: total_allocs,
+                    expected_digest: cal_digest,
+                    actual_digest: replay_digest,
+                },
+            );
+        }
+    }
+
+    if cfg.oom_mode == .ExhaustiveCountdown {
+        let max_sweep: u64 = if total_allocs > 2_048_u64 => 2_048_u64 else total_allocs;
+        var fail_i: u64 = 0;
+        while fail_i < max_sweep {
+            _ = execute_single_sim_pass(cfg, fail_i, cal_prefixes.as_slice(), body)?;
+            fail_i += 1_u64;
+        }
+    }
+    .Ok(cal_digest)
+}

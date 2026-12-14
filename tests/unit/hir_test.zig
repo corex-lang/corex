@@ -312,7 +312,7 @@ test "test_hir_soa_column_byte_layout_and_bitspec_packing" {
     }
 }
 
-// Rule 1: Pipeline `|>` desugaring (bare, call, and method prepend):
+// Rule 1: Nested direct call and method call lowering:
 
 test "test_hir_desugar_pipeline_bare_call_and_method_prepend" {
     const pipe_src =
@@ -320,20 +320,20 @@ test "test_hir_desugar_pipeline_bare_call_and_method_prepend" {
         "    pub factor: i32,\n" ++
         "}\n" ++
         "impl Scaler {\n" ++
-        "    pub fn apply(&self, input: i32, bias: i32) -> i32 {\n" ++
+        "    pub fn apply(&self, input: i32, bias: i32): i32 {\n" ++
         "        return input * self.factor + bias;\n" ++
         "    }\n" ++
         "}\n" ++
-        "pub fn double_val(num: i32) -> i32 {\n" ++
+        "pub fn double_val(num: i32): i32 {\n" ++
         "    return num * 2;\n" ++
         "}\n" ++
-        "pub fn affine_step(num: i32, mul: i32, addend: i32) -> i32 {\n" ++
+        "pub fn affine_step(num: i32, mul: i32, addend: i32): i32 {\n" ++
         "    return num * mul + addend;\n" ++
         "}\n" ++
-        "pub fn run_pipes(seed: i32) -> i32 {\n" ++
+        "pub fn run_pipes(seed: i32): i32 {\n" ++
         "    let scaler = Scaler { factor: 4 };\n" ++
-        "    let first = seed |> double_val |> affine_step(3, 7);\n" ++
-        "    return first |> scaler.apply(5);\n" ++
+        "    let first = affine_step(double_val(seed), 3, 7);\n" ++
+        "    return scaler.apply(first, 5);\n" ++
         "}\n";
 
     var bundle = try hir.lowerSourceToHir(
@@ -380,21 +380,21 @@ test "test_hir_desugar_try_operator_from_upcast_and_catch_expressions" {
         "    @from Io(IoError),\n" ++
         "    Invalid,\n" ++
         "}\n" ++
-        "pub fn read_port(is_ok: bool) -> i32!IoError {\n" ++
+        "pub fn read_port(is_ok: bool): i32!IoError {\n" ++
         "    if is_ok {\n" ++
         "        return .Ok(25);\n" ++
         "    }\n" ++
         "    return .Err(IoError { code: 404 });\n" ++
         "}\n" ++
-        "pub fn lift_port(is_ok: bool) -> i32!AppError {\n" ++
+        "pub fn lift_port(is_ok: bool): i32!AppError {\n" ++
         "    let port_val = read_port(is_ok)?;\n" ++
         "    return .Ok(port_val + 5);\n" ++
         "}\n" ++
-        "pub fn propagate_opt(opt_in: i32?) -> i32? {\n" ++
+        "pub fn propagate_opt(opt_in: i32?): i32? {\n" ++
         "    let inner = opt_in?;\n" ++
         "    return .Some(inner * 2);\n" ++
         "}\n" ++
-        "pub fn eval_try_and_catch(mode: i32) -> i32 {\n" ++
+        "pub fn eval_try_and_catch(mode: i32): i32 {\n" ++
         "    if mode == 0 {\n" ++
         "        return lift_port(true) catch 900;\n" ++
         "    } else if mode == 1 {\n" ++
@@ -482,14 +482,15 @@ test "test_hir_desugar_try_operator_from_upcast_and_catch_expressions" {
     );
 }
 
-// Rule 4: `let … else`, `if expr is Pat`, conjunctive `if expr is Pat and guard`, and `while is`:
+// Rule 4: Diverging `match`, `if expr is Pat`, conjunctive `if expr is Pat and guard`, and `while is`:
 
 test "test_hir_desugar_let_else_if_let_conjunctive_is_and_while_is" {
     const cond_src =
-        "pub fn eval_patterns(seed: i32) -> i32 {\n" ++
+        "pub fn eval_patterns(seed: i32): i32 {\n" ++
         "    let opt_seed: i32? = if seed >= 0 { .Some(seed) } else { .None };\n" ++
-        "    let .Some(base) = opt_seed else {\n" ++
-        "        return -99;\n" ++
+        "    let base = match opt_seed {\n" ++
+        "        .Some(val) => val,\n" ++
+        "        .None => return -99,\n" ++
         "    };\n" ++
         "    var total: i32 = 0;\n" ++
         "    if opt_seed is .Some(bonus) {\n" ++
@@ -525,7 +526,7 @@ test "test_hir_desugar_let_else_if_let_conjunctive_is_and_while_is" {
         countTagInRange(&bundle.hir_store, 0, bundle.hir_store.countNodes(), .hir_cond_while),
     );
 
-    // Negative `seed = -1` diverges via `let … else` (`-99`):
+    // Negative `seed = -1` diverges via `.None` arm (`-99`):
     try std.testing.expectEqual(
         @as(i64, -99),
         try evalSourceFnI64(
@@ -567,7 +568,7 @@ test "test_hir_desugar_let_else_if_let_conjunctive_is_and_while_is" {
 
 test "test_hir_desugar_while_for_inclusive_u8_continue_and_soa_zip" {
     const loop_src =
-        "pub fn sum_inclusive_u8_and_continue() -> i32 {\n" ++
+        "pub fn sum_inclusive_u8_and_continue(): i32 {\n" ++
         "    var u8_sum: i32 = 0;\n" ++
         "    let low_byte: u8 = 0;\n" ++
         "    let high_byte: u8 = 255;\n" ++
@@ -625,7 +626,7 @@ test "test_hir_desugar_while_for_inclusive_u8_continue_and_soa_zip" {
 
     // Verify `zip_soa_columns` emits zero AoS `hir_construct` temporaries (`DR-13` §2.2 Rule 5):
     const zip_src =
-        "pub fn zip_soa_columns(left: [i32], right: [i32]) -> i32 {\n" ++
+        "pub fn zip_soa_columns(left: [i32], right: [i32]): i32 {\n" ++
         "    var dot_acc: i32 = 0;\n" ++
         "    for pair in soa_zip(px: left, py: right) {\n" ++
         "        dot_acc += pair.px + pair.1;\n" ++
@@ -649,7 +650,7 @@ test "test_hir_desugar_while_for_inclusive_u8_continue_and_soa_zip" {
     );
 }
 
-// Rule 6 & Rule 7: `#soa` field projection inversion and LSB-first `bit_field` RMW:
+// Rule 6 & Rule 7: `@soa` field projection inversion and LSB-first `bit_field` RMW:
 
 test "test_hir_desugar_soa_projection_inversion_and_lsb_bitfield_rmw" {
     const soa_bf_src =
@@ -662,17 +663,17 @@ test "test_hir_desugar_soa_projection_inversion_and_lsb_bitfield_rmw" {
         "    pub delta: i8 | 4,\n" ++
         "    pub seq: u16 | 11,\n" ++
         "}\n" ++
-        "pub fn read_elem_style(items: #soa [Particle; 4], idx: usize) -> i32 {\n" ++
+        "pub fn read_elem_style(items: @soa [Particle; 4], idx: usize): i32 {\n" ++
         "    return items[idx].vy;\n" ++
         "}\n" ++
-        "pub fn read_col_style(items: #soa [Particle; 4], idx: usize) -> i32 {\n" ++
+        "pub fn read_col_style(items: @soa [Particle; 4], idx: usize): i32 {\n" ++
         "    return items.vy[idx];\n" ++
         "}\n" ++
-        "pub fn bump_trace(log: &mut i32, digit: i32, ret_idx: usize) -> usize {\n" ++
+        "pub fn bump_trace(log: &mut i32, digit: i32, ret_idx: usize): usize {\n" ++
         "    log.* = log.* * 10 + digit;\n" ++
         "    return ret_idx;\n" ++
         "}\n" ++
-        "pub fn eval_bitfield_order_and_sign() -> i32 {\n" ++
+        "pub fn eval_bitfield_order_and_sign(): i32 {\n" ++
         "    var slots: [PacketCtrl; 2] = [\n" ++
         "        PacketCtrl { is_valid: true, delta: -3, seq: 10 },\n" ++
         "        PacketCtrl { is_valid: false, delta: 2, seq: 5 },\n" ++
@@ -746,7 +747,7 @@ test "test_hir_bit_field_literal_initialization_without_error_hole" {
         "    pub delta: i8 | 4,\n" ++
         "    pub seq: u16 | 11,\n" ++
         "}\n" ++
-        "pub fn eval_bf_lit() -> i32 {\n" ++
+        "pub fn eval_bf_lit(): i32 {\n" ++
         "    let flags = HeaderFlags { seq: 14, delta: -5, is_live: true };\n" ++
         "    let live_bit: i32 = if flags.is_live { 1 } else { 0 };\n" ++
         "    return live_bit * 1000 + (flags.seq as i32) * 10 + ((flags.delta as i32) + 10);\n" ++
@@ -786,20 +787,20 @@ test "test_hir_desugar_overload_operator_autoref_two_phase_derive_and_attr_schem
         "    pub py: i32,\n" ++
         "}\n" ++
         "@overload\n" ++
-        "pub fn rank_number(val: Float) -> i32 {\n" ++
+        "pub fn rank_number(val: Float): i32 {\n" ++
         "    let _keep = val;\n" ++
         "    return 30;\n" ++
         "}\n" ++
         "@overload\n" ++
-        "pub fn rank_number(val: Signed) -> i32 {\n" ++
+        "pub fn rank_number(val: Signed): i32 {\n" ++
         "    let _keep = val;\n" ++
         "    return 20;\n" ++
         "}\n" ++
         "@overload\n" ++
-        "pub fn rank_number(val: i32) -> i32 {\n" ++
+        "pub fn rank_number(val: i32): i32 {\n" ++
         "    return val + 1;\n" ++
         "}\n" ++
-        "pub fn exercise_overload_derive_and_schema() -> i32 {\n" ++
+        "pub fn exercise_overload_derive_and_schema(): i32 {\n" ++
         "    let v_i32: i32 = 9;\n" ++
         "    let v_i64: i64 = 9;\n" ++
         "    let v_f64: f64 = 1.5;\n" ++
@@ -869,7 +870,7 @@ test "test_hir_desugar_comptime_if_match_for_unroll_and_limit_diagnostics" {
     {
         const unroll_src =
             "pub const MODE_TAG: i32 = 2;\n" ++
-            "pub fn unrolled_kernel() -> i32 {\n" ++
+            "pub fn unrolled_kernel(): i32 {\n" ++
             "    let branch_base: i32 = comptime if MODE_TAG == 2 { 100 } else { 0 };\n" ++
             "    let match_bonus: i32 = comptime match MODE_TAG {\n" ++
             "        1 => 10,\n" ++
@@ -921,7 +922,7 @@ test "test_hir_desugar_comptime_if_match_for_unroll_and_limit_diagnostics" {
     // [2] Negative: exceeding `MAX_UNROLL` (`4096`) emits `E0501`:
     {
         const over_unroll_src =
-            "pub fn too_many_unrolls() -> i32 {\n" ++
+            "pub fn too_many_unrolls(): i32 {\n" ++
             "    var acc: i32 = 0;\n" ++
             "    comptime for idx in 0..4100 {\n" ++
             "        acc += idx;\n" ++
@@ -943,7 +944,7 @@ test "test_hir_desugar_comptime_if_match_for_unroll_and_limit_diagnostics" {
     // [3] Negative: runtime-conditioned `break` inside `comptime for` emits `E0503`:
     {
         const runtime_break_src =
-            "pub fn bad_comptime_break(flag: bool) -> i32 {\n" ++
+            "pub fn bad_comptime_break(flag: bool): i32 {\n" ++
             "    var acc: i32 = 0;\n" ++
             "    comptime for idx in 0..4 {\n" ++
             "        if flag {\n" ++
@@ -975,10 +976,10 @@ test "test_hir_desugar_string_interpolation_and_hylo_post_arg_sequencing" {
         "    pub last_added: i32,\n" ++
         "}\n" ++
         "impl IntBuf {\n" ++
-        "    pub fn cur_len(&self) -> i32 {\n" ++
+        "    pub fn cur_len(&self): i32 {\n" ++
         "        return self.len_count;\n" ++
         "    }\n" ++
-        "    pub fn push_elem(&mut self, item: i32) -> () {\n" ++
+        "    pub fn push_elem(&mut self, item: i32) {\n" ++
         "        self.len_count += 1;\n" ++
         "        self.last_added = item;\n" ++
         "    }\n" ++
@@ -987,22 +988,22 @@ test "test_hir_desugar_string_interpolation_and_hylo_post_arg_sequencing" {
         "    pub bias: i32,\n" ++
         "}\n" ++
         "impl AdderBox {\n" ++
-        "    pub fn sum_with(&self, lhs: i32, rhs: i32) -> i32 {\n" ++
+        "    pub fn sum_with(&self, lhs: i32, rhs: i32): i32 {\n" ++
         "        return self.bias + lhs + rhs;\n" ++
         "    }\n" ++
         "}\n" ++
-        "pub fn log_arg(trace: &mut i32, digit: i32, out_val: i32) -> i32 {\n" ++
+        "pub fn log_arg(trace: &mut i32, digit: i32, out_val: i32): i32 {\n" ++
         "    trace.* = trace.* * 10 + digit;\n" ++
         "    return out_val;\n" ++
         "}\n" ++
-        "pub fn make_adder(trace: &mut i32, digit: i32) -> AdderBox {\n" ++
+        "pub fn make_adder(trace: &mut i32, digit: i32): AdderBox {\n" ++
         "    trace.* = trace.* * 10 + digit;\n" ++
         "    return AdderBox { bias: 0 };\n" ++
         "}\n" ++
-        "pub fn format_banner(label: str) -> str {\n" ++
+        "pub fn format_banner(label: str): str {\n" ++
         "    return f\"hdr={label}:ok\";\n" ++
         "}\n" ++
-        "pub fn run_hylo_order() -> i32 {\n" ++
+        "pub fn run_hylo_order(): i32 {\n" ++
         "    var trace: i32 = 0;\n" ++
         "    let sum = make_adder(&mut trace, 3).sum_with(\n" ++
         "        log_arg(&mut trace, 1, 10),\n" ++
@@ -1049,10 +1050,10 @@ test "test_hir_desugar_string_interpolation_and_hylo_post_arg_sequencing" {
 
 test "test_hir_deterministic_render_and_isolated_lower_def_to_hir" {
     const sample_src =
-        "pub fn helper_one(val: usize) -> usize {\n" ++
+        "pub fn helper_one(val: usize): usize {\n" ++
         "    return val + @size_of[usize]();\n" ++
         "}\n" ++
-        "pub fn helper_two(val: usize) -> usize {\n" ++
+        "pub fn helper_two(val: usize): usize {\n" ++
         "    return helper_one(val) * 2;\n" ++
         "}\n";
 
@@ -1137,13 +1138,13 @@ test "test_hir_deterministic_render_and_isolated_lower_def_to_hir" {
 test "test_regression_hir_dependent_default_params_and_const_patterns" {
     const dep_default_src =
         "pub const MAX_RETRIES: i32 = 4;\n" ++
-        "pub fn classify_retry(retries: i32) -> i32 {\n" ++
+        "pub fn classify_retry(retries: i32): i32 {\n" ++
         "    return if retries is MAX_RETRIES { 100 } else { retries };\n" ++
         "}\n" ++
-        "pub fn make_window(lo: i32, mid: i32 = lo + 5, hi: i32 = mid * 2) -> i32 {\n" ++
+        "pub fn make_window(lo: i32, mid: i32 = lo + 5, hi: i32 = mid * 2): i32 {\n" ++
         "    return hi - lo;\n" ++
         "}\n" ++
-        "pub fn run_dependent_defaults() -> i32 {\n" ++
+        "pub fn run_dependent_defaults(): i32 {\n" ++
         "    let pos_all_def = make_window(10);\n" ++
         "    let named_mid = make_window(4, mid: 7);\n" ++
         "    let out_of_order = make_window(mid: 9, lo: 3);\n" ++
@@ -1182,7 +1183,7 @@ test "test_regression_hir_soa_column_projection_interns_plain_slice" {
         "    pub x: i32,\n" ++
         "    pub y: i32,\n" ++
         "}\n" ++
-        "pub fn read_mut_soa_column(pts: &mut #soa [Vec2]) -> i32 {\n" ++
+        "pub fn read_mut_soa_column(pts: &mut @soa [Vec2]): i32 {\n" ++
         "    pts.x[$ - 1] = pts.x[$ - 1] + 5;\n" ++
         "    let sub_x: &[i32] = pts.x[0..$ - 1];\n" ++
         "    return (pts.x)[$ - 1] + sub_x[$ - 1];\n" ++
@@ -1217,7 +1218,7 @@ test "test_regression_hir_soa_column_projection_interns_plain_slice" {
 
 test "test_hir_float_pi_and_tau_associated_constants_lowering_and_vm_parity" {
     const float_const_src =
-        "pub fn verify_pi_tau() -> i32 {\n" ++
+        "pub fn verify_pi_tau(): i32 {\n" ++
         "    let pi32: f32 = f32.PI;\n" ++
         "    let tau32: f32 = f32.TAU;\n" ++
         "    let pi64: f64 = f64.PI;\n" ++
@@ -1286,7 +1287,7 @@ test "test_hir_dr22_caller_location_builder_blocks_struct_update_and_labeled_fsm
         "pub fn add_weight(scope: &mut ScopeAcc, weight: i32) {\n" ++
         "    scope.total = scope.total + weight;\n" ++
         "}\n" ++
-        "pub fn run_builder(body: @builder |&mut ScopeAcc|) -> i32 {\n" ++
+        "pub fn run_builder(body: @builder |&mut ScopeAcc|): i32 {\n" ++
         "    var scope = ScopeAcc { total: 0 };\n" ++
         "    body(&mut scope);\n" ++
         "    return scope.total;\n" ++
@@ -1300,10 +1301,10 @@ test "test_hir_dr22_caller_location_builder_blocks_struct_update_and_labeled_fsm
         "    Step(i32),\n" ++
         "    Done(i32),\n" ++
         "}\n" ++
-        "pub fn caller_line(loc: SourceLoc = @caller_location()) -> i32 {\n" ++
+        "pub fn caller_line(loc: SourceLoc = @caller_location()): i32 {\n" ++
         "    return loc.line as i32;\n" ++
         "}\n" ++
-        "pub fn eval_dr22_hir() -> i32 {\n" ++
+        "pub fn eval_dr22_hir(): i32 {\n" ++
         "    let base_cfg = ConfigBox { port: 400, .. };\n" ++
         "    let next_cfg = ConfigBox { retries: 7, ..base_cfg };\n" ++
         "    let built_val = run_builder() {\n" ++
@@ -1311,9 +1312,9 @@ test "test_hir_dr22_caller_location_builder_blocks_struct_update_and_labeled_fsm
         "        add_weight(25);\n" ++
         "    };\n" ++
         "    let line_bonus: i32 = if caller_line() > 0 => 5 else 0;\n" ++
-        "    let fsm_res: i32 = fsm: match StepFsm.Init {\n" ++
-        "        .Init => continue :fsm .Step(next_cfg.port + next_cfg.retries),\n" ++
-        "        .Step(cur) => continue :fsm .Done(cur + built_val),\n" ++
+        "    let fsm_res: i32 = ^fsm match StepFsm.Init {\n" ++
+        "        .Init => continue ^fsm .Step(next_cfg.port + next_cfg.retries),\n" ++
+        "        .Step(cur) => continue ^fsm .Done(cur + built_val),\n" ++
         "        .Done(final_v) => final_v,\n" ++
         "    };\n" ++
         "    return fsm_res + line_bonus;\n" ++
@@ -1349,15 +1350,15 @@ test "test_hir_dr22_caller_location_builder_blocks_struct_update_and_labeled_fsm
 
 test "test_hir_dr24_plain_vs_fmt_strings_fhash_quote_guard_and_inline_if" {
     const dr24_hir_src =
-        "pub fn make_win_path(name: str) -> str {\n" ++
+        "pub fn make_win_path(name: str): str {\n" ++
         "    return f#\"C:\\\\dir\\\\\"{name}\"\\n\"#;\n" ++
         "}\n" ++
-        "pub fn choose_scaled(opt_val: i32?, fallback: i32) -> i32 {\n" ++
+        "pub fn choose_scaled(opt_val: i32?, fallback: i32): i32 {\n" ++
         "    return if opt_val is .Some(val) and (doubled := val * 2) > 10 => doubled\n" ++
         "        else if fallback > 0 => fallback\n" ++
         "        else 0;\n" ++
         "}\n" ++
-        "pub fn eval_dr24_hir() -> i32 {\n" ++
+        "pub fn eval_dr24_hir(): i32 {\n" ++
         "    let x: i32 = 99;\n" ++
         "    let plain_hole: str = \"{x}\";\n" ++
         "    let plain_braces: str = \"{{}}\";\n" ++

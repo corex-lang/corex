@@ -20,26 +20,15 @@ const CompilerDb = corex.CompilerDb;
 const DiagnosticSink = corex.DiagnosticSink;
 const DiagnosticCode = corex.DiagnosticCode;
 const TargetSpec = corex.TargetSpec;
+const VfsSourceMap = corex.VfsSourceMap;
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Canonical Stage-1 `core` source file paths in deterministic module order (`14` files).
-const CORE_MODULE_PATHS = [_][]const u8{
-    "core/root.cx",
-    "core/primitives.cx",
-    "core/mem.cx",
-    "core/atomic.cx",
-    "core/simd.cx",
-    "core/panic.cx",
-    "core/runtime.cx",
-    "core/sys/mod.cx",
-    "core/sys/linux.cx",
-    "core/sys/macos.cx",
-    "core/sys/windows.cx",
-    "core/sys/wasi.cx",
-    "core/ffi.cx",
-    "core/async.cx",
-};
+/// Canonical `core/` (`0..14`) and `stdlib/cx/` (`14..53`) module paths (`53` files).
+const STD_CORE_MODULES = corex.query_db.STD_CORE_CANONICAL_MODULES;
+
+/// Number of `core/` kernel files at the prefix of `STD_CORE_MODULES`.
+const CORE_MODULE_COUNT: usize = 14;
 
 // -------------------------------------- INTERNALS --------------------------------------
 
@@ -116,42 +105,58 @@ fn runOracleDiagnosed(
     };
 }
 
-/// Loads all 14 `core/**/*.cx` files into `db` starting at `base_file_id` and registers `"core"`.
+/// Loads all 14 `core/**/*.cx` files into `db` starting at `base_file_id` and discovers their `use` graph.
 fn loadCoreTreeIntoDb(
     allocator: std.mem.Allocator,
     io: std.Io,
     db: *CompilerDb,
+    vfs_map: *VfsSourceMap,
     base_file_id: u32,
-) ![CORE_MODULE_PATHS.len]FileId {
-    var file_ids: [CORE_MODULE_PATHS.len]FileId = undefined;
-    for (CORE_MODULE_PATHS, 0..) |mod_path, i| {
+) ![CORE_MODULE_COUNT]FileId {
+    var file_ids: [CORE_MODULE_COUNT]FileId = undefined;
+    for (STD_CORE_MODULES[0..CORE_MODULE_COUNT], 0..) |mod_path, i| {
         const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(io, mod_path, allocator, .limited(1024 * 1024));
         defer allocator.free(raw_bytes);
         const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
         defer allocator.free(norm_bytes);
         const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(i)));
         file_ids[i] = fid;
+        try db.setFilePackageId(fid, .std_core);
+        try db.symbol_table.markCoreKernelFile(fid);
+        try db.setFilePath(fid, mod_path);
         _ = try db.setInput(fid, norm_bytes, .high);
     }
     const core_root_fid = file_ids[0];
     try db.registerRootModule("core", core_root_fid);
-    try db.bindExternalModule(core_root_fid, "primitives", file_ids[1]);
-    try db.bindExternalModule(core_root_fid, "mem", file_ids[2]);
-    try db.bindExternalModule(core_root_fid, "atomic", file_ids[3]);
-    try db.bindExternalModule(core_root_fid, "simd", file_ids[4]);
-    try db.bindExternalModule(core_root_fid, "panic", file_ids[5]);
-    try db.bindExternalModule(core_root_fid, "runtime", file_ids[6]);
-    try db.bindExternalModule(core_root_fid, "sys", file_ids[7]);
-    try db.bindExternalModule(core_root_fid, "ffi", file_ids[12]);
-    try db.bindExternalModule(core_root_fid, "async", file_ids[13]);
-
-    const sys_mod_fid = file_ids[7];
-    try db.bindExternalModule(sys_mod_fid, "linux", file_ids[8]);
-    try db.bindExternalModule(sys_mod_fid, "macos", file_ids[9]);
-    try db.bindExternalModule(sys_mod_fid, "windows", file_ids[10]);
-    try db.bindExternalModule(sys_mod_fid, "wasi", file_ids[11]);
-    for (file_ids) |cfid| try db.setFilePackageId(cfid, .std_core);
+    try db.registerRootModule("cx", core_root_fid);
+    try db.discoverAndMountReachableUseGraph(&file_ids, .{
+        .io = null,
+        .vfs_map = vfs_map,
+        .default_durability = .high,
+    });
+    for (file_ids) |mounted_fid| {
+        _ = try db.parseCst(mounted_fid);
+        _ = try db.resolveSignatures(mounted_fid);
+    }
     return file_ids;
+}
+
+/// Mounts a user `.cx` test buffer at `path` into `db` and discovers its reachable `use` graph.
+fn mountUserSourceIntoDb(
+    io: std.Io,
+    db: *CompilerDb,
+    vfs_map: *VfsSourceMap,
+    fid: FileId,
+    path: []const u8,
+    source: []const u8,
+) !void {
+    _ = io;
+    try db.setFilePath(fid, path);
+    _ = try db.setInput(fid, source, .low);
+    try db.discoverAndMountReachableUseGraph(&.{fid}, .{
+        .io = null,
+        .vfs_map = vfs_map,
+    });
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -163,22 +168,24 @@ test "test_phase11_std03_step1_tier1_bug_regressions_array_repeat_cfg_impl_and_t
     // [1] Regression for `mir_sast.zig`: `.array_repeat` (`[elem; N]`) returned directly + `W0201` read tracking:
     {
         const repeat_src =
-            "fn make_quad(seed_lane: u32) -> [u32; 4] {\n" ++
+            "fn make_quad(seed_lane: u32): [u32; 4] {\n" ++
             "    let lane_copy: u32 = seed_lane +% 7_u32;\n" ++
             "    [lane_copy; 4]\n" ++
             "}\n\n" ++
-            "pub fn main() -> i32 {\n" ++
+            "pub fn main(): i32 {\n" ++
             "    let lanes = make_quad(10_u32);\n" ++
             "    (lanes[0] + lanes[3]) as i32\n" ++
             "}\n";
 
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
         db.setTargetSpec(TargetSpec.host());
         db.setSastStrict(true);
-        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 1);
+        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 1);
         const app_fid = FileId.fromInt(0);
-        _ = try db.setInput(app_fid, repeat_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", repeat_src);
 
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();
@@ -197,7 +204,8 @@ test "test_phase11_std03_step1_tier1_bug_regressions_array_repeat_cfg_impl_and_t
         try std.testing.expectEqual(@as(i64, 34), report.outcomes[0].return_scalar_i64);
     }
 
-    // [2] Regression for `symbol_resolver.zig`: `@cfg`-specialized `LinuxEpollEvent` + `@cfg` `impl` on `x86_64` (`12 B`) vs `aarch64` (`16 B`):
+    // [2] Regression for `symbol_resolver.zig`: `@cfg`-specialized `LinuxEpollEvent` + `@cfg` `impl`
+    //     on `x86_64` (`12 B`) vs `aarch64` (`16 B`):
     const linux_targets = [_]struct { spec: TargetSpec, expected_size: usize }{
         .{ .spec = TargetSpec.X86_64_LINUX, .expected_size = 12 },
         .{ .spec = TargetSpec.AARCH64_LINUX, .expected_size = 16 },
@@ -205,8 +213,8 @@ test "test_phase11_std03_step1_tier1_bug_regressions_array_repeat_cfg_impl_and_t
     for (linux_targets) |lt| {
         const epoll_src = try std.fmt.allocPrint(
             allocator,
-            "use core.sys.linux.{{EPOLLIN, LinuxEpollEvent}};\n" ++
-                "pub fn check_ev() -> u64 {{\n" ++
+            "use core/sys/linux.{{EPOLLIN, LinuxEpollEvent}};\n" ++
+                "pub fn check_ev(): u64 {{\n" ++
                 "    @compile_assert(@size_of[LinuxEpollEvent]() == {d});\n" ++
                 "    let ev = LinuxEpollEvent.new(EPOLLIN, 0xCAFE_BABE_1234_5678_u64);\n" ++
                 "    ev.user_data()\n" ++
@@ -217,13 +225,15 @@ test "test_phase11_std03_step1_tier1_bug_regressions_array_repeat_cfg_impl_and_t
 
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
         db.setTargetSpec(lt.spec);
         db.setSastStrict(true);
         try db.setInternalCore(true);
-        _ = try loadCoreTreeIntoDb(allocator, io, &db, 1);
+        _ = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 1);
         const app_fid = FileId.fromInt(0);
         try db.setFilePackageId(app_fid, .std_core);
-        _ = try db.setInput(app_fid, epoll_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "core/epoll_probe.cx", epoll_src);
 
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();
@@ -240,7 +250,7 @@ test "test_phase11_std03_step1_simd_word_lane_4tier_parity_and_array_binop_e0401
     // [1] 4-tier parity across `@simd_{shl,shr,rotl,rotr,shuffle}` + `core.simd` `u32x4`/`u32x8` helpers:
     {
         const simd_src =
-            "use core.simd.{\n" ++
+            "use core/simd.{\n" ++
             "    add_u32x4,\n" ++
             "    add_u32x8,\n" ++
             "    and_u32x4,\n" ++
@@ -259,11 +269,11 @@ test "test_phase11_std03_step1_simd_word_lane_4tier_parity_and_array_binop_e0401
             "    xor_u32x4,\n" ++
             "    xor_u32x8,\n" ++
             "};\n\n" ++
-            "fn dyn_shuffle(vec_in: [u32; 4], shift_idx: u32) -> [u32; 4] {\n" ++
+            "fn dyn_shuffle(vec_in: [u32; 4], shift_idx: u32): [u32; 4] {\n" ++
             "    let mask: [u32; 4] = [shift_idx, shift_idx +% 1_u32, shift_idx +% 2_u32, shift_idx +% 3_u32];\n" ++
             "    @simd_shuffle(vec_in, mask)\n" ++
             "}\n\n" ++
-            "pub fn main() -> i32 {\n" ++
+            "pub fn main(): i32 {\n" ++
             "    let raw_in: [u8; 16] = [\n" ++
             "        1_u8, 0_u8, 0_u8, 0_u8,\n" ++
             "        2_u8, 0_u8, 0_u8, 0_u8,\n" ++
@@ -287,21 +297,25 @@ test "test_phase11_std03_step1_simd_word_lane_4tier_parity_and_array_binop_e0401
             "    store_u32x4_le(&mut stored, dyn_shuf);\n" ++
             "    let v8_sum = add_u32x8(splat_u32x8(0x1234_5678_u32), splat_u32x8(1_u32));\n" ++
             "    let v8 = xor_u32x8(rotr_u32x8(v8_sum, 8_u32), splat_u32x8(0_u32));\n" ++
-            "    let ok_shuf: i32 = if dyn_shuf == [10_u32, 11_u32, 12_u32, 13_u32] and stored[0] == 10_u8 and stored[12] == 13_u8 => 1 else 0;\n" ++
+            "    let ok_shuf: i32 = if dyn_shuf == [10_u32, 11_u32, 12_u32, 13_u32] and\n" ++
+            "        stored[0] == 10_u8 and stored[12] == 13_u8 { 1 } else { 0 };\n" ++
             "    let exp_sshr: [i32; 4] = [-1_i32, 0_i32, -1_i32, 0_i32];\n" ++
-            "    let ok_over: i32 = if over_shl == [0_u32; 4] and over_ushr == [0_u32; 4] and over_sshr == exp_sshr => 10 else 0;\n" ++
+            "    let ok_over: i32 = if over_shl == [0_u32; 4] and over_ushr == [0_u32; 4] and\n" ++
+            "        over_sshr == exp_sshr { 10 } else { 0 };\n" ++
             "    let ok_v8: i32 = if v8[0] == v8[7] and bit_mix[0] == 8_u32 => 100 else 0;\n" ++
             "    ok_shuf + ok_over + ok_v8\n" ++
             "}\n";
 
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
         db.setTargetSpec(TargetSpec.host());
         db.setSastStrict(true);
         try db.setInternalCore(true);
-        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 1);
+        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 1);
         const app_fid = FileId.fromInt(0);
-        _ = try db.setInput(app_fid, simd_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", simd_src);
 
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();
@@ -324,16 +338,18 @@ test "test_phase11_std03_step1_simd_word_lane_4tier_parity_and_array_binop_e0401
     // [2] Negative safety test: direct `+` / `^` on `[u32; 4]` arrays emits `E0401`:
     {
         const bad_binop_src =
-            "pub fn bad_vec_add(lhs: [u32; 4], rhs: [u32; 4]) -> [u32; 4] {\n" ++
+            "pub fn bad_vec_add(lhs: [u32; 4], rhs: [u32; 4]): [u32; 4] {\n" ++
             "    lhs ^ rhs\n" ++
             "}\n";
 
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
         db.setTargetSpec(TargetSpec.host());
-        _ = try loadCoreTreeIntoDb(allocator, io, &db, 1);
+        _ = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 1);
         const app_fid = FileId.fromInt(0);
-        _ = try db.setInput(app_fid, bad_binop_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", bad_binop_src);
 
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();
@@ -347,17 +363,17 @@ test "test_phase11_std03_step1_structured_async_waker_park_timeout_and_for_each_
     const io = std.testing.io;
 
     const probe_src =
-        "use core.async.{TimeoutError, block_on, current_waker, park_if_eq, task_group, with_timeout, yield_now};\n\n" ++
+        "use ./async.{TimeoutError, block_on, current_waker, park_if_eq, task_group, with_timeout, yield_now};\n\n" ++
         "@derive(Copy, Equatable, Debug)\n" ++
         "pub enum DemoSendErr[T] {\n" ++
         "    Closed(T),\n" ++
         "    Canceled(T),\n" ++
         "}\n\n" ++
-        "async fn compute_fast(val: i32) -> i32 {\n" ++
+        "async fn compute_fast(val: i32): i32 {\n" ++
         "    yield_now().await;\n" ++
         "    val + 5\n" ++
         "}\n\n" ++
-        "async fn run_workflow() -> i32 {\n" ++
+        "async fn run_workflow(): i32 {\n" ++
         "    let ready_word = 1_u32;\n" ++
         "    let snap_waker = current_waker();\n" ++
         "    _ = snap_waker;\n" ++
@@ -397,40 +413,47 @@ test "test_phase11_std03_step1_structured_async_waker_park_timeout_and_for_each_
         "    let bonus: i32 = if is_eq_ok and TimeoutError.Elapsed != TimeoutError.Canceled => 1 else 0;\n" ++
         "    base_val + group_sum + items[0] + items[2] + items[4] + bonus\n" ++
         "}\n\n" ++
-        "pub fn run_entry() -> i32 {\n" ++
+        "pub fn run_entry(): i32 {\n" ++
         "    block_on(run_workflow())\n" ++
         "}\n";
 
     const app_src =
-        "pub fn main() -> i32 {\n" ++
-        "    core.__step1_probe.run_entry()\n" ++
+        "use core/step1_probe;\n\n" ++
+        "pub fn main(): i32 {\n" ++
+        "    step1_probe.run_entry()\n" ++
         "}\n";
-
-    const raw_root = try std.Io.Dir.cwd().readFileAlloc(io, "core/root.cx", allocator, .limited(1024 * 1024));
-    defer allocator.free(raw_root);
-    const norm_root = try normalizeLfAlloc(allocator, raw_root);
-    defer allocator.free(norm_root);
-    const aug_root = try std.fmt.allocPrint(allocator, "{s}\npub mod __step1_probe;\n", .{norm_root});
-    defer allocator.free(aug_root);
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
     db.setSastStrict(true);
     try db.setInternalCore(true);
-    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 1);
-    _ = try db.setInput(core_fids[0], aug_root, .high);
+    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 1);
+
     const probe_fid = FileId.fromInt(20);
     try db.setFilePackageId(probe_fid, .std_core);
-    _ = try db.setInput(probe_fid, probe_src, .low);
-    try db.bindExternalModule(core_fids[0], "__step1_probe", probe_fid);
+    try db.symbol_table.markCoreKernelFile(probe_fid);
+    try db.setFilePath(probe_fid, "core/step1_probe.cx");
+    _ = try db.setInput(probe_fid, probe_src, .high);
+    try db.discoverAndMountReachableUseGraph(&.{probe_fid}, .{
+        .io = null,
+        .vfs_map = &vfs_map,
+        .default_durability = .high,
+    });
+    for (core_fids) |cfid| {
+        _ = try db.resolveSignatures(cfid);
+    }
+    _ = try db.parseCst(probe_fid);
+    _ = try db.resolveSignatures(probe_fid);
 
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, app_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", app_src);
 
-    var extra_fids: [CORE_MODULE_PATHS.len + 1]FileId = undefined;
-    @memcpy(extra_fids[0..CORE_MODULE_PATHS.len], &core_fids);
-    extra_fids[CORE_MODULE_PATHS.len] = probe_fid;
+    var extra_fids: [CORE_MODULE_COUNT + 1]FileId = undefined;
+    @memcpy(extra_fids[0..CORE_MODULE_COUNT], &core_fids);
+    extra_fids[CORE_MODULE_COUNT] = probe_fid;
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -458,7 +481,7 @@ test "test_phase11_std03_step1_mir_vm_host_sys_shims_4tier_entropy_futex_and_loo
     const io = std.testing.io;
 
     const host_shim_src = if (builtin.os.tag == .windows)
-        "use core.sys.windows.{\n" ++
+        "use core/sys/windows.{\n" ++
             "    AF_INET,\n" ++
             "    BCRYPT_USE_SYSTEM_PREFERRED_RNG,\n" ++
             "    INVALID_SOCKET,\n" ++
@@ -482,10 +505,15 @@ test "test_phase11_std03_step1_mir_vm_host_sys_shims_4tier_entropy_futex_and_loo
             "    win32_wsa_socket_w,\n" ++
             "    win32_wsa_startup,\n" ++
             "};\n\n" ++
-            "pub fn main() -> i32 {\n" ++
+            "pub fn main(): i32 {\n" ++
             "    var rand_buf: [u8; 32] = [0_u8; 32];\n" ++
             "    let rng_rc = unsafe {\n" ++
-            "        win32_bcrypt_gen_random(0_usize as *mut opaque, rand_buf.as_mut_ptr(), 32_u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG)\n" ++
+            "        win32_bcrypt_gen_random(\n" ++
+            "            0_usize as *mut opaque,\n" ++
+            "            rand_buf.as_mut_ptr(),\n" ++
+            "            32_u32,\n" ++
+            "            BCRYPT_USE_SYSTEM_PREFERRED_RNG,\n" ++
+            "        )\n" ++
             "    };\n" ++
             "    var any_nonzero = false;\n" ++
             "    var idx: usize = 0;\n" ++
@@ -548,7 +576,7 @@ test "test_phase11_std03_step1_mir_vm_host_sys_shims_4tier_entropy_futex_and_loo
             "    ok_rng + ok_futex + ok_sock + ok_cert\n" ++
             "}\n"
     else if (builtin.os.tag == .linux)
-        "use core.sys.linux.{\n" ++
+        "use core/sys/linux.{\n" ++
             "    AF_INET,\n" ++
             "    FUTEX_WAIT_PRIVATE,\n" ++
             "    IPPROTO_UDP,\n" ++
@@ -566,7 +594,7 @@ test "test_phase11_std03_step1_mir_vm_host_sys_shims_4tier_entropy_futex_and_loo
             "    linux_sys_getrandom,\n" ++
             "    linux_sysconf,\n" ++
             "};\n\n" ++
-            "pub fn main() -> i32 {\n" ++
+            "pub fn main(): i32 {\n" ++
             "    var rand_buf: [u8; 32] = [0_u8; 32];\n" ++
             "    let rng_n = unsafe { linux_sys_getrandom(rand_buf.as_mut_ptr(), 32_usize, 0_u32) };\n" ++
             "    let futex_word = 10_u32;\n" ++
@@ -574,7 +602,12 @@ test "test_phase11_std03_step1_mir_vm_host_sys_shims_4tier_entropy_futex_and_loo
             "    let fut_rc = unsafe { linux_sys_futex(&raw futex_word, FUTEX_WAIT_PRIVATE, 99_u32, &raw ts) };\n" ++
             "    let cpus = unsafe { linux_sysconf(SC_NPROCESSORS_ONLN) };\n" ++
             "    let sock_fd = unsafe { linux_socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_UDP) };\n" ++
-            "    var bind_addr = PosixSockaddrIn { sin_family: AF_INET as u16, sin_port: 0_u16, sin_addr: [127, 0, 0, 1], sin_zero: [0; 8] };\n" ++
+            "    var bind_addr = PosixSockaddrIn {\n" ++
+            "        sin_family: AF_INET as u16,\n" ++
+            "        sin_port: 0_u16,\n" ++
+            "        sin_addr: [127, 0, 0, 1],\n" ++
+            "        sin_zero: [0; 8],\n" ++
+            "    };\n" ++
             "    let bind_rc = unsafe { linux_bind(sock_fd, (&raw bind_addr) as *opaque, 16_u32) };\n" ++
             "    var addr_len = 16_u32;\n" ++
             "    let name_rc = unsafe { linux_getsockname(sock_fd, (&raw mut bind_addr) as *mut opaque, &raw mut addr_len) };\n" ++
@@ -583,7 +616,7 @@ test "test_phase11_std03_step1_mir_vm_host_sys_shims_4tier_entropy_futex_and_loo
             "    if is_sys_ok and bind_rc == 0 and name_rc == 0 and bind_addr.sin_port != 0_u16 => 1111 else 0\n" ++
             "}\n"
     else
-        "use core.sys.macos.{\n" ++
+        "use core/sys/macos.{\n" ++
             "    AF_INET,\n" ++
             "    DarwinSockaddrIn,\n" ++
             "    IPPROTO_UDP,\n" ++
@@ -599,7 +632,7 @@ test "test_phase11_std03_step1_mir_vm_host_sys_shims_4tier_entropy_futex_and_loo
             "    darwin_sysconf,\n" ++
             "    darwin_ulock_wait2,\n" ++
             "};\n\n" ++
-            "pub fn main() -> i32 {\n" ++
+            "pub fn main(): i32 {\n" ++
             "    var rand_buf: [u8; 32] = [0_u8; 32];\n" ++
             "    let rng_rc = unsafe { darwin_getentropy(rand_buf.as_mut_ptr(), 32_usize) };\n" ++
             "    let futex_word = 10_u32;\n" ++
@@ -624,12 +657,14 @@ test "test_phase11_std03_step1_mir_vm_host_sys_shims_4tier_entropy_futex_and_loo
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
     db.setSastStrict(true);
     try db.setInternalCore(true);
-    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 1);
+    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 1);
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, host_shim_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", host_shim_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -654,35 +689,37 @@ test "test_phase11_std03_tier1_inline_mod_future_arg_shared_close_and_channel_se
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
+    const inner_src =
+        "use ../tier1_probe.parent_base;\n\n" ++
+        "const K_OFFSET: i32 = 10;\n\n" ++
+        "pub struct SharedGate {\n" ++
+        "    pub val: i32,\n" ++
+        "}\n\n" ++
+        "impl SharedGate {\n" ++
+        "    pub fn new(seed: i32): SharedGate {\n" ++
+        "        SharedGate { val: seed + K_OFFSET }\n" ++
+        "    }\n\n" ++
+        "    pub fn close(&self): i32 {\n" ++
+        "        self.val\n" ++
+        "    }\n" ++
+        "}\n\n" ++
+        "pub fn compute_with_parent(delta: i32): i32 {\n" ++
+        "    parent_base() + K_OFFSET + delta\n" ++
+        "}\n";
+
     const probe_src =
-        "use core.async.{TimeoutError, block_on, task_group, with_timeout, yield_now};\n\n" ++
+        "pub use ./tier1_probe/inner;\n" ++
+        "use ./async.{TimeoutError, block_on, task_group, with_timeout, yield_now};\n\n" ++
         "pub struct Channel[T] {\n" ++
         "    raw_slot: *mut u8,\n" ++
         "}\n\n" ++
-        "pub(super) fn parent_base() -> i32 {\n" ++
+        "pub(super) fn parent_base(): i32 {\n" ++
         "    7\n" ++
         "}\n\n" ++
-        "pub mod inner {\n" ++
-        "    const K_OFFSET: i32 = 10;\n\n" ++
-        "    pub struct SharedGate {\n" ++
-        "        pub val: i32,\n" ++
-        "    }\n\n" ++
-        "    impl SharedGate {\n" ++
-        "        pub fn new(seed: i32) -> SharedGate {\n" ++
-        "            SharedGate { val: seed + K_OFFSET }\n" ++
-        "        }\n\n" ++
-        "        pub fn close(&self) -> i32 {\n" ++
-        "            self.val\n" ++
-        "        }\n" ++
-        "    }\n\n" ++
-        "    pub fn compute_with_parent(delta: i32) -> i32 {\n" ++
-        "        parent_base() + K_OFFSET + delta\n" ++
-        "    }\n" ++
-        "}\n\n" ++
-        "async fn forward_future[T](fut: own Future[T]) -> T!TimeoutError {\n" ++
+        "async fn forward_future[T](fut: own Future[T]): T!TimeoutError {\n" ++
         "    with_timeout(50_000_000_u64, own fut).await\n" ++
         "}\n\n" ++
-        "pub fn run_tier1_regressions() -> i32 {\n" ++
+        "pub fn run_tier1_regressions(): i32 {\n" ++
         "    let gate = inner.SharedGate.new(4);\n" ++
         "    let first_close = gate.close();\n" ++
         "    let second_close = gate.close();\n" ++
@@ -709,39 +746,56 @@ test "test_phase11_std03_tier1_inline_mod_future_arg_shared_close_and_channel_se
         "}\n";
 
     const app_src =
-        "pub fn main() -> i32 {\n" ++
-        "    core.__tier1_probe.run_tier1_regressions()\n" ++
+        "use core/tier1_probe;\n\n" ++
+        "pub fn main(): i32 {\n" ++
+        "    tier1_probe.run_tier1_regressions()\n" ++
         "}\n";
-
-    const raw_root = try std.Io.Dir.cwd().readFileAlloc(io, "core/root.cx", allocator, .limited(1024 * 1024));
-    defer allocator.free(raw_root);
-    const norm_root = try normalizeLfAlloc(allocator, raw_root);
-    defer allocator.free(norm_root);
-    const aug_root = try std.fmt.allocPrint(allocator, "{s}\npub mod __tier1_probe;\n", .{norm_root});
-    defer allocator.free(aug_root);
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
     db.setSastStrict(true);
     try db.setInternalCore(true);
 
-    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 1);
-    _ = try db.setInput(core_fids[0], aug_root, .high);
+    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 1);
     const probe_fid = FileId.fromInt(20);
+    const inner_fid = FileId.fromInt(21);
     try db.setFilePackageId(probe_fid, .std_core);
+    try db.symbol_table.markCoreKernelFile(probe_fid);
+    try db.setFilePath(probe_fid, "core/tier1_probe.cx");
     _ = try db.setInput(probe_fid, probe_src, .low);
-    try db.bindExternalModule(core_fids[0], "__tier1_probe", probe_fid);
 
-    var extra_fids: [CORE_MODULE_PATHS.len + 1]FileId = undefined;
-    @memcpy(extra_fids[0..CORE_MODULE_PATHS.len], &core_fids);
-    extra_fids[CORE_MODULE_PATHS.len] = probe_fid;
+    try db.setFilePackageId(inner_fid, .std_core);
+    try db.symbol_table.markCoreKernelFile(inner_fid);
+    try db.setFilePath(inner_fid, "core/tier1_probe/inner.cx");
+    _ = try db.setInput(inner_fid, inner_src, .low);
+
+    try db.discoverAndMountReachableUseGraph(&.{ probe_fid, inner_fid }, .{
+        .io = null,
+        .vfs_map = &vfs_map,
+        .default_durability = .high,
+    });
+    for (core_fids) |cfid| {
+        _ = try db.resolveSignatures(cfid);
+    }
+    for ([_]FileId{ inner_fid, probe_fid }) |extra_probe_fid| {
+        _ = try db.parseCst(extra_probe_fid);
+        _ = try db.resolveSignatures(extra_probe_fid);
+    }
+
+    var extra_fids: [CORE_MODULE_COUNT + 2]FileId = undefined;
+    @memcpy(extra_fids[0..CORE_MODULE_COUNT], &core_fids);
+    extra_fids[CORE_MODULE_COUNT] = probe_fid;
+    extra_fids[CORE_MODULE_COUNT + 1] = inner_fid;
 
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, app_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", app_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
+    try collectAllDiagnostics(&db, inner_fid, &sink);
     try collectAllDiagnostics(&db, probe_fid, &sink);
     try collectAllDiagnostics(&db, app_fid, &sink);
     if (sink.diagnostics.items.len > 0) dumpUnexpectedDiagnostics("tier1_regressions_4tier", &sink);
@@ -764,16 +818,34 @@ test "test_std03_step1_redteam_and_gate_stage0_regressions_4tier" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
+    const hash_traits_src =
+        "pub trait Hasher {\n" ++
+        "    fn write(&mut self, bytes: &[u8], /);\n" ++
+        "    fn finish(&self): u64;\n" ++
+        "}\n\n" ++
+        "pub trait Hash {\n" ++
+        "    fn hash[H: Hasher](&self, state: &mut H, /);\n" ++
+        "}\n";
+
+    const nested_derive_src =
+        "use ../hash_traits.{Hash, Hasher};\n\n" ++
+        "@derive(Copy, Equatable, Hash)\n" ++
+        "pub struct TagPair {\n" ++
+        "    pub low: u64,\n" ++
+        "    pub high: u64,\n" ++
+        "}\n";
+
     const probe_src =
-        "use core.async.{block_on, park_if_eq, task_group, with_timeout, yield_now};\n" ++
-        "use core.atomic.AtomicU32;\n\n" ++
+        "pub use ./stage0_reg_probe/nested_derive;\n" ++
+        "use ./async.{block_on, park_if_eq, task_group, with_timeout, yield_now};\n" ++
+        "use ./atomic.AtomicU32;\n\n" ++
         "pub struct LockCell {\n" ++
         "    state: AtomicU32,\n" ++
         "}\n\n" ++
         "impl LockCell {\n" ++
-        "    pub fn new() -> LockCell = LockCell { state: AtomicU32.new(0_u32) };\n\n" ++
-        "    pub fn read(&self) -> u32 = self.state.load(order: .Acquire);\n\n" ++
-        "    pub fn with_lock[R](&self, body: || -> R, /) -> R {\n" ++
+        "    pub fn new(): LockCell => LockCell { state: AtomicU32.new(0_u32) };\n\n" ++
+        "    pub fn read(&self): u32 => self.state.load(order: .Acquire);\n\n" ++
+        "    pub fn with_lock[R](&self, body: ||: R, /): R {\n" ++
         "        self.state.store(9_u32, order: .Release);\n" ++
         "        defer self.state.store(0_u32, order: .Release);\n" ++
         "        body()\n" ++
@@ -784,26 +856,18 @@ test "test_std03_step1_redteam_and_gate_stage0_regressions_4tier" {
         "        _ = self;\n" ++
         "    }\n" ++
         "}\n\n" ++
-        "pub mod nested_derive {\n" ++
-        "    use core.{Hash, Hasher};\n\n" ++
-        "    @derive(Copy, Equatable, Hash)\n" ++
-        "    pub struct TagPair {\n" ++
-        "        pub low: u64,\n" ++
-        "        pub high: u64,\n" ++
-        "    }\n" ++
-        "}\n\n" ++
-        "pub async fn make_async_val(val: i32, /) -> i32 {\n" ++
+        "pub async fn make_async_val(val: i32, /): i32 {\n" ++
         "    yield_now().await;\n" ++
         "    val\n" ++
         "}\n\n" ++
-        "pub fn wrap_sync_future(val: i32, /) -> Future[i32] {\n" ++
+        "pub fn wrap_sync_future(val: i32, /): Future[i32] {\n" ++
         "    make_async_val(val)\n" ++
         "}\n\n" ++
         "pub async fn sleep_brief_ns(dur_ns: u64, /) {\n" ++
         "    let word = AtomicU32.new(1_u32);\n" ++
         "    with_timeout(dur_ns, park_if_eq((&raw word) as *u32, 1_u32)).await catch {};\n" ++
         "}\n\n" ++
-        "fn peek_first(src: &[u8], /) -> u8 = if src.len() > 0 => src[0] else 0_u8;\n\n" ++
+        "fn peek_first(src: &[u8], /): u8 => if src.len() > 0 => src[0] else 0_u8;\n\n" ++
         "pub fn fill_half(dst: &mut [u8], /) {\n" ++
         "    if dst.len() > 0 and peek_first(dst) == 0_u8 {\n" ++
         "        dst[0] = 7_u8;\n" ++
@@ -812,7 +876,7 @@ test "test_std03_step1_redteam_and_gate_stage0_regressions_4tier" {
         "        dst[0] = 8_u8;\n" ++
         "    }\n" ++
         "}\n\n" ++
-        "pub fn run_stage0_regressions() -> i32 {\n" ++
+        "pub fn run_stage0_regressions(): i32 {\n" ++
         "    let opt_fut: Future[i32]? = .Some(make_async_val(11));\n" ++
         "    let res_fut: Future[i32]!i32 = .Ok(make_async_val(13));\n" ++
         "    let v_opt = match opt_fut {\n" ++
@@ -825,7 +889,7 @@ test "test_std03_step1_redteam_and_gate_stage0_regressions_4tier" {
         "    };\n" ++
         "    let v_ret = block_on(wrap_sync_future(17));\n\n" ++
         "    let cell = LockCell.new();\n" ++
-        "    let v_lock = cell.with_lock(|| -> i32 {\n" ++
+        "    let v_lock = cell.with_lock(||: i32 {\n" ++
         "        cell.read() as i32\n" ++
         "    });\n\n" ++
         "    let v_spawn = block_on(task_group(|grp| {\n" ++
@@ -845,8 +909,8 @@ test "test_std03_step1_redteam_and_gate_stage0_regressions_4tier" {
         "}\n";
 
     const app_src =
-        "use core.{Hash, Hasher};\n" ++
-        "use core.__stage0_reg_probe.{nested_derive, run_stage0_regressions};\n\n" ++
+        "use core/hash_traits.{Hash, Hasher};\n" ++
+        "use core/stage0_reg_probe.{nested_derive, run_stage0_regressions};\n\n" ++
         "struct SumHasher {\n" ++
         "    acc: u64,\n" ++
         "}\n\n" ++
@@ -856,14 +920,14 @@ test "test_std03_step1_redteam_and_gate_stage0_regressions_4tier" {
         "            self.acc = (self.acc *% 131_u64) +% (byte_val as u64);\n" ++
         "        }\n" ++
         "    }\n\n" ++
-        "    pub fn finish(&self) -> u64 = self.acc;\n" ++
+        "    pub fn finish(&self): u64 => self.acc;\n" ++
         "}\n\n" ++
-        "fn hash_pair[T: Hash](item: &T, /) -> u64 {\n" ++
+        "fn hash_pair[T: Hash](item: &T, /): u64 {\n" ++
         "    var hasher = SumHasher { acc: 0_u64 };\n" ++
         "    item.hash(&mut hasher);\n" ++
         "    hasher.finish()\n" ++
         "}\n\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    let pair_a = nested_derive.TagPair { low: 3_u64, high: 5_u64 };\n" ++
         "    let pair_b = nested_derive.TagPair { low: 3_u64, high: 6_u64 };\n" ++
         "    let ha = hash_pair(&pair_a);\n" ++
@@ -872,41 +936,60 @@ test "test_std03_step1_redteam_and_gate_stage0_regressions_4tier" {
         "    run_stage0_regressions() + derive_ok\n" ++
         "}\n";
 
-    const raw_root = try std.Io.Dir.cwd().readFileAlloc(io, "core/root.cx", allocator, .limited(1024 * 1024));
-    defer allocator.free(raw_root);
-    const norm_root = try normalizeLfAlloc(allocator, raw_root);
-    defer allocator.free(norm_root);
-    const aug_root = try std.fmt.allocPrint(
-        allocator,
-        "{s}\npub trait Hasher {{\n    fn write(&mut self, bytes: &[u8], /);\n    fn finish(&self) -> u64;\n}}\n" ++
-            "pub trait Hash {{\n    fn hash[H: Hasher](&self, state: &mut H, /);\n}}\n" ++
-            "pub mod __stage0_reg_probe;\n",
-        .{norm_root},
-    );
-    defer allocator.free(aug_root);
-
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
     db.setSastStrict(true);
     try db.setInternalCore(true);
 
-    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 1);
-    _ = try db.setInput(core_fids[0], aug_root, .high);
+    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 1);
+    const traits_fid = FileId.fromInt(19);
     const probe_fid = FileId.fromInt(20);
-    try db.setFilePackageId(probe_fid, .std_core);
-    _ = try db.setInput(probe_fid, probe_src, .low);
-    try db.bindExternalModule(core_fids[0], "__stage0_reg_probe", probe_fid);
+    const nested_fid = FileId.fromInt(22);
 
-    var extra_fids: [CORE_MODULE_PATHS.len + 1]FileId = undefined;
-    @memcpy(extra_fids[0..CORE_MODULE_PATHS.len], &core_fids);
-    extra_fids[CORE_MODULE_PATHS.len] = probe_fid;
+    try db.setFilePackageId(traits_fid, .std_core);
+    try db.symbol_table.markCoreKernelFile(traits_fid);
+    try db.setFilePath(traits_fid, "core/hash_traits.cx");
+    _ = try db.setInput(traits_fid, hash_traits_src, .high);
+
+    try db.setFilePackageId(probe_fid, .std_core);
+    try db.symbol_table.markCoreKernelFile(probe_fid);
+    try db.setFilePath(probe_fid, "core/stage0_reg_probe.cx");
+    _ = try db.setInput(probe_fid, probe_src, .low);
+
+    try db.setFilePackageId(nested_fid, .std_core);
+    try db.symbol_table.markCoreKernelFile(nested_fid);
+    try db.setFilePath(nested_fid, "core/stage0_reg_probe/nested_derive.cx");
+    _ = try db.setInput(nested_fid, nested_derive_src, .low);
+
+    try db.discoverAndMountReachableUseGraph(&.{ traits_fid, probe_fid, nested_fid }, .{
+        .io = null,
+        .vfs_map = &vfs_map,
+        .default_durability = .high,
+    });
+    for (core_fids) |cfid| {
+        _ = try db.resolveSignatures(cfid);
+    }
+    for ([_]FileId{ traits_fid, nested_fid, probe_fid }) |extra_probe_fid| {
+        _ = try db.parseCst(extra_probe_fid);
+        _ = try db.resolveSignatures(extra_probe_fid);
+    }
+
+    var extra_fids: [CORE_MODULE_COUNT + 3]FileId = undefined;
+    @memcpy(extra_fids[0..CORE_MODULE_COUNT], &core_fids);
+    extra_fids[CORE_MODULE_COUNT] = traits_fid;
+    extra_fids[CORE_MODULE_COUNT + 1] = probe_fid;
+    extra_fids[CORE_MODULE_COUNT + 2] = nested_fid;
 
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, app_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", app_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
+    try collectAllDiagnostics(&db, traits_fid, &sink);
+    try collectAllDiagnostics(&db, nested_fid, &sink);
     try collectAllDiagnostics(&db, probe_fid, &sink);
     try collectAllDiagnostics(&db, app_fid, &sink);
     if (sink.diagnostics.items.len > 0) dumpUnexpectedDiagnostics("stage0_reg_4tier", &sink);
@@ -926,13 +1009,13 @@ test "test_std03_step1_redteam_and_gate_stage0_regressions_4tier" {
 
     // Also verify read-only range-slicing of `var` still emits `W0405`:
     const neg_w0405_src =
-        "fn read_half(src: &[u8], /) -> u8 = if src.len() > 0 => src[0] else 0_u8;\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "fn read_half(src: &[u8], /): u8 => if src.len() > 0 => src[0] else 0_u8;\n" ++
+        "pub fn main(): i32 {\n" ++
         "    var unused_mut_arr: [u8; 8] = [0; 8];\n" ++
         "    read_half(unused_mut_arr[0..4]) as i32\n" ++
         "}\n";
     const neg_fid = FileId.fromInt(21);
-    _ = try db.setInput(neg_fid, neg_w0405_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, neg_fid, "src/neg_w0405.cx", neg_w0405_src);
     var neg_sink = DiagnosticSink.init(allocator);
     defer neg_sink.deinit();
     try collectAllDiagnostics(&db, neg_fid, &neg_sink);

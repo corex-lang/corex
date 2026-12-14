@@ -844,6 +844,8 @@ pub const FormatOptions = struct {
     is_fix_mode: bool = false,
     /// Target maximum line width in columns (`100` by default).
     max_line_width: u16 = MAX_LINE_WIDTH,
+    /// Optional current-package root name placing `<own_pkg_name>/…` imports in Tier 3 (`DR-30` `ADR-30B.4`).
+    own_pkg_name: ?[]const u8 = null,
 };
 
 /// Result returned by `formatSource`, `formatSourceWithOptions`, and `formatTokensAndCst`.
@@ -980,11 +982,11 @@ const PreparedTriviaTable = struct {
     token_meta: []TokenTriviaMeta,
 };
 
-/// Sortable entry representing a single specifier inside a braced `use a.b.{…};` group.
+/// Sortable entry representing a single specifier inside a braced `use a/b.{…};` group.
 const UseSpecEntry = struct {
-    /// CST node index of the child `.use_tree` node.
+    /// CST node index of the child `.use_tree` or `.use_symbol_tree` node.
     node_idx: CstNodeIndex,
-    /// Normalized sort key slice (`self` sorts before all other ASCII keys).
+    /// Normalized sort key slice (`self` sorts before all other ASCII keys during legacy fallback).
     sort_key: []const u8,
     /// Trailing comma token immediately following this specifier (or `.none` if omitted).
     comma_tok: TokenIndex = .none,
@@ -1000,26 +1002,108 @@ const UseSpecEntry = struct {
     }
 };
 
-/// Sortable entry for 3-tier `use` statement auto-grouping (`DR-14` §1.4).
-const SortableUseEntry = struct {
-    /// CST node index of the `.use_item` declaration.
-    node_idx: CstNodeIndex,
-    /// Canonical import tier (`0` = `core`/`cx`, `1` = external/`"…"`, `2` = `pkg`/`super`/`self`/local `mod`).
-    tier: u8,
-    /// Owned whitespace-normalized, brace-sorted `use_tree` sort key.
-    sort_key: []u8,
-    /// Owned normalized leading `@attribute` tie-breaker key.
-    attr_key: []u8,
-    /// Original 0-based position in the contiguous `use` run for stable tie-breaking.
-    orig_order: usize,
+/// Single enum variant binding inside `Type.{VarA, VarB as Alias}` (`DR-30` `ADR-30B`).
+const CanonicalUseVariant = struct {
+    /// Variant identifier lexeme (`PascalCase` or `SCREAMING_SNAKE_CASE`).
+    name: []const u8,
+    /// Optional `as <Alias>` target lexeme (`null` when unaliased).
+    alias: ?[]const u8 = null,
+    /// Whether the source wrote a leading `.` before the variant name (`.VarA` vs `VarA`).
+    has_leading_dot: bool = false,
 
-    /// Orders `use` items by `(tier ASC, sort_key ASC, attr_key ASC, orig_order ASC)`.
-    pub fn lessThan(_: void, lhs: SortableUseEntry, rhs: SortableUseEntry) bool {
+    /// Compares two `CanonicalUseVariant` entries in canonical ASCII order (`name ASC, alias ASC`).
+    pub fn lessThan(_: void, lhs: CanonicalUseVariant, rhs: CanonicalUseVariant) bool {
+        const name_cmp = std.mem.order(u8, lhs.name, rhs.name);
+        if (name_cmp != .eq) return name_cmp == .lt;
+        const lhs_alias = lhs.alias orelse "";
+        const rhs_alias = rhs.alias orelse "";
+        return std.mem.order(u8, lhs_alias, rhs_alias) == .lt;
+    }
+
+    /// Returns `true` when `lhs` and `rhs` denote the exact same variant import binding.
+    pub fn eql(lhs: CanonicalUseVariant, rhs: CanonicalUseVariant) bool {
+        if (!std.mem.eql(u8, lhs.name, rhs.name)) return false;
+        const lhs_alias = lhs.alias orelse "";
+        const rhs_alias = rhs.alias orelse "";
+        return std.mem.eql(u8, lhs_alias, rhs_alias);
+    }
+};
+
+/// Single symbol or 1-level `Type.{Variants…}` projection inside a canonical `use` group (`DR-30` `ADR-30B.4`).
+const CanonicalUseSymbol = struct {
+    /// Imported symbol or nominal type identifier lexeme.
+    name: []const u8,
+    /// Optional `as <alias>` target lexeme (`null` when unaliased; `"_"` for anonymous trait imports).
+    alias: ?[]const u8 = null,
+    /// Nested 1-level enum/type variant bindings (`empty` for plain `SymbolBinding`).
+    variants: std.ArrayList(CanonicalUseVariant) = .empty,
+    /// Whether nested `Type.{…}` braces were explicitly used in source (`false` for `Type.Var`).
+    has_variant_braces: bool = false,
+    /// Whether nested `Type.{…}` carried a user trailing comma.
+    has_variant_trailing_comma: bool = false,
+
+    /// Releases `variants` storage back to `allocator`.
+    fn deinit(self: *CanonicalUseSymbol, allocator: std.mem.Allocator) void {
+        self.variants.deinit(allocator);
+        self.* = undefined;
+    }
+
+    /// Orders symbols ASCII-lexicographically (`TYPE_IDENT`/`CONST_IDENT` before `ident`, plain symbol before variants).
+    pub fn lessThan(_: void, lhs: CanonicalUseSymbol, rhs: CanonicalUseSymbol) bool {
+        const name_cmp = std.mem.order(u8, lhs.name, rhs.name);
+        if (name_cmp != .eq) return name_cmp == .lt;
+        const lhs_has_vars = lhs.variants.items.len > 0;
+        const rhs_has_vars = rhs.variants.items.len > 0;
+        if (lhs_has_vars != rhs_has_vars) return !lhs_has_vars;
+        const lhs_alias = lhs.alias orelse "";
+        const rhs_alias = rhs.alias orelse "";
+        return std.mem.order(u8, lhs_alias, rhs_alias) == .lt;
+    }
+};
+
+/// Merged, deduplicated 4-tier header `use` statement record (`DR-30` `ADR-30B.4`).
+const CanonicalMergedUse = struct {
+    /// Canonical 4-tier rank (`0` = `cx`/`core`, `1` = external/`"…"`, `2` = `<own_pkg>`/`pkg`, `3` = `../` & `./`).
+    tier: u8,
+    /// Owned normalized `/` module specifier (`"cx/fs"`, `"./pass1"`, `"../ir"`, or `"\"url@ver\""`).
+    mod_path: []u8,
+    /// Whether `mod_path` is a quoted inline package string literal (`"…"`).
+    is_string_spec: bool = false,
+    /// Explicit module `as <alias>` binding (`null` when omitted).
+    explicit_mod_alias: ?[]const u8 = null,
+    /// Whether a bare `use <mod_path>;` (binding the leaf module name without `as`) was merged into this entry.
+    has_bare_module_import: bool = false,
+    /// Sorted, deduplicated symbols and 1-level variant groups imported from `mod_path`.
+    symbols: std.ArrayList(CanonicalUseSymbol) = .empty,
+    /// Whether a single unmerged braced `use` carried a trailing comma inside `.{ …, }`.
+    has_trailing_comma: bool = false,
+    /// Number of source `.use_item` declarations merged into this canonical entry.
+    source_count: usize = 1,
+    /// Original 0-based order of the first contributing `.use_item` for stable tie-breaking.
+    orig_order: usize = 0,
+
+    /// Releases owned `mod_path` and nested `symbols` allocations.
+    fn deinit(self: *CanonicalMergedUse, allocator: std.mem.Allocator) void {
+        allocator.free(self.mod_path);
+        for (self.symbols.items) |*sym| sym.deinit(allocator);
+        self.symbols.deinit(allocator);
+        self.* = undefined;
+    }
+
+    /// Orders merged `use` entries by `(tier ASC, ../ before ./, mod_path ASC, mod_alias ASC, orig_order ASC)`.
+    pub fn lessThan(_: void, lhs: CanonicalMergedUse, rhs: CanonicalMergedUse) bool {
         if (lhs.tier != rhs.tier) return lhs.tier < rhs.tier;
-        const path_cmp = std.mem.order(u8, lhs.sort_key, rhs.sort_key);
+        if (lhs.tier == 3) {
+            const lhs_is_parent = std.mem.startsWith(u8, lhs.mod_path, "../");
+            const rhs_is_parent = std.mem.startsWith(u8, rhs.mod_path, "../");
+            if (lhs_is_parent != rhs_is_parent) return lhs_is_parent;
+        }
+        const path_cmp = std.mem.order(u8, lhs.mod_path, rhs.mod_path);
         if (path_cmp != .eq) return path_cmp == .lt;
-        const attr_cmp = std.mem.order(u8, lhs.attr_key, rhs.attr_key);
-        if (attr_cmp != .eq) return attr_cmp == .lt;
+        const lhs_alias = lhs.explicit_mod_alias orelse "";
+        const rhs_alias = rhs.explicit_mod_alias orelse "";
+        const alias_cmp = std.mem.order(u8, lhs_alias, rhs_alias);
+        if (alias_cmp != .eq) return alias_cmp == .lt;
         return lhs.orig_order < rhs.orig_order;
     }
 };
@@ -2056,10 +2140,10 @@ fn isFixableMissingSemicolonNode(
         .assign_stmt,
         .expr_stmt,
         .use_item,
+        .file_cfg_directive,
         .const_item,
         .extern_static_item,
         .type_alias_item,
-        .mod_item,
         .extern_block_item,
         .fn_item,
         .subscript_item,
@@ -2118,6 +2202,12 @@ inline fn isAssignmentOperatorToken(kind: TokenKind) bool {
         .caret_eq,
         .shl_eq,
         .shr_eq,
+        .plus_percent_eq,
+        .minus_percent_eq,
+        .star_percent_eq,
+        .plus_pipe_eq,
+        .minus_pipe_eq,
+        .star_pipe_eq,
         => true,
         else => false,
     };
@@ -2167,8 +2257,10 @@ const CstFormatter = struct {
     in_fmt_hole_depth: u8 = 0,
     /// Nesting depth inside braced `{ … }` containers (`0` strictly at file root `.file_end`).
     container_depth: u32 = 0,
-    /// `true` when formatting a chained fat-arrow `if` directly inside `fn … = if …;`.
+    /// `true` when formatting a chained fat-arrow `if` directly inside `fn … => if …;`.
     is_direct_fn_expr_body_if: bool = false,
+    /// Optional current-package root name used to classify Tier-3 `<own_pkg>/…` imports (`DR-30`).
+    own_pkg_name: ?[]const u8 = null,
     /// Whether `--fix` mode (casing normalization and missing `;` synthesis) is enabled.
     is_fix_mode: bool,
 
@@ -2390,6 +2482,20 @@ const CstFormatter = struct {
         return self.token_meta[first_tok.asInt()].has_doc_comment;
     }
 
+    /// Returns whether `node_idx` carries an item-attached `/|` doc comment (ignoring detached file-top `/#` module docs).
+    fn hasAttachedItemDocComment(self: *const CstFormatter, node_idx: CstNodeIndex) bool {
+        const first_tok = self.findFirstTokenInSubtree(node_idx);
+        if (first_tok.isNone() or first_tok.asInt() >= self.token_meta.len) return false;
+        const meta = self.token_meta[first_tok.asInt()];
+        if (!meta.has_doc_comment) return false;
+        const start_idx: u32 = self.findDetachedLeadingTriviaSplit(first_tok) orelse meta.leading_start;
+        var scan_idx: u32 = start_idx;
+        while (scan_idx < meta.leading_end) : (scan_idx += 1) {
+            if (self.trivia_slice[scan_idx].kind == .doc_comment) return true;
+        }
+        return false;
+    }
+
     /// Returns whether `node_idx`'s tokens span across more than a single source line.
     fn isNodeMultilineInSource(self: *const CstFormatter, node_idx: CstNodeIndex) bool {
         const first_tok = self.findFirstTokenInSubtree(node_idx);
@@ -2522,7 +2628,7 @@ const CstFormatter = struct {
                 }
                 return true;
             },
-            .mod_item, .trait_item, .impl_item, .extern_block_item => {
+            .trait_item, .impl_item, .extern_block_item => {
                 var raw_children: std.ArrayList(CstNodeIndex) = .empty;
                 defer raw_children.deinit(self.allocator);
                 try self.collectDirectChildren(node_idx, &raw_children);
@@ -3457,7 +3563,6 @@ const CstFormatter = struct {
                 .bit_field_item,
                 .trait_item,
                 .impl_item,
-                .mod_item,
                 .extern_block_item,
                 => true,
                 else => false,
@@ -3673,7 +3778,7 @@ const CstFormatter = struct {
                         }
                     }
                 },
-                .struct_field, .fn_param, .closure_param, .mod_item, .loop_label, .at_pat => {
+                .struct_field, .fn_param, .closure_param, .loop_label, .at_pat => {
                     if (self.findFirstIdentTokenInDirectChildren(node_id)) |tok_id| {
                         try self.registerFixRename(tok_id, .snake_case);
                     }
@@ -3770,7 +3875,6 @@ const CstFormatter = struct {
                     .trait_introducer,
                     .type_alias_introducer,
                     .const_introducer,
-                    .mod_introducer,
                     => seen_introducer = true,
                     else => {},
                 }
@@ -3963,39 +4067,6 @@ const CstFormatter = struct {
         }
     }
 
-    /// Collects the declared names of all `.mod_item` siblings in `items` into `out_mod_names`.
-    fn collectSiblingModNames(
-        self: *const CstFormatter,
-        items: []const CstNodeIndex,
-        out_mod_names: *std.StringHashMapUnmanaged(void),
-    ) !void {
-        for (items) |item_id| {
-            const item = self.cst_arena.getNode(item_id);
-            if (item.kind != .mod_item) continue;
-            const end_idx: usize = item_id.asInt() + item.subtree_size;
-            var cursor: usize = item_id.asInt() + 1;
-            var seen_mod_kw = false;
-            while (cursor < end_idx) {
-                const child = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cursor)));
-                if (child.subtree_size == 1 and !self.shouldSkipLeaf(child)) {
-                    const tok_kind = self.token_buffer.getToken(child.token).kind;
-                    if (child.kind == .mod_introducer or tok_kind == .kw_mod) {
-                        seen_mod_kw = true;
-                    } else if (seen_mod_kw) {
-                        if (tok_kind != .semi and tok_kind != .lbrace) {
-                            const mod_name = self.resolveIdentifierFixText(child.token, tok_kind);
-                            if (mod_name.len > 0) {
-                                try out_mod_names.put(self.allocator, mod_name, {});
-                            }
-                        }
-                        break;
-                    }
-                }
-                cursor += @max(@as(usize, 1), child.subtree_size);
-            }
-        }
-    }
-
     /// Returns `true` when `node_idx` contains parse errors or synthesized/lexer-error tokens.
     fn hasSubtreeErrorOrSynthTokens(self: *const CstFormatter, node_idx: CstNodeIndex) bool {
         const root = self.cst_arena.getNode(node_idx);
@@ -4150,179 +4221,660 @@ const CstFormatter = struct {
         }
     }
 
-    /// Appends the canonical brace-sorted `use_tree` sort key for `tree_id` into `out`.
-    fn appendCanonicalUseTreeKey(
-        self: *const CstFormatter,
-        tree_id: CstNodeIndex,
-        out: *std.ArrayList(u8),
-    ) !void {
-        var children: std.ArrayList(CstNodeIndex) = .empty;
-        defer children.deinit(self.allocator);
-        try self.collectDirectChildren(tree_id, &children);
+    /// Returns `true` when `use_id` carries unconsumed interior or trailing comments.
+    fn hasUseInteriorOrTrailingComments(self: *const CstFormatter, use_id: CstNodeIndex) bool {
+        const first_tok = self.findFirstTokenInSubtree(use_id);
+        const last_tok = self.findLastTokenInSubtree(use_id);
+        if (first_tok.isNone() or last_tok.isNone()) return false;
+        if (self.hasUnconsumedCommentsInTokenRange(first_tok.asInt(), last_tok.asInt(), true, true)) {
+            return true;
+        }
+        return !self.token_meta[last_tok.asInt()].is_trailing_consumed and
+            self.token_meta[last_tok.asInt()].has_trailing_comments;
+    }
 
-        var lbrace_pos: ?usize = null;
-        var rbrace_pos: ?usize = null;
-        for (children.items, 0..) |child_id, idx| {
-            const child = self.cst_arena.getNode(child_id);
-            if (child.subtree_size == 1 and !child.token.isNone()) {
-                const tok_kind = self.token_buffer.getToken(child.token).kind;
-                if (tok_kind == .lbrace and lbrace_pos == null) {
-                    lbrace_pos = idx;
-                } else if (tok_kind == .rbrace) {
-                    rbrace_pos = idx;
-                }
+    /// Returns `true` when `kind` is an identifier, primitive type, or `async` segment valid in `ModPath`.
+    fn isUseModuleSegmentKind(kind: TokenKind) bool {
+        return kind.isIdentifier() or kind == .prim_type or kind == .kw_async;
+    }
+
+    /// Returns `true` when `kind` is an identifier or `_` valid as a `use` binding or `as` target.
+    fn isUseBindingTargetKind(kind: TokenKind, is_underscore_allowed: bool) bool {
+        return kind.isIdentifier() or (is_underscore_allowed and kind == .underscore);
+    }
+
+    /// Classifies `mod_path` into its 4-tier `DR-30` `ADR-30B.4` header import rank (`0..3`).
+    fn classifyCanonicalUseTier(self: *const CstFormatter, mod_path: []const u8, is_string_spec: bool) u8 {
+        if (is_string_spec) return 1;
+        if (std.mem.startsWith(u8, mod_path, "../") or std.mem.startsWith(u8, mod_path, "./")) {
+            return 3;
+        }
+        const slash_idx = std.mem.indexOfScalar(u8, mod_path, '/') orelse mod_path.len;
+        const root_seg = mod_path[0..slash_idx];
+        if (std.mem.eql(u8, root_seg, "cx") or std.mem.eql(u8, root_seg, "core")) {
+            return 0;
+        }
+        if (std.mem.eql(u8, root_seg, "pkg")) {
+            return 2;
+        }
+        if (self.own_pkg_name) |own_pkg| {
+            if (own_pkg.len > 0 and std.mem.eql(u8, root_seg, own_pkg)) {
+                return 2;
             }
         }
+        return 1;
+    }
 
-        if (lbrace_pos == null or rbrace_pos == null or rbrace_pos.? <= lbrace_pos.?) {
-            for (children.items) |child_id| {
-                const child = self.cst_arena.getNode(child_id);
-                if (child.subtree_size == 1 and !child.token.isNone()) {
-                    const tok_kind = self.token_buffer.getToken(child.token).kind;
-                    if (tok_kind == .kw_as) {
-                        try out.appendSlice(self.allocator, " as ");
-                    } else {
-                        try out.appendSlice(self.allocator, self.resolveIdentifierFixText(child.token, tok_kind));
-                    }
-                } else if (child.kind == .use_tree) {
-                    try self.appendCanonicalUseTreeKey(child_id, out);
+    /// Appends `sym` into `symbols`, deduplicating identical bindings and merging 1-level `Type.{…}` variants.
+    fn mergeSymbolIntoCanonicalList(
+        allocator: std.mem.Allocator,
+        symbols: *std.ArrayList(CanonicalUseSymbol),
+        incoming: CanonicalUseSymbol,
+    ) !void {
+        var sym = incoming;
+        errdefer sym.deinit(allocator);
+
+        if (sym.variants.items.len == 0) {
+            const sym_alias = sym.alias orelse "";
+            for (symbols.items) |existing| {
+                if (existing.variants.items.len == 0 and
+                    std.mem.eql(u8, existing.name, sym.name) and
+                    std.mem.eql(u8, existing.alias orelse "", sym_alias))
+                {
+                    sym.deinit(allocator);
+                    return;
                 }
             }
+            try symbols.append(allocator, sym);
             return;
         }
 
-        const lb_idx = lbrace_pos.?;
-        const rb_idx = rbrace_pos.?;
-        for (children.items[0..lb_idx]) |child_id| {
-            const child = self.cst_arena.getNode(child_id);
-            if (child.subtree_size == 1 and !child.token.isNone()) {
-                const tok_kind = self.token_buffer.getToken(child.token).kind;
-                try out.appendSlice(self.allocator, self.resolveIdentifierFixText(child.token, tok_kind));
-            } else if (child.kind == .use_tree) {
-                try self.appendCanonicalUseTreeKey(child_id, out);
+        // Deduplicate & sort incoming variants first:
+        std.mem.sort(CanonicalUseVariant, sym.variants.items, {}, CanonicalUseVariant.lessThan);
+        var write_v: usize = 0;
+        for (sym.variants.items) |v_item| {
+            if (write_v > 0 and CanonicalUseVariant.eql(sym.variants.items[write_v - 1], v_item)) {
+                continue;
+            }
+            sym.variants.items[write_v] = v_item;
+            write_v += 1;
+        }
+        sym.variants.shrinkRetainingCapacity(write_v);
+
+        for (symbols.items) |*existing| {
+            if (existing.variants.items.len > 0 and std.mem.eql(u8, existing.name, sym.name)) {
+                for (sym.variants.items) |v_item| {
+                    var has_dup = false;
+                    for (existing.variants.items) |ex_v| {
+                        if (CanonicalUseVariant.eql(ex_v, v_item)) {
+                            has_dup = true;
+                            break;
+                        }
+                    }
+                    if (!has_dup) {
+                        try existing.variants.append(allocator, v_item);
+                    }
+                }
+                if (existing.variants.items.len > 1) {
+                    existing.has_variant_braces = true;
+                } else if (sym.has_variant_braces) {
+                    existing.has_variant_braces = true;
+                }
+                std.mem.sort(CanonicalUseVariant, existing.variants.items, {}, CanonicalUseVariant.lessThan);
+                sym.deinit(allocator);
+                return;
             }
         }
-        try out.append(self.allocator, '{');
-
-        const open_brace_tok = self.cst_arena.getNode(children.items[lb_idx]).token;
-        const close_brace_tok = self.cst_arena.getNode(children.items[rb_idx]).token;
-        const has_inner_comments = if (!open_brace_tok.isNone() and !close_brace_tok.isNone())
-            self.hasUnconsumedCommentsInTokenRange(open_brace_tok.asInt(), close_brace_tok.asInt(), true, true)
-        else
-            false;
-
-        var specs: std.ArrayList(UseSpecEntry) = .empty;
-        var owned_keys: std.ArrayList([]u8) = .empty;
-        defer {
-            for (owned_keys.items) |key_slice| self.allocator.free(key_slice);
-            owned_keys.deinit(self.allocator);
-            specs.deinit(self.allocator);
-        }
-
-        for (children.items[lb_idx + 1 .. rb_idx]) |child_id| {
-            if (self.cst_arena.getNode(child_id).kind != .use_tree) continue;
-            var sub_buf: std.ArrayList(u8) = .empty;
-            errdefer sub_buf.deinit(self.allocator);
-            try self.appendCanonicalUseTreeKey(child_id, &sub_buf);
-            const sub_key = try sub_buf.toOwnedSlice(self.allocator);
-            try owned_keys.append(self.allocator, sub_key);
-            const is_self = std.mem.eql(u8, sub_key, "self") or std.mem.startsWith(u8, sub_key, "self ");
-            try specs.append(self.allocator, .{
-                .node_idx = child_id,
-                .sort_key = sub_key,
-                .is_self = is_self,
-            });
-        }
-
-        if (!has_inner_comments and specs.items.len > 1) {
-            std.mem.sort(UseSpecEntry, specs.items, {}, UseSpecEntry.lessThan);
-        }
-        for (specs.items, 0..) |spec, spec_i| {
-            if (spec_i > 0) try out.appendSlice(self.allocator, ", ");
-            try out.appendSlice(self.allocator, spec.sort_key);
-        }
-        try out.append(self.allocator, '}');
+        try symbols.append(allocator, sym);
     }
 
-    /// Classifies `use_id` into a `SortableUseEntry`, or returns `null` when non-sortable.
-    fn buildSortableUseEntry(
+    /// Parses a single `SymbolGroupItem` (`Sym [as al]` or `Type.{VarA, VarB}`) from `toks` starting at `*pos`.
+    fn parseCanonicalUseSymbolItem(
+        self: *const CstFormatter,
+        toks: []const TokenIndex,
+        pos: *usize,
+    ) !?CanonicalUseSymbol {
+        if (pos.* >= toks.len) return null;
+        const name_tok = toks[pos.*];
+        const name_kind = self.token_buffer.getToken(name_tok).kind;
+        if (!name_kind.isIdentifier()) return null;
+        const name_text = self.resolveIdentifierFixText(name_tok, name_kind);
+        pos.* += 1;
+
+        var sym = CanonicalUseSymbol{ .name = name_text };
+        errdefer sym.deinit(self.allocator);
+
+        if (pos.* < toks.len and self.token_buffer.getToken(toks[pos.*]).kind == .dot) {
+            if (name_kind != .type_ident) {
+                sym.deinit(self.allocator);
+                return null;
+            }
+            pos.* += 1;
+            if (pos.* >= toks.len) {
+                sym.deinit(self.allocator);
+                return null;
+            }
+            if (self.token_buffer.getToken(toks[pos.*]).kind == .lbrace) {
+                sym.has_variant_braces = true;
+                pos.* += 1;
+                var var_trailing_comma = false;
+                while (pos.* < toks.len and self.token_buffer.getToken(toks[pos.*]).kind != .rbrace) {
+                    var_trailing_comma = false;
+                    var has_dot = false;
+                    if (self.token_buffer.getToken(toks[pos.*]).kind == .dot) {
+                        has_dot = true;
+                        pos.* += 1;
+                        if (pos.* >= toks.len) {
+                            sym.deinit(self.allocator);
+                            return null;
+                        }
+                    }
+                    const v_tok = toks[pos.*];
+                    const v_kind = self.token_buffer.getToken(v_tok).kind;
+                    if (v_kind != .type_ident and v_kind != .const_ident) {
+                        sym.deinit(self.allocator);
+                        return null;
+                    }
+                    const v_name = self.resolveIdentifierFixText(v_tok, v_kind);
+                    pos.* += 1;
+
+                    var v_alias: ?[]const u8 = null;
+                    if (pos.* < toks.len and self.token_buffer.getToken(toks[pos.*]).kind == .kw_as) {
+                        pos.* += 1;
+                        if (pos.* >= toks.len) {
+                            sym.deinit(self.allocator);
+                            return null;
+                        }
+                        const va_tok = toks[pos.*];
+                        const va_kind = self.token_buffer.getToken(va_tok).kind;
+                        if (!isUseBindingTargetKind(va_kind, false)) {
+                            sym.deinit(self.allocator);
+                            return null;
+                        }
+                        v_alias = self.resolveIdentifierFixText(va_tok, va_kind);
+                        pos.* += 1;
+                    }
+                    try sym.variants.append(self.allocator, .{
+                        .name = v_name,
+                        .alias = v_alias,
+                        .has_leading_dot = has_dot,
+                    });
+                    if (pos.* < toks.len and self.token_buffer.getToken(toks[pos.*]).kind == .comma) {
+                        var_trailing_comma = true;
+                        pos.* += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if (pos.* >= toks.len or self.token_buffer.getToken(toks[pos.*]).kind != .rbrace or
+                    sym.variants.items.len == 0)
+                {
+                    sym.deinit(self.allocator);
+                    return null;
+                }
+                pos.* += 1;
+                sym.has_variant_trailing_comma = var_trailing_comma;
+                return sym;
+            }
+
+            // Unbraced 1-variant `Type.Var [as Alias]`:
+            var has_dot = false;
+            if (self.token_buffer.getToken(toks[pos.*]).kind == .dot) {
+                has_dot = true;
+                pos.* += 1;
+                if (pos.* >= toks.len) {
+                    sym.deinit(self.allocator);
+                    return null;
+                }
+            }
+            const v_tok = toks[pos.*];
+            const v_kind = self.token_buffer.getToken(v_tok).kind;
+            if (v_kind != .type_ident and v_kind != .const_ident) {
+                sym.deinit(self.allocator);
+                return null;
+            }
+            const v_name = self.resolveIdentifierFixText(v_tok, v_kind);
+            pos.* += 1;
+            var v_alias: ?[]const u8 = null;
+            if (pos.* < toks.len and self.token_buffer.getToken(toks[pos.*]).kind == .kw_as) {
+                pos.* += 1;
+                if (pos.* >= toks.len) {
+                    sym.deinit(self.allocator);
+                    return null;
+                }
+                const va_tok = toks[pos.*];
+                const va_kind = self.token_buffer.getToken(va_tok).kind;
+                if (!isUseBindingTargetKind(va_kind, false)) {
+                    sym.deinit(self.allocator);
+                    return null;
+                }
+                v_alias = self.resolveIdentifierFixText(va_tok, va_kind);
+                pos.* += 1;
+            }
+            try sym.variants.append(self.allocator, .{
+                .name = v_name,
+                .alias = v_alias,
+                .has_leading_dot = has_dot,
+            });
+            return sym;
+        }
+
+        if (pos.* < toks.len and self.token_buffer.getToken(toks[pos.*]).kind == .kw_as) {
+            pos.* += 1;
+            if (pos.* >= toks.len) {
+                sym.deinit(self.allocator);
+                return null;
+            }
+            const al_tok = toks[pos.*];
+            const al_kind = self.token_buffer.getToken(al_tok).kind;
+            if (!isUseBindingTargetKind(al_kind, true)) {
+                sym.deinit(self.allocator);
+                return null;
+            }
+            sym.alias = if (al_kind == .underscore) "_" else self.resolveIdentifierFixText(al_tok, al_kind);
+            pos.* += 1;
+        }
+        return sym;
+    }
+
+    /// Parses an unattributed, comment-free `.use_item` CST subtree into a `CanonicalMergedUse`, or `null`.
+    fn parseCanonicalUseItem(
         self: *const CstFormatter,
         use_id: CstNodeIndex,
         orig_order: usize,
-        local_mod_names: *const std.StringHashMapUnmanaged(void),
-    ) !?SortableUseEntry {
+    ) !?CanonicalMergedUse {
         if (self.hasSubtreeErrorOrSynthTokens(use_id) or
             self.hasUnemittedSuppressionUpToNode(use_id) or
-            !self.hasDirectTokenKind(use_id, .semi))
+            !self.hasDirectTokenKind(use_id, .semi) or
+            self.hasDirectChildKind(use_id, .attribute) or
+            self.hasUseInteriorOrTrailingComments(use_id))
         {
             return null;
         }
 
-        var children: std.ArrayList(CstNodeIndex) = .empty;
-        defer children.deinit(self.allocator);
-        try self.collectDirectChildren(use_id, &children);
+        // Collect all real leaf tokens inside `use_id` strictly after `kw_use` and before `.semi`:
+        var body_toks: std.ArrayList(TokenIndex) = .empty;
+        defer body_toks.deinit(self.allocator);
 
-        var tree_id_opt: ?CstNodeIndex = null;
-        var attr_buf: std.ArrayList(u8) = .empty;
-        errdefer attr_buf.deinit(self.allocator);
-        for (children.items) |child_id| {
-            const child = self.cst_arena.getNode(child_id);
-            if (child.kind == .attribute) {
-                const a_first = self.findFirstTokenInSubtree(child_id);
-                const a_last = self.findLastTokenInSubtree(child_id);
-                if (!a_first.isNone() and !a_last.isNone()) {
-                    var tok_i = a_first.asInt();
-                    while (tok_i <= a_last.asInt()) : (tok_i += 1) {
-                        const tok_id = TokenIndex.fromInt(tok_i);
-                        const rec = self.token_buffer.getToken(tok_id);
-                        if (!rec.flags.is_synthesized) {
-                            try attr_buf.appendSlice(self.allocator, self.resolveIdentifierFixText(tok_id, rec.kind));
-                        }
+        const root = self.cst_arena.getNode(use_id);
+        const end_idx: usize = use_id.asInt() + root.subtree_size;
+        var seen_kw_use = false;
+        var cursor: usize = use_id.asInt() + 1;
+        while (cursor < end_idx) : (cursor += 1) {
+            const cur = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cursor)));
+            if (cur.subtree_size == 1 and !self.shouldSkipLeaf(cur)) {
+                const tok_rec = self.token_buffer.getToken(cur.token);
+                if (tok_rec.flags.is_synthesized) continue;
+                if (!seen_kw_use) {
+                    if (cur.kind == .use_introducer or tok_rec.kind == .kw_use) {
+                        seen_kw_use = true;
                     }
+                    continue;
                 }
-            } else if (child.kind == .use_tree and tree_id_opt == null) {
-                tree_id_opt = child_id;
+                if (tok_rec.kind == .semi) break;
+                try body_toks.append(self.allocator, cur.token);
             }
         }
-        const tree_id = tree_id_opt orelse {
-            attr_buf.deinit(self.allocator);
-            return null;
-        };
+        if (!seen_kw_use or body_toks.items.len == 0) return null;
 
-        const first_tree_tok = self.findFirstTokenInSubtree(tree_id);
-        if (first_tree_tok.isNone()) {
-            attr_buf.deinit(self.allocator);
-            return null;
+        const toks = body_toks.items;
+        var pos: usize = 0;
+        var mod_buf: std.ArrayList(u8) = .empty;
+        errdefer mod_buf.deinit(self.allocator);
+        var is_string_spec = false;
+
+        const first_kind = self.token_buffer.getToken(toks[0]).kind;
+        if (first_kind == .string_lit or first_kind == .byte_string_lit) {
+            is_string_spec = true;
+            try mod_buf.appendSlice(self.allocator, self.getTokenLexeme(toks[0]));
+            pos = 1;
+        } else {
+            if (first_kind == .dot) {
+                if (toks.len < 3 or self.token_buffer.getToken(toks[1]).kind != .slash) {
+                    mod_buf.deinit(self.allocator);
+                    return null;
+                }
+                try mod_buf.appendSlice(self.allocator, "./");
+                pos = 2;
+            } else if (first_kind == .dotdot) {
+                while (pos + 1 < toks.len and
+                    self.token_buffer.getToken(toks[pos]).kind == .dotdot and
+                    self.token_buffer.getToken(toks[pos + 1]).kind == .slash)
+                {
+                    try mod_buf.appendSlice(self.allocator, "../");
+                    pos += 2;
+                }
+                if (pos == 0) {
+                    mod_buf.deinit(self.allocator);
+                    return null;
+                }
+            }
+
+            if (pos >= toks.len) {
+                mod_buf.deinit(self.allocator);
+                return null;
+            }
+            const seg0_kind = self.token_buffer.getToken(toks[pos]).kind;
+            if (!isUseModuleSegmentKind(seg0_kind)) {
+                mod_buf.deinit(self.allocator);
+                return null;
+            }
+            try mod_buf.appendSlice(self.allocator, self.resolveIdentifierFixText(toks[pos], seg0_kind));
+            pos += 1;
+
+            while (pos + 1 < toks.len and self.token_buffer.getToken(toks[pos]).kind == .slash) {
+                const next_kind = self.token_buffer.getToken(toks[pos + 1]).kind;
+                if (!isUseModuleSegmentKind(next_kind)) {
+                    mod_buf.deinit(self.allocator);
+                    return null;
+                }
+                try mod_buf.append(self.allocator, '/');
+                try mod_buf.appendSlice(self.allocator, self.resolveIdentifierFixText(toks[pos + 1], next_kind));
+                pos += 2;
+            }
         }
-        const root_kind = self.token_buffer.getToken(first_tree_tok).kind;
-        const tier: u8 = if (root_kind == .string_lit or root_kind == .byte_string_lit)
-            1
-        else blk_tier: {
-            const root_seg = self.resolveIdentifierFixText(first_tree_tok, root_kind);
-            if (std.mem.eql(u8, root_seg, "core") or std.mem.eql(u8, root_seg, "cx")) {
-                break :blk_tier 0;
-            }
-            if (std.mem.eql(u8, root_seg, "pkg") or
-                std.mem.eql(u8, root_seg, "super") or
-                std.mem.eql(u8, root_seg, "self") or
-                local_mod_names.contains(root_seg))
-            {
-                break :blk_tier 2;
-            }
-            break :blk_tier 1;
-        };
 
-        var sort_buf: std.ArrayList(u8) = .empty;
-        errdefer sort_buf.deinit(self.allocator);
-        try self.appendCanonicalUseTreeKey(tree_id, &sort_buf);
+        var explicit_mod_alias: ?[]const u8 = null;
+        if (pos < toks.len and self.token_buffer.getToken(toks[pos]).kind == .kw_as) {
+            pos += 1;
+            if (pos >= toks.len) {
+                mod_buf.deinit(self.allocator);
+                return null;
+            }
+            const al_tok = toks[pos];
+            const al_kind = self.token_buffer.getToken(al_tok).kind;
+            const al_text = if (al_kind == .underscore)
+                "_"
+            else
+                self.resolveIdentifierFixText(al_tok, al_kind);
+            const last_mod_seg = if (std.mem.lastIndexOfScalar(u8, mod_buf.items, '/')) |sl_pos|
+                mod_buf.items[sl_pos + 1 ..]
+            else
+                mod_buf.items;
+            const is_valid_self_mod_alias = !is_string_spec and
+                isUseModuleSegmentKind(al_kind) and
+                std.mem.eql(u8, al_text, last_mod_seg);
+            if (!isUseBindingTargetKind(al_kind, true) and !is_valid_self_mod_alias) {
+                mod_buf.deinit(self.allocator);
+                return null;
+            }
+            explicit_mod_alias = al_text;
+            pos += 1;
+        }
 
-        return .{
-            .node_idx = use_id,
-            .tier = tier,
-            .sort_key = try sort_buf.toOwnedSlice(self.allocator),
-            .attr_key = try attr_buf.toOwnedSlice(self.allocator),
+        const mod_path = try mod_buf.toOwnedSlice(self.allocator);
+        var result = CanonicalMergedUse{
+            .tier = self.classifyCanonicalUseTier(mod_path, is_string_spec),
+            .mod_path = mod_path,
+            .is_string_spec = is_string_spec,
+            .explicit_mod_alias = explicit_mod_alias,
+            .has_bare_module_import = (pos == toks.len and explicit_mod_alias == null),
             .orig_order = orig_order,
         };
+        errdefer result.deinit(self.allocator);
+
+        if (pos == toks.len) {
+            return result;
+        }
+        if (self.token_buffer.getToken(toks[pos]).kind != .dot) {
+            result.deinit(self.allocator);
+            return null;
+        }
+        pos += 1;
+        if (pos >= toks.len) {
+            result.deinit(self.allocator);
+            return null;
+        }
+
+        if (self.token_buffer.getToken(toks[pos]).kind == .lbrace) {
+            pos += 1;
+            var has_trailing_comma = false;
+            while (pos < toks.len and self.token_buffer.getToken(toks[pos]).kind != .rbrace) {
+                has_trailing_comma = false;
+                const sym_item = (try self.parseCanonicalUseSymbolItem(toks, &pos)) orelse {
+                    result.deinit(self.allocator);
+                    return null;
+                };
+                try mergeSymbolIntoCanonicalList(self.allocator, &result.symbols, sym_item);
+                if (pos < toks.len and self.token_buffer.getToken(toks[pos]).kind == .comma) {
+                    has_trailing_comma = true;
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if (pos >= toks.len or self.token_buffer.getToken(toks[pos]).kind != .rbrace or
+                pos + 1 != toks.len or result.symbols.items.len == 0)
+            {
+                result.deinit(self.allocator);
+                return null;
+            }
+            result.has_trailing_comma = has_trailing_comma;
+        } else {
+            const sym_item = (try self.parseCanonicalUseSymbolItem(toks, &pos)) orelse {
+                result.deinit(self.allocator);
+                return null;
+            };
+            if (pos != toks.len) {
+                var cleanup = sym_item;
+                cleanup.deinit(self.allocator);
+                result.deinit(self.allocator);
+                return null;
+            }
+            try mergeSymbolIntoCanonicalList(self.allocator, &result.symbols, sym_item);
+        }
+
+        std.mem.sort(CanonicalUseSymbol, result.symbols.items, {}, CanonicalUseSymbol.lessThan);
+        return result;
+    }
+
+    /// Extracts the trailing identifier segment of `mod_path`, or `""` when non-bindable (`"…"`, `async`).
+    fn extractBindableLeafModuleName(mod_path: []const u8, is_string_spec: bool) []const u8 {
+        if (is_string_spec or mod_path.len == 0) return "";
+        const leaf = if (std.mem.lastIndexOfScalar(u8, mod_path, '/')) |slash_i|
+            mod_path[slash_i + 1 ..]
+        else
+            mod_path;
+        if (leaf.len == 0 or std.mem.eql(u8, leaf, "async") or std.mem.eql(u8, leaf, "_")) return "";
+        return leaf;
+    }
+
+    /// Merges `incoming` into `existing_list` when an entry shares `mod_path` and compatible module aliasing.
+    fn appendOrMergeCanonicalUse(
+        allocator: std.mem.Allocator,
+        existing_list: *std.ArrayList(CanonicalMergedUse),
+        incoming: CanonicalMergedUse,
+    ) !void {
+        var src = incoming;
+        errdefer src.deinit(allocator);
+
+        for (existing_list.items) |*dst| {
+            if (!std.mem.eql(u8, dst.mod_path, src.mod_path)) continue;
+
+            // Keep `as _` isolated except for exact duplicate `use path as _;`:
+            const dst_is_anon = if (dst.explicit_mod_alias) |al| std.mem.eql(u8, al, "_") else false;
+            const src_is_anon = if (src.explicit_mod_alias) |al| std.mem.eql(u8, al, "_") else false;
+            if (dst_is_anon or src_is_anon) {
+                if (dst_is_anon and src_is_anon and
+                    dst.symbols.items.len == 0 and src.symbols.items.len == 0)
+                {
+                    dst.source_count += src.source_count;
+                    src.deinit(allocator);
+                    return;
+                }
+                continue;
+            }
+
+            const leaf_name = extractBindableLeafModuleName(dst.mod_path, dst.is_string_spec);
+            const dst_bound: ?[]const u8 = if (dst.explicit_mod_alias) |al|
+                al
+            else if (dst.has_bare_module_import)
+                (if (leaf_name.len > 0) leaf_name else null)
+            else
+                null;
+            const src_bound: ?[]const u8 = if (src.explicit_mod_alias) |al|
+                al
+            else if (src.has_bare_module_import)
+                (if (leaf_name.len > 0) leaf_name else null)
+            else
+                null;
+
+            if (dst.has_bare_module_import and dst_bound == null) continue;
+            if (src.has_bare_module_import and src_bound == null) continue;
+            if (dst_bound != null and src_bound != null and !std.mem.eql(u8, dst_bound.?, src_bound.?)) {
+                continue;
+            }
+
+            const combined_bound: ?[]const u8 = dst_bound orelse src_bound;
+
+            // Transfer all symbols from `src` into `dst`:
+            for (src.symbols.items) |sym_item| {
+                try mergeSymbolIntoCanonicalList(allocator, &dst.symbols, sym_item);
+            }
+            src.symbols.clearRetainingCapacity();
+            std.mem.sort(CanonicalUseSymbol, dst.symbols.items, {}, CanonicalUseSymbol.lessThan);
+
+            if (dst.symbols.items.len == 0) {
+                if (dst.explicit_mod_alias == null and src.explicit_mod_alias != null) {
+                    dst.explicit_mod_alias = src.explicit_mod_alias;
+                    dst.has_bare_module_import = false;
+                }
+            } else if (combined_bound) |mod_al| {
+                dst.explicit_mod_alias = mod_al;
+                dst.has_bare_module_import = false;
+            }
+            dst.source_count += src.source_count;
+            dst.has_trailing_comma = false;
+            src.deinit(allocator);
+            return;
+        }
+
+        try existing_list.append(allocator, src);
+    }
+
+    /// Marks all tokens and trivia inside `node_idx`'s subtree as emitted after canonical synthesis.
+    fn markSubtreeTokensConsumed(self: *CstFormatter, node_idx: CstNodeIndex) void {
+        const root = self.cst_arena.getNode(node_idx);
+        const end_idx: usize = node_idx.asInt() + root.subtree_size;
+        var cursor: usize = node_idx.asInt();
+        while (cursor < end_idx) : (cursor += 1) {
+            const cur = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cursor)));
+            if (cur.subtree_size == 1 and !cur.token.isNone() and cur.token.asInt() < self.token_meta.len) {
+                self.token_meta[cur.token.asInt()].is_token_emitted = true;
+                self.token_meta[cur.token.asInt()].is_leading_consumed = true;
+                self.token_meta[cur.token.asInt()].is_trailing_consumed = true;
+            }
+        }
+    }
+
+    /// Emits a single `CanonicalUseSymbol` (`Sym [as al]` or `Type.{VarA, VarB}`) into `self.doc_arena`.
+    fn emitCanonicalUseSymbol(self: *CstFormatter, sym: CanonicalUseSymbol) !void {
+        try self.doc_arena.emitText(sym.name);
+        if (sym.variants.items.len == 0) {
+            if (sym.alias) |al| {
+                try self.doc_arena.emitText(" as ");
+                try self.doc_arena.emitText(al);
+            }
+            return;
+        }
+        try self.doc_arena.emitText(".");
+        if (sym.variants.items.len == 1 and !sym.has_variant_braces) {
+            const only_v = sym.variants.items[0];
+            if (only_v.has_leading_dot) try self.doc_arena.emitText(".");
+            try self.doc_arena.emitText(only_v.name);
+            if (only_v.alias) |va| {
+                try self.doc_arena.emitText(" as ");
+                try self.doc_arena.emitText(va);
+            }
+            return;
+        }
+
+        try self.doc_arena.emitText("{");
+        const mode: GroupMode = if (sym.has_variant_trailing_comma and sym.variants.items.len > 1)
+            .force_break
+        else
+            .auto_fit;
+        _ = try self.doc_arena.beginGroup(mode);
+        try self.doc_arena.emitSoftLine();
+        try self.doc_arena.beginIndent(INDENT_SPACES);
+        for (sym.variants.items, 0..) |v_item, v_i| {
+            if (v_item.has_leading_dot) try self.doc_arena.emitText(".");
+            try self.doc_arena.emitText(v_item.name);
+            if (v_item.alias) |va| {
+                try self.doc_arena.emitText(" as ");
+                try self.doc_arena.emitText(va);
+            }
+            if (v_i + 1 < sym.variants.items.len) {
+                try self.doc_arena.emitText(",");
+                try self.doc_arena.emitLine();
+            } else {
+                try self.doc_arena.emitIfBreak(",", "");
+            }
+        }
+        try self.doc_arena.endIndent(INDENT_SPACES);
+        try self.doc_arena.emitSoftLine();
+        try self.doc_arena.endGroup();
+        try self.doc_arena.emitText("}");
+    }
+
+    /// Emits a merged, deduplicated `CanonicalMergedUse` statement with `vis_prefix` (`<= 100`-col wrapping).
+    fn emitCanonicalMergedUse(
+        self: *CstFormatter,
+        vis_prefix: []const u8,
+        entry: CanonicalMergedUse,
+    ) !void {
+        if (vis_prefix.len > 0) {
+            try self.doc_arena.emitText(vis_prefix);
+            try self.doc_arena.emitText(" ");
+        }
+        try self.doc_arena.emitText("use ");
+        try self.doc_arena.emitText(entry.mod_path);
+        if (entry.explicit_mod_alias) |mod_al| {
+            try self.doc_arena.emitText(" as ");
+            try self.doc_arena.emitText(mod_al);
+        }
+
+        if (entry.symbols.items.len == 0) {
+            try self.doc_arena.emitText(";");
+            return;
+        }
+
+        try self.doc_arena.emitText(".");
+        // Unwrap singleton braces `use cx/fs.{File};` -> `use cx/fs.File;` when unaliased module & plain symbol:
+        if (entry.symbols.items.len == 1 and
+            entry.explicit_mod_alias == null and
+            entry.symbols.items[0].variants.items.len == 0)
+        {
+            try self.emitCanonicalUseSymbol(entry.symbols.items[0]);
+            try self.doc_arena.emitText(";");
+            return;
+        }
+
+        try self.doc_arena.emitText("{");
+        const group_mode: GroupMode = if (entry.source_count == 1 and
+            entry.has_trailing_comma and
+            entry.symbols.items.len > 1)
+            .force_break
+        else
+            .auto_fit;
+        _ = try self.doc_arena.beginGroup(group_mode);
+        try self.doc_arena.emitSoftLine();
+        try self.doc_arena.beginIndent(INDENT_SPACES);
+
+        for (entry.symbols.items, 0..) |sym, sym_i| {
+            try self.emitCanonicalUseSymbol(sym);
+            if (sym_i + 1 < entry.symbols.items.len) {
+                try self.doc_arena.emitText(",");
+                try self.doc_arena.emitLine();
+            } else {
+                try self.doc_arena.emitIfBreak(",", "");
+            }
+        }
+
+        try self.doc_arena.endIndent(INDENT_SPACES);
+        try self.doc_arena.emitSoftLine();
+        try self.doc_arena.endGroup();
+        try self.doc_arena.emitText("};");
     }
 
     /// Returns `true` when `(prev_id, child_id)` may group with `0` blank lines (including `/|` docstrings).
@@ -4343,12 +4895,6 @@ const CstFormatter = struct {
         {
             return true;
         }
-        if (prev_kind == .mod_item and curr_kind == .mod_item and
-            !self.hasDirectTokenKind(prev_id, .lbrace) and
-            !self.hasDirectTokenKind(child_id, .lbrace))
-        {
-            return true;
-        }
         if (!is_module_scope and
             self.isCompactTraitSignatureItem(prev_id) and
             self.isCompactTraitSignatureItem(child_id))
@@ -4366,6 +4912,10 @@ const CstFormatter = struct {
         is_module_scope: bool,
         is_root_scope: bool,
     ) !void {
+        if (self.cst_arena.getNode(prev_id).kind == .file_cfg_directive) {
+            try self.doc_arena.emitBlankLine();
+            return;
+        }
         const max_blanks: u8 = if (is_root_scope) 2 else 1;
         const user_blanks: u8 = @min(self.getNodeLeadingBlankLines(child_id), max_blanks);
         if (self.isCompactGroupableItemPair(prev_id, child_id, is_module_scope)) {
@@ -4375,7 +4925,7 @@ const CstFormatter = struct {
         }
     }
 
-    /// Formats a sequence of top-level or member items (`DR-14` §1.4 blank-line & 3-tier `use` sorting rules).
+    /// Formats a sequence of top-level or member items (`DR-14` §1.4 & `DR-30` `ADR-30B.4` 4-tier `use` rules).
     fn formatItemSequence(
         self: *CstFormatter,
         items: []const CstNodeIndex,
@@ -4386,12 +4936,6 @@ const CstFormatter = struct {
         defer if (!is_root_scope) {
             self.container_depth -= 1;
         };
-
-        var local_mod_names: std.StringHashMapUnmanaged(void) = .empty;
-        defer local_mod_names.deinit(self.allocator);
-        if (self.range_target == null) {
-            try self.collectSiblingModNames(items, &local_mod_names);
-        }
 
         var prev_item_idx: ?CstNodeIndex = null;
         var i: usize = 0;
@@ -4419,25 +4963,24 @@ const CstFormatter = struct {
                 }
             }
 
-            // Auto-group & sort contiguous same-visibility `.use_item` runs into 3 tiers (`DR-14` §1.4):
+            // Auto-group, merge, deduplicate & sort contiguous unattributed same-visibility `.use_item` runs
+            // into 4 blank-line-separated tiers (`DR-30` `ADR-30B.4`), never crossing `@cfg` or `//` barriers:
             if (child.kind == .use_item and self.range_target == null and
-                !self.hasUnemittedSuppressionUpToNode(child_id))
+                !self.hasUnemittedSuppressionUpToNode(child_id) and
+                !self.hasAttachedItemDocComment(child_id))
             {
                 var first_vis: std.ArrayList(u8) = .empty;
                 defer first_vis.deinit(self.allocator);
                 try self.appendUseVisibilityKey(child_id, &first_vis);
 
-                var entries: std.ArrayList(SortableUseEntry) = .empty;
+                var merged_entries: std.ArrayList(CanonicalMergedUse) = .empty;
                 defer {
-                    for (entries.items) |entry| {
-                        self.allocator.free(entry.sort_key);
-                        self.allocator.free(entry.attr_key);
-                    }
-                    entries.deinit(self.allocator);
+                    for (merged_entries.items) |*entry| entry.deinit(self.allocator);
+                    merged_entries.deinit(self.allocator);
                 }
 
-                if (try self.buildSortableUseEntry(child_id, 0, &local_mod_names)) |first_entry| {
-                    try entries.append(self.allocator, first_entry);
+                if (try self.parseCanonicalUseItem(child_id, 0)) |first_parsed| {
+                    try appendOrMergeCanonicalUse(self.allocator, &merged_entries, first_parsed);
                     var run_end: usize = i + 1;
                     var cand_vis: std.ArrayList(u8) = .empty;
                     defer cand_vis.deinit(self.allocator);
@@ -4447,43 +4990,49 @@ const CstFormatter = struct {
                         const cand_node = self.cst_arena.getNode(cand_id);
                         if (cand_node.kind != .use_item) break;
                         const cand_first_tok = self.findFirstTokenInSubtree(cand_id);
-                        if (self.findDetachedLeadingTriviaSplit(cand_first_tok) != null) break;
+                        if (self.hasUnconsumedLeadingComments(cand_first_tok) or
+                            self.hasAttachedItemDocComment(cand_id))
+                        {
+                            break;
+                        }
                         cand_vis.clearRetainingCapacity();
                         try self.appendUseVisibilityKey(cand_id, &cand_vis);
                         if (!std.mem.eql(u8, first_vis.items, cand_vis.items)) break;
-                        const next_entry = (try self.buildSortableUseEntry(
-                            cand_id,
-                            entries.items.len,
-                            &local_mod_names,
-                        )) orelse break;
-                        try entries.append(self.allocator, next_entry);
+                        const next_parsed = (try self.parseCanonicalUseItem(cand_id, run_end - i)) orelse break;
+                        try appendOrMergeCanonicalUse(self.allocator, &merged_entries, next_parsed);
                         run_end += 1;
                     }
 
-                    if (entries.items.len >= 2) {
-                        if (prev_item_idx) |prev_id| {
-                            try self.emitInterItemSeparator(prev_id, child_id, is_module_scope, is_root_scope);
-                        }
-                        const lead_tok = self.findFirstTokenInSubtree(child_id);
-                        if (self.findDetachedLeadingTriviaSplit(lead_tok)) |split_end| {
-                            try self.flushLeadingTriviaPrefix(lead_tok, split_end);
-                        }
-
-                        std.mem.sort(SortableUseEntry, entries.items, {}, SortableUseEntry.lessThan);
-                        for (entries.items, 0..) |entry, entry_i| {
-                            if (entry_i > 0) {
-                                if (entry.tier != entries.items[entry_i - 1].tier) {
-                                    try self.doc_arena.emitBlankLine();
-                                } else {
-                                    try self.doc_arena.emitHardLine();
-                                }
-                            }
-                            try self.formatNode(entry.node_idx);
-                        }
-                        prev_item_idx = entries.items[entries.items.len - 1].node_idx;
-                        i = run_end;
-                        continue;
+                    if (prev_item_idx) |prev_id| {
+                        try self.emitInterItemSeparator(prev_id, child_id, is_module_scope, is_root_scope);
                     }
+                    const lead_tok = self.findFirstTokenInSubtree(child_id);
+                    if (self.findDetachedLeadingTriviaSplit(lead_tok)) |split_end| {
+                        try self.flushLeadingTriviaPrefix(lead_tok, split_end);
+                    }
+                    if (!lead_tok.isNone() and self.hasUnconsumedLeadingComments(lead_tok)) {
+                        try self.emitLeadingTrivia(lead_tok, false);
+                    }
+
+                    var consumed_i: usize = i;
+                    while (consumed_i < run_end) : (consumed_i += 1) {
+                        self.markSubtreeTokensConsumed(items[consumed_i]);
+                    }
+
+                    std.mem.sort(CanonicalMergedUse, merged_entries.items, {}, CanonicalMergedUse.lessThan);
+                    for (merged_entries.items, 0..) |entry, entry_i| {
+                        if (entry_i > 0) {
+                            if (entry.tier != merged_entries.items[entry_i - 1].tier) {
+                                try self.doc_arena.emitBlankLine();
+                            } else {
+                                try self.doc_arena.emitHardLine();
+                            }
+                        }
+                        try self.emitCanonicalMergedUse(first_vis.items, entry);
+                    }
+                    prev_item_idx = items[run_end - 1];
+                    i = run_end;
+                    continue;
                 }
             }
 
@@ -4975,11 +5524,13 @@ const CstFormatter = struct {
 
         const start_idx = try self.formatLeadingStackedAttributes(children.items);
         var has_emitted_semi = false;
+        var prev_was_as = false;
         for (children.items[start_idx..]) |child_id| {
             const child = self.cst_arena.getNode(child_id);
             if (child.kind == .visibility_modifier) {
                 try self.formatVisibilityModifier(child_id);
                 try self.doc_arena.emitText(" ");
+                prev_was_as = false;
                 continue;
             }
             if (child.subtree_size == 1 and !child.token.isNone()) {
@@ -4987,16 +5538,28 @@ const CstFormatter = struct {
                 if (tok_kind == .kw_pub) {
                     try self.emitTokenWithTrivia(child.token, "pub", false);
                     try self.doc_arena.emitText(" ");
+                    prev_was_as = false;
                 } else if (child.kind == .use_introducer or tok_kind == .kw_use) {
                     try self.emitTokenWithTrivia(child.token, "use", false);
                     try self.doc_arena.emitText(" ");
+                    prev_was_as = false;
+                } else if (tok_kind == .kw_as) {
+                    try self.doc_arena.emitText(" ");
+                    try self.emitTokenWithTrivia(child.token, "as", false);
+                    try self.doc_arena.emitText(" ");
+                    prev_was_as = true;
                 } else if (tok_kind == .semi) {
                     try self.emitTokenWithTrivia(child.token, ";", false);
                     has_emitted_semi = true;
+                    prev_was_as = false;
                 } else {
                     try self.emitTokenWithTrivia(child.token, null, false);
+                    prev_was_as = false;
                 }
-            } else if (child.kind == .use_tree) {
+            } else if (child.kind == .use_tree or
+                child.kind == .use_module_spec or
+                child.kind == .use_symbol_tree)
+            {
                 try self.formatUseTree(child_id);
             } else {
                 try self.formatNode(child_id);
@@ -5007,13 +5570,13 @@ const CstFormatter = struct {
         }
     }
 
-    /// Formats a `.use_tree` node, sorting braced specifiers lexicographically (`self` first).
+    /// Formats a `.use_tree`, `.use_module_spec`, or `.use_symbol_tree` node, sorting braced specifiers in ASCII order.
     fn formatUseTree(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
         var children: std.ArrayList(CstNodeIndex) = .empty;
         defer children.deinit(self.allocator);
         try self.collectDirectChildren(node_idx, &children);
 
-        // Find `{` and `}` among direct children if this `use_tree` has a braced group:
+        // Find `{` and `}` among direct children if this `use` subtree has a braced group:
         var lbrace_pos: ?usize = null;
         var rbrace_pos: ?usize = null;
         for (children.items, 0..) |child_id, idx| {
@@ -5041,7 +5604,10 @@ const CstFormatter = struct {
                     } else {
                         try self.emitTokenWithTrivia(child.token, null, false);
                     }
-                } else if (child.kind == .use_tree) {
+                } else if (child.kind == .use_tree or
+                    child.kind == .use_module_spec or
+                    child.kind == .use_symbol_tree)
+                {
                     try self.formatUseTree(child_id);
                 } else {
                     try self.formatNode(child_id);
@@ -5057,7 +5623,14 @@ const CstFormatter = struct {
         for (children.items[0..lb_idx]) |child_id| {
             const child = self.cst_arena.getNode(child_id);
             if (child.subtree_size == 1 and !child.token.isNone()) {
-                try self.emitTokenWithTrivia(child.token, null, false);
+                const tok_kind = self.token_buffer.getToken(child.token).kind;
+                if (tok_kind == .kw_as) {
+                    try self.doc_arena.emitText(" ");
+                    try self.emitTokenWithTrivia(child.token, "as", false);
+                    try self.doc_arena.emitText(" ");
+                } else {
+                    try self.emitTokenWithTrivia(child.token, null, false);
+                }
             } else {
                 try self.formatNode(child_id);
             }
@@ -5066,14 +5639,14 @@ const CstFormatter = struct {
         const open_brace_tok = self.cst_arena.getNode(children.items[lb_idx]).token;
         const close_brace_tok = self.cst_arena.getNode(children.items[rb_idx]).token;
 
-        // [2] Collect `.use_tree` specifiers and detect trailing comma inside `{ … }`:
+        // [2] Collect `.use_tree` / `.use_symbol_tree` specifiers and detect trailing comma inside `{ … }`:
         var specs: std.ArrayList(UseSpecEntry) = .empty;
         defer specs.deinit(self.allocator);
         var has_trailing_comma = false;
 
         for (children.items[lb_idx + 1 .. rb_idx]) |child_id| {
             const child = self.cst_arena.getNode(child_id);
-            if (child.kind == .use_tree) {
+            if (child.kind == .use_tree or child.kind == .use_symbol_tree) {
                 has_trailing_comma = false;
                 const first_tok = self.findFirstTokenInSubtree(child_id);
                 const last_tok = self.findLastTokenInSubtree(child_id);
@@ -5104,6 +5677,11 @@ const CstFormatter = struct {
         }
 
         if (specs.items.len == 0) {
+            // Fallback when parser leaves bare identifier/alias tokens directly inside `{ … }`:
+            if (rb_idx > lb_idx + 1) {
+                try self.formatSteerableDelimitedList(node_idx, null, .lbrace, .rbrace, "{", "}", false);
+                return;
+            }
             try self.formatEmptyContainer(open_brace_tok, close_brace_tok, "{", "}");
             return;
         }
@@ -5256,9 +5834,9 @@ const CstFormatter = struct {
                 } else if (tok_kind == .colon) {
                     try self.emitTokenWithTrivia(child.token, ":", false);
                     try self.doc_arena.emitText(" ");
-                } else if (tok_kind == .plus) {
+                } else if (tok_kind == .plus or tok_kind == .amp or tok_kind == .pipe) {
                     try self.doc_arena.emitText(" ");
-                    try self.emitTokenWithTrivia(child.token, "+", false);
+                    try self.emitTokenWithTrivia(child.token, null, false);
                     try self.doc_arena.emitText(" ");
                 } else if (tok_kind == .eq) {
                     try self.doc_arena.emitText(" ");
@@ -5283,94 +5861,50 @@ const CstFormatter = struct {
         }
     }
 
-    /// Formats a `.mod_item` declaration (`[Vis] mod name;` or `[Vis] mod name { … }`).
-    fn formatModItem(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
+    /// Formats a file-top `.file_cfg_directive` (`@cfg(expr);`, `DR-30` `ADR-30A`).
+    fn formatFileCfgDirective(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
         var children: std.ArrayList(CstNodeIndex) = .empty;
         defer children.deinit(self.allocator);
         try self.collectDirectChildren(node_idx, &children);
 
-        var lbrace_pos: ?usize = null;
-        var rbrace_pos: ?usize = null;
-        for (children.items, 0..) |child_id, idx| {
+        var has_emitted_semi = false;
+        var prev_tok_kind: ?TokenKind = null;
+        for (children.items) |child_id| {
             const child = self.cst_arena.getNode(child_id);
+            if (child.kind == .attribute) {
+                try self.formatAttribute(child_id);
+                prev_tok_kind = .rparen;
+                continue;
+            }
             if (child.subtree_size == 1 and !child.token.isNone()) {
                 const tok_kind = self.token_buffer.getToken(child.token).kind;
-                if (tok_kind == .lbrace and lbrace_pos == null) lbrace_pos = idx;
-                if (tok_kind == .rbrace) rbrace_pos = idx;
-            }
-        }
-
-        if (lbrace_pos == null or rbrace_pos == null) {
-            const start_idx = try self.formatLeadingStackedAttributes(children.items);
-            var has_semi = false;
-            for (children.items[start_idx..]) |child_id| {
-                const child = self.cst_arena.getNode(child_id);
-                if (child.kind == .visibility_modifier) {
-                    try self.formatVisibilityModifier(child_id);
-                    try self.doc_arena.emitText(" ");
-                    continue;
-                }
-                if (child.subtree_size == 1 and !child.token.isNone()) {
-                    const tok_kind = self.token_buffer.getToken(child.token).kind;
-                    if (tok_kind == .kw_pub) {
-                        try self.emitTokenWithTrivia(child.token, "pub", false);
-                        try self.doc_arena.emitText(" ");
-                    } else if (child.kind == .mod_introducer or tok_kind == .kw_mod) {
-                        try self.emitTokenWithTrivia(child.token, "mod", false);
-                        try self.doc_arena.emitText(" ");
-                    } else if (tok_kind == .semi) {
-                        try self.emitTokenWithTrivia(child.token, ";", false);
-                        has_semi = true;
-                    } else {
-                        try self.emitTokenWithTrivia(child.token, null, false);
+                if (tok_kind == .semi) {
+                    try self.emitTokenWithTrivia(child.token, ";", false);
+                    has_emitted_semi = true;
+                } else {
+                    if (prev_tok_kind) |prev_k| {
+                        if (prev_k == .comma and tok_kind != .rparen) {
+                            try self.doc_arena.emitText(" ");
+                        } else if (tok_kind == .eq or prev_k == .eq or prev_k == .colon) {
+                            try self.doc_arena.emitText(" ");
+                        }
                     }
-                } else {
-                    try self.formatNode(child_id);
-                }
-            }
-            if (!has_semi) try self.doc_arena.emitText(";");
-            return;
-        }
-
-        const lb_idx = lbrace_pos.?;
-        const rb_idx = rbrace_pos.?;
-        const start_idx = try self.formatLeadingStackedAttributes(children.items[0..lb_idx]);
-        for (children.items[start_idx..lb_idx]) |child_id| {
-            const child = self.cst_arena.getNode(child_id);
-            if (child.kind == .visibility_modifier) {
-                try self.formatVisibilityModifier(child_id);
-                try self.doc_arena.emitText(" ");
-            } else if (child.subtree_size == 1 and !child.token.isNone()) {
-                const tok_kind = self.token_buffer.getToken(child.token).kind;
-                if (tok_kind == .kw_pub) {
-                    try self.emitTokenWithTrivia(child.token, "pub", false);
-                    try self.doc_arena.emitText(" ");
-                } else if (child.kind == .mod_introducer or tok_kind == .kw_mod) {
-                    try self.emitTokenWithTrivia(child.token, "mod", false);
-                    try self.doc_arena.emitText(" ");
-                } else {
                     try self.emitTokenWithTrivia(child.token, null, false);
                 }
+                prev_tok_kind = tok_kind;
             } else {
+                if (prev_tok_kind) |prev_k| {
+                    if (prev_k == .comma or prev_k == .eq or prev_k == .colon) {
+                        try self.doc_arena.emitText(" ");
+                    }
+                }
                 try self.formatNode(child_id);
+                prev_tok_kind = .ident;
             }
         }
-        try self.doc_arena.emitText(" ");
-        const open_brace_tok = self.cst_arena.getNode(children.items[lb_idx]).token;
-        const close_brace_tok = self.cst_arena.getNode(children.items[rb_idx]).token;
-        const body_items = children.items[lb_idx + 1 .. rb_idx];
-        if (body_items.len == 0) {
-            try self.formatEmptyContainer(open_brace_tok, close_brace_tok, "{", "}");
-            return;
+        if (!has_emitted_semi) {
+            try self.doc_arena.emitText(";");
         }
-        try self.emitTokenWithTrivia(open_brace_tok, "{", false);
-        try self.doc_arena.beginIndent(INDENT_SPACES);
-        try self.doc_arena.emitHardLine();
-        try self.formatItemSequence(body_items, true, false);
-        try self.emitLeadingTriviaBeforeCloseBrace(close_brace_tok);
-        try self.doc_arena.endIndent(INDENT_SPACES);
-        try self.doc_arena.emitHardLine();
-        try self.emitTokenWithTrivia(close_brace_tok, "}", false);
     }
 
     /// Emits any unconsumed leading comments on `close_tok` while still inside `+4` block indentation.
@@ -5429,6 +5963,9 @@ const CstFormatter = struct {
                 } else if (tok_kind == .eq) {
                     try self.doc_arena.emitText(" ");
                     try self.emitTokenWithTrivia(child.token, "=", false);
+                    try self.doc_arena.emitText(" ");
+                } else if (tok_kind == .comma) {
+                    try self.emitTokenWithTrivia(child.token, ",", false);
                     try self.doc_arena.emitText(" ");
                 } else if (tok_kind == .semi) {
                     try self.emitTokenWithTrivia(child.token, ";", false);
@@ -5707,13 +6244,19 @@ const CstFormatter = struct {
                     } else if (tok_kind == .colon) {
                         try self.emitTokenWithTrivia(child.token, ":", false);
                         try self.doc_arena.emitText(" ");
-                    } else if (tok_kind == .plus) {
+                    } else if (tok_kind == .plus or tok_kind == .amp) {
                         try self.doc_arena.emitText(" ");
-                        try self.emitTokenWithTrivia(child.token, "+", false);
+                        try self.emitTokenWithTrivia(child.token, null, false);
+                        try self.doc_arena.emitText(" ");
+                    } else if (tok_kind == .pipe) {
+                        try self.doc_arena.emitText(" ");
+                        try self.emitTokenWithTrivia(child.token, "|", false);
                         try self.doc_arena.emitText(" ");
                     } else {
                         try self.emitTokenWithTrivia(child.token, null, false);
                     }
+                } else if (child.kind == .impl_target_list) {
+                    try self.formatImplTargetList(child_id);
                 } else {
                     try self.formatNode(child_id);
                     if (child.kind == .type_params and prev_was_impl_with_type_params) {
@@ -5745,6 +6288,70 @@ const CstFormatter = struct {
         try self.doc_arena.endIndent(INDENT_SPACES);
         try self.doc_arena.emitHardLine();
         try self.emitTokenWithTrivia(close_brace_tok, "}", false);
+    }
+
+    /// Formats a multi-target `.impl_target_list` (`T1 | T2 | T3`, wrapping at `+4` when `> 100` cols, `ADR-26B`).
+    fn formatImplTargetList(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
+        self.in_type_context += 1;
+        defer self.in_type_context -= 1;
+
+        var children: std.ArrayList(CstNodeIndex) = .empty;
+        defer children.deinit(self.allocator);
+        try self.collectDirectChildren(node_idx, &children);
+        if (children.items.len == 0) return;
+
+        const TargetStep = struct {
+            pipe_tok: TokenIndex = .none,
+            target_id: CstNodeIndex,
+        };
+        var steps: std.ArrayList(TargetStep) = .empty;
+        defer steps.deinit(self.allocator);
+
+        var pending_pipe: TokenIndex = .none;
+        for (children.items) |child_id| {
+            const child = self.cst_arena.getNode(child_id);
+            if (child.subtree_size == 1 and !child.token.isNone() and
+                self.token_buffer.getToken(child.token).kind == .pipe)
+            {
+                pending_pipe = child.token;
+                continue;
+            }
+            try steps.append(self.allocator, .{
+                .pipe_tok = pending_pipe,
+                .target_id = child_id,
+            });
+            pending_pipe = .none;
+        }
+
+        if (steps.items.len <= 1) {
+            for (children.items) |child_id| try self.formatNode(child_id);
+            return;
+        }
+
+        var has_user_newline = false;
+        for (steps.items[1..]) |step| {
+            if (!step.pipe_tok.isNone() and self.token_meta[step.pipe_tok.asInt()].has_leading_newline) {
+                has_user_newline = true;
+                break;
+            }
+        }
+
+        const mode: GroupMode = if (has_user_newline) .force_break else .auto_fit;
+        _ = try self.doc_arena.beginGroup(mode);
+        try self.formatNode(steps.items[0].target_id);
+        try self.doc_arena.beginIndent(INDENT_SPACES);
+        for (steps.items[1..]) |step| {
+            try self.doc_arena.emitLine();
+            if (!step.pipe_tok.isNone()) {
+                try self.emitTokenWithTrivia(step.pipe_tok, "|", false);
+            } else {
+                try self.doc_arena.emitText("|");
+            }
+            try self.doc_arena.emitText(" ");
+            try self.formatNode(step.target_id);
+        }
+        try self.doc_arena.endIndent(INDENT_SPACES);
+        try self.doc_arena.endGroup();
     }
 
     /// Formats a `.fn_item`, `.trait_member`, or `.impl_member` declaration (`DR-22` §3.4).
@@ -5920,11 +6527,12 @@ const CstFormatter = struct {
                         null;
                     try self.emitTokenWithTrivia(child.token, abi_override, false);
                     try self.doc_arena.emitText(" ");
-                } else if (tok_kind == .ident and !has_seen_static_kw and
-                    std.mem.eql(u8, self.getTokenLexeme(child.token), "static"))
+                } else if (!has_seen_static_kw and
+                    (tok_kind == .kw_let or tok_kind == .kw_var or
+                        (tok_kind == .ident and std.mem.eql(u8, self.getTokenLexeme(child.token), "static"))))
                 {
                     has_seen_static_kw = true;
-                    try self.emitTokenWithTrivia(child.token, "static", false);
+                    try self.emitTokenWithTrivia(child.token, null, false);
                     try self.doc_arena.emitText(" ");
                 } else if (tok_kind == .kw_mut and !has_seen_colon) {
                     try self.emitTokenWithTrivia(child.token, "mut", false);
@@ -5992,7 +6600,7 @@ const CstFormatter = struct {
         }
     }
 
-    /// Formats a `.subscript_arm` accessor block (`let { yield …; }` or `inout { yield …; }`, `SE-21`).
+    /// Formats a `.subscript_arm` accessor (`& => expr,`, `&mut => &mut place,`, or braced `& { … }` / `&mut { … }`).
     fn formatSubscriptArm(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
         var children: std.ArrayList(CstNodeIndex) = .empty;
         defer children.deinit(self.allocator);
@@ -6006,6 +6614,16 @@ const CstFormatter = struct {
                     try self.emitTokenWithTrivia(child.token, "let", false);
                 } else if (tok_kind == .ident and std.mem.eql(u8, self.getTokenLexeme(child.token), "inout")) {
                     try self.emitTokenWithTrivia(child.token, "inout", false);
+                } else if (tok_kind == .amp) {
+                    try self.emitTokenWithTrivia(child.token, "&", false);
+                } else if (tok_kind == .kw_mut) {
+                    try self.emitTokenWithTrivia(child.token, "mut", false);
+                } else if (tok_kind == .fat_arrow) {
+                    try self.doc_arena.emitText(" ");
+                    try self.emitTokenWithTrivia(child.token, "=>", false);
+                    try self.doc_arena.emitText(" ");
+                } else if (tok_kind == .comma or tok_kind == .semi) {
+                    try self.emitTokenWithTrivia(child.token, null, false);
                 } else {
                     try self.emitTokenWithTrivia(child.token, null, false);
                 }
@@ -6085,13 +6703,14 @@ const CstFormatter = struct {
         };
     }
 
-    /// Formats a `.fn_expr_body` node (` = expr;` inline when `< 100` cols, or indented on break).
+    /// Formats a `.fn_expr_body` node (` => expr;` inline when `<= 100` cols, or indented on break, `ADR-26A`).
     fn formatFnExprBody(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
         var children: std.ArrayList(CstNodeIndex) = .empty;
         defer children.deinit(self.allocator);
         try self.collectDirectChildren(node_idx, &children);
 
-        var eq_tok: TokenIndex = .none;
+        var intro_tok: TokenIndex = .none;
+        var intro_glyph: []const u8 = "=>";
         var semi_tok: TokenIndex = .none;
         var expr_id: ?CstNodeIndex = null;
 
@@ -6105,8 +6724,9 @@ const CstFormatter = struct {
             }
             if (child.subtree_size == 1 and !child.token.isNone()) {
                 const tok_kind = self.token_buffer.getToken(child.token).kind;
-                if (tok_kind == .eq and eq_tok.isNone()) {
-                    eq_tok = child.token;
+                if ((tok_kind == .fat_arrow or tok_kind == .eq) and intro_tok.isNone()) {
+                    intro_tok = child.token;
+                    intro_glyph = if (tok_kind == .fat_arrow) "=>" else "=";
                     continue;
                 } else if (tok_kind == .semi) {
                     semi_tok = child.token;
@@ -6118,9 +6738,9 @@ const CstFormatter = struct {
             }
         }
 
-        if (!eq_tok.isNone()) {
+        if (!intro_tok.isNone()) {
             try self.doc_arena.emitText(" ");
-            try self.emitTokenWithTrivia(eq_tok, "=", false);
+            try self.emitTokenWithTrivia(intro_tok, intro_glyph, false);
         }
 
         if (expr_id) |body_expr_id| {
@@ -6203,35 +6823,35 @@ const CstFormatter = struct {
         }
     }
 
-    /// Returns whether `arrow_tok` + `type_node_id` is a comment-free `-> unit` return annotation (`DR-22` §3.4).
+    /// Returns whether `colon_tok` + `type_node_id` is a comment-free `: unit` return annotation (`DR-29`).
     fn isStrippableUnitReturnPair(
         self: *const CstFormatter,
-        arrow_tok: TokenIndex,
+        colon_tok: TokenIndex,
         type_node_id: CstNodeIndex,
     ) bool {
-        if (arrow_tok.isNone() or arrow_tok.asInt() >= self.token_meta.len) return false;
+        if (colon_tok.isNone() or colon_tok.asInt() >= self.token_meta.len) return false;
         const type_node = self.cst_arena.getNode(type_node_id);
         if (type_node.kind != .prim_type_node or type_node.subtree_size != 1 or type_node.token.isNone()) {
             return false;
         }
         if (!std.mem.eql(u8, self.getTokenLexeme(type_node.token), "unit")) return false;
-        if (self.hasUnconsumedLeadingComments(arrow_tok)) return false;
-        const arrow_meta = self.token_meta[arrow_tok.asInt()];
-        if (!arrow_meta.is_trailing_consumed and arrow_meta.has_trailing_comments) return false;
+        if (self.hasUnconsumedLeadingComments(colon_tok)) return false;
+        const colon_meta = self.token_meta[colon_tok.asInt()];
+        if (!colon_meta.is_trailing_consumed and colon_meta.has_trailing_comments) return false;
         if (self.hasUnconsumedLeadingComments(type_node.token)) return false;
         return true;
     }
 
-    /// Marks a stripped `-> unit` token pair as consumed while preserving any trailing comment on `unit`.
+    /// Marks a stripped `: unit` token pair as consumed while preserving any trailing comment on `unit`.
     fn consumeStrippedUnitReturnPair(
         self: *CstFormatter,
-        arrow_tok: TokenIndex,
+        colon_tok: TokenIndex,
         type_node_id: CstNodeIndex,
     ) !void {
         const unit_tok = self.cst_arena.getNode(type_node_id).token;
-        self.token_meta[arrow_tok.asInt()].is_token_emitted = true;
-        self.token_meta[arrow_tok.asInt()].is_leading_consumed = true;
-        self.token_meta[arrow_tok.asInt()].is_trailing_consumed = true;
+        self.token_meta[colon_tok.asInt()].is_token_emitted = true;
+        self.token_meta[colon_tok.asInt()].is_leading_consumed = true;
+        self.token_meta[colon_tok.asInt()].is_trailing_consumed = true;
         if (!unit_tok.isNone() and unit_tok.asInt() < self.token_meta.len) {
             self.token_meta[unit_tok.asInt()].is_token_emitted = true;
             self.token_meta[unit_tok.asInt()].is_leading_consumed = true;
@@ -6239,12 +6859,105 @@ const CstFormatter = struct {
         }
     }
 
-    /// Formats a `.return_type` node (` -> Type`), omitting redundant `-> unit` by default (`DR-22` §3.4).
+    /// Returns whether `callable_id` (`.fn_type`, `.closure_type`, or `own` `.mode_type`) carries a return type.
+    fn hasNonStrippableCallableReturnType(self: *const CstFormatter, callable_id: CstNodeIndex) bool {
+        const node = self.cst_arena.getNode(callable_id);
+        if (node.subtree_size <= 1) return false;
+        if (node.kind == .mode_type) {
+            const first_tok = self.findFirstTokenInSubtree(callable_id);
+            if (first_tok.isNone() or self.token_buffer.getToken(first_tok).kind != .kw_own) return false;
+            const end_idx: usize = callable_id.asInt() + node.subtree_size;
+            var cursor: usize = callable_id.asInt() + 1;
+            while (cursor < end_idx) {
+                const child_id = CstNodeIndex.fromInt(@intCast(cursor));
+                const child = self.cst_arena.getNode(child_id);
+                if (child.kind == .closure_type or child.kind == .fn_type) {
+                    return self.hasNonStrippableCallableReturnType(child_id);
+                }
+                cursor += @max(@as(usize, 1), child.subtree_size);
+            }
+            return false;
+        }
+        if (node.kind != .fn_type and node.kind != .closure_type) return false;
+
+        const end_idx: usize = callable_id.asInt() + node.subtree_size;
+        var has_closed_params = false;
+        var pipe_count: u8 = 0;
+        var cursor: usize = callable_id.asInt() + 1;
+        while (cursor < end_idx) {
+            const child_id = CstNodeIndex.fromInt(@intCast(cursor));
+            const child = self.cst_arena.getNode(child_id);
+            if (child.kind == .return_type) return true;
+            if (child.subtree_size == 1 and !self.shouldSkipLeaf(child)) {
+                const tok_kind = self.token_buffer.getToken(child.token).kind;
+                if (node.kind == .fn_type and tok_kind == .rparen) {
+                    has_closed_params = true;
+                } else if (node.kind == .closure_type and tok_kind == .pipepipe) {
+                    has_closed_params = true;
+                } else if (node.kind == .closure_type and tok_kind == .pipe) {
+                    pipe_count +|= 1;
+                    if (pipe_count >= 2) has_closed_params = true;
+                } else if (has_closed_params and tok_kind == .colon) {
+                    return true;
+                }
+            }
+            cursor += @max(@as(usize, 1), child.subtree_size);
+        }
+        return false;
+    }
+
+    /// Formats a return-position `Type` node, canonically grouping `: (fn(A): B)` / `: (own |A|: B)` without oscillation.
+    fn formatReturnTargetTypeNode(self: *CstFormatter, type_id: CstNodeIndex) anyerror!void {
+        const type_node = self.cst_arena.getNode(type_id);
+        if (self.hasNonStrippableCallableReturnType(type_id)) {
+            const first_tok = self.findFirstTokenInSubtree(type_id);
+            if (!first_tok.isNone()) {
+                try self.emitLeadingTrivia(first_tok, false);
+            }
+            try self.doc_arena.emitText("(");
+            try self.formatTypeNode(type_id);
+            try self.doc_arena.emitText(")");
+            return;
+        }
+        // Unwrap redundant outer `(fn())` parens when an inner callable has NO return type so `: (fn())` == `: fn()`:
+        if (type_node.kind == .tuple_type) {
+            var tup_children: std.ArrayList(CstNodeIndex) = .empty;
+            defer tup_children.deinit(self.allocator);
+            try self.collectDirectChildren(type_id, &tup_children);
+            if (tup_children.items.len == 3) {
+                const open_c = self.cst_arena.getNode(tup_children.items[0]);
+                const inner_id = tup_children.items[1];
+                const close_c = self.cst_arena.getNode(tup_children.items[2]);
+                const inner_kind = self.cst_arena.getNode(inner_id).kind;
+                const is_bare_callable = inner_kind == .fn_type or inner_kind == .closure_type or
+                    (inner_kind == .mode_type and self.hasCallableTail(inner_id));
+                if (is_bare_callable and
+                    !self.hasNonStrippableCallableReturnType(inner_id) and
+                    open_c.subtree_size == 1 and !open_c.token.isNone() and
+                    close_c.subtree_size == 1 and !close_c.token.isNone() and
+                    self.token_buffer.getToken(open_c.token).kind == .lparen and
+                    self.token_buffer.getToken(close_c.token).kind == .rparen and
+                    !self.token_buffer.getToken(close_c.token).flags.is_synthesized and
+                    !self.hasUnconsumedCommentsInTokenRange(open_c.token.asInt(), close_c.token.asInt(), true, true))
+                {
+                    try self.emitLeadingTrivia(open_c.token, false);
+                    self.token_meta[open_c.token.asInt()].is_token_emitted = true;
+                    try self.formatTypeNode(inner_id);
+                    self.token_meta[close_c.token.asInt()].is_token_emitted = true;
+                    try self.emitTrailingTrivia(close_c.token);
+                    return;
+                }
+            }
+        }
+        try self.formatNode(type_id);
+    }
+
+    /// Formats a `.return_type` node (`: Type`), omitting redundant `: unit` on `fn`/`trait`/`impl`/`test`/`bench`.
     fn formatReturnType(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
         try self.formatReturnTypeWithOptions(node_idx, true);
     }
 
-    /// Formats a `.return_type` node, stripping `-> unit` when `is_unit_strip_allowed` is `true`.
+    /// Formats a `.return_type` node, stripping `: unit` when `is_unit_strip_allowed` is `true`.
     fn formatReturnTypeWithOptions(
         self: *CstFormatter,
         node_idx: CstNodeIndex,
@@ -6257,7 +6970,7 @@ const CstFormatter = struct {
         if (is_unit_strip_allowed and children.items.len == 2) {
             const first_child = self.cst_arena.getNode(children.items[0]);
             if (first_child.subtree_size == 1 and !first_child.token.isNone() and
-                self.token_buffer.getToken(first_child.token).kind == .arrow and
+                self.token_buffer.getToken(first_child.token).kind == .colon and
                 self.isStrippableUnitReturnPair(first_child.token, children.items[1]))
             {
                 try self.consumeStrippedUnitReturnPair(first_child.token, children.items[1]);
@@ -6269,16 +6982,14 @@ const CstFormatter = struct {
             const child = self.cst_arena.getNode(child_id);
             if (child.subtree_size == 1 and !child.token.isNone()) {
                 const tok_kind = self.token_buffer.getToken(child.token).kind;
-                if (tok_kind == .arrow) {
-                    try self.doc_arena.emitText(" ");
-                    try self.emitTokenWithTrivia(child.token, "->", false);
-                    try self.doc_arena.emitText(" ");
-                } else if (tok_kind == .colon) {
+                if (tok_kind == .colon) {
                     try self.emitTokenWithTrivia(child.token, ":", false);
                     try self.doc_arena.emitText(" ");
                 } else {
                     try self.emitTokenWithTrivia(child.token, null, false);
                 }
+            } else if (self.isTypeCstNode(child_id)) {
+                try self.formatReturnTargetTypeNode(child_id);
             } else {
                 try self.formatNode(child_id);
             }
@@ -6363,9 +7074,9 @@ const CstFormatter = struct {
                 } else if (tok_kind == .colon) {
                     try self.emitTokenWithTrivia(child.token, ":", false);
                     try self.doc_arena.emitText(" ");
-                } else if (tok_kind == .plus) {
+                } else if (tok_kind == .plus or tok_kind == .amp or tok_kind == .pipe) {
                     try self.doc_arena.emitText(" ");
-                    try self.emitTokenWithTrivia(child.token, "+", false);
+                    try self.emitTokenWithTrivia(child.token, null, false);
                     try self.doc_arena.emitText(" ");
                 } else if (tok_kind == .eq) {
                     try self.doc_arena.emitText(" ");
@@ -6573,11 +7284,10 @@ const CstFormatter = struct {
                 const elem_node = self.cst_arena.getNode(entry.elem_id);
                 const is_variadic_or_slice_rest = elem_node.kind == .variadic_param or
                     (node_kind_opt == .slice_pat and
-                        ((elem_node.kind == .wildcard_pat and
-                            !elem_node.token.isNone() and
+                        ((!elem_node.token.isNone() and
+                            elem_node.subtree_size == 1 and
                             self.token_buffer.getToken(elem_node.token).kind == .dotdot) or
-                            (elem_node.kind == .ident_pat and
-                                self.hasDirectTokenKind(entry.elem_id, .dotdot))));
+                            self.hasDirectTokenKind(entry.elem_id, .dotdot)));
                 const is_paren_or_tuple = (node_kind_opt == .tuple_or_paren_expr or node_kind_opt == .tuple_type);
                 if (is_variadic_or_slice_rest) {
                     // Never emit a trailing comma after `...` variadic param or `.slice_pat` `..` rest pattern.
@@ -6848,9 +7558,6 @@ const CstFormatter = struct {
                 } else {
                     try self.emitTokenWithTrivia(child.token, null, false);
                 }
-            } else if (child.kind == .let_else_branch) {
-                try self.doc_arena.emitText(" ");
-                try self.formatLetElseBranch(child_id);
             } else {
                 try self.formatNode(child_id);
             }
@@ -6860,29 +7567,7 @@ const CstFormatter = struct {
         }
     }
 
-    /// Formats a `.let_else_branch` (`else { … }`).
-    fn formatLetElseBranch(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
-        var children: std.ArrayList(CstNodeIndex) = .empty;
-        defer children.deinit(self.allocator);
-        try self.collectDirectChildren(node_idx, &children);
-
-        for (children.items) |child_id| {
-            const child = self.cst_arena.getNode(child_id);
-            if (child.subtree_size == 1 and !child.token.isNone()) {
-                const tok_kind = self.token_buffer.getToken(child.token).kind;
-                if (tok_kind == .kw_else) {
-                    try self.emitTokenWithTrivia(child.token, "else", false);
-                    try self.doc_arena.emitText(" ");
-                } else {
-                    try self.emitTokenWithTrivia(child.token, null, false);
-                }
-            } else {
-                try self.formatNode(child_id);
-            }
-        }
-    }
-
-    /// Formats a `.loop_label` CST node (`label:` on loops or `:label` on `break`/`continue`).
+    /// Formats a `.loop_label` CST node (`^label` on loops/`match` and `break ^label` / `continue ^label`).
     fn formatLoopLabel(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
         var children: std.ArrayList(CstNodeIndex) = .empty;
         defer children.deinit(self.allocator);
@@ -6963,7 +7648,7 @@ const CstFormatter = struct {
         }
     }
 
-    /// Formats a `.defer_stmt` (`defer expr;` or `defer { … }` or `errdefer |err| { … }`).
+    /// Formats a `.defer_stmt` (`defer SimpleCleanupStmt;`, `defer { … }`, or `errdefer |err| …`, `ADR-32C`).
     fn formatDeferStmt(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
         var children: std.ArrayList(CstNodeIndex) = .empty;
         defer children.deinit(self.allocator);
@@ -6986,8 +7671,11 @@ const CstFormatter = struct {
                     if (pipe_count == 2) {
                         try self.doc_arena.emitText(" ");
                     }
+                } else if (pipe_count == 1 and tok_kind == .kw_var) {
+                    try self.emitTokenWithTrivia(child.token, "var", false);
+                    try self.doc_arena.emitText(" ");
                 } else if (tok_kind == .semi) {
-                    if (has_block_body) {
+                    if (has_block_body or has_emitted_semi) {
                         if (self.hasUnconsumedLeadingComments(child.token)) {
                             if (!self.hasTrailingNewlineInstruction()) {
                                 try self.doc_arena.emitHardLine();
@@ -7008,6 +7696,18 @@ const CstFormatter = struct {
                 try self.formatBlock(child_id);
             } else {
                 try self.formatNode(child_id);
+                // Guard against double `;;` when `body_node` is a statement that already emitted `;`:
+                switch (child.kind) {
+                    .assign_stmt,
+                    .expr_stmt,
+                    .local_decl_stmt,
+                    .return_stmt,
+                    .break_stmt,
+                    .continue_stmt,
+                    .yield_stmt,
+                    => has_emitted_semi = true,
+                    else => {},
+                }
             }
         }
         if (!has_block_body and !has_emitted_semi) {
@@ -7088,10 +7788,11 @@ const CstFormatter = struct {
         defer children.deinit(self.allocator);
         try self.collectDirectChildren(node_idx, &children);
 
+        const start_idx = try self.formatLeadingStackedAttributes(children.items);
         var expr_child: ?CstNodeIndex = null;
         var semi_tok: TokenIndex = .none;
 
-        for (children.items) |child_id| {
+        for (children.items[start_idx..]) |child_id| {
             const child = self.cst_arena.getNode(child_id);
             if (self.isZeroLengthCommentCarrierLeaf(child)) {
                 if (!child.token.isNone()) {
@@ -7549,6 +8250,10 @@ const CstFormatter = struct {
                     try self.emitTokenWithTrivia(child.token, null, false);
                     try self.doc_arena.emitText(" ");
                     continue;
+                } else if (has_seen_in and tok_kind == .kw_own) {
+                    try self.emitTokenWithTrivia(child.token, "own", false);
+                    try self.doc_arena.emitText(" ");
+                    continue;
                 }
             }
             if (has_seen_in) {
@@ -7651,22 +8356,69 @@ const CstFormatter = struct {
         }
     }
 
-    /// Formats a `.context_binding` (`context.slot = expr`).
+    /// Formats a `with` binding value expression, stripping redundant outer parens around `StructLit` (`ADR-26A`).
+    fn formatContextBindingValueExpr(self: *CstFormatter, expr_idx: CstNodeIndex) anyerror!void {
+        const node = self.cst_arena.getNode(expr_idx);
+        if (node.kind == .tuple_or_paren_expr) {
+            var paren_children: std.ArrayList(CstNodeIndex) = .empty;
+            defer paren_children.deinit(self.allocator);
+            try self.collectDirectChildren(expr_idx, &paren_children);
+            if (paren_children.items.len == 3) {
+                const open_child = self.cst_arena.getNode(paren_children.items[0]);
+                const inner_id = paren_children.items[1];
+                const close_child = self.cst_arena.getNode(paren_children.items[2]);
+                const inner_kind = self.cst_arena.getNode(inner_id).kind;
+                const is_unambiguous_struct_lit = inner_kind == .struct_lit_expr or
+                    (inner_kind == .contextual_variant_expr and
+                        (self.hasDirectChildKind(inner_id, .struct_lit_start) or
+                            self.hasDirectTokenKind(inner_id, .lbrace)));
+                if (is_unambiguous_struct_lit and
+                    open_child.subtree_size == 1 and !open_child.token.isNone() and
+                    close_child.subtree_size == 1 and !close_child.token.isNone() and
+                    self.token_buffer.getToken(open_child.token).kind == .lparen and
+                    self.token_buffer.getToken(close_child.token).kind == .rparen and
+                    !self.token_buffer.getToken(close_child.token).flags.is_synthesized and
+                    !self.token_meta[open_child.token.asInt()].has_leading_comments and
+                    !self.token_meta[close_child.token.asInt()].has_trailing_comments and
+                    !self.hasUnconsumedCommentsInTokenRange(
+                        open_child.token.asInt(),
+                        close_child.token.asInt(),
+                        true,
+                        true,
+                    ))
+                {
+                    try self.emitLeadingTrivia(open_child.token, false);
+                    self.token_meta[open_child.token.asInt()].is_token_emitted = true;
+                    try self.formatNode(inner_id);
+                    self.token_meta[close_child.token.asInt()].is_token_emitted = true;
+                    try self.emitTrailingTrivia(close_child.token);
+                    return;
+                }
+            }
+        }
+        try self.formatNode(expr_idx);
+    }
+
+    /// Formats a `.context_binding` (`context.slot = expr`), stripping redundant parens around `StructLit`.
     fn formatContextBinding(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
         var children: std.ArrayList(CstNodeIndex) = .empty;
         defer children.deinit(self.allocator);
         try self.collectDirectChildren(node_idx, &children);
 
+        var has_seen_eq = false;
         for (children.items) |child_id| {
             const child = self.cst_arena.getNode(child_id);
             if (child.subtree_size == 1 and !child.token.isNone()) {
                 if (self.token_buffer.getToken(child.token).kind == .eq) {
+                    has_seen_eq = true;
                     try self.doc_arena.emitText(" ");
                     try self.emitTokenWithTrivia(child.token, "=", false);
                     try self.doc_arena.emitText(" ");
                 } else {
                     try self.emitTokenWithTrivia(child.token, null, false);
                 }
+            } else if (has_seen_eq) {
+                try self.formatContextBindingValueExpr(child_id);
             } else {
                 try self.formatNode(child_id);
             }
@@ -7828,23 +8580,68 @@ const CstFormatter = struct {
         try self.emitTokenWithTrivia(close_brace_tok, "}", false);
     }
 
-    /// Formats a `.match_arm` (`[{ Attribute }] pat [if guard] => body,`).
+    /// Formats a `.match_guard` clause (`where CondExpr`, `DR-32` `ADR-32B`).
+    fn formatMatchGuard(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
+        var children: std.ArrayList(CstNodeIndex) = .empty;
+        defer children.deinit(self.allocator);
+        try self.collectDirectChildren(node_idx, &children);
+
+        try self.doc_arena.emitText(" ");
+        for (children.items) |child_id| {
+            const child = self.cst_arena.getNode(child_id);
+            if (child.subtree_size == 1 and !child.token.isNone()) {
+                const tok_kind = self.token_buffer.getToken(child.token).kind;
+                if (tok_kind == .kw_where or tok_kind == .kw_if) {
+                    const kw_text: []const u8 = if (tok_kind == .kw_where) "where" else "if";
+                    try self.emitTokenWithTrivia(child.token, kw_text, false);
+                    try self.doc_arena.emitText(" ");
+                } else {
+                    try self.emitTokenWithTrivia(child.token, null, false);
+                }
+            } else {
+                try self.formatHeaderExprStrippingOuterParens(child_id);
+            }
+        }
+    }
+
+    /// Formats a `.match_arm` (`[{ Attribute }] pat [where guard] => body,`), wrapping multiline `OrPat` with `where`.
     fn formatMatchArm(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
         var children: std.ArrayList(CstNodeIndex) = .empty;
         defer children.deinit(self.allocator);
         try self.collectDirectChildren(node_idx, &children);
 
         const start_idx = try self.formatLeadingStackedAttributes(children.items);
+        var has_guard = false;
+        for (children.items[start_idx..]) |child_id| {
+            const child = self.cst_arena.getNode(child_id);
+            if (child.kind == .match_guard) {
+                has_guard = true;
+                break;
+            }
+            if (child.subtree_size == 1 and !child.token.isNone()) {
+                const tk = self.token_buffer.getToken(child.token).kind;
+                if (tk == .fat_arrow) break;
+                if (tk == .kw_where or tk == .kw_if) {
+                    has_guard = true;
+                    break;
+                }
+            }
+        }
+
+        var has_seen_pat = false;
         var has_emitted_comma = false;
         for (children.items[start_idx..]) |child_id| {
             const child = self.cst_arena.getNode(child_id);
             if (child.subtree_size == 1 and !child.token.isNone()) {
                 const tok_kind = self.token_buffer.getToken(child.token).kind;
-                if (tok_kind == .kw_if) {
+                if (tok_kind == .kw_where or tok_kind == .kw_if) {
+                    has_seen_pat = true;
+                    const kw_text: []const u8 = if (tok_kind == .kw_where) "where" else "if";
                     try self.doc_arena.emitText(" ");
-                    try self.emitTokenWithTrivia(child.token, "if", false);
+                    try self.emitTokenWithTrivia(child.token, kw_text, false);
                     try self.doc_arena.emitText(" ");
                 } else if (tok_kind == .fat_arrow) {
+                    has_seen_pat = true;
                     try self.doc_arena.emitText(" ");
                     try self.emitTokenWithTrivia(child.token, "=>", false);
                     try self.doc_arena.emitText(" ");
@@ -7853,8 +8650,24 @@ const CstFormatter = struct {
                     has_emitted_comma = true;
                 } else {
                     try self.emitTokenWithTrivia(child.token, null, false);
+                    has_seen_pat = true;
                 }
+            } else if (child.kind == .match_guard) {
+                has_seen_pat = true;
+                try self.formatMatchGuard(child_id);
+            } else if (!has_seen_pat and has_guard and child.kind == .or_pat and
+                self.isNodeMultilineInSource(child_id))
+            {
+                has_seen_pat = true;
+                const first_tok = self.findFirstTokenInSubtree(child_id);
+                if (!first_tok.isNone()) {
+                    try self.emitLeadingTrivia(first_tok, false);
+                }
+                try self.doc_arena.emitText("(");
+                try self.formatPatternNode(child_id);
+                try self.doc_arena.emitText(")");
             } else {
+                has_seen_pat = true;
                 try self.formatNode(child_id);
             }
         }
@@ -8244,7 +9057,7 @@ const CstFormatter = struct {
         try self.formatSteerableDelimitedList(node_idx, null, .lparen, .rparen, "(", ")", false);
     }
 
-    /// Formats a `.closure_expr` (`[@builder] [own] [async] |a: i32, b| [-> Ret] expr` or `|| { … }`).
+    /// Formats a `.closure_expr` (`[@builder] [own] [async] |a: i32, b| [: Ret =>] expr` or `|| [: Ret] { … }`).
     fn formatClosureExpr(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
         var children: std.ArrayList(CstNodeIndex) = .empty;
         defer children.deinit(self.allocator);
@@ -8256,7 +9069,10 @@ const CstFormatter = struct {
         for (children.items[start_idx..], start_idx..) |child_id, idx| {
             const child = self.cst_arena.getNode(child_id);
             const has_return_type_next = idx + 1 < children.items.len and
-                self.cst_arena.getNode(children.items[idx + 1]).kind == .return_type;
+                (self.cst_arena.getNode(children.items[idx + 1]).kind == .return_type or
+                    (self.cst_arena.getNode(children.items[idx + 1]).subtree_size == 1 and
+                        !self.cst_arena.getNode(children.items[idx + 1]).token.isNone() and
+                        self.token_buffer.getToken(self.cst_arena.getNode(children.items[idx + 1]).token).kind == .colon));
             if (child.subtree_size == 1 and !child.token.isNone()) {
                 const tok_kind = self.token_buffer.getToken(child.token).kind;
                 if (tok_kind == .kw_own or tok_kind == .kw_async) {
@@ -8264,14 +9080,22 @@ const CstFormatter = struct {
                     try self.doc_arena.emitText(" ");
                 } else if (tok_kind == .pipepipe) {
                     try self.emitTokenWithTrivia(child.token, "||", false);
-                    if (!has_return_type_next) {
+                    if (!has_return_type_next and idx + 1 < children.items.len) {
                         try self.doc_arena.emitText(" ");
                     }
                     pipe_count = 2;
                 } else if (tok_kind == .pipe) {
                     pipe_count += 1;
                     try self.emitTokenWithTrivia(child.token, "|", false);
-                    if (pipe_count == 2 and !has_return_type_next) {
+                    if (pipe_count == 2 and !has_return_type_next and idx + 1 < children.items.len) {
+                        try self.doc_arena.emitText(" ");
+                    }
+                } else if (tok_kind == .colon and pipe_count >= 2) {
+                    try self.emitTokenWithTrivia(child.token, ":", false);
+                    try self.doc_arena.emitText(" ");
+                } else if (tok_kind == .fat_arrow) {
+                    try self.emitTokenWithTrivia(child.token, "=>", false);
+                    if (idx + 1 < children.items.len) {
                         try self.doc_arena.emitText(" ");
                     }
                 } else if (tok_kind == .comma) {
@@ -8286,12 +9110,21 @@ const CstFormatter = struct {
                 try self.formatClosureParam(child_id);
                 param_count += 1;
             } else if (child.kind == .return_type) {
-                try self.formatReturnType(child_id);
+                try self.formatReturnTypeWithOptions(child_id, false);
                 if (idx + 1 < children.items.len) {
                     try self.doc_arena.emitText(" ");
                 }
             } else {
                 try self.formatNode(child_id);
+                // Emit space after direct return-type child when parser didn't wrap `: Ret` in `.return_type`:
+                if (pipe_count >= 2 and idx > start_idx and idx + 1 < children.items.len) {
+                    const prev_c = self.cst_arena.getNode(children.items[idx - 1]);
+                    if (prev_c.subtree_size == 1 and !prev_c.token.isNone() and
+                        self.token_buffer.getToken(prev_c.token).kind == .colon)
+                    {
+                        try self.doc_arena.emitText(" ");
+                    }
+                }
             }
         }
     }
@@ -8321,49 +9154,14 @@ const CstFormatter = struct {
         }
     }
 
-    /// Step in a flattened `|>` pipe chain (`lhs |> step1 |> step2`).
-    const PipeChainStep = struct {
-        pipe_tok: TokenIndex,
-        rhs_node: CstNodeIndex,
-    };
-
-    /// Recursively collects left-associative `|>` `.infix_expr` steps into `steps`.
-    fn collectPipeChain(
-        self: *const CstFormatter,
-        node_idx: CstNodeIndex,
-        base_out: *CstNodeIndex,
-        steps: *std.ArrayList(PipeChainStep),
-    ) !bool {
-        const node = self.cst_arena.getNode(node_idx);
-        if (node.kind != .infix_expr) return false;
-
-        var children: std.ArrayList(CstNodeIndex) = .empty;
-        defer children.deinit(self.allocator);
-        try self.collectDirectChildren(node_idx, &children);
-        if (children.items.len != 3) return false;
-
-        const op_child = self.cst_arena.getNode(children.items[1]);
-        if (op_child.subtree_size != 1 or op_child.token.isNone()) return false;
-        if (self.token_buffer.getToken(op_child.token).kind != .pipe_gt) return false;
-
-        const lhs_id = children.items[0];
-        const rhs_id = children.items[2];
-        if (!(try self.collectPipeChain(lhs_id, base_out, steps))) {
-            base_out.* = lhs_id;
-        }
-        try steps.append(self.allocator, .{
-            .pipe_tok = op_child.token,
-            .rhs_node = rhs_id,
-        });
-        return true;
-    }
-
     /// Step in a flattened right-associative `orelse` / `catch` chain (`lhs orelse rhs`).
     const FallbackChainStep = struct {
         /// Operator keyword token (`orelse` or `catch`).
         op_tok: TokenIndex,
-        /// Opening `|` token for a `catch |err|` payload capture, or `.none`.
+        /// Opening `|` token for a `catch |[var | &]err|` payload capture, or `.none`.
         open_pipe_tok: TokenIndex = .none,
+        /// Optional `var` or `&` modifier token inside `catch |[var | &]err|`, or `.none`.
+        capture_mod_tok: TokenIndex = .none,
         /// Captured error identifier token inside `catch |err|`, or `.none`.
         capture_tok: TokenIndex = .none,
         /// Closing `|` token for a `catch |err|` payload capture, or `.none`.
@@ -8372,7 +9170,7 @@ const CstFormatter = struct {
         rhs_node: CstNodeIndex,
     };
 
-    /// Extracts a single `orelse` or `catch [|err|]` `.infix_expr` step when `node_idx` matches.
+    /// Extracts a single `orelse` or `catch [|[var | &]err|]` `.infix_expr` step when `node_idx` matches.
     fn extractFallbackStep(
         self: *const CstFormatter,
         node_idx: CstNodeIndex,
@@ -8420,10 +9218,37 @@ const CstFormatter = struct {
                 return true;
             }
         }
+        if (children.items.len == 7 and op_kind == .kw_catch) {
+            const open_pipe = self.cst_arena.getNode(children.items[2]);
+            const cap_mod = self.cst_arena.getNode(children.items[3]);
+            const cap_ident = self.cst_arena.getNode(children.items[4]);
+            const close_pipe = self.cst_arena.getNode(children.items[5]);
+            if (open_pipe.subtree_size == 1 and !open_pipe.token.isNone() and
+                cap_mod.subtree_size == 1 and !cap_mod.token.isNone() and
+                cap_ident.subtree_size == 1 and !cap_ident.token.isNone() and
+                close_pipe.subtree_size == 1 and !close_pipe.token.isNone() and
+                self.token_buffer.getToken(open_pipe.token).kind == .pipe and
+                self.token_buffer.getToken(close_pipe.token).kind == .pipe)
+            {
+                const mod_kind = self.token_buffer.getToken(cap_mod.token).kind;
+                if (mod_kind == .kw_var or mod_kind == .amp) {
+                    lhs_out.* = children.items[0];
+                    step_out.* = .{
+                        .op_tok = op_child.token,
+                        .open_pipe_tok = open_pipe.token,
+                        .capture_mod_tok = cap_mod.token,
+                        .capture_tok = cap_ident.token,
+                        .close_pipe_tok = close_pipe.token,
+                        .rhs_node = children.items[6],
+                    };
+                    return true;
+                }
+            }
+        }
         return false;
     }
 
-    /// Emits `orelse` or `catch [|err|]` operator tokens for `step`.
+    /// Emits `orelse` or `catch [|[var | &]err|]` operator tokens for `step`.
     fn emitFallbackStepOp(self: *CstFormatter, step: FallbackChainStep) anyerror!void {
         const op_glyph: []const u8 = if (self.token_buffer.getToken(step.op_tok).kind == .kw_orelse)
             "orelse"
@@ -8433,6 +9258,15 @@ const CstFormatter = struct {
         if (!step.open_pipe_tok.isNone()) {
             try self.doc_arena.emitText(" ");
             try self.emitTokenWithTrivia(step.open_pipe_tok, "|", false);
+            if (!step.capture_mod_tok.isNone()) {
+                const mod_kind = self.token_buffer.getToken(step.capture_mod_tok).kind;
+                if (mod_kind == .kw_var) {
+                    try self.emitTokenWithTrivia(step.capture_mod_tok, "var", false);
+                    try self.doc_arena.emitText(" ");
+                } else {
+                    try self.emitTokenWithTrivia(step.capture_mod_tok, "&", false);
+                }
+            }
             try self.emitTokenWithTrivia(step.capture_tok, null, false);
             try self.emitTokenWithTrivia(step.close_pipe_tok, "|", false);
         }
@@ -8455,7 +9289,6 @@ const CstFormatter = struct {
             .kw_not,
             .kw_orelse,
             .kw_catch,
-            .pipe_gt,
             => false,
             else => true,
         };
@@ -8516,34 +9349,8 @@ const CstFormatter = struct {
         return true;
     }
 
-    /// Formats an `.infix_expr`, aligning `|>` pipe chains, `orelse` / `catch` fallbacks, and binary chains (`DR-14` §1.2, `DR-21` §3.3).
+    /// Formats an `.infix_expr`, aligning `orelse` / `catch` fallbacks and binary chains (`DR-14` §1.2, `DR-21` §3.3).
     fn formatInfixExpr(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
-        var base_node: CstNodeIndex = .none;
-        var pipe_steps: std.ArrayList(PipeChainStep) = .empty;
-        defer pipe_steps.deinit(self.allocator);
-
-        if (try self.collectPipeChain(node_idx, &base_node, &pipe_steps)) {
-            var has_user_newline = false;
-            for (pipe_steps.items) |step| {
-                if (self.token_meta[step.pipe_tok.asInt()].has_leading_newline) {
-                    has_user_newline = true;
-                }
-            }
-            const mode: GroupMode = if (has_user_newline) .force_break else .auto_fit;
-            _ = try self.doc_arena.beginGroup(mode);
-            try self.formatNode(base_node);
-            try self.doc_arena.beginIndent(INDENT_SPACES);
-            for (pipe_steps.items) |step| {
-                try self.doc_arena.emitLine();
-                try self.emitTokenWithTrivia(step.pipe_tok, "|>", false);
-                try self.doc_arena.emitText(" ");
-                try self.formatNode(step.rhs_node);
-            }
-            try self.doc_arena.endIndent(INDENT_SPACES);
-            try self.doc_arena.endGroup();
-            return;
-        }
-
         var fallback_lhs: CstNodeIndex = .none;
         var curr_fallback: FallbackChainStep = undefined;
         if (try self.extractFallbackStep(node_idx, &fallback_lhs, &curr_fallback)) {
@@ -8679,7 +9486,12 @@ const CstFormatter = struct {
                 } else if (tok_kind == .pipe and children.items.len > 3) {
                     pipe_capture_count = 1;
                     try self.emitTokenWithTrivia(child.token, "|", false);
-                } else if (pipe_capture_count == 1 and isRenamableIdentifierKind(tok_kind)) {
+                } else if (pipe_capture_count == 1 and tok_kind == .kw_var) {
+                    try self.emitTokenWithTrivia(child.token, "var", false);
+                    try self.doc_arena.emitText(" ");
+                } else if (pipe_capture_count == 1 and
+                    (tok_kind == .amp or tok_kind == .underscore or isRenamableIdentifierKind(tok_kind)))
+                {
                     try self.emitTokenWithTrivia(child.token, null, false);
                 } else {
                     try self.doc_arena.emitText(" ");
@@ -8971,19 +9783,36 @@ const CstFormatter = struct {
         try self.formatSteerableDelimitedList(node_idx, null, .lbracket, .rbracket, "[", "]", false);
     }
 
-    /// Formats a `.cast_expr` (`expr as Type`).
+    /// Formats a `.cast_expr` (`expr as Type`, `expr as% Type`, `expr as| Type`, `expr as? Type`, `ADR-31A`).
     fn formatCastExpr(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
         var children: std.ArrayList(CstNodeIndex) = .empty;
         defer children.deinit(self.allocator);
         try self.collectDirectChildren(node_idx, &children);
 
-        for (children.items) |child_id| {
+        var has_pending_cast_sigil = false;
+        for (children.items, 0..) |child_id, idx| {
             const child = self.cst_arena.getNode(child_id);
             if (child.subtree_size == 1 and !child.token.isNone()) {
                 const tok_kind = self.token_buffer.getToken(child.token).kind;
                 if (tok_kind == .kw_as) {
                     try self.doc_arena.emitText(" ");
                     try self.emitTokenWithTrivia(child.token, "as", false);
+                    const next_is_cast_sigil = idx + 1 < children.items.len and blk_sig: {
+                        const next_c = self.cst_arena.getNode(children.items[idx + 1]);
+                        if (next_c.subtree_size != 1 or next_c.token.isNone()) break :blk_sig false;
+                        const next_k = self.token_buffer.getToken(next_c.token).kind;
+                        break :blk_sig (next_k == .percent or next_k == .pipe or next_k == .question);
+                    };
+                    if (next_is_cast_sigil) {
+                        has_pending_cast_sigil = true;
+                    } else {
+                        try self.doc_arena.emitText(" ");
+                    }
+                } else if (has_pending_cast_sigil and
+                    (tok_kind == .percent or tok_kind == .pipe or tok_kind == .question))
+                {
+                    has_pending_cast_sigil = false;
+                    try self.emitTokenWithTrivia(child.token, null, false);
                     try self.doc_arena.emitText(" ");
                 } else {
                     try self.emitTokenWithTrivia(child.token, null, false);
@@ -9016,7 +9845,7 @@ const CstFormatter = struct {
         };
     }
 
-    /// Returns whether `node_idx` is a Tier 4 slice reference `&[T]` or `&mut [T]` (`DR-22` Section 1.3).
+    /// Returns whether `node_idx` is a Tier 4 slice reference `&[T]`, `&mut [T]`, or `&[mut] @soa [T]`.
     fn isSliceRefTypeNode(self: *const CstFormatter, node_idx: CstNodeIndex) bool {
         const node = self.cst_arena.getNode(node_idx);
         if (node.kind != .ref_type or node.subtree_size <= 1) return false;
@@ -9030,13 +9859,36 @@ const CstFormatter = struct {
                 target_id = child_id;
                 break;
             }
-            if (child.subtree_size == 1 and !self.shouldSkipLeaf(child)) {
+            if (child.kind == .attribute) {
+                if (!std.mem.eql(u8, self.extractAttributeSortName(child_id), "soa")) return false;
+            } else if (child.subtree_size == 1 and !self.shouldSkipLeaf(child)) {
                 const tok_kind = self.token_buffer.getToken(child.token).kind;
-                if (tok_kind != .amp and tok_kind != .kw_mut) return false;
+                const is_soa_tok = tok_kind == .at or
+                    (tok_kind == .ident and std.mem.eql(u8, self.getTokenLexeme(child.token), "soa")) or
+                    (tok_kind == .ident and std.mem.eql(u8, self.getTokenLexeme(child.token), "out"));
+                if (tok_kind != .amp and tok_kind != .kw_mut and !is_soa_tok) return false;
             }
             cursor += @max(@as(usize, 1), child.subtree_size);
         }
         if (target_id.isNone()) return false;
+        // Unwrap `@soa [T]` `.mode_type` wrapper when present:
+        const target_node = self.cst_arena.getNode(target_id);
+        if (target_node.kind == .mode_type) {
+            const first_tok = self.findFirstTokenInSubtree(target_id);
+            if (!first_tok.isNone() and self.token_buffer.getToken(first_tok).kind == .at) {
+                const mode_end: usize = target_id.asInt() + target_node.subtree_size;
+                var m_cur: usize = target_id.asInt() + 1;
+                while (m_cur < mode_end) {
+                    const m_child_id = CstNodeIndex.fromInt(@intCast(m_cur));
+                    const m_child = self.cst_arena.getNode(m_child_id);
+                    if (self.isTypeCstNode(m_child_id)) {
+                        target_id = m_child_id;
+                        break;
+                    }
+                    m_cur += @max(@as(usize, 1), m_child.subtree_size);
+                }
+            }
+        }
         if (self.cst_arena.getNode(target_id).kind != .slice_or_array_type) return false;
         return !self.hasDirectTokenKind(target_id, .semi);
     }
@@ -9130,16 +9982,17 @@ const CstFormatter = struct {
         return null;
     }
 
-    /// Computes the intrinsic 4-tier `TypePrec` of `node_idx` (`DR-22` Section 1.3).
+    /// Computes the intrinsic 4-tier `TypePrec` of `node_idx` (`DR-22` §1.3 & `DR-29` §2.1).
     fn intrinsicTypePrec(self: *const CstFormatter, node_idx: CstNodeIndex) !TypePrec {
         const node = self.cst_arena.getNode(node_idx);
         if (node.subtree_size <= 1) return .tier4_primary;
         return switch (node.kind) {
-            .refined_type, .intersect_bound_type, .union_bound_type => .tier0_open,
+            .refined_type, .intersect_bound_type, .union_bound_type, .fn_type, .closure_type => .tier0_open,
             .result_type => .tier1_result,
             .optional_type => .tier3_postfix,
             .ref_type => if (self.isSliceRefTypeNode(node_idx)) .tier4_primary else .tier2_prefix,
             .mode_type => blk: {
+                if (self.hasDirectChildKind(node_idx, .closure_type)) break :blk .tier0_open;
                 const first_tok = self.findFirstTokenInSubtree(node_idx);
                 if (!first_tok.isNone()) {
                     const tok_kind = self.token_buffer.getToken(first_tok).kind;
@@ -9356,14 +10209,21 @@ const CstFormatter = struct {
                 return;
             },
             .ptr_type => {
-                for (children.items) |child_id| {
+                for (children.items, 0..) |child_id, idx| {
                     const child = self.cst_arena.getNode(child_id);
                     if (self.isTypeCstNode(child_id)) {
                         try self.formatTypeNodeWithPrec(child_id, .tier4_primary, false, false);
+                    } else if (child.kind == .attribute) {
+                        try self.formatAttribute(child_id);
+                        if (idx + 1 < children.items.len) {
+                            try self.doc_arena.emitText(" ");
+                        }
                     } else if (child.subtree_size == 1 and !child.token.isNone()) {
                         const tok_kind = self.token_buffer.getToken(child.token).kind;
                         try self.emitTokenWithTrivia(child.token, null, false);
-                        if (tok_kind == .kw_mut or tok_kind == .kw_const) {
+                        if (tok_kind == .kw_mut or tok_kind == .kw_const or
+                            (tok_kind == .ident and idx + 1 < children.items.len))
+                        {
                             try self.doc_arena.emitText(" ");
                         }
                     } else {
@@ -9379,6 +10239,11 @@ const CstFormatter = struct {
                     const child = self.cst_arena.getNode(child_id);
                     if (self.isTypeCstNode(child_id)) {
                         try self.formatTypeNodeWithPrec(child_id, target_prec, false, false);
+                    } else if (child.kind == .attribute) {
+                        try self.formatAttribute(child_id);
+                        if (idx + 1 < children.items.len) {
+                            try self.doc_arena.emitText(" ");
+                        }
                     } else if (child.subtree_size == 1 and !child.token.isNone()) {
                         const tok_kind = self.token_buffer.getToken(child.token).kind;
                         try self.emitTokenWithTrivia(child.token, null, false);
@@ -9404,10 +10269,15 @@ const CstFormatter = struct {
                     const child = self.cst_arena.getNode(child_id);
                     if (self.isTypeCstNode(child_id)) {
                         try self.formatTypeNodeWithPrec(child_id, target_prec, false, false);
+                    } else if (child.kind == .attribute) {
+                        try self.formatAttribute(child_id);
+                        if (idx + 1 < children.items.len) {
+                            try self.doc_arena.emitText(" ");
+                        }
                     } else if (child.subtree_size == 1 and !child.token.isNone()) {
                         const tok_kind = self.token_buffer.getToken(child.token).kind;
                         try self.emitTokenWithTrivia(child.token, null, false);
-                        if ((tok_kind == .kw_own or tok_kind == .hash_soa or tok_kind == .ident) and
+                        if ((tok_kind == .kw_own or tok_kind == .ident) and
                             idx + 1 < children.items.len)
                         {
                             try self.doc_arena.emitText(" ");
@@ -9424,7 +10294,7 @@ const CstFormatter = struct {
                     const child = self.cst_arena.getNode(child_id);
                     if (child.subtree_size == 1 and !child.token.isNone()) {
                         const tok_kind = self.token_buffer.getToken(child.token).kind;
-                        if (tok_kind == .plus or tok_kind == .pipe) {
+                        if (tok_kind == .plus or tok_kind == .amp or tok_kind == .pipe) {
                             try self.doc_arena.emitText(" ");
                             try self.emitTokenWithTrivia(child.token, null, false);
                             try self.doc_arena.emitText(" ");
@@ -9446,17 +10316,32 @@ const CstFormatter = struct {
         else
             0;
 
+        var has_closed_callable_params = false;
+        var callable_pipe_count: u8 = 0;
         var idx: usize = start_idx;
         while (idx < children.items.len) : (idx += 1) {
             const child_id = children.items[idx];
             const child = self.cst_arena.getNode(child_id);
+            if (child.kind == .return_type and (node.kind == .fn_type or node.kind == .closure_type)) {
+                // Never strip `: unit` on `FnType` (`fn(): unit`) or `ClosureType` (`||: unit`):
+                try self.formatReturnTypeWithOptions(child_id, false);
+                continue;
+            }
             if (child.subtree_size == 1 and !child.token.isNone()) {
                 const tok_kind = self.token_buffer.getToken(child.token).kind;
+                if (node.kind == .fn_type and tok_kind == .rparen) {
+                    has_closed_callable_params = true;
+                } else if (node.kind == .closure_type and tok_kind == .pipepipe) {
+                    has_closed_callable_params = true;
+                } else if (node.kind == .closure_type and tok_kind == .pipe) {
+                    callable_pipe_count +|= 1;
+                    if (callable_pipe_count >= 2) has_closed_callable_params = true;
+                }
+
                 if (tok_kind == .kw_mut or tok_kind == .kw_own or
                     tok_kind == .kw_const or tok_kind == .kw_let or
                     (tok_kind == .kw_async and node.kind != .named_type) or
-                    tok_kind == .kw_unsafe or tok_kind == .kw_extern or
-                    tok_kind == .hash_soa)
+                    tok_kind == .kw_unsafe or tok_kind == .kw_extern)
                 {
                     try self.emitTokenWithTrivia(child.token, null, false);
                     try self.doc_arena.emitText(" ");
@@ -9471,6 +10356,15 @@ const CstFormatter = struct {
                 } else if (tok_kind == .colon) {
                     try self.emitTokenWithTrivia(child.token, ":", false);
                     try self.doc_arena.emitText(" ");
+                    if (has_closed_callable_params and
+                        (node.kind == .fn_type or node.kind == .closure_type) and
+                        idx + 1 < children.items.len and
+                        self.isTypeCstNode(children.items[idx + 1]))
+                    {
+                        try self.formatReturnTargetTypeNode(children.items[idx + 1]);
+                        idx += 1;
+                        continue;
+                    }
                 } else if (tok_kind == .semi) {
                     try self.emitTokenWithTrivia(child.token, ";", false);
                     try self.doc_arena.emitText(" ");
@@ -9491,18 +10385,6 @@ const CstFormatter = struct {
                             if (!is_close) try self.doc_arena.emitText(" ");
                         }
                     }
-                } else if (tok_kind == .arrow) {
-                    if ((node.kind == .fn_type or node.kind == .closure_type) and
-                        idx + 1 < children.items.len and
-                        self.isStrippableUnitReturnPair(child.token, children.items[idx + 1]))
-                    {
-                        try self.consumeStrippedUnitReturnPair(child.token, children.items[idx + 1]);
-                        idx += 1;
-                        continue;
-                    }
-                    try self.doc_arena.emitText(" ");
-                    try self.emitTokenWithTrivia(child.token, "->", false);
-                    try self.doc_arena.emitText(" ");
                 } else if (tok_kind == .bang and idx > 0) {
                     try self.emitTokenWithTrivia(child.token, "!", false);
                 } else {
@@ -9672,9 +10554,10 @@ const CstFormatter = struct {
                 } else if (tok_kind == .colon) {
                     try self.emitTokenWithTrivia(child.token, ":", false);
                     try self.doc_arena.emitText(" ");
-                } else if (tok_kind == .at and node.kind == .at_pat) {
+                } else if ((tok_kind == .colon_eq or tok_kind == .at) and node.kind == .at_pat) {
+                    const bind_glyph: []const u8 = if (tok_kind == .colon_eq) ":=" else "@";
                     try self.doc_arena.emitText(" ");
-                    try self.emitTokenWithTrivia(child.token, "@", false);
+                    try self.emitTokenWithTrivia(child.token, bind_glyph, false);
                     try self.doc_arena.emitText(" ");
                 } else if (tok_kind == .pipe) {
                     try self.doc_arena.emitText(" ");
@@ -9692,6 +10575,10 @@ const CstFormatter = struct {
                 } else {
                     try self.emitTokenWithTrivia(child.token, null, false);
                 }
+            } else if (node.kind == .at_pat and child.kind == .or_pat) {
+                try self.doc_arena.emitText("(");
+                try self.formatPatternNode(child_id);
+                try self.doc_arena.emitText(")");
             } else {
                 try self.formatNode(child_id);
             }
@@ -9721,19 +10608,20 @@ const CstFormatter = struct {
 
         switch (node.kind) {
             .file_end => try self.formatRoot(),
+            .file_cfg_directive => try self.formatFileCfgDirective(node_idx),
             .attribute => try self.formatAttribute(node_idx),
             .visibility_modifier => try self.formatVisibilityModifier(node_idx),
             .use_item => try self.formatUseItem(node_idx),
-            .use_tree => try self.formatUseTree(node_idx),
+            .use_tree, .use_module_spec, .use_symbol_tree => try self.formatUseTree(node_idx),
             .const_item => try self.formatConstItem(node_idx),
             .type_alias_item => try self.formatTypeAliasItem(node_idx),
-            .mod_item => try self.formatModItem(node_idx),
             .struct_item, .union_item, .enum_item, .bit_field_item => {
                 try self.formatStructOrUnionOrEnum(node_idx);
             },
             .struct_field, .bit_field_member => try self.formatStructField(node_idx),
             .enum_variant => try self.formatEnumVariant(node_idx),
             .trait_item, .impl_item => try self.formatTraitOrImpl(node_idx),
+            .impl_target_list => try self.formatImplTargetList(node_idx),
             .extern_block_item => try self.formatExternBlockItem(node_idx),
             .extern_static_item => try self.formatExternStaticItem(node_idx),
             .fn_item, .trait_member, .impl_member => try self.formatFnOrMember(node_idx),
@@ -9752,7 +10640,6 @@ const CstFormatter = struct {
             .type_args => try self.formatTypeArgs(node_idx),
             .block => try self.formatBlock(node_idx),
             .local_decl_stmt => try self.formatLocalDeclStmt(node_idx),
-            .let_else_branch => try self.formatLetElseBranch(node_idx),
             .return_stmt, .break_stmt, .continue_stmt, .yield_stmt => try self.formatJumpStmt(node_idx),
             .diverging_expr => try self.formatDivergingExpr(node_idx),
             .loop_label => try self.formatLoopLabel(node_idx),
@@ -9772,6 +10659,7 @@ const CstFormatter = struct {
             .context_binding => try self.formatContextBinding(node_idx),
             .contextual_variant_expr => try self.formatContextualVariantExpr(node_idx),
             .match_expr => try self.formatMatchExpr(node_idx),
+            .match_guard => try self.formatMatchGuard(node_idx),
             .match_arm => try self.formatMatchArm(node_idx),
             .call_expr => try self.formatCallExpr(node_idx),
             .call_arg => try self.formatCallArg(node_idx),
@@ -10159,6 +11047,7 @@ fn formatMaskedTokensAndCstWithPrefix(
         is_fix_mode,
     );
     defer cst_formatter.deinit();
+    cst_formatter.own_pkg_name = options.own_pkg_name;
 
     try cst_formatter.formatRoot();
 
@@ -10296,6 +11185,7 @@ pub fn formatTokensAndCst(
                     true,
                 );
                 defer cst_formatter.deinit();
+                cst_formatter.own_pkg_name = options.own_pkg_name;
                 try cst_formatter.formatRoot();
                 var renderer = DocRenderer.init(allocator, options.max_line_width);
                 defer renderer.deinit();
@@ -10330,6 +11220,7 @@ pub fn formatTokensAndCst(
         is_fix_mode,
     );
     defer cst_formatter.deinit();
+    cst_formatter.own_pkg_name = options.own_pkg_name;
 
     try cst_formatter.formatRoot();
 
@@ -10406,7 +11297,11 @@ pub fn formatSourceWithOptions(
                 healed_src,
                 &token_buffer,
                 &cst_arena,
-                .{ .max_line_width = options.max_line_width, .is_fix_mode = true },
+                .{
+                    .max_line_width = options.max_line_width,
+                    .is_fix_mode = true,
+                    .own_pkg_name = options.own_pkg_name,
+                },
             );
             res.is_changed = !std.mem.eql(u8, source, res.formatted_text);
             return res;
@@ -10840,24 +11735,24 @@ test "test_doc_renderer_flushes_line_suffix_comments_and_clamps_blank_lines" {
 
 test "test_format_use_tree_sorting_and_trailing_comma_steerability" {
     const src_flat =
-        "use cx.col.{HashMap, BTreeMap, self, Vec};\n" ++
-        "use cx.mem;\n";
+        "use cx/col.{HashMap, BTreeMap, Vec};\n" ++
+        "use cx/mem;\n";
     var res_flat = try formatSource(std.testing.allocator, src_flat, FileId.fromInt(0));
     defer res_flat.deinit(std.testing.allocator);
 
     try std.testing.expectEqualStrings(
-        "use cx.col.{self, BTreeMap, HashMap, Vec};\n" ++
-            "use cx.mem;\n",
+        "use cx/col.{BTreeMap, HashMap, Vec};\n" ++
+            "use cx/mem;\n",
         res_flat.formatted_text,
     );
 
     // Trailing comma inside `use` braces forces multiline break:
-    const src_broken = "use cx.col.{Vec, BTreeMap,};\n";
+    const src_broken = "use cx/col.{Vec, BTreeMap,};\n";
     var res_broken = try formatSource(std.testing.allocator, src_broken, FileId.fromInt(0));
     defer res_broken.deinit(std.testing.allocator);
 
     try std.testing.expectEqualStrings(
-        "use cx.col.{\n" ++
+        "use cx/col.{\n" ++
             "    BTreeMap,\n" ++
             "    Vec,\n" ++
             "};\n",
@@ -10885,12 +11780,12 @@ test "test_format_columnar_grid_array_with_more_than_8_elements" {
     try std.testing.expectEqualStrings(expected, res.formatted_text);
 }
 
-test "test_format_pipe_and_method_chains" {
+test "test_format_method_chains" {
     const src =
         "fn process() {\n" ++
         "    let res = input\n" ++
-        "        |> parse()\n" ++
-        "        |> validate();\n" ++
+        "        .parse()\n" ++
+        "        .validate();\n" ++
         "    let items = data\n" ++
         "        .iter()\n" ++
         "        .collect()?;\n" ++
@@ -10993,7 +11888,7 @@ test "test_format_fix_mode_normalizes_casing_and_inserts_missing_semicolons" {
         "struct my_point {\n" ++
         "     XVal: i32,\n" ++
         "}\n" ++
-        "fn ComputeSum(InputVal: i32) -> i32 {\n" ++
+        "fn ComputeSum(InputVal: i32): i32 {\n" ++
         "    let LocalTotal = InputVal + max_limit\n" ++
         "    return LocalTotal\n" ++
         "}\n";
@@ -11011,7 +11906,7 @@ test "test_format_fix_mode_normalizes_casing_and_inserts_missing_semicolons" {
         "struct MyPoint {\n" ++
         "    x_val: i32,\n" ++
         "}\n\n" ++
-        "fn compute_sum(input_val: i32) -> i32 {\n" ++
+        "fn compute_sum(input_val: i32): i32 {\n" ++
         "    let local_total = input_val + MAX_LIMIT;\n" ++
         "    return local_total;\n" ++
         "}\n";
@@ -11032,19 +11927,15 @@ test "test_format_broken_syntax_falls_back_safely" {
 test "test_format_red_team_syntax_constructs_and_patterns" {
     const src =
         "unsafe impl Send for Foo {}\n\n" ++
-        "type Callback = unsafe fn(lhs: i32, rhs: i32) -> i32;\n" ++
-        "type AsyncTask = async fn(input_val: i32) -> i32;\n\n" ++
+        "type Callback = unsafe fn(lhs: i32, rhs: i32): i32;\n" ++
+        "type AsyncTask = async fn(input_val: i32): i32;\n\n" ++
         "impl Grid {\n" ++
-        "    subscript(idx: usize) -> &i32 {\n" ++
-        "        let {\n" ++
-        "            yield &self.cells[idx];\n" ++
-        "        }\n\n" ++
-        "        inout {\n" ++
-        "            yield &mut self.cells[idx];\n" ++
-        "        }\n" ++
+        "    subscript(idx: usize): &i32 {\n" ++
+        "        & => &self.cells[idx],\n\n" ++
+        "        &mut => &mut self.cells[idx],\n" ++
         "    }\n" ++
         "}\n\n" ++
-        "fn evaluate(point_val: Point, opt_val: Option) -> i32 {\n" ++
+        "fn evaluate(point_val: Point, opt_val: Option): i32 {\n" ++
         "    let neg_one = -point_val.x;\n" ++
         "    let double_neg = - -neg_one;\n" ++
         "    match point_val {\n" ++
@@ -11066,12 +11957,12 @@ test "test_format_red_team_syntax_constructs_and_patterns" {
 
 test "test_format_red_team_comments_and_idempotency" {
     const src =
-        "use cx.io.{\n" ++
+        "use cx/io.{\n" ++
         "    Read, // comment on Read\n" ++
         "    Write,\n" ++
         "    // comment before close brace\n" ++
         "};\n\n" ++
-        "fn comment_edges(cond: bool) -> i32 {\n" ++
+        "fn comment_edges(cond: bool): i32 {\n" ++
         "    ; // comment on empty stmt\n" ++
         "    let assigned =\n" ++
         "        // comment after eq\n" ++
@@ -11082,6 +11973,7 @@ test "test_format_red_team_comments_and_idempotency" {
         "    ) {\n" ++
         "        defer {\n" ++
         "            let clean = 1;\n" ++
+        "            _ = clean;\n" ++
         "        }\n" ++
         "        // comment before stripped defer semi\n" ++
         "        ;\n" ++
@@ -11114,7 +12006,7 @@ test "test_format_red_team_role_aware_fix_renaming" {
         "struct foo {\n" ++
         "    inner_val: i32,\n" ++
         "}\n\n" ++
-        "fn process_item(foo: foo) -> i32 {\n" ++
+        "fn process_item(foo: foo): i32 {\n" ++
         "    return foo.inner_val;\n" ++
         "}\n";
 
@@ -11130,7 +12022,7 @@ test "test_format_red_team_role_aware_fix_renaming" {
         "struct Foo {\n" ++
         "    inner_val: i32,\n" ++
         "}\n\n" ++
-        "fn process_item(foo: Foo) -> i32 {\n" ++
+        "fn process_item(foo: Foo): i32 {\n" ++
         "    return foo.inner_val;\n" ++
         "}\n";
     try std.testing.expectEqualStrings(expected, res.formatted_text);
@@ -11138,7 +12030,7 @@ test "test_format_red_team_role_aware_fix_renaming" {
 
 test "test_format_phase5_comptime_intrinsics_and_is_pattern_idempotence" {
     const src =
-        "fn inspect[T](comptime label: str, status: Status) -> usize {\n" ++
+        "fn inspect[T](comptime label: str, status: Status): usize {\n" ++
         "    @compile_assert(@size_of[T]() > 0, label);\n" ++
         "    comptime {\n" ++
         "        @compile_assert(true, \"ok\");\n" ++
@@ -11158,7 +12050,7 @@ test "test_format_phase5_comptime_intrinsics_and_is_pattern_idempotence" {
     var pass1 = try formatSource(std.testing.allocator, src, FileId.fromInt(0));
     defer pass1.deinit(std.testing.allocator);
 
-    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "fn inspect[T](comptime label: str, status: Status) -> usize") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "fn inspect[T](comptime label: str, status: Status): usize") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "@compile_assert(@size_of[T]() > 0, label);") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "comptime for idx in 0..4 {") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "if status is Ready {") != null);
@@ -11174,18 +12066,18 @@ test "test_format_phase5_comptime_intrinsics_and_is_pattern_idempotence" {
 
 test "test_format_dr21_surface_elevations_and_legacy_coloncolon_bailout" {
     const src =
-        "fn is_empty(buf: &[u8]) -> bool = buf.len() == 0;\n\n" ++
-        "fn process(items: &[u32], opt_val: Option[u32], raw: str) -> usize {\n" ++
+        "fn is_empty(buf: &[u8]): bool => buf.len() == 0;\n\n" ++
+        "fn process(items: &[u32], opt_val: Option[u32], raw: str): usize {\n" ++
         "    if (count := items.len()) > 0 and opt_val is not .None {\n" ++
         "        with context.allocator = arena, context.logger = log {\n" ++
-        "            let parsed = raw |> trim() |> parse_usize() catch |err| 0;\n" ++
-        "            let found = search: for item, idx in items[1..$ - 1] {\n" ++
+        "            let parsed = parse_usize(trim(raw)) catch |err| 0;\n" ++
+        "            let found = ^search for item, idx in items[1..$ - 1] {\n" ++
         "                if item == parsed {\n" ++
-        "                    break :search idx;\n" ++
+        "                    break ^search idx;\n" ++
         "                }\n" ++
         "            } orelse return 0;\n" ++
         "            match items {\n" ++
-        "                whole @ [first, ..middle, last] => return found + whole.len(),\n" ++
+        "                whole := [first, ..&middle, last] => return found + whole.len(),\n" ++
         "                _ => return count,\n" ++
         "            }\n" ++
         "        }\n" ++
@@ -11199,7 +12091,7 @@ test "test_format_dr21_surface_elevations_and_legacy_coloncolon_bailout" {
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "if (count := items.len()) > 0 and opt_val is not .None {") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "items[1..$-1]") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "} orelse return 0;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "whole @ [first, ..middle, last]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "whole := [first, ..&middle, last]") != null);
 
     var pass2 = try formatSource(std.testing.allocator, pass1.formatted_text, FileId.fromInt(0));
     defer pass2.deinit(std.testing.allocator);
@@ -11217,7 +12109,7 @@ test "test_format_dr21_surface_elevations_and_legacy_coloncolon_bailout" {
 
 test "test_format_dr22_canonical_rules_multiline_strings_and_idempotency" {
     const src =
-        "pub(pkg) extern \"c\" fn printf(fmt: *u8, ...) -> i32;\n\n" ++
+        "pub(pkg) extern \"c\" fn printf(fmt: *u8, ...): i32;\n\n" ++
         "@no_panic\n" ++
         "@cfg(target_os: \"linux\")\n" ++
         "@inline\n" ++
@@ -11227,20 +12119,20 @@ test "test_format_dr22_canonical_rules_multiline_strings_and_idempotency" {
         "    opt_ptr: Option[*mut u8],\n" ++
         "    slice_opt: Option[&[u8]],\n" ++
         "    ref_opt: Option[&u8],\n" ++
-        "    cb_opt: Option[fn() -> unit],\n" ++
+        "    cb_opt: Option[fn()],\n" ++
         "    nested_res: Result[Result[u32, E1], E2],\n" ++
         "    ref_res: &Result[u32, IoError],\n" ++
         "    /,\n" ++
         "    *,\n" ++
         "    out_slot: &out u64,\n" ++
-        ") -> unit {\n" ++
+        "): unit {\n" ++
         "    @state var paused: bool = false;\n" ++
         "    let count = 42u64;\n" ++
         "    let ratio = 0.5f32;\n" ++
         "    let raw_p = &raw mut out_slot;\n" ++
         "    out_slot = raw_p.* + count + (ratio as u64);\n" ++
         "    let updated = Config { enabled: not paused, ..own base_cfg };\n" ++
-        "    let task = own async || -> unit {\n" ++
+        "    let task = own async || {\n" ++
         "  let msg = \"\n" ++
         "  line one\n" ++
         "    line two\n" ++
@@ -11250,17 +12142,17 @@ test "test_format_dr22_canonical_rules_multiline_strings_and_idempotency" {
         "              beta\n" ++
         "            \";\n" ++
         "    };\n" ++
-        "    fsm: match state {\n" ++
-        "        0 => continue :fsm 1,\n" ++
+        "    ^fsm match state {\n" ++
+        "        0 => continue ^fsm 1,\n" ++
         "        _ => {},\n" ++
         "    }\n" ++
         "}\n\n" ++
-        "fn render(body: @builder |&mut UiScope| -> unit) -> unit {\n" ++
+        "fn render(body: @builder |&mut UiScope|): unit {\n" ++
         "    Card(title: \"Demo\") {\n" ++
         "        body(&mut scope);\n" ++
         "    }\n" ++
         "}\n\n" ++
-        "test \"unit return stripped\" (fx: &Fixture) -> unit {\n" ++
+        "test \"unit return stripped\" (fx: &Fixture): unit {\n" ++
         "    let ok = fx.check();\n" ++
         "}\n";
 
@@ -11268,7 +12160,7 @@ test "test_format_dr22_canonical_rules_multiline_strings_and_idempotency" {
     defer pass1.deinit(std.testing.allocator);
     try std.testing.expect(!pass1.has_syntax_errors);
 
-    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "pub(pkg) extern \"C\" fn printf(fmt: *u8, ...) -> i32;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "pub(pkg) extern \"C\" fn printf(fmt: *u8, ...): i32;") != null);
     try std.testing.expect(std.mem.indexOf(
         u8,
         pass1.formatted_text,
@@ -11299,7 +12191,7 @@ test "test_format_dr22_canonical_rules_multiline_strings_and_idempotency" {
         pass1.formatted_text,
         "        let dedented = \"\n            alpha\n              beta\n            \";\n",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "    fsm: match state {\n        0 => continue :fsm 1,\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "    ^fsm match state {\n        0 => continue ^fsm 1,\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "fn render(body: @builder |&mut UiScope|) {\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "test \"unit return stripped\" (fx: &Fixture) {\n") != null);
 
@@ -11311,7 +12203,7 @@ test "test_format_dr22_canonical_rules_multiline_strings_and_idempotency" {
 
 test "test_stage4_attributed_block_match_no_spurious_semi_and_raw_quote_runs" {
     const src =
-        "pub fn run(state: i32, ptr: *i32) -> i32 {\n" ++
+        "pub fn run(state: i32, ptr: *i32): i32 {\n" ++
         "    let quoted = r#\"\"\"\"#;\n" ++
         "    let doc = f\"\n" ++
         "        prefix {r#\"\"\"\"#} suffix\n" ++
@@ -11321,8 +12213,8 @@ test "test_stage4_attributed_block_match_no_spurious_semi_and_raw_quote_runs" {
         "        _ = 1;\n" ++
         "    }\n" ++
         "    @cfg(debug)\n" ++
-        "    fsm: match state {\n" ++
-        "        0 => continue :fsm 1,\n" ++
+        "    ^fsm match state {\n" ++
+        "        0 => continue ^fsm 1,\n" ++
         "        _ => state,\n" ++
         "    }\n" ++
         "}\n";
@@ -11346,8 +12238,8 @@ test "test_format_extern_blocks_extern_static_and_comments_idempotency" {
         "// Leading extern block comment\n" ++
         "pub extern \"c\" {\n" ++
         "    // Foreign allocator signature\n" ++
-        "    pub fn CreateFileW(path: *u16, access: u32) -> *mut opaque; // inline comment\n" ++
-        "    fn EVP_DigestInit_ex(ctx: *mut opaque) -> i32;\n" ++
+        "    pub fn CreateFileW(path: *u16, access: u32): *mut opaque; // inline comment\n" ++
+        "    fn EVP_DigestInit_ex(ctx: *mut opaque): i32;\n" ++
         "    pub(pkg) static mut _errno: i32;\n" ++
         "    const INVALID_HANDLE: usize = 0;\n" ++
         "    // Dangling comment before close\n" ++
@@ -11364,8 +12256,8 @@ test "test_format_extern_blocks_extern_static_and_comments_idempotency" {
         "// Leading extern block comment\n" ++
         "pub extern \"C\" {\n" ++
         "    // Foreign allocator signature\n" ++
-        "    pub fn CreateFileW(path: *u16, access: u32) -> *mut opaque;  // inline comment\n" ++
-        "    fn EVP_DigestInit_ex(ctx: *mut opaque) -> i32;\n" ++
+        "    pub fn CreateFileW(path: *u16, access: u32): *mut opaque;  // inline comment\n" ++
+        "    fn EVP_DigestInit_ex(ctx: *mut opaque): i32;\n" ++
         "    pub(pkg) static mut _errno: i32;\n" ++
         "    const INVALID_HANDLE: usize = 0;\n" ++
         "    // Dangling comment before close\n" ++
@@ -11384,7 +12276,7 @@ test "test_format_extern_blocks_extern_static_and_comments_idempotency" {
     // Verify `--fix` mode preserves foreign C symbol names while inserting missing `;`:
     const fix_src =
         "extern \"C\" {\n" ++
-        "    fn CreateFileW(path: *u16) -> *mut opaque;\n" ++
+        "    fn CreateFileW(path: *u16): *mut opaque;\n" ++
         "    static mut _errno_Val: i32\n" ++
         "}\n";
     var fix_res = try formatSourceWithOptions(
@@ -11401,8 +12293,7 @@ test "test_format_extern_blocks_extern_static_and_comments_idempotency" {
 
 test "test_format_kw_async_module_paths_canonical_unchanged" {
     const canonical_src =
-        "pub mod async;\n\n" ++
-        "use cx.async.{TaskGroup, TaskHandle};\n\n" ++
+        "use cx/async.{TaskGroup, TaskHandle};\n\n" ++
         "pub async fn spawn_all(grp: &mut cx.async.TaskGroup[IoError], sub: &async.TaskGroup[IoError]) {\n" ++
         "    async.yield_now().await;\n" ++
         "    cx.async.task_group(|group| {\n" ++
@@ -11420,11 +12311,11 @@ test "test_format_kw_async_module_paths_canonical_unchanged" {
 test "test_format_r1_wrapped_variadic_extern_fn_and_slice_rest_pattern_no_trailing_comma" {
     const raw_src =
         "pub extern \"C\" fn cx_format_diagnostic_variadic_record(" ++
-        "sink_handle: *mut DiagnosticSink, format_template_utf8: *u8, severity_level: u32, ...) -> i32;\n\n" ++
-        "pub fn inspect_long_slice(elements: &[i32]) -> i32 {\n" ++
+        "sink_handle: *mut DiagnosticSink, format_template_utf8: *u8, severity_level: u32, ...): i32;\n\n" ++
+        "pub fn inspect_long_slice(elements: &[i32]): i32 {\n" ++
         "    match elements {\n" ++
         "        [first_header_word, second_header_word, third_header_word, " ++
-        "fourth_header_word, ..trailing_payload_words] => first_header_word,\n" ++
+        "fourth_header_word, ..&trailing_payload_words] => first_header_word,\n" ++
         "        [only_first_long_element_binding, only_second_long_element_binding, " ++
         "only_third_long_element_binding, ..] => only_first_long_element_binding,\n" ++
         "        _ => 0,\n" ++
@@ -11435,9 +12326,9 @@ test "test_format_r1_wrapped_variadic_extern_fn_and_slice_rest_pattern_no_traili
     defer pass1.deinit(std.testing.allocator);
     try std.testing.expect(!pass1.has_syntax_errors);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "...,") == null);
-    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "..trailing_payload_words,") == null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "..&trailing_payload_words,") == null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "..,") == null);
-    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "    ...\n) -> i32;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "    ...\n): i32;") != null);
 
     var pass2 = try formatSource(std.testing.allocator, pass1.formatted_text, FileId.fromInt(0));
     defer pass2.deinit(std.testing.allocator);
@@ -11454,7 +12345,7 @@ test "test_format_script_toml_frontmatter_and_inline_string_use_idempotency" {
         "corex-http = \"2.1.0\" # preserve verbatim TOML comment\n" ++
         "---\n\n" ++
         "use   \"https://github.com/org/repo.git#v1.0.0\"   as   repo_client ;\n\n" ++
-        "pub fn main() -> i32 { return 0; }\n";
+        "pub fn main(): i32 { return 0; }\n";
 
     var pass1 = try formatSource(std.testing.allocator, raw_script, FileId.fromInt(0));
     defer pass1.deinit(std.testing.allocator);
@@ -11468,7 +12359,7 @@ test "test_format_script_toml_frontmatter_and_inline_string_use_idempotency" {
         "corex-http = \"2.1.0\" # preserve verbatim TOML comment\n" ++
         "---\n\n" ++
         "use \"https://github.com/org/repo.git#v1.0.0\" as repo_client;\n\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    return 0;\n" ++
         "}\n";
     try std.testing.expectEqualStrings(expected, pass1.formatted_text);
@@ -11479,7 +12370,7 @@ test "test_format_script_toml_frontmatter_and_inline_string_use_idempotency" {
     try std.testing.expect(!pass2.is_changed);
     try std.testing.expectEqualStrings(expected, pass2.formatted_text);
 
-    const fix_src = "use \"corex-http@^2.1.0\" as HttpClient\n";
+    const fix_src = "use \"corex-http@^2.1.0\" as http_client\n";
     var fix_res = try formatSourceWithOptions(
         std.testing.allocator,
         fix_src,
@@ -11496,7 +12387,7 @@ test "test_format_script_toml_frontmatter_and_inline_string_use_idempotency" {
         "[dependencies]\r\n" ++
         "corex-http = \"2.1.0\"\r\n" ++
         "---\r\n\r\n" ++
-        "pub fn main() -> i32 { return 0; }\r\n";
+        "pub fn main(): i32 { return 0; }\r\n";
     var crlf_res = try formatSource(std.testing.allocator, crlf_script, FileId.fromInt(2));
     defer crlf_res.deinit(std.testing.allocator);
     try std.testing.expect(!crlf_res.has_syntax_errors);
@@ -11506,10 +12397,10 @@ test "test_format_script_toml_frontmatter_and_inline_string_use_idempotency" {
 
 test "test_format_byte_range_nested_statement_trailing_comment_and_idempotency" {
     const unformatted_prefix = "const   EARLY_UNTOUCHED :  i32  =   99 ;\n\n";
-    const fn_header = "fn compute_target(input_val: i32) -> i32 {\n";
+    const fn_header = "fn compute_target(input_val: i32): i32 {\n";
     const messy_stmt = "        let   shifted_val  =   input_val +  42 ; // inline comment\n";
     const fn_footer = "    return shifted_val;\n}\n\n";
-    const unformatted_suffix = "fn   later_untouched( ) -> i32 { return   0 ; }\n";
+    const unformatted_suffix = "fn   later_untouched( ): i32 { return   0 ; }\n";
     const initial_src = unformatted_prefix ++ fn_header ++ messy_stmt ++ fn_footer ++ unformatted_suffix;
 
     const req_start: u32 = @intCast(unformatted_prefix.len + fn_header.len + 8);
@@ -11714,9 +12605,9 @@ test "test_dr24_attributes_inline_if_fmt_strings_and_showcases" {
         "@link(section: \".text.hot\", name: \"classify_tier\")\n" ++
         "@cfg(target_os: \"linux\")\n" ++
         "@allow(W0202)\n" ++
-        "pub fn classify(byte_len: u32, flags: u16, healthy: bool) -> u16 =\n" ++
+        "pub fn classify(byte_len: u32, flags: u16, healthy: bool): u16 =>\n" ++
         "    if byte_len == 0_u32 => 0_u16 else if (flags & 1_u16) != 0_u16 => 2_u16 else 1_u16;\n\n" ++
-        "pub fn format_diag(port: u16, mask: u32, healthy: bool) -> str {\n" ++
+        "pub fn format_diag(port: u16, mask: u32, healthy: bool): str {\n" ++
         "    if healthy => touch_a() else touch_b();\n" ++
         "    let tag = if healthy => 1_u16 else 0_u16;\n" ++
         "    let tier = if port == 0_u16 => 0_u16 else if port < 1024_u16 => 1_u16 else 2_u16;\n" ++
@@ -11749,7 +12640,7 @@ test "test_dr24_attributes_inline_if_fmt_strings_and_showcases" {
     try std.testing.expect(std.mem.indexOf(
         u8,
         pass1.formatted_text,
-        "pub fn classify(byte_len: u32, flags: u16, healthy: bool) -> u16 =\n" ++
+        "pub fn classify(byte_len: u32, flags: u16, healthy: bool): u16 =>\n" ++
             "    if byte_len == 0_u32 => 0_u16\n" ++
             "    else if (flags & 1_u16) != 0_u16 => 2_u16\n" ++
             "    else 1_u16;\n",
@@ -11784,7 +12675,7 @@ test "test_fmt_dr25_expect_tier_sorting_file_off_and_attributed_constructs" {
     // [1] `// corex fmt: file-off -- reason` preserves file verbatim (`is_changed == false` & `formatByteRange == null`):
     const file_off_src =
         "// corex fmt: file-off -- hand-aligned lookup table\n" ++
-        "pub fn   unformatted_fn(  x: i32  ) -> i32 {   return   x+1; }\n";
+        "pub fn   unformatted_fn(  x: i32  ): i32 {   return   x+1; }\n";
     var file_off_res = try formatSource(allocator, file_off_src, FileId.fromInt(0));
     defer file_off_res.deinit(allocator);
     try std.testing.expect(!file_off_res.has_syntax_errors);
@@ -11819,7 +12710,7 @@ test "test_fmt_dr25_expect_tier_sorting_file_off_and_attributed_constructs" {
         "@expect(single-char-ident, collapsible-if, reason: \"matrix loop\")\n" ++
         "@allow(non-canonical-case, reason: \"C FFI binding\")\n" ++
         "@cfg(target_os: \"linux\")\n" ++
-        "pub fn KernelStep(n: i32) -> i32 {\n" ++
+        "pub fn KernelStep(n: i32): i32 {\n" ++
         "    // corex fmt: off -- preserve aligned matrix weights\n" ++
         "    let base = 1   +   2;\n" ++
         "    // corex fmt: on\n" ++
@@ -11851,6 +12742,71 @@ test "test_fmt_dr25_expect_tier_sorting_file_off_and_attributed_constructs" {
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "    let base = 1   +   2;\n") != null);
 
     var pass2 = try formatSource(allocator, pass1.formatted_text, FileId.fromInt(1));
+    defer pass2.deinit(allocator);
+    try std.testing.expect(!pass2.has_syntax_errors);
+    try std.testing.expect(!pass2.is_changed);
+    try std.testing.expectEqualStrings(pass1.formatted_text, pass2.formatted_text);
+}
+
+test "test_phase114a_use_tiers_callable_returns_multi_impl_and_defer_idempotency" {
+    const allocator = std.testing.allocator;
+    const raw_src =
+        "/# Phase 11.4a formatter showcase.\n" ++
+        "@cfg(target.os == .Linux);\n\n\n" ++
+        "use ./local_helper.{Helper};\n" ++
+        "use ../parent_ir.MirBody;\n" ++
+        "use pkg/syntax/span.Span;\n" ++
+        "use http_pkg/client.Client;\n" ++
+        "use cx/fs.open;\n" ++
+        "use cx/fs;\n" ++
+        "use cx/fs.File;\n" ++
+        "use cx/fs.open;\n\n" ++
+        "pub fn make_pred(limit: i32): fn(i32): bool => |val: i32|: bool => val > limit;\n\n" ++
+        "impl Hash for u32 | u64 | usize {\n" ++
+        "    pub fn step(var acc: u64, delta: u64, items: own Vec[u64], buf: &mut @soa [Particle]): u64 {\n" ++
+        "        defer acc = 0_u64;\n" ++
+        "        with context.logger = (Logger { level: 1_u8 }) {\n" ++
+        "            for item in own items {\n" ++
+        "                acc +%= item;\n" ++
+        "                acc *|= delta;\n" ++
+        "            }\n" ++
+        "        }\n" ++
+        "        match acc {\n" ++
+        "            (0_u64 | 1_u64) where delta > 0_u64 => 1_u64,\n" ++
+        "            other => other,\n" ++
+        "        }\n" ++
+        "    }\n" ++
+        "}\n";
+
+    var pass1 = try formatSource(allocator, raw_src, FileId.fromInt(0));
+    defer pass1.deinit(allocator);
+    try std.testing.expect(!pass1.has_syntax_errors);
+    try std.testing.expect(pass1.is_changed);
+
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        pass1.formatted_text,
+        "/# Phase 11.4a formatter showcase.\n\n" ++
+            "@cfg(target.os == .Linux);\n\n" ++
+            "use cx/fs as fs.{File, open};\n\n" ++
+            "use http_pkg/client.Client;\n\n" ++
+            "use pkg/syntax/span.Span;\n\n" ++
+            "use ../parent_ir.MirBody;\n" ++
+            "use ./local_helper.Helper;\n",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        pass1.formatted_text,
+        "pub fn make_pred(limit: i32): (fn(i32): bool) => |val: i32|: bool => val > limit;\n",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "impl Hash for u32 | u64 | usize {\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "defer acc = 0_u64;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, ";;") == null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "with context.logger = Logger { level: 1_u8 } {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "for item in own items {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "(0_u64 | 1_u64) where delta > 0_u64 => 1_u64,") != null);
+
+    var pass2 = try formatSource(allocator, pass1.formatted_text, FileId.fromInt(0));
     defer pass2.deinit(allocator);
     try std.testing.expect(!pass2.has_syntax_errors);
     try std.testing.expect(!pass2.is_changed);

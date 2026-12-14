@@ -131,7 +131,7 @@ test "test_codegen_dev_seam_under_200_loc_budget_and_binary_record_roundtrip" {
 }
 
 test "test_nominal_field_hash64_detects_semantic_swaps_and_terminates_on_cycles" {
-    // [1] `Vec2 { x: f32, y: f32 }` vs `Vec2 { y: f32, x: f32 }`: identical `layout_shape_hash64`, distinct `field_hash64`!
+    // [1] `Vec2 { x: f32, y: f32 }` vs `Vec2 { y: f32, x: f32 }` – identical `layout_shape_hash64`, distinct `field_hash64`:
     const src_v1 =
         \\pub struct Vec2 {
         \\    pub x: f32,
@@ -176,7 +176,7 @@ test "test_nominal_field_hash64_detects_semantic_swaps_and_terminates_on_cycles"
     try std.testing.expectEqual(rec_v1.layout_shape_hash64, rec_v2.layout_shape_hash64);
     try std.testing.expect(rec_v1.field_hash64 != rec_v2.field_hash64);
 
-    // Self-referential pointer cycle terminates cleanly and produces non-zero `FieldHash64`.
+    // Self-referential pointer cycle terminates cleanly and produces non-zero `FieldHash64`:
     const cycle_hash = corex.computeNominalFieldHash64(
         &tc_v1.type_pool,
         &tc_v1.symbol_table,
@@ -185,7 +185,7 @@ test "test_nominal_field_hash64_detects_semantic_swaps_and_terminates_on_cycles"
     );
     try std.testing.expect(!cycle_hash.isZero());
 
-    // [2] `CompilerDb.setTargetLayout` invalidates `@align_of` on `cache_line_align_log2` change (`6 -> 7`).
+    // [2] `CompilerDb.setTargetLayout` invalidates `@align_of` on `cache_line_align_log2` change (`6 -> 7`):
     var db = try CompilerDb.init(std.testing.allocator);
     defer db.deinit();
 

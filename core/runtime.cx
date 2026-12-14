@@ -16,7 +16,7 @@ pub fn poll_reload() {
 
 /| Polls the `DR-19` hot-reload generation counter and returns `true` when a reload patch applied.
 @inline
-pub fn has_pending_reload() -> bool {
+pub fn has_pending_reload(): bool {
     @poll_reload()
 }
 

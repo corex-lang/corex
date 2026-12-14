@@ -3056,8 +3056,12 @@ test "test_lint_filter_100k_randomized_laminar_interval_containment_parity" {
             const end_b = frame.hi - pad_r;
             if (start_b + 4 >= end_b) continue;
 
-            const rule_a: RuleId = @fromBackingInt(@intCast(rng.uintLessThan(u8, 44)));
-            const rule_b: RuleId = @fromBackingInt(@intCast(rng.uintLessThan(u8, 44)));
+            const rule_a: RuleId = diag.DIAGNOSTIC_LINT_CATALOG[
+                rng.uintLessThan(usize, diag.DIAGNOSTIC_LINT_CATALOG.len)
+            ].rule_id;
+            const rule_b: RuleId = diag.DIAGNOSTIC_LINT_CATALOG[
+                rng.uintLessThan(usize, diag.DIAGNOSTIC_LINT_CATALOG.len)
+            ].rule_id;
             raw_spans[span_count] = .{
                 .target_start_byte = start_b,
                 .target_end_byte = end_b,
@@ -3092,7 +3096,9 @@ test "test_lint_filter_100k_randomized_laminar_interval_containment_parity" {
         var query_i: usize = 0;
         while (query_i < 2_000) : (query_i += 1) {
             const pos = rng.uintLessThan(u32, 4120);
-            const rule: RuleId = @fromBackingInt(@intCast(rng.uintLessThan(u8, 44)));
+            const rule: RuleId = diag.DIAGNOSTIC_LINT_CATALOG[
+                rng.uintLessThan(usize, diag.DIAGNOSTIC_LINT_CATALOG.len)
+            ].rule_id;
             const actual = isCandidateSuppressed(&table, &tracker, .{
                 .rule_id = rule,
                 .start_byte = pos,

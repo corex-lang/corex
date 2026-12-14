@@ -4,9 +4,9 @@
 //! Phase 7, Phase 7.5 (`DR-21`), Phase 7.6 (`DR-22`), Phase 8 (`DR-08`, `DR-10`, `DR-18`),
 //! Phase 9 (`DR-11`, `DR-16`, `DR-17`), Phase 10 (`DR-12`, `DR-14`, `DR-17`), Phase 10.6 (`DR-23`),
 //! Phase 11.1 (`STD-01`), Phase 11.1b (`DR-24`), Phase 11.1c (`DR-25`), Phase 11.2a (`STD-02`),
-//! Phase 11.2b (`STD-03`), and Phase 11.3 (`STD-04`) isolated unit tests (`tests/unit/`), negative lint/safety tests
-//! (`tests/compile_fail/`), golden snapshot tests (`tests/snapshots/`), deterministic PRNG fuzzers
-//! (`tests/fuzz/`), and drift guards (`tests/drift/`).
+//! Phase 11.2b (`STD-03`), Phase 11.3 (`STD-04`), and Phase 11.4a (`DR-26`, `DR-29`–`DR-32`) isolated unit tests
+//! (`tests/unit/`), negative lint/safety tests (`tests/compile_fail/`), golden snapshot tests (`tests/snapshots/`),
+//! deterministic PRNG fuzzers (`tests/fuzz/`), and drift guards (`tests/drift/`).
 //!
 //! Invoked automatically by `zig build test` alongside internal `stage0/src/` module tests.
 
@@ -20,7 +20,7 @@ pub const mem_foundation_test = @import("unit/mem_foundation_test.zig");
 pub const vfs_sourcemap_test = @import("unit/vfs_sourcemap_test.zig");
 /// Unit tests for `syntax_arenas.zig` (`TokenBuffer`, `LosslessCstArena`, `AstArena`).
 pub const syntax_arenas_test = @import("unit/syntax_arenas_test.zig");
-/// Unit tests for `lexer.zig` (121 `TokenKind`s, 9 `TriviaKind`s, casing, literals, lossless CST).
+/// Unit tests for `lexer.zig` (123 `TokenKind`s, 9 `TriviaKind`s, casing, literals, lossless CST).
 pub const lexer_test = @import("unit/lexer_test.zig");
 /// Unit tests for `parser.zig` (lossless CST/AST, 15 Pratt tiers, showcases, recovery, incremental).
 pub const parser_test = @import("unit/parser_test.zig");
@@ -28,7 +28,7 @@ pub const parser_test = @import("unit/parser_test.zig");
 pub const query_db_test = @import("unit/query_db_test.zig");
 /// Unit tests for `fmt_engine.zig` (`DocInst`, `DocArena`, `DocRenderer`, `corex fmt`, `--fix`).
 pub const fmt_engine_test = @import("unit/fmt_engine_test.zig");
-/// Unit tests for `symbol_resolver.zig` (`ScopeArena`, `SymbolTable`, `mod`, `use`, `E0403`, `E0408`, `E0409`, `W0402`).
+/// Unit tests for `symbol_resolver.zig` (`ScopeArena`, `SymbolTable`, `use`, `E0403`, `E0408`, `E0409`, `W0402`).
 pub const symbol_resolver_test = @import("unit/symbol_resolver_test.zig");
 /// Unit tests for `type_system.zig` (`InternPool`, `TypeGroupMask`, `E0400`–`E0415`, `W0401`, `E0502`).
 pub const type_system_test = @import("unit/type_system_test.zig");
@@ -46,7 +46,7 @@ pub const mir_opt_test = @import("unit/mir_opt_test.zig");
 pub const codegen_abi_test = @import("unit/codegen_abi_test.zig");
 /// Unit tests for `codegen_dev_seam.zig` (`< 200` LOC seam, `.cx_dev_meta`, `FieldHash64`, `D-10A` cache invalidation).
 pub const codegen_dev_seam_test = @import("unit/codegen_dev_seam_test.zig");
-/// Unit tests for `codegen_c.zig` (Tier A ISO C99 emitter, `zero_pad: true`, `#soa`, `--dev` GOT, native execution).
+/// Unit tests for `codegen_c.zig` (Tier A ISO C99 emitter, `zero_pad: true`, `@soa`, `--dev` GOT, native execution).
 pub const codegen_c_test = @import("unit/codegen_c_test.zig");
 /// Unit tests for `codegen_llvm.zig` (Tier B LLVM 20–23 IR emitter, `swifterror`, MVS, Pentagon, `--fuzz`).
 pub const codegen_llvm_test = @import("unit/codegen_llvm_test.zig");
@@ -72,7 +72,7 @@ pub const phase11_std01_gates_test = @import("unit/phase11_std01_gates_test.zig"
 pub const phase11_step3a_lints_test = @import("unit/phase11_step3a_lints_test.zig");
 /// Comprehensive Phase 11.1c (`RDG-25` Step 3B) `TypeChecker`, Idiom Audit, and `MIR` single-pass lint rules suite.
 pub const phase11_step3b_lints_test = @import("unit/phase11_step3b_lints_test.zig");
-/// Exhaustive Phase 11.1c (`DR-25` §4.4) 44-rule matrix, `<= 2`-pass `--fix`, `CRLF`, `CompiledGlob64`, & `W0413` suite.
+/// Exhaustive Phase 11.1c (`DR-25` §4.4) 49-rule matrix, `<= 2`-pass `--fix`, `CRLF`, `CompiledGlob64`, & `W0413` suite.
 pub const dr25_all_44_rules_test = @import("compile_fail/lint/dr25_all_44_rules_test.zig");
 /// Stage 3 Red-Team (`[BUG-01]`–`[BUG-12]`), `E0302` shared-ref move soundness, & CLI/LSP polish regression suite.
 pub const phase11_dr25_redteam_regressions_test = @import("unit/phase11_dr25_redteam_regressions_test.zig");
@@ -92,6 +92,8 @@ pub const phase11_std04_step1b_test = @import("unit/phase11_std04_step1b_test.zi
 pub const phase11_std04_gates_test = @import("unit/phase11_std04_gates_test.zig");
 /// Comprehensive Phase 11.3 (`STD-04`) `corex lsp` hover, completion, diagnostics, symbols, CodeLens, & `didChange` suite.
 pub const phase11_std04_lsp_test = @import("unit/phase11_std04_lsp_test.zig");
+/// Comprehensive Phase 11.4a (`DR-26`, `DR-29`–`DR-32`) grammar, `1 File == 1 Module` VFS, & 20-rule `corex upgrade` suite.
+pub const phase114a_grammar_vfs_upgrade_test = @import("unit/phase114a_grammar_vfs_upgrade_test.zig");
 /// Unit tests for `diag/diagnostic.zig` and `diag/renderer.zig` (`DiagnosticSink`, `TransactionalPatcher`).
 pub const diagnostic_test = @import("unit/diagnostic_test.zig");
 /// Unit tests for `cli/style.zig`, `cli/box_draw.zig`, and `cli/router.zig`.
@@ -176,6 +178,7 @@ test "test_runner_references_all_phase0_to_phase11_verification_suites" {
     _ = phase11_std04_step1b_test;
     _ = phase11_std04_gates_test;
     _ = phase11_std04_lsp_test;
+    _ = phase114a_grammar_vfs_upgrade_test;
     _ = diagnostic_test;
     _ = cli_router_test;
     _ = bench_harness_test;

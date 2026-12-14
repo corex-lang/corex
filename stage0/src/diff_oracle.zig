@@ -1025,20 +1025,20 @@ test "test_diff_oracle_phase8_async_coroutines_fifo_task_group_and_cancellation_
     // [1] Lazy `Future`, multi-suspend `yield_now().await`, `FramePinned` `&mut`, FIFO `task_group`,
     //     `handle.cancel().await` LIFO `defer` cleanup, and `group.cancel_all()` via `cx.async.block_on`:
     const sync_async_src =
-        \\pub async fn lazy_step(tag: i64, val: i32) -> i32 {
+        \\pub async fn lazy_step(tag: i64, val: i32): i32 {
         \\    @drop_trace(tag);
         \\    cx.async.yield_now().await;
         \\    return val + 1;
         \\}
         \\
-        \\pub async fn mutate_pinned(target: &mut i32) -> i32 {
+        \\pub async fn mutate_pinned(target: &mut i32): i32 {
         \\    target.* += 10;
         \\    cx.async.yield_now().await;
         \\    target.* += 20;
         \\    return target.*;
         \\}
         \\
-        \\pub async fn run_workflow() -> i32 {
+        \\pub async fn run_workflow(): i32 {
         \\    let lazy_fut = lazy_step(90, 4);
         \\    @drop_trace(80);
         \\    let lazy_val: i32 = lazy_fut.await;
@@ -1095,7 +1095,7 @@ test "test_diff_oracle_phase8_async_coroutines_fifo_task_group_and_cancellation_
         \\    return lazy_val + pinned_val + after_pin + fifo_sum + cancel_score - 74;
         \\}
         \\
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    return cx.async.block_on(own run_workflow());
         \\}
     ;
@@ -1115,15 +1115,15 @@ test "test_diff_oracle_phase8_async_coroutines_fifo_task_group_and_cancellation_
 
     // [2] Direct `async fn main()` + `with context.cancel_token` isolation across sibling tasks:
     const async_main_src =
-        \\fn make_tok(flag_ref: &u64) -> CancelToken {
+        \\fn make_tok(flag_ref: &u64): CancelToken {
         \\    CancelToken { flag_ptr: &raw (flag_ref.*) }
         \\}
-        \\fn read_tok_val(tok: CancelToken) -> i32 {
+        \\fn read_tok_val(tok: CancelToken): i32 {
         \\    let fp = tok.flag_ptr;
         \\    if fp.is_null() { return 0; }
         \\    unsafe { fp.* as i32 }
         \\}
-        \\pub async fn main() -> i32 {
+        \\pub async fn main(): i32 {
         \\    let total: i32 = cx.async.task_group(|grp| {
         \\        let t1 = grp.spawn(own async {
         \\            let f1 = 11_u64;
@@ -1159,7 +1159,7 @@ test "test_diff_oracle_phase8_async_coroutines_fifo_task_group_and_cancellation_
 
     // [3] Sibling `Result::Err` automatic cancellation cascade + nursery drain on exit:
     const err_cascade_src =
-        \\pub async fn fallible_worker(should_fail: bool) -> i32!i32 {
+        \\pub async fn fallible_worker(should_fail: bool): i32!i32 {
         \\    if should_fail {
         \\        return .Err(9);
         \\    }
@@ -1170,7 +1170,7 @@ test "test_diff_oracle_phase8_async_coroutines_fifo_task_group_and_cancellation_
         \\    return .Ok(100);
         \\}
         \\
-        \\pub async fn main() -> i32 {
+        \\pub async fn main(): i32 {
         \\    let outcome: i32 = cx.async.task_group(|grp| {
         \\        let slow_ok = grp.spawn(own fallible_worker(false));
         \\        let fast_err = grp.spawn(own fallible_worker(true));

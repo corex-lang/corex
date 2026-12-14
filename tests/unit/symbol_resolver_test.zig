@@ -1,7 +1,7 @@
 //! Unit Tests for Module & Lexical Scope Name Resolution (`tests/unit/symbol_resolver_test.zig`)
 //!
 //! Exercises `ScopeArena`, `SymbolTable`, module-level item collection (`resolveModuleSignatures`),
-//! `mod` and `use` import resolution (path, alias, group, glob), `pub` visibility hygiene (`E0409`),
+//! `1 File == 1 Module` VFS `use` import resolution (path, alias, group), `pub` visibility hygiene (`E0409`),
 //! disjoint `Type` / `Value` / `Const` namespaces, duplicate definitions (`E0408`), explicit
 //! `@overload` sets (`DR-02`), unused binding warnings (`W0402`), and bounded Damerau-Levenshtein /
 //! Jaro-Winkler "did you mean?" typo suggestions (`E0403`).
@@ -33,12 +33,38 @@ const InternPool = type_system.InternPool;
 
 // -------------------------------------- INTERNALS --------------------------------------
 
+/// Virtual `.cx` file entry for multi-file `1 File == 1 Module` VFS resolution tests.
+const VfsTestFile = struct {
+    file_id: FileId,
+    path: []const u8,
+    source: []const u8,
+};
+
 /// Helper that runs `typecheckSource` on `source` and returns its `TypecheckResult`.
 fn runResolveAndTypecheck(
     allocator: std.mem.Allocator,
     source: []const u8,
 ) !type_system.TypecheckResult {
     return type_system.typecheckSource(allocator, FileId.fromInt(1), source);
+}
+
+/// Mounts `files` in a fresh `CompilerDb` under `src/` (`1 File == 1 Module`) and projects `entry_fid` diagnostics.
+fn mountVfsPackageFiles(
+    db: *CompilerDb,
+    vfs_map: *corex.VfsSourceMap,
+    files: []const VfsTestFile,
+) !void {
+    try db.setPackageSourceRoot(.root, "src");
+    var fids_buf: [16]FileId = undefined;
+    try std.testing.expect(files.len <= fids_buf.len);
+    for (files, 0..) |entry, idx| {
+        fids_buf[idx] = entry.file_id;
+        try db.setFilePackageId(entry.file_id, .root);
+        try db.setFilePath(entry.file_id, entry.path);
+        _ = try db.setInput(entry.file_id, entry.source, .low);
+    }
+    try db.setExplicitLintTargetFiles(fids_buf[0..files.len]);
+    try db.discoverAndMountReachableUseGraph(fids_buf[0..files.len], .{ .vfs_map = vfs_map });
 }
 
 /// Returns `true` if `sink` contains at least one diagnostic with `expected_code`.
@@ -206,70 +232,109 @@ test "test_symbol_resolver_disjoint_namespaces_duplicate_e0408_and_overload_sets
     try std.testing.expectEqual(@as(usize, 2), ov_set.members.items.len);
 }
 
-// ------------ Mod, Use Imports & Visibility E0409 -------------
+// ------------- VFS Use Imports & Visibility E0409 -------------
 
-test "test_symbol_resolver_mod_use_imports_and_private_visibility_e0409" {
-    // [1] Valid `mod`, `use` path, `use` alias, `use` group, and `use` glob resolution:
+test "test_symbol_resolver_vfs_use_imports_and_private_visibility_e0409" {
+    // [1] Valid `1 File == 1 Module` VFS `use` path, `use` alias, and `use` braced group resolution:
     {
-        const valid_src =
-            "mod math {\n" ++
-            "    pub const BASE_OFFSET: i32 = 10;\n" ++
-            "    pub fn double_val(input_val: i32) -> i32 {\n" ++
-            "        return input_val + BASE_OFFSET;\n" ++
-            "    }\n" ++
-            "    pub fn triple_val(input_val: i32) -> i32 {\n" ++
-            "        return input_val * 3;\n" ++
-            "    }\n" ++
-            "}\n" ++
-            "mod extra {\n" ++
-            "    pub const BONUS: i32 = 5;\n" ++
-            "}\n" ++
-            "use math.{double_val, triple_val as mul3};\n" ++
-            "use extra.*;\n" ++
-            "pub fn entry(seed: i32) -> i32 {\n" ++
-            "    return double_val(seed) + mul3(seed) + BONUS;\n" ++
-            "}\n";
+        var db = try CompilerDb.init(std.testing.allocator);
+        defer db.deinit();
+        var vfs_map = corex.VfsSourceMap.init(std.testing.allocator, &db.interner);
+        defer vfs_map.deinit(std.testing.io);
 
-        var res = try runResolveAndTypecheck(std.testing.allocator, valid_src);
-        defer res.deinit();
-        try std.testing.expect(!res.diagnostics.hasErrors());
-        try std.testing.expectEqual(@as(u32, 0), res.diagnostics.warning_count);
+        try mountVfsPackageFiles(&db, &vfs_map, &.{
+            .{
+                .file_id = FileId.fromInt(1),
+                .path = "src/lib.cx",
+                .source =
+                \\use ./extra.BONUS;
+                \\use ./math.{double_val, triple_val as mul3};
+                \\pub fn entry(seed: i32): i32 => double_val(seed) + mul3(seed) + BONUS;
+                ,
+            },
+            .{
+                .file_id = FileId.fromInt(2),
+                .path = "src/math.cx",
+                .source =
+                \\pub const BASE_OFFSET: i32 = 10;
+                \\pub fn double_val(input_val: i32): i32 => input_val + BASE_OFFSET;
+                \\pub fn triple_val(input_val: i32): i32 => input_val * 3;
+                ,
+            },
+            .{
+                .file_id = FileId.fromInt(3),
+                .path = "src/extra.cx",
+                .source = "pub const BONUS: i32 = 5;\n",
+            },
+        });
+        const sink = try db.projectFileDiagnostics(FileId.fromInt(1));
+        try std.testing.expect(!sink.hasErrors());
+        try std.testing.expectEqual(@as(u32, 0), sink.warning_count);
     }
 
     // [2] Accessing a private function across a module boundary emits `E0409`:
     {
-        const private_src =
-            "mod internal_mod {\n" ++
-            "    fn secret_helper(val: i32) -> i32 {\n" ++
-            "        return val + 1;\n" ++
-            "    }\n" ++
-            "}\n" ++
-            "use internal_mod.secret_helper;\n" ++
-            "pub fn caller(val: i32) -> i32 {\n" ++
-            "    return secret_helper(val);\n" ++
-            "}\n";
+        var db = try CompilerDb.init(std.testing.allocator);
+        defer db.deinit();
+        var vfs_map = corex.VfsSourceMap.init(std.testing.allocator, &db.interner);
+        defer vfs_map.deinit(std.testing.io);
 
-        var res = try runResolveAndTypecheck(std.testing.allocator, private_src);
-        defer res.deinit();
-        try std.testing.expect(hasDiagnosticCode(&res.diagnostics, .e0409_private_symbol_access));
+        try mountVfsPackageFiles(&db, &vfs_map, &.{
+            .{
+                .file_id = FileId.fromInt(1),
+                .path = "src/lib.cx",
+                .source =
+                \\use ./internal_mod.secret_helper;
+                \\pub fn caller(val: i32): i32 {
+                \\    return secret_helper(val);
+                \\}
+                ,
+            },
+            .{
+                .file_id = FileId.fromInt(2),
+                .path = "src/internal_mod.cx",
+                .source =
+                \\fn secret_helper(val: i32): i32 {
+                \\    return val + 1;
+                \\}
+                ,
+            },
+        });
+        const sink = try db.projectFileDiagnostics(FileId.fromInt(1));
+        try std.testing.expect(hasDiagnosticCode(sink, .e0409_private_symbol_access));
     }
 
     // [3] Accessing a private struct field from outside its defining module emits `E0409`:
     {
-        const private_field_src =
-            "mod vault {\n" ++
-            "    pub struct Account {\n" ++
-            "        pub id: u32,\n" ++
-            "        balance: i64,\n" ++
-            "    }\n" ++
-            "}\n" ++
-            "pub fn inspect_balance(acc: vault.Account) -> i64 {\n" ++
-            "    return acc.balance;\n" ++
-            "}\n";
+        var db = try CompilerDb.init(std.testing.allocator);
+        defer db.deinit();
+        var vfs_map = corex.VfsSourceMap.init(std.testing.allocator, &db.interner);
+        defer vfs_map.deinit(std.testing.io);
 
-        var res = try runResolveAndTypecheck(std.testing.allocator, private_field_src);
-        defer res.deinit();
-        try std.testing.expect(hasDiagnosticCode(&res.diagnostics, .e0409_private_symbol_access));
+        try mountVfsPackageFiles(&db, &vfs_map, &.{
+            .{
+                .file_id = FileId.fromInt(1),
+                .path = "src/lib.cx",
+                .source =
+                \\use ./vault.Account;
+                \\pub fn inspect_balance(acc: Account): i64 {
+                \\    return acc.balance;
+                \\}
+                ,
+            },
+            .{
+                .file_id = FileId.fromInt(2),
+                .path = "src/vault.cx",
+                .source =
+                \\pub struct Account {
+                \\    pub id: u32,
+                \\    balance: i64,
+                \\}
+                ,
+            },
+        });
+        const sink = try db.projectFileDiagnostics(FileId.fromInt(1));
+        try std.testing.expect(hasDiagnosticCode(sink, .e0409_private_symbol_access));
     }
 }
 
@@ -279,7 +344,7 @@ test "test_symbol_resolver_unused_binding_w0402_and_typo_suggestion_e0403" {
     // [1] Unresolved identifier with close lexical match emits `E0403` with `did you mean` label & suggestion:
     {
         const typo_src =
-            "pub fn calculate(packet_length: i32) -> i32 {\n" ++
+            "pub fn calculate(packet_length: i32): i32 {\n" ++
             "    return packet_lenght + 1;\n" ++
             "}\n";
 
@@ -309,10 +374,10 @@ test "test_symbol_resolver_unused_binding_w0402_and_typo_suggestion_e0403" {
         try std.testing.expect(has_found_suggestion);
     }
 
-    // [3] Unused local variable emits `W0402`, whereas `_`-prefixed local is silent:
+    // [2] Unused local variable emits `W0402`, whereas `_`-prefixed local is silent:
     {
         const unused_src =
-            "pub fn process(used_param: i32, _ignored_param: i32) -> i32 {\n" ++
+            "pub fn process(used_param: i32, _ignored_param: i32): i32 {\n" ++
             "    let unused_local: i32 = 42;\n" ++
             "    let _intentionally_unused: i32 = 99;\n" ++
             "    return used_param;\n" ++
@@ -328,53 +393,61 @@ test "test_symbol_resolver_unused_binding_w0402_and_typo_suggestion_e0403" {
 
 // -------- Internal Core Gate (E0218) Bypass Hardening ---------
 
-test "test_symbol_resolver_internal_core_gate_blocks_self_group_and_non_root_bypasses" {
+test "test_symbol_resolver_internal_core_gate_blocks_direct_core_and_non_root_bypasses" {
     var db = try CompilerDb.init(std.testing.allocator);
     defer db.deinit();
+    var vfs_map = corex.VfsSourceMap.init(std.testing.allocator, &db.interner);
+    defer vfs_map.deinit(std.testing.io);
 
-    const core_fid = FileId.fromInt(10);
+    const core_lib_fid = FileId.fromInt(10);
+    const core_mem_fid = FileId.fromInt(12);
     const user_fid = FileId.fromInt(11);
-    const core_stub_src =
-        "pub mod mem {\n" ++
-        "    pub fn size_of_type[T]() -> usize = 8;\n" ++
-        "}\n";
-    _ = try db.setInput(core_fid, core_stub_src, .high);
-    try db.registerRootModule("core", core_fid);
-    try db.registerRootModule("cx", core_fid);
+    try db.setFilePackageId(core_lib_fid, .std_core);
+    try db.setFilePackageId(core_mem_fid, .std_core);
+    try db.setFilePath(core_lib_fid, "core/lib.cx");
+    try db.setFilePath(core_mem_fid, "core/mem.cx");
+    _ = try db.setInput(core_lib_fid, "pub fn size_of_type[T](): usize => 8;\n", .high);
+    _ = try db.setInput(core_mem_fid, "pub fn size_of_type[T](): usize => 8;\n", .high);
+    try db.registerRootModule("core", core_lib_fid);
+    try db.registerRootModule("cx", core_lib_fid);
+    try db.setFilePath(user_fid, "src/main.cx");
 
-    // [1] `use self.core.mem;`, `use {self.core.mem};`, and `use core.{mem};` emit `E0218` with zero cascading `E0403`:
+    // [1] `use core/mem;`, `use core.size_of_type;`, and `use core.{size_of_type};` emit `E0218` with zero `E0403`:
     const blocked_imports = [_][]const u8{
-        "use self.core.mem;\npub fn entry() -> i32 = 0;\n",
-        "use {self.core.mem};\npub fn entry() -> i32 = 0;\n",
-        "use core.{mem};\npub fn entry() -> i32 = 0;\n",
+        "use core/mem;\npub fn entry(): i32 => 0;\n",
+        "use core.size_of_type;\npub fn entry(): i32 => 0;\n",
+        "use core.{size_of_type};\npub fn entry(): i32 => 0;\n",
     };
     for (blocked_imports) |user_src| {
         _ = try db.setInput(user_fid, user_src, .low);
+        try db.discoverAndMountReachableUseGraph(&.{user_fid}, .{ .vfs_map = &vfs_map });
         _ = try db.resolveSignatures(user_fid);
         const sig_sink = db.getSignatureDiagnostics(user_fid).?;
-        try std.testing.expect(hasDiagnosticCode(sig_sink, .e0218_direct_core_import_forbidden));
+        const has_e0218 = hasDiagnosticCode(sig_sink, .e0218_direct_core_import_forbidden) or
+            (if (db.discovery_diagnostics.get(user_fid.asInt())) |disc_sink|
+                hasDiagnosticCode(&disc_sink, .e0218_direct_core_import_forbidden)
+            else
+                false);
+        try std.testing.expect(has_e0218);
         try std.testing.expect(!hasDiagnosticCode(sig_sink, .e0403_unresolved_symbol));
     }
 
-    // [2] Non-root segment (`use dummy.core.mem;`) never falls back to global `named_module_scopes` (`E0403`):
-    const dummy_src =
-        "mod dummy {}\n" ++
-        "use dummy.core.mem;\n" ++
-        "pub fn entry() -> i32 = 0;\n";
-    _ = try db.setInput(user_fid, dummy_src, .low);
-    _ = try db.resolveSignatures(user_fid);
-    const dummy_sink = db.getSignatureDiagnostics(user_fid).?;
-    try std.testing.expect(hasDiagnosticCode(dummy_sink, .e0403_unresolved_symbol));
+    // [2] Non-root segment (`use ./dummy/core;`) never falls back to global `core` (`E0023`):
+    _ = try db.setInput(user_fid, "use ./dummy/core;\npub fn entry(): i32 => 0;\n", .low);
+    try db.discoverAndMountReachableUseGraph(&.{user_fid}, .{ .vfs_map = &vfs_map });
+    const proj_dummy = try db.projectFileDiagnostics(user_fid);
+    try std.testing.expect(hasDiagnosticCode(proj_dummy, .e0023_invalid_or_missing_module_file));
 
-    // [3] Enabling `--internal-core` allows `use core.mem;` cleanly:
+    // [3] Enabling `--internal-core` allows `use core/mem;` cleanly:
     try db.setInternalCore(true);
-    _ = try db.setInput(user_fid, "use core.mem;\npub fn entry() -> usize = mem.size_of_type[u64]();\n", .low);
+    _ = try db.setInput(user_fid, "use core/mem;\npub fn entry(): usize => mem.size_of_type[u64]();\n", .low);
+    try db.discoverAndMountReachableUseGraph(&.{ core_lib_fid, core_mem_fid, user_fid }, .{ .vfs_map = &vfs_map });
     _ = try db.resolveSignatures(user_fid);
     const allowed_sink = db.getSignatureDiagnostics(user_fid).?;
     try std.testing.expect(!allowed_sink.hasErrors());
 }
 
-// ----------- Retired std Namespace & cx.meta Scopes -----------
+// ----------- Retired std Namespace & cx/meta Scopes -----------
 
 test "test_symbol_resolver_retired_std_namespace_and_cx_meta_atomic_scopes" {
     // [1] `ensureCxMetaScope` parents `meta` and `atomic` under `cx_root_scope` without synthesizing `"std"`:
@@ -400,18 +473,18 @@ test "test_symbol_resolver_retired_std_namespace_and_cx_meta_atomic_scopes" {
         );
     }
 
-    // [2] `use std.meta;` emits `E0403`, whereas `use cx.meta;` and `use cx.atomic.Ordering;` resolve cleanly:
+    // [2] `use std/meta.TypeInfo;` emits `E0403`, whereas `use cx/meta.TypeInfo;` and `use cx/atomic.Ordering;` resolve cleanly:
     {
         var retired_std_res = try runResolveAndTypecheck(
             std.testing.allocator,
-            "use std.meta;\npub fn entry() -> i32 = 0;\n",
+            "use std/meta.TypeInfo;\npub fn entry(): i32 => 0;\n",
         );
         defer retired_std_res.deinit();
         try std.testing.expect(hasDiagnosticCode(&retired_std_res.diagnostics, .e0403_unresolved_symbol));
 
         var cx_meta_res = try runResolveAndTypecheck(
             std.testing.allocator,
-            "use cx.meta.TypeInfo;\nuse cx.atomic.Ordering;\npub fn entry(_ord: Ordering, _ti: TypeInfo) -> i32 = 0;\n",
+            "use cx/meta.TypeInfo;\nuse cx/atomic.Ordering;\npub fn entry(_ord: Ordering, _ti: TypeInfo): i32 => 0;\n",
         );
         defer cx_meta_res.deinit();
         try std.testing.expect(!cx_meta_res.diagnostics.hasErrors());
@@ -435,36 +508,74 @@ test "test_symbol_resolver_dr22_four_tier_visibility_pub_super_and_pub_pkg" {
     try std.testing.expect(!Visibility.pub_pkg.isPublicOutsidePkg());
     try std.testing.expect(Visibility.public.isPublicOutsidePkg());
 
-    // [1] `pub(super)` is visible in the immediate parent module, and `pub(pkg)` across sibling modules:
-    const valid_vis_src =
-        "mod pkg_sibling {\n" ++
-        "    pub(pkg) fn pkg_shared() -> i32 = 10;\n" ++
-        "}\n" ++
-        "mod parent_mod {\n" ++
-        "    mod child_mod {\n" ++
-        "        pub(super) fn up_one() -> i32 = 20;\n" ++
-        "    }\n" ++
-        "    pub fn call_child() -> i32 = child_mod.up_one();\n" ++
-        "}\n" ++
-        "pub fn entry() -> i32 = pkg_sibling.pkg_shared() + parent_mod.call_child();\n";
-    var ok_res = try runResolveAndTypecheck(std.testing.allocator, valid_vis_src);
-    defer ok_res.deinit();
-    try std.testing.expect(!ok_res.diagnostics.hasErrors());
+    // [1] `pub(super)` in `src/parent_mod/child_mod.cx` is visible in `src/parent_mod.cx`, and `pub(pkg)` across siblings:
+    {
+        var ok_db = try CompilerDb.init(std.testing.allocator);
+        defer ok_db.deinit();
+        var ok_vfs = corex.VfsSourceMap.init(std.testing.allocator, &ok_db.interner);
+        defer ok_vfs.deinit(std.testing.io);
 
-    // [2] Accessing `pub(super)` from grandparent module outside parent hierarchy is rejected:
-    const bad_super_src =
-        "mod outer_mod {\n" ++
-        "    pub mod inner_mod {\n" ++
-        "        pub(super) fn only_outer() -> i32 = 5;\n" ++
-        "    }\n" ++
-        "}\n" ++
-        "pub fn forbidden_grandparent() -> i32 = outer_mod.inner_mod.only_outer();\n";
-    var bad_res = try runResolveAndTypecheck(std.testing.allocator, bad_super_src);
-    defer bad_res.deinit();
-    try std.testing.expect(
-        hasDiagnosticCode(&bad_res.diagnostics, .e0433_inaccessible_field_or_visibility) or
-            hasDiagnosticCode(&bad_res.diagnostics, .e0409_private_symbol_access),
-    );
+        try mountVfsPackageFiles(&ok_db, &ok_vfs, &.{
+            .{
+                .file_id = FileId.fromInt(1),
+                .path = "src/lib.cx",
+                .source =
+                \\use ./pkg_sibling;
+                \\use ./parent_mod;
+                \\pub fn entry(): i32 => pkg_sibling.pkg_shared() + parent_mod.call_child();
+                ,
+            },
+            .{
+                .file_id = FileId.fromInt(2),
+                .path = "src/pkg_sibling.cx",
+                .source = "pub(pkg) fn pkg_shared(): i32 => 10;\n",
+            },
+            .{
+                .file_id = FileId.fromInt(3),
+                .path = "src/parent_mod.cx",
+                .source =
+                \\use ./parent_mod/child_mod;
+                \\pub fn call_child(): i32 => child_mod.up_one();
+                ,
+            },
+            .{
+                .file_id = FileId.fromInt(4),
+                .path = "src/parent_mod/child_mod.cx",
+                .source = "pub(super) fn up_one(): i32 => 20;\n",
+            },
+        });
+        try std.testing.expect(!(try ok_db.projectFileDiagnostics(FileId.fromInt(1))).hasErrors());
+        try std.testing.expect(!(try ok_db.projectFileDiagnostics(FileId.fromInt(3))).hasErrors());
+    }
+
+    // [2] Accessing `pub(super)` in `src/outer_mod/inner_mod/leaf.cx` from root `src/lib.cx` is rejected:
+    {
+        var bad_db = try CompilerDb.init(std.testing.allocator);
+        defer bad_db.deinit();
+        var bad_vfs = corex.VfsSourceMap.init(std.testing.allocator, &bad_db.interner);
+        defer bad_vfs.deinit(std.testing.io);
+
+        try mountVfsPackageFiles(&bad_db, &bad_vfs, &.{
+            .{
+                .file_id = FileId.fromInt(1),
+                .path = "src/lib.cx",
+                .source =
+                \\use ./outer_mod/inner_mod/leaf.only_inner;
+                \\pub fn forbidden_grandparent(): i32 => only_inner();
+                ,
+            },
+            .{
+                .file_id = FileId.fromInt(2),
+                .path = "src/outer_mod/inner_mod/leaf.cx",
+                .source = "pub(super) fn only_inner(): i32 => 5;\n",
+            },
+        });
+        const bad_sink = try bad_db.projectFileDiagnostics(FileId.fromInt(1));
+        try std.testing.expect(
+            hasDiagnosticCode(bad_sink, .e0433_inaccessible_field_or_visibility) or
+                hasDiagnosticCode(bad_sink, .e0409_private_symbol_access),
+        );
+    }
 }
 
 // ----------- DR-24 Consolidated @repr/@link & E0239 -----------
@@ -491,7 +602,7 @@ test "test_symbol_resolver_dr24_repr_link_allow_masks_and_retired_e0239" {
         \\    pub raw_bits: u32,
         \\}
         \\@inline(always) @link(name: "cx_fast_dispatch", section: ".text.hot")
-        \\pub fn fast_dispatch() -> i32 {
+        \\pub fn fast_dispatch(): i32 {
         \\    return 1;
         \\}
     ;
@@ -548,7 +659,7 @@ test "test_symbol_resolver_dr24_repr_link_allow_masks_and_retired_e0239" {
         \\}
         \\@link_name("cx_legacy_fn")
         \\@link_section(".text.legacy")
-        \\pub fn legacy_hook() -> i32 {
+        \\pub fn legacy_hook(): i32 {
         \\    return 0;
         \\}
     ;
@@ -572,19 +683,19 @@ test "test_phase111c_w0402_exempts_positional_trait_impl_params_and_flags_locals
         \\    pub width: u32,
         \\}
         \\pub trait CustomFmt {
-        \\    fn render(&self, spec: FmtSpec) -> u32;
+        \\    fn render(&self, spec: FmtSpec): u32;
         \\}
         \\pub struct Metric {
         \\    pub count: u32,
         \\}
         \\impl CustomFmt for Metric {
-        \\    pub fn render(&self, spec: FmtSpec) -> u32 {
+        \\    pub fn render(&self, spec: FmtSpec): u32 {
         \\        let unused_local = 7_u32;
         \\        self.count
         \\    }
         \\}
         \\impl Metric {
-        \\    pub fn inherent_render(&self, unused_param: FmtSpec) -> u32 {
+        \\    pub fn inherent_render(&self, unused_param: FmtSpec): u32 {
         \\        self.count
         \\    }
         \\}
@@ -607,29 +718,46 @@ test "test_phase111c_w0402_exempts_positional_trait_impl_params_and_flags_locals
     try std.testing.expect(flagged_unused_param);
 
     // [2] `pub trait` methods without explicit `pub` inherit enclosing trait visibility across modules:
-    const cross_mod_trait_src =
-        \\pub mod traits {
-        \\    pub trait Digest {
-        \\        fn write_word(&mut self, word: u64);
-        \\        fn finish(&self) -> u64 {
-        \\            0_u64
-        \\        }
-        \\    }
-        \\}
-        \\pub fn hash_once[D: traits.Digest](state: &mut D, value: u64) -> u64 {
-        \\    state.write_word(value);
-        \\    state.finish()
-        \\}
-    ;
-    var cross_trait_res = try runResolveAndTypecheck(std.testing.allocator, cross_mod_trait_src);
-    defer cross_trait_res.deinit();
-    try std.testing.expect(!cross_trait_res.diagnostics.hasErrors());
-    try std.testing.expect(!hasDiagnosticCode(&cross_trait_res.diagnostics, .e0409_private_symbol_access));
+    {
+        var trait_db = try CompilerDb.init(std.testing.allocator);
+        defer trait_db.deinit();
+        var trait_vfs = corex.VfsSourceMap.init(std.testing.allocator, &trait_db.interner);
+        defer trait_vfs.deinit(std.testing.io);
+
+        try mountVfsPackageFiles(&trait_db, &trait_vfs, &.{
+            .{
+                .file_id = FileId.fromInt(1),
+                .path = "src/lib.cx",
+                .source =
+                \\use ./traits;
+                \\pub fn hash_once[D: traits.Digest](state: &mut D, value: u64): u64 {
+                \\    state.write_word(value);
+                \\    state.finish()
+                \\}
+                ,
+            },
+            .{
+                .file_id = FileId.fromInt(2),
+                .path = "src/traits.cx",
+                .source =
+                \\pub trait Digest {
+                \\    fn write_word(&mut self, word: u64);
+                \\    fn finish(&self): u64 {
+                \\        0_u64
+                \\    }
+                \\}
+                ,
+            },
+        });
+        const cross_sink = try trait_db.projectFileDiagnostics(FileId.fromInt(1));
+        try std.testing.expect(!cross_sink.hasErrors());
+        try std.testing.expect(!hasDiagnosticCode(cross_sink, .e0409_private_symbol_access));
+    }
 }
 
-// ---------- Forward Const Array Lengths & Glob W0404 ----------
+// ------- Forward Const Array Lengths & Multi-Leaf W0404 -------
 
-test "test_symbol_resolver_forward_const_array_length_and_glob_w0404" {
+test "test_symbol_resolver_forward_const_array_length_and_braced_use_w0404" {
     // [1] Struct array fields in `TYPES` referencing `const` items declared below in `CONSTS`:
     const forward_const_src =
         \\@repr(C)
@@ -640,7 +768,7 @@ test "test_symbol_resolver_forward_const_array_length_and_glob_w0404" {
         \\
         \\const BIN_COUNT: usize = 12_usize;
         \\
-        \\pub fn tls_state_bytes() -> usize {
+        \\pub fn tls_state_bytes(): usize {
         \\    @size_of[TlsBinState]()
         \\}
     ;
@@ -665,24 +793,29 @@ test "test_symbol_resolver_forward_const_array_length_and_glob_w0404" {
     try std.testing.expect(!heads_ty.isError());
     try std.testing.expectEqual(@as(u32, 12), fwd_res.type_pool.getNode(heads_ty).rhs);
 
-    // [2] `CompilerDb` glob `use` (`use extra.*;`) keeps `leaf_tree_cst` intact across `typecheckBody` (`0` `W0404`):
+    // [2] `CompilerDb` braced `use ./extra.{BONUS};` keeps `leaf_tree_cst` intact across `typecheckBody` (`0` `W0404`):
     var db = try CompilerDb.init(std.testing.allocator);
     defer db.deinit();
-    const glob_src =
-        \\pub mod extra {
-        \\    pub const BONUS: i32 = 5;
-        \\}
-        \\use extra.*;
-        \\pub fn compute_bonus(seed: i32) -> i32 {
-        \\    seed + BONUS
-        \\}
-    ;
-    const fid = FileId.fromInt(77);
-    try db.setFilePath(fid, "glob_used_check.cx");
-    _ = try db.setInput(fid, glob_src, .low);
-    const explicit_fids = [_]FileId{fid};
-    try db.setExplicitLintTargetFiles(&explicit_fids);
-    const proj_sink = try db.projectFileDiagnostics(fid);
+    var vfs_map = corex.VfsSourceMap.init(std.testing.allocator, &db.interner);
+    defer vfs_map.deinit(std.testing.io);
+    try mountVfsPackageFiles(&db, &vfs_map, &.{
+        .{
+            .file_id = FileId.fromInt(77),
+            .path = "src/lib.cx",
+            .source =
+            \\use ./extra.{BONUS};
+            \\pub fn compute_bonus(seed: i32): i32 {
+            \\    seed + BONUS
+            \\}
+            ,
+        },
+        .{
+            .file_id = FileId.fromInt(78),
+            .path = "src/extra.cx",
+            .source = "pub const BONUS: i32 = 5;\n",
+        },
+    });
+    const proj_sink = try db.projectFileDiagnostics(FileId.fromInt(77));
     try std.testing.expect(!hasDiagnosticCode(proj_sink, .w0404_unused_import));
     try std.testing.expect(!proj_sink.hasErrors());
 }

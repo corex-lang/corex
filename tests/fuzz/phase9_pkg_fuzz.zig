@@ -524,15 +524,15 @@ test "test_fuzz_phase9_differential_mvs_pubgrub_vs_bruteforce_oracle" {
     defer allocator.free(ws_dir);
     try std.Io.Dir.cwd().createDirPath(io, ws_dir);
 
-    // Pre-publish one shared minimal `.cxtree` (`src/root.cx`) into `corex_home` so all 260 runs stay in memory:
+    // Pre-publish one shared minimal `.cxtree` (`src/lib.cx`) into `corex_home` so all 260 runs stay in memory:
     var seed_cache = try pkg_cache.PkgCache.init(allocator, corex_home, 64, 2 * 1024 * 1024);
     defer seed_cache.deinit();
-    const stub_cx = "pub fn stub() -> i32 = 1;\n";
+    const stub_cx = "pub fn stub(): i32 => 1;\n";
     var stub_b3: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(stub_cx, &stub_b3, .{});
     try seed_cache.publishBlob(io, stub_cx, stub_b3, null, Span.init(.none, 0, 0));
     const tree_entries = [_]pkg_cache.CxTreeInputEntry{
-        .{ .rel_path = "src/root.cx", .file_mode = 0x01, .file_size = stub_cx.len, .file_blake3 = stub_b3 },
+        .{ .rel_path = "src/lib.cx", .file_mode = 0x01, .file_size = stub_cx.len, .file_blake3 = stub_b3 },
     };
     const shared_tree = try pkg_cache.buildCxTreeBytes(allocator, "fuzz-stub", &tree_entries, null, Span.init(.none, 0, 0));
     defer allocator.free(shared_tree.bytes);
@@ -814,7 +814,7 @@ test "test_fuzz_phase9_lossless_toml_lockfile_and_script_frontmatter" {
         {
             const is_crlf = rng.boolean();
             const nl = if (is_crlf) "\r\n" else "\n";
-            const cx_tail = "fn main() -> i32 {\n    return 0;\n}\n";
+            const cx_tail = "fn main(): i32 {\n    return 0;\n}\n";
             const full_script = try std.fmt.allocPrint(
                 allocator,
                 "#!/usr/bin/env -S corex run{s}---{s}{s}{s}---{s}{s}",

@@ -190,13 +190,13 @@ test "test_snapshot_diag_multi_line_region_escape" {
     defer source_map.deinit(std.testing.io);
 
     const source_text =
-        "fn build_slice() -> &[u8] {\n" ++
+        "fn build_slice(): &[u8] {\n" ++
         "    region scratch {\n" ++
         "        let buf = scratch.alloc(64);\n" ++
         "        return buf.as_slice();\n" ++
         "    }\n" ++
         "}\n";
-    const region_span = Span.init(try source_map.setOverlay("src/mem/region.cx", source_text, .root), 32, 122);
+    const region_span = Span.init(try source_map.setOverlay("src/mem/region.cx", source_text, .root), 30, 120);
 
     var out_buf: [2048]u8 = undefined;
     var out_writer = std.Io.Writer.fixed(&out_buf);
@@ -228,7 +228,7 @@ test "test_snapshot_diag_cross_file_type_mismatch" {
     defer source_map.deinit(std.testing.io);
 
     const main_src =
-        "use net.http.connect;\n" ++
+        "use net/http.connect;\n" ++
         "fn start() {\n" ++
         "    connect(\"8080\");\n" ++
         "}\n";
@@ -293,7 +293,7 @@ test "test_snapshot_lexer_token_stream_and_trivia" {
         "/# Lexer snapshot module\n" ++
         "const MAX_STEPS: usize = 0x10_00;\n" ++
         "/| Computes bounded steps.\n" ++
-        "pub fn step_count(val: i32) -> i32!IoError {\n" ++
+        "pub fn step_count(val: i32): i32!IoError {\n" ++
         "    for i in 0..10 {\n" ++
         "        let raw_tag = if i > 0 => \"{ok}\" else \"idle\";\n" ++
         "        let msg = f\"step={val.max(1)} {raw_tag} {r#\"ok\"#}\\n\";\n" ++
@@ -445,11 +445,9 @@ test "test_snapshot_parser_cst_and_ast_tree" {
         "    pub val: T,\n" ++
         "}\n" ++
         "/| Renders an optional metric card.\n" ++
-        "pub fn render[T](opt: T?) -> View {\n" ++
-        "    let .Some(item) = opt else {\n" ++
-        "        return Empty;\n" ++
-        "    };\n" ++
-        "    let score = item |> compute() catch 0;\n" ++
+        "pub fn render[T](opt: T?): View {\n" ++
+        "    let item = opt orelse return Empty;\n" ++
+        "    let score = compute(item) catch 0;\n" ++
         "    let label = match score {\n" ++
         "        0 => \"idle\",\n" ++
         "        _ => f\"active:{score}\",\n" ++
@@ -527,12 +525,12 @@ test "test_snapshot_diag_parser_errors_e0201_to_e0203" {
     defer source_map.deinit(std.testing.io);
 
     const err_source =
-        "fn check_cmp(a: i32, b: i32) -> bool {\n" ++
+        "fn check_cmp(a: i32, b: i32): bool {\n" ++
         "    return a < b < 10;\n" ++
         "}\n" ++
         "@[derive(Copy)]\n" ++
         "struct BadAttr {}\n" ++
-        "fn bad_if(flag: bool) -> i32 = if flag => 1;\n" ++
+        "fn bad_if(flag: bool): i32 => if flag => 1;\n" ++
         "fn unclosed_delim(x: i32 {\n" ++
         "    return ((x + 1));\n" ++
         "}\n";
@@ -575,8 +573,8 @@ test "test_snapshot_diag_parser_errors_e0201_to_e0203" {
 test "test_snapshot_fmt_showcases" {
     const sample_source =
         "/#Dashboard formatting showcase.\n" ++
-        "use cx.io.{Write, self, Read, BufReader as Br};\n" ++
-        "use cx.mem;\n" ++
+        "use cx/io as io.{Write, Read, BufReader as Br};\n" ++
+        "use cx/mem;\n" ++
         "const MIN_PORT: u16 = 80;\n" ++
         "const MAX_PORT: u16 = 65535;\n" ++
         "const SQL_FILTER: str = \"meta != '{}'\";\n" ++
@@ -586,16 +584,12 @@ test "test_snapshot_fmt_showcases" {
         "pub struct Metric[T] {\n" ++
         "    pub val: T,\n" ++
         "}\n" ++
-        "pub fn render_dashboard[T](opt_val: Option[T], raw_score: i32) -> View {\n" ++
-        "    let .Some(item) = opt_val else {\n" ++
-        "        return Empty;\n" ++
-        "    };\n" ++
+        "pub fn render_dashboard[T](opt_val: Option[T], raw_score: i32): View {\n" ++
+        "    let item = opt_val orelse return Empty;\n" ++
         "    let table = [\n" ++
         "        1, 20, 300, 4, 50, 600, 7, 80, 900, 10,\n" ++
         "    ];\n" ++
-        "    let score = raw_score\n" ++
-        "        |> compute_step()\n" ++
-        "        |> clamp_score(0, 100);\n" ++
+        "    let score = clamp_score(compute_step(raw_score), 0, 100);\n" ++
         "    let total = table\n" ++
         "        .iter()\n" ++
         "        .sum_all();\n" ++
@@ -676,7 +670,7 @@ test "test_snapshot_fmt_fix_normalization" {
         "pub struct frame_header {\n" ++
         "    pub PayloadBytes: u32,\n" ++
         "}\n" ++
-        "pub fn ComputeFrameTotal(frame_header: frame_header) -> u32 {\n" ++
+        "pub fn ComputeFrameTotal(frame_header: frame_header): u32 {\n" ++
         "    ;\n" ++
         "    /* compute total */\n" ++
         "    let _ = frame_header.PayloadBytes;\n" ++
@@ -712,12 +706,12 @@ test "test_snapshot_query_db_early_cutoff" {
 
     _ = try db.setInput(
         stdlib_file,
-        "pub fn clamp_val(val: i32) -> i32 { return val; }\n",
+        "pub fn clamp_val(val: i32): i32 { return val; }\n",
         .high,
     );
     const app_v1 =
-        "pub fn foo(val: i32) -> i32 {\n    return val + 1;\n}\n" ++
-        "pub fn bar(val: i32) -> i32 {\n    return val * 2;\n}\n";
+        "pub fn foo(val: i32): i32 {\n    return val + 1;\n}\n" ++
+        "pub fn bar(val: i32): i32 {\n    return val * 2;\n}\n";
     const rev_init = try db.setInput(app_file, app_v1, .low);
 
     const stdlib_def = (try db.extractItemTree(stdlib_file)).entries[0].def_id;
@@ -769,8 +763,8 @@ test "test_snapshot_query_db_early_cutoff" {
 
     // Revision 3: Comment & whitespace edit in `app_file`:
     const app_v2 =
-        "// Header comment\npub fn foo(   val: i32 ) -> i32 {\n    // inner\n    return val + 1;\n}\n" ++
-        "pub fn bar(val: i32) -> i32 {\n    return val * 2;\n}\n";
+        "// Header comment\npub fn foo(   val: i32 ): i32 {\n    // inner\n    return val + 1;\n}\n" ++
+        "pub fn bar(val: i32): i32 {\n    return val * 2;\n}\n";
     const rev_comment = try db.setInput(app_file, app_v2, .low);
     _ = try db.verifySastMir(stdlib_def);
     _ = try db.verifySastMir(def_foo);
@@ -808,10 +802,10 @@ test "test_snapshot_query_db_early_cutoff" {
     // Revision 4: Body edit in `foo` + 50-line shift before `bar`:
     const fifty_lines: *const [50]u8 = &@splat('\n');
     const app_v3 =
-        "pub fn foo(val: i32) -> i32 {\n    let shifted = val + 99;\n" ++
+        "pub fn foo(val: i32): i32 {\n    let shifted = val + 99;\n" ++
         fifty_lines ++
         "    return shifted;\n}\n" ++
-        "pub fn bar(val: i32) -> i32 {\n    return val * 2;\n}\n";
+        "pub fn bar(val: i32): i32 {\n    return val * 2;\n}\n";
     const rev_body = try db.setInput(app_file, app_v3, .low);
     _ = try db.verifySastMir(def_bar);
     _ = try db.verifySastMir(def_foo);
@@ -870,7 +864,7 @@ test "test_snapshot_diag_phase4_type_errors" {
     const phase4_err_src =
         "pub type UserId = distinct u64;\n" ++
         "pub type SystemPort = u16 is 1..=1024;\n" ++
-        "pub fn add_same(lhs: Number, rhs: Number) -> Number {\n" ++
+        "pub fn add_same(lhs: Number, rhs: Number): Number {\n" ++
         "    return lhs + rhs;\n" ++
         "}\n" ++
         "pub fn check_errors(\n" ++
@@ -879,7 +873,7 @@ test "test_snapshot_diag_phase4_type_errors" {
         "    user_id: UserId,\n" ++
         "    raw_id: u64,\n" ++
         "    opt_byte: u8?,\n" ++
-        ") -> SystemPort {\n" ++
+        "): SystemPort {\n" ++
         "    let _typo = packet_lenght + 1;\n" ++
         "    let _conflict = add_same(packet_length, other_val);\n" ++
         "    let _mixed = user_id + raw_id;\n" ++
@@ -931,29 +925,27 @@ test "test_snapshot_phase5_hir_desugaring" {
         "    pub is_live: bool | 1,\n" ++
         "    pub tag: u16 | 15,\n" ++
         "}\n" ++
-        "pub fn scale_step(num: i32, factor: i32) -> i32 {\n" ++
+        "pub fn scale_step(num: i32, factor: i32): i32 {\n" ++
         "    return num * factor;\n" ++
         "}\n" ++
-        "pub fn read_raw(is_ok: bool) -> i32!IoError {\n" ++
+        "pub fn read_raw(is_ok: bool): i32!IoError {\n" ++
         "    if is_ok {\n" ++
         "        return .Ok(20);\n" ++
         "    }\n" ++
         "    return .Err(IoError { code: 404 });\n" ++
         "}\n" ++
-        "pub fn lift_value(is_ok: bool, seed_val: i32) -> i32!AppError {\n" ++
+        "pub fn lift_value(is_ok: bool, seed_val: i32): i32!AppError {\n" ++
         "    let raw_val = read_raw(is_ok)?;\n" ++
-        "    let piped = seed_val |> scale_step(2);\n" ++
+        "    let piped = scale_step(seed_val, 2);\n" ++
         "    return .Ok(piped + raw_val);\n" ++
         "}\n" ++
-        "pub fn showcase_hir(opt_in: i32?, is_ok: bool) -> i32 {\n" ++
-        "    let .Some(unwrapped) = opt_in else {\n" ++
-        "        return 0;\n" ++
-        "    };\n" ++
+        "pub fn showcase_hir(opt_in: i32?, is_ok: bool): i32 {\n" ++
+        "    let unwrapped = opt_in orelse return 0;\n" ++
         "    let recovered = lift_value(is_ok, unwrapped) catch |err| match err {\n" ++
         "        .Io(io_err) => io_err.code,\n" ++
         "        .Invalid => -1,\n" ++
         "    };\n" ++
-        "    var rows: #soa [SampleRow; 2] = @default_init[#soa [SampleRow; 2]]();\n" ++
+        "    var rows: @soa [SampleRow; 2] = @default_init[@soa [SampleRow; 2]]();\n" ++
         "    rows[0].weight = recovered;\n" ++
         "    rows.weight[1] += 3;\n" ++
         "    var flags = PacketFlags { is_live: false, tag: 2 };\n" ++
@@ -998,7 +990,7 @@ test "test_snapshot_phase5_mir_ssa_dev_vs_release" {
         "    pub total: i64,\n" ++
         "    pub steps: i64,\n" ++
         "}\n" ++
-        "pub fn showcase_ssa_cfg(limit: i64, mode_tag: i64) -> i64!i64 {\n" ++
+        "pub fn showcase_ssa_cfg(limit: i64, mode_tag: i64): i64!i64 {\n" ++
         "    var audit_log: i64 = 0;\n" ++
         "    defer {\n" ++
         "        audit_log += 1;\n" ++
@@ -1134,26 +1126,26 @@ test "test_snapshot_phase5_mir_ssa_dev_vs_release" {
 
 test "test_snapshot_phase5_mir_monomorph_and_icf" {
     const mono_icf_src =
-        "pub fn scale_add(val: Number, factor: Number) -> Number {\n" ++
+        "pub fn scale_add(val: Number, factor: Number): Number {\n" ++
         "    return val * factor + val;\n" ++
         "}\n" ++
-        "pub fn select_ptr[T](take_left: bool, left_ref: T, right_ref: T) -> T {\n" ++
+        "pub fn select_ptr[T](take_left: bool, left_ref: T, right_ref: T): T {\n" ++
         "    if take_left {\n" ++
         "        return left_ref;\n" ++
         "    }\n" ++
         "    return right_ref;\n" ++
         "}\n" ++
         "@inline(never)\n" ++
-        "pub fn hash_lane_a(lhs: i64, rhs: i64) -> i64 {\n" ++
+        "pub fn hash_lane_a(lhs: i64, rhs: i64): i64 {\n" ++
         "    let sum_val = lhs + rhs;\n" ++
         "    return sum_val * 3 - lhs;\n" ++
         "}\n" ++
         "@inline(never)\n" ++
-        "pub fn hash_lane_b(first: i64, second: i64) -> i64 {\n" ++
+        "pub fn hash_lane_b(first: i64, second: i64): i64 {\n" ++
         "    let combined = first + second;\n" ++
         "    return combined * 3 - first;\n" ++
         "}\n" ++
-        "pub fn run_mono_icf_entry(seed_val: i64) -> i64 {\n" ++
+        "pub fn run_mono_icf_entry(seed_val: i64): i64 {\n" ++
         "    let u_left: u32 = 11;\n" ++
         "    let u_right: u32 = 22;\n" ++
         "    let i_left: i32 = 33;\n" ++
@@ -1237,38 +1229,38 @@ test "test_snapshot_phase5_mir_monomorph_and_icf" {
 
 test "test_snapshot_diag_phase5_comptime_stack_trace_and_w0501" {
     const phase5_err_src =
-        "pub fn spin_inner(seed_val: i64) -> i64 {\n" ++
+        "pub fn spin_inner(seed_val: i64): i64 {\n" ++
         "    var cursor: i64 = seed_val;\n" ++
         "    while cursor > 0 {\n" ++
         "        cursor += 1;\n" ++
         "    }\n" ++
         "    return cursor;\n" ++
         "}\n" ++
-        "pub fn spin_outer() -> i64 {\n" ++
+        "pub fn spin_outer(): i64 {\n" ++
         "    return spin_inner(1);\n" ++
         "}\n" ++
-        "pub fn oob_inner(index_val: usize) -> i32 {\n" ++
+        "pub fn oob_inner(index_val: usize): i32 {\n" ++
         "    let items: [i32; 3] = [10, 20, 30];\n" ++
         "    return items[index_val];\n" ++
         "}\n" ++
-        "pub fn oob_outer() -> i32 {\n" ++
+        "pub fn oob_outer(): i32 {\n" ++
         "    return oob_inner(3);\n" ++
         "}\n" ++
-        "pub fn assert_inner(limit_val: i64) -> i64 {\n" ++
+        "pub fn assert_inner(limit_val: i64): i64 {\n" ++
         "    @compile_assert(limit_val > 0, \"limit must be positive\");\n" ++
         "    return limit_val;\n" ++
         "}\n" ++
-        "pub fn assert_outer() -> i64 {\n" ++
+        "pub fn assert_outer(): i64 {\n" ++
         "    return assert_inner(0);\n" ++
         "}\n" ++
         "@inline\n" ++
-        "pub fn rec_inline_step(depth: i64) -> i64 {\n" ++
+        "pub fn rec_inline_step(depth: i64): i64 {\n" ++
         "    if depth <= 0 {\n" ++
         "        return 0;\n" ++
         "    }\n" ++
         "    return 1 + rec_inline_step(depth - 1);\n" ++
         "}\n" ++
-        "pub fn call_rec_inline(seed_val: i64) -> i64 {\n" ++
+        "pub fn call_rec_inline(seed_val: i64): i64 {\n" ++
         "    return rec_inline_step(seed_val);\n" ++
         "}\n";
 
@@ -1412,41 +1404,41 @@ test "test_snapshot_phase6_sast_ownership_region_and_bounds_diagnostics" {
         "    pub scratch: [BumpArena; 2],\n" ++
         "}\n" ++
         "pub fn consume_vec(_items: own Vec[i64]) {}\n" ++
-        "pub fn head_slice(items: &[i64]) -> &[i64] {\n" ++
+        "pub fn head_slice(items: &[i64]): &[i64] {\n" ++
         "    return items;\n" ++
         "}\n" ++
         "pub fn mutate_arr(arr: &mut [i64; 4]) {\n" ++
         "    arr[0] = 99;\n" ++
         "}\n" ++
         "pub fn reset(_arena: &BumpArena) {}\n" ++
-        "pub fn wire_size_mismatch(word: u32) -> u64 {\n" ++
+        "pub fn wire_size_mismatch(word: u32): u64 {\n" ++
         "    return @bit_cast[u64](word);\n" ++
         "}\n" ++
-        "pub fn use_after_move() -> usize {\n" ++
+        "pub fn use_after_move(): usize {\n" ++
         "    let items = Vec { len: 4 };\n" ++
         "    consume_vec(own items);\n" ++
         "    return items.len;\n" ++
         "}\n" ++
-        "pub fn borrow_conflict() -> usize {\n" ++
+        "pub fn borrow_conflict(): usize {\n" ++
         "    var arr: [i64; 4] = [1, 2, 3, 4];\n" ++
         "    let view = head_slice(&arr);\n" ++
         "    mutate_arr(&mut arr);\n" ++
         "    return view.len();\n" ++
         "}\n" ++
-        "pub fn stack_escape() -> &i64 {\n" ++
+        "pub fn stack_escape(): &i64 {\n" ++
         "    let local_val: i64 = 77;\n" ++
         "    return &local_val;\n" ++
         "}\n" ++
-        "pub fn scratch_conflict(ctx: &Context) -> usize {\n" ++
+        "pub fn scratch_conflict(ctx: &Context): usize {\n" ++
         "    let live_ref = &ctx.scratch[0];\n" ++
         "    reset(&ctx.scratch[0]);\n" ++
         "    return live_ref.used;\n" ++
         "}\n" ++
-        "pub fn static_oob() -> i64 {\n" ++
+        "pub fn static_oob(): i64 {\n" ++
         "    let fixed: [i64; 3] = [1, 2, 3];\n" ++
         "    return fixed[3];\n" ++
         "}\n" ++
-        "pub fn unproven_strict_bounds(slice_in: &[i64], raw_idx: usize) -> i64 {\n" ++
+        "pub fn unproven_strict_bounds(slice_in: &[i64], raw_idx: usize): i64 {\n" ++
         "    return slice_in[raw_idx];\n" ++
         "}\n";
 
@@ -1606,52 +1598,52 @@ test "test_snapshot_phase6_sast_ownership_region_and_bounds_diagnostics" {
 
 test "test_snapshot_phase6_capability_contracts_and_witness_chains" {
     const phase6_cap_src =
-        "extern \"C\" fn raw_c_hook() -> i32;\n" ++
-        "fn open_file() -> i32;\n" ++
+        "extern \"C\" fn raw_c_hook(): i32;\n" ++
+        "fn open_file(): i32;\n" ++
         "pub struct Context {\n" ++
         "    pub allocator: usize,\n" ++
         "}\n" ++
-        "fn fs_sync_leaf() -> i32 {\n" ++
+        "fn fs_sync_leaf(): i32 {\n" ++
         "    return open_file();\n" ++
         "}\n" ++
-        "fn fs_sync_mid() -> i32 {\n" ++
+        "fn fs_sync_mid(): i32 {\n" ++
         "    return fs_sync_leaf();\n" ++
         "}\n" ++
         "@max_stack(32)\n" ++
-        "pub fn rec_climb(depth: i32) -> i32 {\n" ++
+        "pub fn rec_climb(depth: i32): i32 {\n" ++
         "    if depth <= 0 {\n" ++
         "        return 0;\n" ++
         "    }\n" ++
         "    return rec_climb(depth - 1) + 1;\n" ++
         "}\n" ++
-        "fn alloc_leaf(ctx: &Context) -> usize {\n" ++
+        "fn alloc_leaf(ctx: &Context): usize {\n" ++
         "    return ctx.allocator;\n" ++
         "}\n" ++
-        "fn alloc_mid(ctx: &Context) -> usize {\n" ++
+        "fn alloc_mid(ctx: &Context): usize {\n" ++
         "    return alloc_leaf(ctx);\n" ++
         "}\n" ++
         "@no_alloc\n" ++
-        "pub fn no_alloc_entry(ctx: &Context) -> usize {\n" ++
+        "pub fn no_alloc_entry(ctx: &Context): usize {\n" ++
         "    return alloc_mid(ctx);\n" ++
         "}\n" ++
-        "fn panic_leaf(items: &[i32], idx: usize) -> i32 {\n" ++
+        "fn panic_leaf(items: &[i32], idx: usize): i32 {\n" ++
         "    return items[idx];\n" ++
         "}\n" ++
-        "fn panic_mid(items: &[i32], idx: usize) -> i32 {\n" ++
+        "fn panic_mid(items: &[i32], idx: usize): i32 {\n" ++
         "    return panic_leaf(items, idx);\n" ++
         "}\n" ++
         "@no_panic\n" ++
-        "pub fn no_panic_entry(items: &[i32], idx: usize) -> i32 {\n" ++
+        "pub fn no_panic_entry(items: &[i32], idx: usize): i32 {\n" ++
         "    return panic_mid(items, idx);\n" ++
         "}\n" ++
         "@no_block\n" ++
-        "pub fn no_block_entry() -> i32 {\n" ++
+        "pub fn no_block_entry(): i32 {\n" ++
         "    return fs_sync_mid();\n" ++
         "}\n" ++
-        "comptime fn bad_comptime_probe() -> i32 {\n" ++
+        "comptime fn bad_comptime_probe(): i32 {\n" ++
         "    return fs_sync_mid();\n" ++
         "}\n" ++
-        "fn dead_private_ffi() -> i32 {\n" ++
+        "fn dead_private_ffi(): i32 {\n" ++
         "    return unsafe { raw_c_hook() };\n" ++
         "}\n";
 
@@ -1663,7 +1655,7 @@ test "test_snapshot_phase6_capability_contracts_and_witness_chains" {
         .{
             .package_policy = .{
                 .package_name = "untrusted_codec",
-                .policy_span = Span.init(FileId.fromInt(0), 0, 34),
+                .policy_span = Span.init(FileId.fromInt(0), 0, 32),
                 .allowed_caps = corex.EffectCapabilityMask.EMPTY,
                 .is_third_party_dependency = true,
                 .enforcement_scope = .surface,
@@ -1727,11 +1719,11 @@ test "test_snapshot_phase6_mir_drop_elaboration_and_dev_release_parity" {
         "        @drop_trace(self.id);\n" ++
         "    }\n" ++
         "}\n" ++
-        "pub fn consume_guard(item: own TrackedGuard) -> i64 {\n" ++
+        "pub fn consume_guard(item: own TrackedGuard): i64 {\n" ++
         "    return item.id;\n" ++
         "}\n" ++
         "@no_panic\n" ++
-        "pub fn run_drop_and_bce_showcase(take_branch: bool, probe_idx: usize) -> i64 {\n" ++
+        "pub fn run_drop_and_bce_showcase(take_branch: bool, probe_idx: usize): i64 {\n" ++
         "    let outer_guard = TrackedGuard { id: 100 };\n" ++
         "    let cond_guard = TrackedGuard { id: 200 };\n" ++
         "    let weights: [i64; 4] = [3, 5, 7, 11];\n" ++
@@ -1745,10 +1737,10 @@ test "test_snapshot_phase6_mir_drop_elaboration_and_dev_release_parity" {
         "    }\n" ++
         "    return total +% outer_guard.id;\n" ++
         "}\n" ++
-        "pub fn entry_moved() -> i64 {\n" ++
+        "pub fn entry_moved(): i64 {\n" ++
         "    return run_drop_and_bce_showcase(true, 2);\n" ++
         "}\n" ++
-        "pub fn entry_kept() -> i64 {\n" ++
+        "pub fn entry_kept(): i64 {\n" ++
         "    return run_drop_and_bce_showcase(false, 1);\n" ++
         "}\n";
 
@@ -1944,15 +1936,15 @@ test "test_snapshot_phase7_codegen_c_and_llvm_showcase" {
         "    pub left_lane: i32,\n" ++
         "    pub right_lane: i32,\n" ++
         "}\n\n" ++
-        "pub fn decode_header(hdr: PacketHeader) -> i32!i32 {\n" ++
+        "pub fn decode_header(hdr: PacketHeader): i32!i32 {\n" ++
         "    if hdr.kind_tag == 0 {\n" ++
         "        return .Err(0);\n" ++
         "    }\n" ++
         "    return .Ok((hdr.kind_tag as i32) + (hdr.payload_len as i32));\n" ++
         "}\n\n" ++
-        "pub fn compute_showcase(hdr: PacketHeader, bonus_opt: i32?) -> i32!i32 {\n" ++
+        "pub fn compute_showcase(hdr: PacketHeader, bonus_opt: i32?): i32!i32 {\n" ++
         "    let base_val: i32 = decode_header(hdr)?;\n" ++
-        "    var pairs: #soa [SamplePair; 4] = @default_init[#soa [SamplePair; 4]]();\n" ++
+        "    var pairs: @soa [SamplePair; 4] = @default_init[@soa [SamplePair; 4]]();\n" ++
         "    pairs[0].left_lane = 1;\n" ++
         "    pairs[3].right_lane = 8;\n" ++
         "    var work_lanes: [i32; 4] = [2, 4, 6, 8];\n" ++

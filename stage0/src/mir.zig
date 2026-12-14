@@ -2813,6 +2813,8 @@ const MirLowerer = struct {
     loop_depth: u32 = 0,
     /// True while lowering cleanup pad instructions (suppresses nested errdefer registration).
     is_lowering_cleanup: bool = false,
+    /// True while lowering a `match` arm `where` guard expression (`ADR-32B` read-only aliasing).
+    is_lowering_match_guard: bool = false,
     /// True while lowering a mutable target place (`&mut p`, `p = v`, `inout p`, `set p`).
     is_mut_place_context: bool = false,
 
@@ -3886,6 +3888,7 @@ const MirLowerer = struct {
         const entry = self.cleanup_stack.items[idx];
 
         // Bind `|err|` capture local when `entry.is_errdefer` has an error capture:
+        var err_capture_place: PlaceId = .none;
         if (entry.is_errdefer and entry.hir_err_local != NONE_U32) {
             const ret_node = self.pool.getNode(self.pool.unwrapUnderlyingType(self.body.ret_ty));
             const err_ty = if (ret_node.tag == .result_ty) TypeId.fromInt(ret_node.rhs) else TypeId.unit_ty;
@@ -3901,6 +3904,7 @@ const MirLowerer = struct {
             if (!mapped_err_local.isNone()) {
                 if (self.body.locals.items[mapped_err_local.asInt()].flags().is_address_taken) {
                     const err_place = try self.makePlace(mapped_err_local, &.{});
+                    err_capture_place = err_place;
                     try self.markStorageInit(mapped_err_local, tok);
                     _ = try self.ssa.emitInst(self.cur_bb, .{
                         .op = .place_store,
@@ -3918,7 +3922,15 @@ const MirLowerer = struct {
         _ = try self.lowerRValue(entry.body_hir);
 
         if (!self.cur_bb.isNone() and !self.ssa.isBlockTerminated(self.cur_bb)) {
-            // Deinitialize any pad-local `|err|` capture + storage locals in `(prev_floor .. entry.storage_floor]`:
+            // Release read-only `|err|` alias without dropping `ret_pkg_param`'s payload, then deinit storage:
+            if (!err_capture_place.isNone()) {
+                _ = try self.ssa.emitInst(self.cur_bb, .{
+                    .op = .ghost_storage_move,
+                    .flags = .{ .has_side_effects = true, .is_synthetic = true },
+                    .type_id = .unit_ty,
+                    .operands = .{ .lhs = err_capture_place.asInt(), .rhs = 0 },
+                }, tok);
+            }
             try self.emitStorageDeinitsInRange(saved_storage_len, self.storage_locals.items.len, tok);
             const prev_floor: usize = if (idx > 0) self.cleanup_stack.items[idx - 1].storage_floor else 0;
             try self.emitStorageDeinitsInRange(prev_floor, entry.storage_floor, tok);
@@ -6088,7 +6100,7 @@ const MirLowerer = struct {
             },
             .hir_var_ref => {
                 if (self.hir_place_remap.get(node.data.lhs)) |aliased| {
-                    return self.loadPlaceValue(aliased, node.type_id, tok, true);
+                    return self.loadPlaceValue(aliased, node.type_id, tok, !self.is_lowering_match_guard);
                 }
                 const lid = self.mapHirLocal(node.data.lhs);
                 if (lid.isNone()) return self.ssa.emitDefaultScalarInBlock(.fromInt(0), node.type_id);
@@ -10017,14 +10029,24 @@ const MirLowerer = struct {
             for (asl) |*list| list.deinit(self.allocator);
         };
 
-        if (fsm_meta_opt) |fsm_meta| {
+        var has_any_guarded_arm = false;
+        if (!is_destructuring_let) {
+            for (arms) |arm_item| {
+                if (!arm_item.guard_hir.isNone()) {
+                    has_any_guarded_arm = true;
+                    break;
+                }
+            }
+        }
+        if (fsm_meta_opt != null or has_any_guarded_arm) {
             const match_arm_depth = outer_scope_depth + 1;
             self.scope_depth = match_arm_depth;
             self.enclosing_real_block_depth = match_arm_depth;
             const asl = try m_alloc.alloc(std.ArrayListUnmanaged(LocalId), arms.len);
             for (0..arms.len) |arm_i| asl[arm_i] = .empty;
             arm_storage_locals = asl;
-
+        }
+        if (fsm_meta_opt) |fsm_meta| {
             fsm_dispatch_bb = try self.ssa.createBlock(false, false);
             try self.emitBr(fsm_dispatch_bb, &.{});
             self.cur_bb = fsm_dispatch_bb;
@@ -10157,9 +10179,11 @@ const MirLowerer = struct {
 
         if (fsm_meta_opt != null) {
             _ = self.fsm_stack.pop();
+            try self.ssa.sealBlock(fsm_dispatch_bb);
+        }
+        if (arm_storage_locals != null) {
             self.enclosing_real_block_depth = saved_real_block_depth;
             self.scope_depth = outer_scope_depth;
-            try self.ssa.sealBlock(fsm_dispatch_bb);
         }
 
         try self.ssa.sealBlock(join_bb);
@@ -10264,14 +10288,16 @@ const MirLowerer = struct {
                 if (ty_node.tag != .struct_ty and ty_node.tag != .union_ty) return false;
                 const sym = self.sym_table.getSymbol(SymbolIndex.fromInt(ty_node.rhs)).*;
                 if (sym.target_scope.isNone()) return true;
+                const nom_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, unwrapped);
 
                 var field_ord: u32 = 0;
                 for (self.sym_table.getScopeMembers(sym.target_scope)) |mem_idx| {
                     const mem_sym = self.sym_table.getSymbol(mem_idx).*;
                     if (mem_sym.kind != .field_sym) continue;
                     defer field_ord += 1;
-                    if (!mem_sym.type_id.isError() and
-                        type_system.classifyOwnershipTier(self.pool, self.sym_table, mem_sym.type_id) == .linear_tier)
+                    const resolved_field_ty = nom_subst.resolve(mem_sym.type_id);
+                    if (!resolved_field_ty.isError() and
+                        type_system.classifyOwnershipTier(self.pool, self.sym_table, resolved_field_ty) == .linear_tier)
                     {
                         var matched_sub: ?u32 = null;
                         for (0..sp.field_len) |field_i| {
@@ -10308,6 +10334,144 @@ const MirLowerer = struct {
         }
     }
 
+    /// Materializes `AutoDrop` cleanups for unbound (`..` / `_`) fields inside a `@linear` aggregate pattern (`ADR-26A.5`).
+    fn emitUnboundLinearUnpackFieldDrops(
+        self: *MirLowerer,
+        cur_place: PlaceId,
+        cur_ty: TypeId,
+        pat_idx: u32,
+        bindings: []const PatBinding,
+        target_depth: u32,
+        depth: u8,
+        tok: TokenIndex,
+    ) anyerror!void {
+        if (depth >= 32 or pat_idx == NONE_U32 or pat_idx >= self.hir_store.patterns.items.len) return;
+        const pat = self.hir_store.patterns.items[pat_idx];
+        switch (pat.kind) {
+            .at_pat => |ap| {
+                if (!ap.is_ref) {
+                    try self.emitUnboundLinearUnpackFieldDrops(
+                        cur_place,
+                        cur_ty,
+                        ap.sub_pat,
+                        bindings,
+                        target_depth,
+                        depth + 1,
+                        tok,
+                    );
+                }
+            },
+            .struct_pat => |sp| {
+                const unwrapped = self.pool.unwrapUnderlyingType(cur_ty);
+                if (unwrapped.isError()) return;
+                const ty_node = self.pool.getNode(unwrapped);
+                if (ty_node.tag != .struct_ty and ty_node.tag != .union_ty) return;
+                const sym = self.sym_table.getSymbol(SymbolIndex.fromInt(ty_node.rhs)).*;
+                if (sym.target_scope.isNone()) return;
+                const nom_subst = type_system.NominalTypeSubst.init(self.pool, self.sym_table, unwrapped);
+
+                var field_ord: u32 = 0;
+                for (self.sym_table.getScopeMembers(sym.target_scope)) |mem_idx| {
+                    const mem_sym = self.sym_table.getSymbol(mem_idx).*;
+                    if (mem_sym.kind != .field_sym) continue;
+                    defer field_ord += 1;
+
+                    const field_ty = try nom_subst.applyMut(self.allocator, self.pool, mem_sym.type_id);
+                    if (field_ty.isError() or field_ty == .unit_ty) continue;
+                    const field_proj = [1]MirProjection{.{ .kind = .field, .payload = field_ord }};
+                    if (!self.isValidPlaceExtension(cur_place, &field_proj)) continue;
+                    const field_place = try self.extendPlace(cur_place, &field_proj);
+
+                    var matched_sub: ?u32 = null;
+                    for (0..sp.field_len) |field_i| {
+                        const pair_base = sp.field_start + @as(u32, @intCast(field_i * 2));
+                        if (pair_base + 1 < self.hir_store.extra_data.items.len and
+                            self.hir_store.extra_data.items[pair_base] == field_ord)
+                        {
+                            matched_sub = self.hir_store.extra_data.items[pair_base + 1];
+                            break;
+                        }
+                    }
+
+                    if (matched_sub) |sub_idx| {
+                        if (sub_idx < self.hir_store.patterns.items.len and
+                            self.hir_store.patterns.items[sub_idx].kind != .wildcard)
+                        {
+                            if (type_system.classifyOwnershipTier(self.pool, self.sym_table, field_ty) == .linear_tier) {
+                                try self.emitUnboundLinearUnpackFieldDrops(
+                                    field_place,
+                                    field_ty,
+                                    sub_idx,
+                                    bindings,
+                                    target_depth,
+                                    depth + 1,
+                                    tok,
+                                );
+                            }
+                            continue;
+                        }
+                    }
+
+                    var is_bound = false;
+                    for (bindings) |binding| {
+                        if (self.hasOverlappingPlaces(field_place, binding.place_id)) {
+                            is_bound = true;
+                            break;
+                        }
+                    }
+                    if (!is_bound) {
+                        try self.materializeWildcardMoveIntoScope(field_place, field_ty, target_depth, 0, tok);
+                    }
+                }
+            },
+            .tuple => |tup| {
+                const unwrapped = self.pool.unwrapUnderlyingType(cur_ty);
+                if (unwrapped.isError() or self.pool.getTag(unwrapped) != .tuple_ty) return;
+                const elems = self.pool.getTupleElements(unwrapped);
+                for (0..@min(elems.len, tup.sub_len)) |elem_i| {
+                    const elem_ty = TypeId.fromInt(elems[elem_i]);
+                    if (type_system.classifyOwnershipTier(self.pool, self.sym_table, elem_ty) != .linear_tier) continue;
+                    const elem_proj = [1]MirProjection{.{ .kind = .field, .payload = @intCast(elem_i) }};
+                    if (!self.isValidPlaceExtension(cur_place, &elem_proj)) continue;
+                    const elem_place = try self.extendPlace(cur_place, &elem_proj);
+                    const sub_idx = self.hir_store.extra_data.items[tup.sub_start + @as(u32, @intCast(elem_i))];
+                    try self.emitUnboundLinearUnpackFieldDrops(
+                        elem_place,
+                        elem_ty,
+                        sub_idx,
+                        bindings,
+                        target_depth,
+                        depth + 1,
+                        tok,
+                    );
+                }
+            },
+            .variant => |vp| {
+                if (vp.sub_len == 1 and vp.sub_start < self.hir_store.extra_data.items.len and
+                    type_system.classifyOwnershipTier(self.pool, self.sym_table, vp.payload_ty) == .linear_tier)
+                {
+                    const down_projs = [2]MirProjection{
+                        .{ .kind = .downcast, .payload = vp.tag_ordinal },
+                        .{ .kind = .field, .payload = 0 },
+                    };
+                    if (self.isValidPlaceExtension(cur_place, &down_projs)) {
+                        const payload_place = try self.extendPlace(cur_place, &down_projs);
+                        try self.emitUnboundLinearUnpackFieldDrops(
+                            payload_place,
+                            vp.payload_ty,
+                            self.hir_store.extra_data.items[vp.sub_start],
+                            bindings,
+                            target_depth,
+                            depth + 1,
+                            tok,
+                        );
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
     /// Emits `ghost_storage_move(scrut_place)` when `pat_idx` unpacks a `@linear` scrutinee completely by value.
     fn emitLinearUnpackMoveIfApplicable(
         self: *MirLowerer,
@@ -10328,6 +10492,12 @@ const MirLowerer = struct {
             return;
         }
         if (!self.isCompleteLinearUnpackPat(pat_idx, 0)) return;
+
+        const target_depth = if (self.active_cond_scope_depth != 0)
+            self.active_cond_scope_depth
+        else
+            self.scope_depth;
+        try self.emitUnboundLinearUnpackFieldDrops(scrut_place, scrut_ty, pat_idx, bindings, target_depth, 0, tok);
 
         _ = try self.ssa.emitInst(self.cur_bb, .{
             .op = .ghost_storage_move,
@@ -10413,8 +10583,10 @@ const MirLowerer = struct {
                 return;
             }
 
-            // Guarded arm (`DR-13` §4.1.6): push `.match_guard` shared borrows onto
-            // `active_expr_borrows` and bind with `is_in_guard = true` so `inout` opens only on hit:
+            // Guarded arm (`DR-13` §4.1.6 & `ADR-32B`): push `.match_guard` shared borrows onto
+            // `active_expr_borrows`, alias non-`Copy` by-value pattern bindings in place via
+            // `hir_place_remap` (avoiding shallow bitwise copies into drop-tracked slots before the
+            // guard passes), and bind `Copy`/ref bindings with `is_in_guard = true`:
             const guard_borrow_base = self.active_expr_borrows.items.len;
             for (matched_row.bindings) |binding| {
                 const g_tok = try self.emitGhostOpen(
@@ -10425,45 +10597,181 @@ const MirLowerer = struct {
                 );
                 try self.active_expr_borrows.append(self.allocator, g_tok);
             }
+            const GuardRemapUndo = struct { hir_slot: u32, prev_place: ?PlaceId };
+            var guard_remap_undos: std.ArrayListUnmanaged(GuardRemapUndo) = .empty;
+            defer guard_remap_undos.deinit(self.allocator);
+            for (matched_row.bindings) |binding| {
+                if (!binding.is_ref and !binding.is_subslice and !binding.val_ty.isError() and
+                    !self.pool.getFlags(binding.val_ty).is_copy)
+                {
+                    try guard_remap_undos.append(self.allocator, .{
+                        .hir_slot = binding.hir_local_id,
+                        .prev_place = self.hir_place_remap.get(binding.hir_local_id),
+                    });
+                    try self.hir_place_remap.put(self.allocator, binding.hir_local_id, binding.place_id);
+                }
+            }
             try self.emitPatternBindings(matched_row.bindings, false, true, arm.origin_token);
+            const guard_clause_borrow_base = self.active_expr_borrows.items.len;
+            const saved_guard_borrows = try self.allocator.dupe(
+                MirValueId,
+                self.active_expr_borrows.items[guard_borrow_base..guard_clause_borrow_base],
+            );
+            defer self.allocator.free(saved_guard_borrows);
 
-            const guard_val = try self.lowerRValue(arm.guard_hir);
-            if (self.cur_bb.isNone() or self.ssa.isBlockTerminated(self.cur_bb)) {
+            const guard_storage_base = self.storage_locals.items.len;
+            const guard_node = self.hir_store.getNode(arm.guard_hir);
+            const is_cond_scope_guard = guard_node.tag == .hir_cond_if and guard_node.data.rhs == 1 and
+                guard_node.data.lhs < self.hir_store.extra_data.items.len;
+
+            var hit_bb: MirBlockId = .none;
+            var miss_bb: MirBlockId = .none;
+            var has_reached_hit = false;
+
+            if (is_cond_scope_guard) {
+                miss_bb = try self.ssa.createBlock(false, false);
+                const saved_scope_depth = self.scope_depth;
+                const cond_scope_depth = saved_scope_depth + 1;
+                const saved_cond_depth = self.active_cond_scope_depth;
+                const saved_real_depth = self.enclosing_real_block_depth;
+                const was_in_guard = self.is_lowering_match_guard;
+                self.scope_depth = cond_scope_depth;
+                self.active_cond_scope_depth = cond_scope_depth;
+                self.enclosing_real_block_depth = cond_scope_depth;
+                self.is_lowering_match_guard = true;
+
+                var cursor = guard_node.data.lhs;
+                const clause_count = self.hir_store.extra_data.items[cursor];
+                cursor += 1;
+                has_reached_hit = blk_cond_guard: {
+                    defer {
+                        self.is_lowering_match_guard = was_in_guard;
+                        self.active_cond_scope_depth = saved_cond_depth;
+                        self.enclosing_real_block_depth = saved_real_depth;
+                        self.scope_depth = saved_scope_depth;
+                        var undo_i = guard_remap_undos.items.len;
+                        while (undo_i > 0) {
+                            undo_i -= 1;
+                            const undo_item = guard_remap_undos.items[undo_i];
+                            if (undo_item.prev_place) |prev_pl| {
+                                self.hir_place_remap.putAssumeCapacity(undo_item.hir_slot, prev_pl);
+                            } else {
+                                _ = self.hir_place_remap.remove(undo_item.hir_slot);
+                            }
+                        }
+                    }
+                    break :blk_cond_guard try self.lowerCondClauseList(
+                        &cursor,
+                        clause_count,
+                        guard_storage_base,
+                        guard_clause_borrow_base,
+                        miss_bb,
+                        arm.origin_token,
+                        null,
+                        self.body.insts.len,
+                        self.body.locals.items.len,
+                    );
+                };
+                try self.ssa.sealBlock(miss_bb);
+                if (has_reached_hit) {
+                    hit_bb = self.cur_bb;
+                    if (ctx.arm_storage_locals) |asl| {
+                        for (self.storage_locals.items[guard_storage_base..]) |cond_sloc| {
+                            var has_existing = false;
+                            for (asl[matched_row.arm_idx].items) |existing_lid| {
+                                if (existing_lid == cond_sloc.local_id) {
+                                    has_existing = true;
+                                    break;
+                                }
+                            }
+                            if (!has_existing) {
+                                try asl[matched_row.arm_idx].append(self.allocator, cond_sloc.local_id);
+                            }
+                        }
+                    }
+                    self.storage_locals.items.len = guard_storage_base;
+                    try self.popAndCloseBorrowsTo(guard_borrow_base, arm.origin_token);
+                } else {
+                    self.storage_locals.items.len = guard_storage_base;
+                    self.active_expr_borrows.items.len = guard_borrow_base;
+                }
+            } else {
+                const was_in_guard = self.is_lowering_match_guard;
+                self.is_lowering_match_guard = true;
+                const guard_val = blk_plain_guard: {
+                    defer {
+                        self.is_lowering_match_guard = was_in_guard;
+                        var undo_i = guard_remap_undos.items.len;
+                        while (undo_i > 0) {
+                            undo_i -= 1;
+                            const undo_item = guard_remap_undos.items[undo_i];
+                            if (undo_item.prev_place) |prev_pl| {
+                                self.hir_place_remap.putAssumeCapacity(undo_item.hir_slot, prev_pl);
+                            } else {
+                                _ = self.hir_place_remap.remove(undo_item.hir_slot);
+                            }
+                        }
+                    }
+                    break :blk_plain_guard try self.lowerRValue(arm.guard_hir);
+                };
+                if (self.cur_bb.isNone() or self.ssa.isBlockTerminated(self.cur_bb)) {
+                    self.storage_locals.items.len = guard_storage_base;
+                    self.active_expr_borrows.items.len = guard_borrow_base;
+                    return;
+                }
+                try self.popAndCloseBorrowsTo(guard_borrow_base, arm.origin_token);
+                try self.emitStorageDeinitsInRange(
+                    guard_storage_base,
+                    self.storage_locals.items.len,
+                    arm.origin_token,
+                );
+                self.storage_locals.items.len = guard_storage_base;
+
+                hit_bb = try self.ssa.createBlock(false, false);
+                miss_bb = try self.ssa.createBlock(false, false);
+                try self.emitCondBr(guard_val, hit_bb, miss_bb);
+                try self.ssa.sealBlock(hit_bb);
+                try self.ssa.sealBlock(miss_bb);
+                has_reached_hit = true;
+            }
+
+            if (has_reached_hit) {
+                self.cur_bb = hit_bb;
+                {
+                    self.active_fsm_arm_storage = if (ctx.arm_storage_locals) |asl| &asl[matched_row.arm_idx] else null;
+                    defer self.active_fsm_arm_storage = null;
+                    try self.emitPatternBindings(matched_row.bindings, true, false, arm.origin_token);
+                    try self.emitPartialVariantWildcardMoves(
+                        col_places,
+                        col_types,
+                        matched_row.bindings,
+                        arm.origin_token,
+                    );
+                    try self.emitLinearUnpackMoveIfApplicable(
+                        ctx.scrut_place,
+                        ctx.scrut_ty,
+                        arm.pat_idx,
+                        matched_row.bindings,
+                        arm.origin_token,
+                    );
+                }
+                try self.recordArmRefBindings(ctx, matched_row.arm_idx, matched_row.bindings);
+                ctx.arm_reached[matched_row.arm_idx] = true;
+                try self.emitBr(ctx.arm_blocks[matched_row.arm_idx], &.{});
                 self.active_expr_borrows.items.len = guard_borrow_base;
+            }
+
+            if (self.ssa.blocks_scratch.items[miss_bb.asInt()].preds.items.len == 0) {
+                self.active_expr_borrows.items.len = guard_borrow_base;
+                self.ssa.setTerminator(miss_bb, .{ .kind = .unreachable_term });
                 return;
             }
-            try self.popAndCloseBorrowsTo(guard_borrow_base, arm.origin_token);
-
-            const hit_bb = try self.ssa.createBlock(false, false);
-            const miss_bb = try self.ssa.createBlock(false, false);
-            try self.emitCondBr(guard_val, hit_bb, miss_bb);
-            try self.ssa.sealBlock(hit_bb);
-            try self.ssa.sealBlock(miss_bb);
-
-            self.cur_bb = hit_bb;
-            {
-                self.active_fsm_arm_storage = if (ctx.arm_storage_locals) |asl| &asl[matched_row.arm_idx] else null;
-                defer self.active_fsm_arm_storage = null;
-                try self.emitPatternBindings(matched_row.bindings, true, false, arm.origin_token);
-                try self.emitPartialVariantWildcardMoves(
-                    col_places,
-                    col_types,
-                    matched_row.bindings,
-                    arm.origin_token,
-                );
-                try self.emitLinearUnpackMoveIfApplicable(
-                    ctx.scrut_place,
-                    ctx.scrut_ty,
-                    arm.pat_idx,
-                    matched_row.bindings,
-                    arm.origin_token,
-                );
-            }
-            try self.recordArmRefBindings(ctx, matched_row.arm_idx, matched_row.bindings);
-            ctx.arm_reached[matched_row.arm_idx] = true;
-            try self.emitBr(ctx.arm_blocks[matched_row.arm_idx], &.{});
-
             self.cur_bb = miss_bb;
+            self.active_expr_borrows.items.len = guard_borrow_base;
+            if (is_cond_scope_guard) {
+                try self.active_expr_borrows.appendSlice(self.allocator, saved_guard_borrows);
+                try self.popAndCloseBorrowsTo(guard_borrow_base, arm.origin_token);
+            }
             return self.compileDecisionMatrix(
                 ctx,
                 col_places,
@@ -10801,6 +11109,11 @@ const MirLowerer = struct {
         tok: TokenIndex,
     ) !void {
         for (bindings) |binding| {
+            if (is_in_guard and !binding.is_ref and !binding.is_subslice and !binding.val_ty.isError() and
+                !self.pool.getFlags(binding.val_ty).is_copy)
+            {
+                continue;
+            }
             const lid = self.mapHirLocal(binding.hir_local_id);
             if (lid.isNone()) continue;
             const decl_depth = self.resolveLocalDeclScopeDepth(binding.hir_local_id);
@@ -15077,7 +15390,7 @@ test "test_mir_layout_invariants_and_value_zero_validity" {
 test "test_mir_braun_ssa_loop_carried_phi_and_signed_unsigned_float_ops" {
     const alloc = std.testing.allocator;
     const source =
-        \\pub fn sum_loop(limit: u32) -> u32 {
+        \\pub fn sum_loop(limit: u32): u32 {
         \\    var total: u32 = 0;
         \\    var cur: u32 = 0;
         \\    while cur < limit {
@@ -15086,7 +15399,7 @@ test "test_mir_braun_ssa_loop_carried_phi_and_signed_unsigned_float_ops" {
         \\    }
         \\    return total;
         \\}
-        \\pub fn signed_and_float(lhs_i: i32, rhs_i: i32, lhs_f: f64, rhs_f: f64) -> f64 {
+        \\pub fn signed_and_float(lhs_i: i32, rhs_i: i32, lhs_f: f64, rhs_f: f64): f64 {
         \\    let diff_i: i32 = lhs_i - rhs_i;
         \\    return (diff_i as f64) + (lhs_f * rhs_f);
         \\}
@@ -15278,12 +15591,12 @@ test "test_mir_braun_ssa_duplicate_target_cond_br_and_proj_index_rewrite_and_res
 test "test_mir_call_continuation_split_edge_and_hylo_inout_set_modes" {
     const alloc = std.testing.allocator;
     const source =
-        \\pub fn fill_and_bump(acc: &mut i32, out_slot: &out i32) -> i32 {
+        \\pub fn fill_and_bump(acc: &mut i32, out_slot: &out i32): i32 {
         \\    acc.* = acc.* + 10;
         \\    out_slot.* = acc.* * 2;
         \\    return acc.*;
         \\}
-        \\pub fn caller() -> i32 {
+        \\pub fn caller(): i32 {
         \\    var count: i32 = 5;
         \\    var result_slot: i32;
         \\    let snap: i32 = fill_and_bump(&mut count, &out result_slot);
@@ -15327,17 +15640,17 @@ test "test_mir_subscript_yield_splice_zero_yield_and_soa_bitfield_parity" {
         \\    pub arr: [i32; 4],
         \\}
         \\impl SlotArr {
-        \\    pub subscript(idx: usize) -> i32 {
+        \\    pub subscript(idx: usize): i32 {
         \\        let { yield self.arr[idx]; }
         \\        inout { yield &mut self.arr[idx]; }
         \\    }
         \\}
-        \\pub fn mutate_via_subscript() -> i32 {
+        \\pub fn mutate_via_subscript(): i32 {
         \\    var nums = SlotArr { arr: [1, 2, 3, 4] };
         \\    nums[2] = 99;
         \\    return nums[2];
         \\}
-        \\pub fn soa_and_bits(pts: &#soa [Vec2], idx: usize, reg: &mut Flags) -> f32 {
+        \\pub fn soa_and_bits(pts: &@soa [Vec2], idx: usize, reg: &mut Flags): f32 {
         \\    reg.active = true;
         \\    reg.level = 5;
         \\    let first: f32 = pts[idx].x;
@@ -15382,11 +15695,11 @@ test "test_mir_subscript_yield_splice_zero_yield_and_soa_bitfield_parity" {
 test "test_mir_maranget_jacobs_or_pat_shared_arm_range_intervals_and_guard_fallthrough" {
     const alloc = std.testing.allocator;
     const source =
-        \\pub fn classify_code(code: i32) -> i32 {
+        \\pub fn classify_code(code: i32): i32 {
         \\    return match code {
         \\        1 | 2 | 3 => 10,
         \\        10..=200 => 20,
-        \\        val if val > 500 => val,
+        \\        val where val > 500 => val,
         \\        _ => 0,
         \\    };
         \\}
@@ -15411,11 +15724,11 @@ test "test_mir_maranget_jacobs_or_pat_shared_arm_range_intervals_and_guard_fallt
 test "test_mir_shared_cold_lifo_defer_errdefer_pads_and_render_mir" {
     const alloc = std.testing.allocator;
     const source =
-        \\pub fn step_one(flag: bool) -> i32!i32 {
+        \\pub fn step_one(flag: bool): i32!i32 {
         \\    if flag { return .Ok(10); }
         \\    return .Err(1);
         \\}
-        \\pub fn run_txn(a_ok: bool, b_ok: bool, dyn_res: i32!i32) -> i32!i32 {
+        \\pub fn run_txn(a_ok: bool, b_ok: bool, dyn_res: i32!i32): i32!i32 {
         \\    var trace: i32 = 0;
         \\    defer { trace = trace + 1; }
         \\    errdefer |err_code| { trace = trace + err_code; }
@@ -15674,10 +15987,10 @@ test "test_mir_derive_bodies_attribute_schema_and_inclusive_u8_range_end_to_end"
         \\    pub x: i32,
         \\    pub y: i32,
         \\}
-        \\pub fn read_first_col() -> Column? {
+        \\pub fn read_first_col(): Column? {
         \\    return comptime @field_attr_lookup[Column](@type_info[Point]().id, 0);
         \\}
-        \\pub fn count_full_u8_inclusive() -> u32 {
+        \\pub fn count_full_u8_inclusive(): u32 {
         \\    var total: u32 = 0;
         \\    let low: u8 = 0;
         \\    let high: u8 = 255;
@@ -15701,10 +16014,10 @@ test "test_redteam_3a_mir_mut_ref_linearity_two_phase_borrows_and_match_ref_guar
 
     // [1] Linear `&mut i32` double-move caught by `V5`, and `&r1.*` + `r1.* = 20` caught by `V4`:
     const double_move_mut_ref_src =
-        \\pub fn use_two(first_ref: &mut i32, second_ref: &mut i32) -> i32 {
+        \\pub fn use_two(first_ref: &mut i32, second_ref: &mut i32): i32 {
         \\    return first_ref.* + second_ref.*;
         \\}
-        \\pub fn bad_alias(var val: i32) -> i32 {
+        \\pub fn bad_alias(var val: i32): i32 {
         \\    let r1: &mut i32 = &mut val;
         \\    let r2: &mut i32 = r1;
         \\    return use_two(r1, r2);
@@ -15716,7 +16029,7 @@ test "test_redteam_3a_mir_mut_ref_linearity_two_phase_borrows_and_match_ref_guar
     );
 
     const reborrow_conflict_src =
-        \\pub fn bad_reborrow(r1: &mut i32) -> i32 {
+        \\pub fn bad_reborrow(r1: &mut i32): i32 {
         \\    let shared_view: &i32 = &r1.*;
         \\    r1.* = 20;
         \\    return shared_view.*;
@@ -15733,14 +16046,14 @@ test "test_redteam_3a_mir_mut_ref_linearity_two_phase_borrows_and_match_ref_guar
         \\    pub count: usize,
         \\}
         \\impl MiniBuf {
-        \\    pub fn len(&self) -> usize {
+        \\    pub fn len(&self): usize {
         \\        return self.count;
         \\}
         \\    pub fn push(&mut self, item: usize) {
         \\        self.count = self.count + item;
         \\    }
         \\}
-        \\pub fn push_both(var buf: MiniBuf) -> usize {
+        \\pub fn push_both(var buf: MiniBuf): usize {
         \\    buf.push(buf.len());
         \\    let saved_len: usize = buf.len();
         \\    buf.push(saved_len);
@@ -15753,23 +16066,24 @@ test "test_redteam_3a_mir_mut_ref_linearity_two_phase_borrows_and_match_ref_guar
 
     // [3] `ref` / `ref mut` match arms, `or_pat` `(1, ref x) | (ref x, 1)`, `let … else` `ref`, and `?` in guard:
     const match_ref_ok_src =
-        \\pub fn check_guard(val: i32) -> bool!i32 {
+        \\pub fn check_guard(val: i32): bool!i32 {
         \\    if val < 0 { return .Err(val); }
         \\    return .Ok(val > 5);
         \\}
-        \\pub fn match_refs(var opt_val: i32?, pair_in: (i32, i32)) -> i32!i32 {
+        \\pub fn match_refs(var opt_val: i32?, pair_in: (i32, i32)): i32!i32 {
         \\    let or_sum: i32 = match pair_in {
         \\        (1, &bound_x) | (&bound_x, 1) => bound_x.*,
         \\        _ => 0,
         \\    };
         \\    let guarded: i32 = match opt_val {
-        \\        .Some(&mut slot) if check_guard(slot.*)? => {
-        \\            slot.* = slot.* + 10;
-        \\            slot.*
+        \\        .Some(&slot) where check_guard(slot.*)? => {
+        \\            slot.* + 10
         \\        },
         \\        _ => 0,
         \\    };
-        \\    let .Some(&kept_ref) = opt_val else {
+        \\    let kept_ref = if opt_val is .Some(&r_val) {
+        \\        r_val
+        \\    } else {
         \\        return .Ok(or_sum + guarded);
         \\    };
         \\    return .Ok(kept_ref.* + or_sum + guarded);
@@ -15779,10 +16093,12 @@ test "test_redteam_3a_mir_mut_ref_linearity_two_phase_borrows_and_match_ref_guar
     defer match_bundle.deinit();
     try std.testing.expect(!match_bundle.hir_bundle.diagnostics.hasErrors());
 
-    // Mutating `opt_val` while `let .Some(&kept_ref) = opt_val else { … };` is still live must fail `V4`:
+    // Mutating `opt_val` while `if opt_val is .Some(&r_val)` borrow is still live must fail `V4`:
     const bad_let_else_ref_src =
-        \\pub fn mutate_under_let_else_ref(var opt_val: i32?) -> i32 {
-        \\    let .Some(&kept_ref) = opt_val else {
+        \\pub fn mutate_under_let_else_ref(var opt_val: i32?): i32 {
+        \\    let kept_ref = if opt_val is .Some(&r_val) {
+        \\        r_val
+        \\    } else {
         \\        return 0;
         \\    };
         \\    opt_val = .None;
@@ -15800,7 +16116,7 @@ test "test_redteam_3a_mir_definite_init_partial_moves_local_closure_escape_and_c
 
     // [1] Uninitialized `var` across conditional branch caught by `V5`:
     const uninit_var_src =
-        \\pub fn maybe_uninit(cond: bool) -> i32 {
+        \\pub fn maybe_uninit(cond: bool): i32 {
         \\    var num: i32;
         \\    if cond {
         \\        num = 1;
@@ -15822,7 +16138,7 @@ test "test_redteam_3a_mir_definite_init_partial_moves_local_closure_escape_and_c
         \\    pub first: Resource,
         \\    pub second: Resource,
         \\}
-        \\pub fn bad_partial_move(pair_val: ResPair) -> i32 {
+        \\pub fn bad_partial_move(pair_val: ResPair): i32 {
         \\    let moved_a: Resource = pair_val.first;
         \\    let moved_b: Resource = pair_val.first;
         \\    return moved_a.lock_ref.* + moved_b.lock_ref.*;
@@ -15859,7 +16175,7 @@ test "test_redteam_3a_mir_definite_init_partial_moves_local_closure_escape_and_c
         \\pub struct Resource {
         \\    pub lock_ref: &mut i32,
         \\}
-        \\pub fn steal_inout(slot: &mut Resource) -> Resource {
+        \\pub fn steal_inout(slot: &mut Resource): Resource {
         \\    let stolen: Resource = slot.*;
         \\    return stolen;
         \\}
@@ -15871,11 +16187,11 @@ test "test_redteam_3a_mir_definite_init_partial_moves_local_closure_escape_and_c
 
     // [4] Captureless closure passes `own` cleanly, while Tier-1 borrow closure, field-stored `@local`, and `&mut` escape fail `V6`:
     const pure_closure_ok_src =
-        \\pub fn consume_sink[F](cb: own F) -> i32 {
+        \\pub fn consume_sink[F](cb: own F): i32 {
         \\    _ = cb;
         \\    return 7;
         \\}
-        \\pub fn pass_pure() -> i32 {
+        \\pub fn pass_pure(): i32 {
         \\    return consume_sink(own (|| 42));
         \\}
     ;
@@ -15884,11 +16200,11 @@ test "test_redteam_3a_mir_definite_init_partial_moves_local_closure_escape_and_c
     try std.testing.expect(!pure_cl_bundle.hir_bundle.diagnostics.hasErrors());
 
     const anon_local_escape_src =
-        \\pub fn consume_sink[F](cb: own F) -> i32 {
+        \\pub fn consume_sink[F](cb: own F): i32 {
         \\    _ = cb;
         \\    return 0;
         \\}
-        \\pub fn escape_anon(borrowed: &i32) -> i32 {
+        \\pub fn escape_anon(borrowed: &i32): i32 {
         \\    return consume_sink(own (|| borrowed.*));
         \\}
     ;
@@ -15901,11 +16217,11 @@ test "test_redteam_3a_mir_definite_init_partial_moves_local_closure_escape_and_c
         \\pub struct Holder[F] {
         \\    pub cb: F,
         \\}
-        \\pub fn consume_sink[T](item: own T) -> i32 {
+        \\pub fn consume_sink[T](item: own T): i32 {
         \\    _ = item;
         \\    return 0;
         \\}
-        \\pub fn escape_via_field(borrowed: &i32) -> i32 {
+        \\pub fn escape_via_field(borrowed: &i32): i32 {
         \\    let pinned_cb = || borrowed.*;
         \\    var box_val = Holder { cb: pinned_cb };
         \\    box_val.cb = pinned_cb;
@@ -15935,7 +16251,7 @@ test "test_redteam_3a_mir_definite_init_partial_moves_local_closure_escape_and_c
         \\    pub tag: i32,
         \\}
         \\type TxnResult = distinct (i32!i32);
-        \\pub fn fallible_step(ok_flag: bool) -> i32!i32 {
+        \\pub fn fallible_step(ok_flag: bool): i32!i32 {
         \\    if ok_flag { return .Ok(5); }
         \\    return .Err(1);
         \\}
@@ -15943,7 +16259,7 @@ test "test_redteam_3a_mir_definite_init_partial_moves_local_closure_escape_and_c
         \\    pub arr: [i32; 2],
         \\}
         \\impl TrackedArr {
-        \\    pub subscript(post_log: &mut i32, idx: usize) -> i32 {
+        \\    pub subscript(post_log: &mut i32, idx: usize): i32 {
         \\        let {
         \\            post_log.* = 10;
         \\            yield self.arr[idx];
@@ -15956,7 +16272,7 @@ test "test_redteam_3a_mir_definite_init_partial_moves_local_closure_escape_and_c
         \\        }
         \\    }
         \\}
-        \\pub fn run_scoped_errdefer(flag_a: bool, flag_b: bool) -> TxnResult {
+        \\pub fn run_scoped_errdefer(flag_a: bool, flag_b: bool): TxnResult {
         \\    var err_count: i32 = 0;
         \\    errdefer { err_count = err_count + 1; }
         \\    {
@@ -15968,7 +16284,7 @@ test "test_redteam_3a_mir_definite_init_partial_moves_local_closure_escape_and_c
         \\    let v_b: i32 = fallible_step(flag_b)?;
         \\    return (.Ok(v_b + outer_owned.tag + err_count)) as TxnResult;
         \\}
-        \\pub fn wide_ranges(s_val: i128, u_val: u128) -> i32 {
+        \\pub fn wide_ranges(s_val: i128, u_val: u128): i32 {
         \\    let s_cls: i32 = match s_val {
         \\        -170141183460469231731687303715884105728..=0 => 1,
         \\        1..=170141183460469231731687303715884105727 => 2,
@@ -15979,7 +16295,7 @@ test "test_redteam_3a_mir_definite_init_partial_moves_local_closure_escape_and_c
         \\    };
         \\    return s_cls + u_cls;
         \\}
-        \\pub fn use_tracked_subscript() -> i32 {
+        \\pub fn use_tracked_subscript(): i32 {
         \\    var data = TrackedArr { arr: [3, 4] };
         \\    var log_val: i32 = 0;
         \\    data[&mut log_val, 0] = 50;
@@ -16053,7 +16369,7 @@ test "test_phase6_mir_intrinsics_vacated_windows_and_subscript_defer" {
         \\    pub items: [NonCopyBox; 2],
         \\}
         \\impl BoxArr {
-        \\    pub subscript(log_slot: &mut i32, idx: usize) -> NonCopyBox {
+        \\    pub subscript(log_slot: &mut i32, idx: usize): NonCopyBox {
         \\        let {
         \\            defer { log_slot.* = log_slot.* + 100; }
         \\            yield self.items[idx];
@@ -16066,7 +16382,7 @@ test "test_phase6_mir_intrinsics_vacated_windows_and_subscript_defer" {
         \\        }
         \\    }
         \\}
-        \\pub fn inspect_phase6_lowering(raw_num: i32, boxes: &mut BoxArr) -> u32 {
+        \\pub fn inspect_phase6_lowering(raw_num: i32, boxes: &mut BoxArr): u32 {
         \\    let narrowed_u8: u8 = raw_num.narrow[u8]();
         \\    let maybe_u8: u8? = raw_num.try_narrow[u8]();
         \\    let hdr = WireHdr { tag: narrowed_u8, code: 7 };
@@ -16117,7 +16433,7 @@ test "test_phase76_stage4_mir_cross_store_subscript_and_nested_fsm_continue" {
             \\    pub slots: [i64; 2],
             \\}
             \\impl CounterPair {
-            \\    pub subscript(post_hits: &mut i64, idx: usize) -> i64 {
+            \\    pub subscript(post_hits: &mut i64, idx: usize): i64 {
             \\        let {
             \\            yield self.slots[idx];
             \\            post_hits.* = post_hits.* + 10;
@@ -16128,7 +16444,7 @@ test "test_phase76_stage4_mir_cross_store_subscript_and_nested_fsm_continue" {
             \\        }
             \\    }
             \\}
-            \\pub fn run_cross_subscript() -> i64 {
+            \\pub fn run_cross_subscript(): i64 {
             \\    var pair = CounterPair { slots: [5, 9] };
             \\    var hits: i64 = 0;
             \\    pair[&mut hits, 1] = 40;
@@ -16217,17 +16533,17 @@ test "test_phase76_stage4_mir_cross_store_subscript_and_nested_fsm_continue" {
             \\    First,
             \\    Second,
             \\}
-            \\pub fn rebind_raw_i64(ptr_slot: &mut *mut i64, next_ptr: *mut i64) -> i64 {
+            \\pub fn rebind_raw_i64(ptr_slot: &mut *mut i64, next_ptr: *mut i64): i64 {
             \\    ptr_slot.* = next_ptr;
             \\    return 99;
             \\}
-            \\pub fn nested_fsm_and_raw_rebind() -> i64 {
+            \\pub fn nested_fsm_and_raw_rebind(): i64 {
             \\    var fsm_res: i64 = 0;
-            \\    outer: match OuterState.Start {
+            \\    ^outer match OuterState.Start {
             \\        .Start => {
-            \\            inner: match InnerState.First {
-            \\                .First => continue :inner .Second,
-            \\                .Second => continue :outer .Finish(77),
+            \\            ^inner match InnerState.First {
+            \\                .First => continue ^inner .Second,
+            \\                .Second => continue ^outer .Finish(77),
             \\            }
             \\        },
             \\        .Finish(done_v) => {
@@ -16285,7 +16601,7 @@ test "test_dr24_mir_inline_cond_if_ref_borrow_lifetime_soundness" {
         \\pub struct LabelBox {
         \\    pub text: str,
         \\}
-        \\pub fn read_inline_if_ref(opt_box: LabelBox?, fallback: str) -> str {
+        \\pub fn read_inline_if_ref(opt_box: LabelBox?, fallback: str): str {
         \\    let chosen: str = if opt_box is .Some(&inner_box) => inner_box.text else fallback;
         \\    return chosen;
         \\}
@@ -16295,7 +16611,7 @@ test "test_dr24_mir_inline_cond_if_ref_borrow_lifetime_soundness" {
     try std.testing.expect(!ok_bundle.hir_bundle.diagnostics.hasErrors());
 
     const invalid_mutation_src =
-        \\pub fn overwrite_while_inline_if_ref_live(var opt_num: i32?, fallback_ref: &i32) -> i32 {
+        \\pub fn overwrite_while_inline_if_ref_live(var opt_num: i32?, fallback_ref: &i32): i32 {
         \\    let chosen_ref: &i32 = if opt_num is .Some(&bound_ref) => bound_ref else fallback_ref;
         \\    opt_num = .None;
         \\    return chosen_ref.*;

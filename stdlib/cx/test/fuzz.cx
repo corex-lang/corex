@@ -1,0 +1,1385 @@
+/# In-Process `SanitizerCoverage` Graybox Fuzzer and Shortlex Shrinker (`cx.test.fuzz`)
+/#
+/# Implements zero-config in-process `SanitizerCoverage` edge-guided fuzzing, `16 KiB` `TORC`
+/# value-profile I2S mutation, and 5-pass Conjecture shortlex crash minimization (`STD-04` §3.3, `DR-18`).
+
+pub use ../test.{Arbitrary, ArbitraryError, ChoiceCursor, ChoiceKind, ChoiceSpan};
+
+use core/simd.Simd;
+use cx/crypto/blake3;
+
+use ../col.Vec;
+use ../mem.{enter_alloc_exempt, exit_alloc_exempt};
+use ../str.String;
+use ../test.{
+    HEX_DIGITS_LOWER,
+    MAX_SANCOV_SPANS,
+    SancovCntrSpan,
+    SancovPcSpan,
+    TestHarnessSlab,
+    TestHarnessTlsHeader,
+    TorcPair4,
+    TorcPair8,
+    ValueProfileRings,
+    deref_initialized_slab,
+    ensure_harness_slab,
+    harness_tls_header_ptr,
+    mark_slab_edge_covered,
+    register_sancov_atexit_once,
+    sanitize_artifact_slug,
+    slab_total_sancov_edges,
+    str_from_valid_utf8,
+};
+use ../time.Instant;
+use ./sim;
+
+// ---------------------------------------- TYPES ----------------------------------------
+/| Configuration governing `fuzz` campaign limits, dictionary tokens, and shrink budgets (`STD-04` §3.5).
+pub struct FuzzConfig {
+    /| Maximum mutated input byte length (`4,096 B` default).
+    pub max_len: usize = DEFAULT_FUZZ_MAX_LEN,
+    /| Per-iteration hang timeout in milliseconds (`1,000 ms` default).
+    pub timeout_ms: u64 = DEFAULT_FUZZ_TIMEOUT_MS,
+    /| Post-crash shortlex minimization wall-clock budget in milliseconds (`5,000 ms` default).
+    pub shrink_budget_ms: u64 = DEFAULT_SHRINK_BUDGET_MS,
+    /| Optional cap on fuzzing iterations (`None` = run until `max_time_ms` or default batch).
+    pub max_runs: u64? = .None,
+    /| Optional wall-clock fuzzing campaign duration in milliseconds.
+    pub max_time_ms: u64? = .None,
+    /| Optional static dictionary byte tokens injected during Havoc mutation.
+    pub dictionary: &[&[u8]] = &[],
+}
+
+/| `16 B` entry inside LLVM `__sancov_pcs` `[PC, PCFlags]` section (`flags & 1 == function_entry`).
+@repr(C) @derive(Copy, Equatable, Clone, Debug)
+pub struct PcTableEntry {
+    /| Instrumented basic-block program counter address.
+    pub pc: usize,
+    /| Block flags (`1` marks function-entry blocks).
+    pub flags: usize,
+}
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| Default maximum mutated fuzzer input byte length (`4,096 B`).
+pub const DEFAULT_FUZZ_MAX_LEN: usize = 4_096;
+
+/| Default per-iteration timeout budget (`1,000 ms`).
+pub const DEFAULT_FUZZ_TIMEOUT_MS: u64 = 1_000;
+
+/| Default 5-pass shortlex crash shrinking wall-clock budget (`5,000 ms`).
+pub const DEFAULT_SHRINK_BUDGET_MS: u64 = 5_000;
+
+/| Low-nibble `pshufb` lookup table mapping counts `0..=15` to AFL logarithmic hit buckets.
+const AFL_BUCKET_LOW_LUT: Simd[u8, 16] = [
+    0x00_u8, 0x01_u8, 0x02_u8, 0x04_u8, 0x08_u8, 0x08_u8, 0x08_u8, 0x08_u8,
+    0x10_u8, 0x10_u8, 0x10_u8, 0x10_u8, 0x10_u8, 0x10_u8, 0x10_u8, 0x10_u8,
+];
+
+/| High-nibble `pshufb` lookup table mapping counts `16..=255` (`c >> 4`) to AFL buckets `32, 64, 128`.
+const AFL_BUCKET_HIGH_LUT: Simd[u8, 16] = [
+    0x00_u8, 0x20_u8, 0x40_u8, 0x40_u8, 0x40_u8, 0x40_u8, 0x40_u8, 0x40_u8,
+    0x80_u8, 0x80_u8, 0x80_u8, 0x80_u8, 0x80_u8, 0x80_u8, 0x80_u8, 0x80_u8,
+];
+
+/| 4-bit population-count lookup table for SIMD unlocked-bucket summation.
+const NIBBLE_POPCNT_LUT: Simd[u8, 16] = [
+    0_u8, 1_u8, 1_u8, 2_u8, 1_u8, 2_u8, 2_u8, 3_u8,
+    1_u8, 2_u8, 2_u8, 3_u8, 2_u8, 3_u8, 3_u8, 4_u8,
+];
+
+// -------------------------------------- INTERNALS --------------------------------------
+/| Computes the exact scalar AFL logarithmic hit-count bucket (`0` or `1 << k`) for `count_val`.
+@no_fuzz_instrument
+fn afl_bucket_scalar(count_val: u8, /): u8 {
+    if count_val == 0_u8 {
+        return 0_u8;
+    }
+    var shift_k: u8 = 0;
+    if count_val >= 2_u8 {
+        shift_k += 1_u8;
+    }
+    if count_val >= 3_u8 {
+        shift_k += 1_u8;
+    }
+    if count_val >= 4_u8 {
+        shift_k += 1_u8;
+    }
+    if count_val >= 8_u8 {
+        shift_k += 1_u8;
+    }
+    if count_val >= 16_u8 {
+        shift_k += 1_u8;
+    }
+    if count_val >= 32_u8 {
+        shift_k += 1_u8;
+    }
+    if count_val >= 128_u8 {
+        shift_k += 1_u8;
+    }
+    1_u8 << (shift_k & 7_u8)
+}
+
+/| Counts set bits in a single `u8` byte (`0..=8`).
+@no_fuzz_instrument
+fn popcnt_u8(val: u8, /): usize {
+    var rem: u8 = val;
+    var bits: usize = 0;
+    while rem != 0_u8 {
+        rem &= rem -% 1_u8;
+        bits +%= 1_usize;
+    }
+    bits
+}
+
+/| Sweeps one 16-byte `Simd[u8, 16]` counter vector, updating `virgin_ptr` and returning new bucket hits.
+@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op, may_panic])
+fn sweep_chunk16_simd(cntr_ptr: *mut u8, virgin_ptr: *mut u8, ever_hit: &mut usize, /): usize {
+    let zero_vec: Simd[u8, 16] = @simd_splat[[u8; 16]](0_u8);
+    let cntr_vec: Simd[u8, 16] = unsafe {
+        @simd_load_unaligned[[u8; 16]](cntr_ptr as *u8)
+    };
+    let eq_zero_mask: u16 = @simd_bitmask(@simd_eq(cntr_vec, zero_vec));
+    if eq_zero_mask == 0xFFFF_u16 {
+        return 0_usize;
+    }
+    let low_mask_vec: Simd[u8, 16] = @simd_splat[[u8; 16]](0x0F_u8);
+    let lo_nib: Simd[u8, 16] = @simd_and(cntr_vec, low_mask_vec);
+    let hi_nib: Simd[u8, 16] = @simd_shr_u8(cntr_vec, 4_u32);
+    let hi_is_zero: Simd[u8, 16] = @simd_eq(hi_nib, zero_vec);
+    let lo_buckets: Simd[u8, 16] = @simd_and(
+        @simd_swizzle(AFL_BUCKET_LOW_LUT, lo_nib),
+        hi_is_zero,
+    );
+    let hi_buckets: Simd[u8, 16] = @simd_swizzle(AFL_BUCKET_HIGH_LUT, hi_nib);
+    let buckets: Simd[u8, 16] = @simd_or(lo_buckets, hi_buckets);
+
+    let virgin_vec: Simd[u8, 16] = unsafe {
+        @simd_load_unaligned[[u8; 16]](virgin_ptr as *u8)
+    };
+    let virgin_ff: Simd[u8, 16] = @simd_splat[[u8; 16]](0xFF_u8);
+    let newly_touched_edges: u16 = ~@simd_bitmask(@simd_eq(cntr_vec, zero_vec))
+        & @simd_bitmask(@simd_eq(virgin_vec, virgin_ff));
+    if newly_touched_edges != 0_u16 {
+        ever_hit.* = ever_hit.*
+            +% popcnt_u8((newly_touched_edges & 0xFF_u16) as u8)
+            +% popcnt_u8((newly_touched_edges >> 8_u16) as u8);
+    }
+
+    let discovered: Simd[u8, 16] = @simd_and(buckets, virgin_vec);
+    var unlocked_count: usize = 0;
+    if @simd_bitmask(@simd_eq(discovered, zero_vec)) != 0xFFFF_u16 {
+        let updated_virgin: Simd[u8, 16] = @simd_xor(virgin_vec, discovered);
+        unsafe {
+            @memcpy(virgin_ptr as *mut opaque, (&raw updated_virgin) as *opaque, 16_usize);
+        }
+        let disc_lo: Simd[u8, 16] = @simd_and(discovered, low_mask_vec);
+        let disc_hi: Simd[u8, 16] = @simd_shr_u8(discovered, 4_u32);
+        let pop_vec: Simd[u8, 16] = @simd_add(
+            @simd_swizzle(NIBBLE_POPCNT_LUT, disc_lo),
+            @simd_swizzle(NIBBLE_POPCNT_LUT, disc_hi),
+        );
+        unlocked_count = @simd_reduce_add(pop_vec) as usize;
+    }
+    unsafe {
+        @memset(cntr_ptr as *mut opaque, 0_u8, 16_usize);
+    }
+    unlocked_count
+}
+
+/| Returns `true` when `lhs` is strictly shortlex-smaller than `rhs` (`len` first, then bytewise `<`).
+fn is_shortlex_less(lhs: &[u8], rhs: &[u8], /): bool {
+    if lhs.len() != rhs.len() {
+        return lhs.len() < rhs.len();
+    }
+    var i: usize = 0;
+    while i < lhs.len() and i < rhs.len() {
+        if lhs[i] != rhs[i] {
+            return lhs[i] < rhs[i];
+        }
+        i += 1;
+    }
+    false
+}
+
+/| Finds the first byte offset of `needle` inside `haystack[0..limit]` (`None` if absent).
+fn find_bytes_offset(haystack: &[u8], limit: usize, needle: &[u8], /): usize? {
+    let bound: usize = if limit < haystack.len() => limit else haystack.len();
+    if needle.is_empty() or needle.len() > bound {
+        return .None;
+    }
+    let max_pos: usize = bound -% needle.len();
+    var pos: usize = 0;
+    while pos <= max_pos {
+        var all_eq = true;
+        var k: usize = 0;
+        while k < needle.len() {
+            let idx: usize = pos +% k;
+            if idx >= bound or idx >= haystack.len() or haystack[idx] != needle[k] {
+                all_eq = false;
+                break;
+            }
+            k += 1;
+        }
+        if all_eq {
+            return .Some(pos);
+        }
+        pos += 1;
+    }
+    .None
+}
+
+/| Reads 4 little-endian bytes from `buf[pos..pos + 4]`.
+fn read_u32_le_at(buf: &[u8], pos: usize, /): u32 {
+    let p0: usize = pos;
+    let p1: usize = pos +% 1;
+    let p2: usize = pos +% 2;
+    let p3: usize = pos +% 3;
+    if p0 < buf.len() and p1 < buf.len() and p2 < buf.len() and p3 < buf.len() {
+        return (buf[p0] as u32)
+            | ((buf[p1] as u32) << 8_u32)
+            | ((buf[p2] as u32) << 16_u32)
+            | ((buf[p3] as u32) << 24_u32);
+    }
+    0_u32
+}
+
+/| Writes `val` as 4 little-endian bytes into `buf[pos..pos + 4]`.
+fn write_u32_le_at(buf: &mut [u8], pos: usize, val: u32, /) {
+    let p3: usize = pos +% 3;
+    if p3 >= buf.len() {
+        return;
+    }
+    let le: [u8; 4] = @to_le_bytes(val);
+    var k: usize = 0;
+    while k < 4_usize {
+        let dst_i: usize = pos +% k;
+        if dst_i < buf.len() {
+            buf[dst_i] = le[k];
+        }
+        k += 1;
+    }
+}
+
+/| Replaces `best` with `cand` when `cand` is strictly shortlex-smaller and reproduces the failure.
+fn try_accept_shrink(
+    best: &mut Vec[u8],
+    cand: &[u8],
+    is_reproducing: |&[u8]|: bool,
+    /,
+): bool {
+    if not is_shortlex_less(cand, best.as_slice()) {
+        return false;
+    }
+    if not is_reproducing(cand) {
+        return false;
+    }
+    best.clear();
+    best.extend_from_slice(cand);
+    true
+}
+
+/| Builds `scratch = src[0..del_start] ++ src[del_end..src.len()]` inside `scratch`.
+fn build_deleted_slice(scratch: &mut Vec[u8], src: &[u8], del_start: usize, del_end: usize, /) {
+    scratch.clear();
+    var i: usize = 0;
+    while i < del_start and i < src.len() {
+        scratch.push(src[i]);
+        i += 1;
+    }
+    var j: usize = del_end;
+    while j < src.len() {
+        scratch.push(src[j]);
+        j += 1;
+    }
+}
+
+/| Records a 32-bit comparison inside `TestHarnessSlab` (`@no_fuzz_instrument @no_alloc @no_panic`).
+@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+fn sancov_record_cmp4(arg1: u32, arg2: u32, /) {
+    if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
+        slab.cmp_events +%= 1_u64;
+        let salt = (slab.cmp_events as usize) ^ ((arg1 ^ arg2) as usize);
+        slab.rings.record_cmp4(salt, arg1, arg2);
+    }
+}
+
+/| Records a 64-bit comparison inside `TestHarnessSlab` (`@no_fuzz_instrument @no_alloc @no_panic`).
+@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+fn sancov_record_cmp8(arg1: u64, arg2: u64, /) {
+    if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
+        slab.cmp_events +%= 1_u64;
+        let salt = (slab.cmp_events as usize) ^ ((arg1 ^ arg2) as usize);
+        slab.rings.record_cmp8(salt, arg1, arg2);
+    }
+}
+
+// ------------------------------------- PUBLIC API --------------------------------------
+impl ValueProfileRings {
+    /| Constructs zeroed `TORC4` + `TORC8` + `DIV8` value-profile ring buffers.
+    @no_alloc @no_panic
+    pub fn new(): ValueProfileRings {
+        ValueProfileRings {
+            torc4: [TorcPair4 { .. }; 1_024],
+            torc8: [TorcPair8 { .. }; 512],
+            div8: [0_u64; 128],
+        }
+    }
+
+    /| Inserts `(arg1, arg2)` into `TORC4` when `arg1 != arg2` (`STD-04` §3.6).
+    @no_fuzz_instrument @no_alloc @no_panic
+    pub fn record_cmp4(&mut self, site_salt: usize, arg1: u32, arg2: u32, /) {
+        if arg1 == arg2 {
+            return;
+        }
+        let slot: usize = (site_salt ^ ((arg1 ^ arg2) as usize)) & 1_023_usize;
+        if slot < self.torc4.len() {
+            self.torc4[slot] = TorcPair4 { arg1, arg2 };
+        }
+    }
+
+    /| Inserts `(arg1, arg2)` into `TORC8` when `arg1 != arg2` (`STD-04` §3.6).
+    @no_fuzz_instrument @no_alloc @no_panic
+    pub fn record_cmp8(&mut self, site_salt: usize, arg1: u64, arg2: u64, /) {
+        if arg1 == arg2 {
+            return;
+        }
+        let slot: usize = (site_salt ^ ((arg1 ^ arg2) as usize)) & 511_usize;
+        if slot < self.torc8.len() {
+            self.torc8[slot] = TorcPair8 { arg1, arg2 };
+        }
+    }
+
+    /| Inserts non-trivial `divisor > 1` into `DIV8` (`STD-04` §3.6).
+    @no_fuzz_instrument @no_alloc @no_panic
+    pub fn record_div8(&mut self, site_salt: usize, divisor: u64, /) {
+        if divisor <= 1_u64 {
+            return;
+        }
+        let slot: usize = (site_salt ^ (divisor as usize)) & 127_usize;
+        if slot < self.div8.len() {
+            self.div8[slot] = divisor;
+        }
+    }
+}
+
+// ----------- 17 `__sanitizer_cov_*` C-ABI Callbacks -----------
+/| SanCov callback 1/17: registers disjoint `[start..stop)` inline 8-bit edge counter array (`@no_alloc @no_panic`).
+@link(name: "__sanitizer_cov_8bit_counters_init")
+@export
+@no_fuzz_instrument
+@std_cap_boundary(clears: [unsafe_op, may_panic])
+@no_alloc @no_panic
+pub extern "C" fn sancov_8bit_counters_init(start: *mut u8, stop: *mut u8) {
+    if start.is_null() or stop.is_null() or (start as usize) >= (stop as usize) {
+        return;
+    }
+    enter_alloc_exempt();
+    let slab_ptr: *mut TestHarnessSlab = ensure_harness_slab();
+    exit_alloc_exempt();
+    if deref_initialized_slab(slab_ptr) is .Some(slab) {
+        register_sancov_atexit_once(slab);
+        let raw_count = slab.cntrs_span_count as usize;
+        let count: usize = if raw_count <= MAX_SANCOV_SPANS => raw_count else MAX_SANCOV_SPANS;
+        var idx: usize = 0;
+        while idx < count {
+            let existing: SancovCntrSpan = slab.cntrs_spans[idx];
+            if existing.start == start and existing.stop == stop {
+                return;
+            }
+            idx += 1;
+        }
+        if count < MAX_SANCOV_SPANS {
+            slab.cntrs_spans[count] = SancovCntrSpan { start, stop };
+            slab.cntrs_span_count = (count +% 1_usize) as u32;
+        }
+    }
+}
+
+/| SanCov callback 2/17: registers disjoint `[pcs_beg..pcs_end)` `[PC, PCFlags]` table (`@no_alloc @no_panic`).
+@link(name: "__sanitizer_cov_pcs_init")
+@export
+@no_fuzz_instrument
+@std_cap_boundary(clears: [unsafe_op, may_panic])
+@no_alloc @no_panic
+pub extern "C" fn sancov_pcs_init(pcs_beg: *usize, pcs_end: *usize) {
+    if pcs_beg.is_null() or pcs_end.is_null() or (pcs_beg as usize) >= (pcs_end as usize) {
+        return;
+    }
+    enter_alloc_exempt();
+    let slab_ptr: *mut TestHarnessSlab = ensure_harness_slab();
+    exit_alloc_exempt();
+    if deref_initialized_slab(slab_ptr) is .Some(slab) {
+        register_sancov_atexit_once(slab);
+        let raw_count = slab.pcs_span_count as usize;
+        let count: usize = if raw_count <= MAX_SANCOV_SPANS => raw_count else MAX_SANCOV_SPANS;
+        var idx: usize = 0;
+        while idx < count {
+            let existing: SancovPcSpan = slab.pcs_spans[idx];
+            if existing.start == pcs_beg and existing.stop == pcs_end {
+                return;
+            }
+            idx += 1;
+        }
+        if count < MAX_SANCOV_SPANS {
+            slab.pcs_spans[count] = SancovPcSpan { start: pcs_beg, stop: pcs_end };
+            slab.pcs_span_count = (count +% 1_usize) as u32;
+        }
+    }
+}
+
+/| SanCov callback 3/17: traces dynamic 8-bit integer comparisons into `TORC4`.
+@link(name: "__sanitizer_cov_trace_cmp1") @export @no_fuzz_instrument @no_alloc @no_panic
+pub extern "C" fn sancov_trace_cmp1(arg1: u8, arg2: u8) {
+    sancov_record_cmp4(arg1 as u32, arg2 as u32);
+}
+
+/| SanCov callback 4/17: traces dynamic 16-bit integer comparisons into `TORC4`.
+@link(name: "__sanitizer_cov_trace_cmp2") @export @no_fuzz_instrument @no_alloc @no_panic
+pub extern "C" fn sancov_trace_cmp2(arg1: u16, arg2: u16) {
+    sancov_record_cmp4(arg1 as u32, arg2 as u32);
+}
+
+/| SanCov callback 5/17: traces dynamic 32-bit integer comparisons into `TORC4`.
+@link(name: "__sanitizer_cov_trace_cmp4") @export @no_fuzz_instrument @no_alloc @no_panic
+pub extern "C" fn sancov_trace_cmp4(arg1: u32, arg2: u32) {
+    sancov_record_cmp4(arg1, arg2);
+}
+
+/| SanCov callback 6/17: traces dynamic 64-bit integer comparisons into `TORC8`.
+@link(name: "__sanitizer_cov_trace_cmp8") @export @no_fuzz_instrument @no_alloc @no_panic
+pub extern "C" fn sancov_trace_cmp8(arg1: u64, arg2: u64) {
+    sancov_record_cmp8(arg1, arg2);
+}
+
+/| SanCov callback 7/17: traces constant-operand 8-bit comparisons into `TORC4`.
+@link(name: "__sanitizer_cov_trace_const_cmp1") @export @no_fuzz_instrument @no_alloc @no_panic
+pub extern "C" fn sancov_trace_const_cmp1(arg1: u8, arg2: u8) {
+    sancov_record_cmp4(arg1 as u32, arg2 as u32);
+}
+
+/| SanCov callback 8/17: traces constant-operand 16-bit comparisons into `TORC4`.
+@link(name: "__sanitizer_cov_trace_const_cmp2") @export @no_fuzz_instrument @no_alloc @no_panic
+pub extern "C" fn sancov_trace_const_cmp2(arg1: u16, arg2: u16) {
+    sancov_record_cmp4(arg1 as u32, arg2 as u32);
+}
+
+/| SanCov callback 9/17: traces constant-operand 32-bit comparisons into `TORC4`.
+@link(name: "__sanitizer_cov_trace_const_cmp4") @export @no_fuzz_instrument @no_alloc @no_panic
+pub extern "C" fn sancov_trace_const_cmp4(arg1: u32, arg2: u32) {
+    sancov_record_cmp4(arg1, arg2);
+}
+
+/| SanCov callback 10/17: traces constant-operand 64-bit comparisons into `TORC8`.
+@link(name: "__sanitizer_cov_trace_const_cmp8") @export @no_fuzz_instrument @no_alloc @no_panic
+pub extern "C" fn sancov_trace_const_cmp8(arg1: u64, arg2: u64) {
+    sancov_record_cmp8(arg1, arg2);
+}
+
+/| SanCov callback 11/17: traces `switch` operands (`cases[0] = count`, `cases[2..]` = constants) into `TORC8`.
+@link(name: "__sanitizer_cov_trace_switch")
+@export
+@no_fuzz_instrument
+@std_cap_boundary(clears: [unsafe_op])
+@no_alloc @no_panic
+pub extern "C" fn sancov_trace_switch(val: u64, cases: *u64) {
+    let slab: &mut TestHarnessSlab = deref_initialized_slab(ensure_harness_slab()) orelse return;
+    slab.cmp_events +%= 1_u64;
+    if cases == (0 as *u64) {
+        return;
+    }
+    let case_count: u64 = unsafe {
+        cases.*
+    };
+    let bounded_n: usize = if case_count > 16_u64 => 16_usize else case_count as usize;
+    let case_slice: &[u64] = unsafe {
+        @slice_from_raw_parts(cases, bounded_n +% 2_usize)
+    };
+    var i: usize = 0;
+    while i < bounded_n {
+        let slot_idx: usize = i +% 2_usize;
+        if slot_idx < case_slice.len() {
+            slab.rings.record_cmp8((slab.cmp_events as usize) +% i, case_slice[slot_idx], val);
+        }
+        i += 1;
+    }
+}
+
+/| SanCov callback 12/17: traces 32-bit dynamic divisors into `DIV8`.
+@link(name: "__sanitizer_cov_trace_div4")
+@export
+@no_fuzz_instrument
+@std_cap_boundary(clears: [unsafe_op])
+@no_alloc @no_panic
+pub extern "C" fn sancov_trace_div4(val: u32) {
+    if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
+        slab.cmp_events +%= 1_u64;
+        slab.rings.record_div8(slab.cmp_events as usize, val as u64);
+    }
+}
+
+/| SanCov callback 13/17: traces 64-bit dynamic divisors into `DIV8`.
+@link(name: "__sanitizer_cov_trace_div8")
+@export
+@no_fuzz_instrument
+@std_cap_boundary(clears: [unsafe_op])
+@no_alloc @no_panic
+pub extern "C" fn sancov_trace_div8(val: u64) {
+    if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
+        slab.cmp_events +%= 1_u64;
+        slab.rings.record_div8(slab.cmp_events as usize, val);
+    }
+}
+
+/| SanCov callback 14/17: traces dynamic array/GEP indices into `TORC8`.
+@link(name: "__sanitizer_cov_trace_gep") @export @no_fuzz_instrument @no_alloc @no_panic
+pub extern "C" fn sancov_trace_gep(idx: usize) {
+    sancov_record_cmp8(0_u64, idx as u64);
+}
+
+/| SanCov callback 15/17: traces indirect call targets (`trace-pc-indir`).
+@link(name: "__sanitizer_cov_trace_pc_indir")
+@export
+@no_fuzz_instrument
+@std_cap_boundary(clears: [unsafe_op])
+@no_alloc @no_panic
+pub extern "C" fn sancov_trace_pc_indir(callee: usize) {
+    if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
+        slab.cmp_events +%= 1_u64;
+        let idx: usize = callee & 4_095_usize;
+        if idx < slab.guard_counters.len() {
+            slab.guard_counters[idx] +%= 1_u8;
+        }
+    }
+}
+
+/| SanCov callback 16/17: assigns monotonic guard IDs across `[start..stop)` (`trace-pc-guard`).
+@link(name: "__sanitizer_cov_trace_pc_guard_init")
+@export
+@no_fuzz_instrument
+@std_cap_boundary(clears: [unsafe_op])
+@no_alloc @no_panic
+pub extern "C" fn sancov_trace_pc_guard_init(start: *mut u32, stop: *mut u32) {
+    if (start as usize) == 0_usize
+        or (stop as usize) == 0_usize
+        or (start as usize) >= (stop as usize) {
+        return;
+    }
+    enter_alloc_exempt();
+    let slab_ptr: *mut TestHarnessSlab = ensure_harness_slab();
+    exit_alloc_exempt();
+    let slab: &mut TestHarnessSlab = deref_initialized_slab(slab_ptr) orelse return;
+    register_sancov_atexit_once(slab);
+    let guard_count: usize = ((stop as usize) -% (start as usize)) / @size_of[u32]();
+    let guard_slice: &mut [u32] = unsafe {
+        @slice_from_raw_parts_mut(start, guard_count)
+    };
+    var g_i: usize = 0;
+    while g_i < guard_slice.len() {
+        slab.next_guard_id +%= 1_u32;
+        let assigned: u32 = if slab.next_guard_id == 0_u32 => 1_u32 else slab.next_guard_id;
+        guard_slice[g_i] = assigned;
+        g_i += 1;
+    }
+}
+
+/| SanCov callback 17/17: increments fallback 8-bit counter for `*guard` (`trace-pc-guard`).
+@link(name: "__sanitizer_cov_trace_pc_guard")
+@export
+@no_fuzz_instrument
+@std_cap_boundary(clears: [unsafe_op])
+@no_alloc @no_panic
+pub extern "C" fn sancov_trace_pc_guard(guard: *mut u32) {
+    if guard == (0 as *mut u32) {
+        return;
+    }
+    let guard_id: u32 = unsafe {
+        guard.*
+    };
+    if guard_id == 0_u32 {
+        return;
+    }
+    if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
+        let slot: usize = (guard_id as usize) & 4_095_usize;
+        if slot < slab.guard_counters.len() {
+            slab.guard_counters[slot] +%= 1_u8;
+        }
+    }
+}
+
+// ------- SIMD Counter Sweep, Mutator & 5-Pass Shrinker --------
+/| Sweeps `cntrs` in paired 32-byte `Simd[u8, 16]` chunks into AFL's 9 logarithmic buckets (`STD-04` §3.6).
+@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+pub fn sweep_sancov_counters_simd(cntrs: &mut [u8], virgin_mask: &mut [u8], /): usize {
+    let len: usize = if cntrs.len() < virgin_mask.len() => cntrs.len() else virgin_mask.len();
+    var newly_unlocked: usize = 0;
+    var dummy_ever_hit: usize = 0;
+    var idx: usize = 0;
+    let cntr_base: *mut u8 = cntrs.as_mut_ptr();
+    let virg_base: *mut u8 = virgin_mask.as_mut_ptr();
+
+    while (idx +% 32_usize) <= len {
+        unsafe {
+            newly_unlocked +%= sweep_chunk16_simd(
+                cntr_base.add(idx),
+                virg_base.add(idx),
+                &mut dummy_ever_hit,
+            );
+            newly_unlocked +%= sweep_chunk16_simd(
+                cntr_base.add(idx +% 16_usize),
+                virg_base.add(idx +% 16_usize),
+                &mut dummy_ever_hit,
+            );
+        }
+        idx +%= 32_usize;
+    }
+    while (idx +% 16_usize) <= len {
+        unsafe {
+            newly_unlocked +%= sweep_chunk16_simd(
+                cntr_base.add(idx),
+                virg_base.add(idx),
+                &mut dummy_ever_hit,
+            );
+        }
+        idx +%= 16_usize;
+    }
+    while idx < len and idx < cntrs.len() and idx < virgin_mask.len() {
+        let val: u8 = cntrs[idx];
+        if val != 0_u8 {
+            if virgin_mask[idx] == 0xFF_u8 {
+                dummy_ever_hit +%= 1_usize;
+            }
+            let bucket: u8 = afl_bucket_scalar(val);
+            let hit: u8 = bucket & virgin_mask[idx];
+            if hit != 0_u8 {
+                virgin_mask[idx] &= ~hit;
+                newly_unlocked +%= popcnt_u8(hit);
+            }
+            cntrs[idx] = 0_u8;
+        }
+        idx += 1;
+    }
+    if not cntr_base.is_null() {
+        let hdr_ptr: *mut TestHarnessTlsHeader = harness_tls_header_ptr();
+        if not hdr_ptr.is_null() {
+            let slab_ptr: *mut TestHarnessSlab = unsafe {
+                hdr_ptr.*.slab_ptr
+            };
+            if deref_initialized_slab(slab_ptr) is .Some(slab) {
+                slab.ever_hit_edges +%= dummy_ever_hit;
+            }
+        }
+    }
+    newly_unlocked
+}
+
+/| Returns the total edge count across all disjoint `__sanitizer_cov_8bit_counters_init` spans.
+@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+pub fn total_sancov_edges(): usize {
+    let hdr_ptr: *mut TestHarnessTlsHeader = harness_tls_header_ptr();
+    if hdr_ptr.is_null() {
+        return 0_usize;
+    }
+    let slab_ptr: *mut TestHarnessSlab = unsafe {
+        hdr_ptr.*.slab_ptr
+    };
+    if deref_initialized_slab(slab_ptr) is .Some(slab) {
+        return slab_total_sancov_edges(slab);
+    }
+    0_usize
+}
+
+/| Zeros every registered `__sancov_cntrs` span individually (`0..cntrs_span_count`) without touching gap memory.
+@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
+pub fn zero_sancov_counters() {
+    let hdr_ptr: *mut TestHarnessTlsHeader = harness_tls_header_ptr();
+    if hdr_ptr.is_null() {
+        return;
+    }
+    let slab_ptr: *mut TestHarnessSlab = unsafe {
+        hdr_ptr.*.slab_ptr
+    };
+    let slab: &mut TestHarnessSlab = deref_initialized_slab(slab_ptr) orelse return;
+    let raw_count = slab.cntrs_span_count as usize;
+    let span_count: usize = if raw_count <= MAX_SANCOV_SPANS => raw_count else MAX_SANCOV_SPANS;
+    var span_i: usize = 0;
+    while span_i < span_count {
+        let span: SancovCntrSpan = slab.cntrs_spans[span_i];
+        let start_addr = span.start as usize;
+        let stop_addr = span.stop as usize;
+        if start_addr != 0_usize and stop_addr > start_addr {
+            unsafe {
+                @memset(span.start as *mut opaque, 0_u8, stop_addr -% start_addr);
+            }
+        }
+        span_i += 1;
+    }
+}
+
+/| Sweeps all registered disjoint `cntrs_spans` across cumulative offsets in `virgin_mask` and zeros each span.
+@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
+pub fn sweep_registered_sancov_counters(virgin_mask: &mut [u8], /): usize {
+    let hdr_ptr: *mut TestHarnessTlsHeader = harness_tls_header_ptr();
+    if hdr_ptr.is_null() {
+        return 0_usize;
+    }
+    let slab_ptr: *mut TestHarnessSlab = unsafe {
+        hdr_ptr.*.slab_ptr
+    };
+    let slab: &mut TestHarnessSlab = deref_initialized_slab(slab_ptr) orelse return 0_usize;
+    let raw_count = slab.cntrs_span_count as usize;
+    let span_count: usize = if raw_count <= MAX_SANCOV_SPANS => raw_count else MAX_SANCOV_SPANS;
+    let zero_vec: Simd[u8, 16] = @simd_splat[[u8; 16]](0_u8);
+    var total_unlocked: usize = 0;
+    var cum_offset: usize = 0;
+    var span_i: usize = 0;
+
+    while span_i < span_count {
+        let span: SancovCntrSpan = slab.cntrs_spans[span_i];
+        let start_addr = span.start as usize;
+        let stop_addr = span.stop as usize;
+        if start_addr != 0_usize and stop_addr > start_addr {
+            let span_len: usize = stop_addr -% start_addr;
+            let cntr_slice: &[u8] = unsafe {
+                @slice_from_raw_parts(span.start as *u8, span_len)
+            };
+            // Record newly covered cumulative edge indices in `ever_covered_bits` before zeroing `span`:
+            var scan_i: usize = 0;
+            while (scan_i +% 16_usize) <= span_len {
+                let vec16: Simd[u8, 16] = unsafe {
+                    @simd_load_unaligned[[u8; 16]]((span.start as *u8).add(scan_i))
+                };
+                let nz_mask: u16 = ~@simd_bitmask(@simd_eq(vec16, zero_vec));
+                if nz_mask != 0_u16 {
+                    var lane: usize = 0;
+                    while lane < 16_usize {
+                        if (nz_mask & (1_u16 << (lane as u16))) != 0_u16 {
+                            mark_slab_edge_covered(slab, cum_offset +% scan_i +% lane);
+                        }
+                        lane += 1;
+                    }
+                }
+                scan_i +%= 16_usize;
+            }
+            while scan_i < span_len {
+                if cntr_slice[scan_i] != 0_u8 {
+                    mark_slab_edge_covered(slab, cum_offset +% scan_i);
+                }
+                scan_i += 1;
+            }
+
+            if cum_offset < virgin_mask.len() {
+                let avail_virgin: usize = virgin_mask.len() -% cum_offset;
+                let sweep_len: usize = if span_len < avail_virgin => span_len else avail_virgin;
+                let saved_ever: usize = slab.ever_hit_edges;
+                let span_mut: &mut [u8] = unsafe {
+                    @slice_from_raw_parts_mut(span.start, sweep_len)
+                };
+                let virgin_sub: &mut [u8] = unsafe {
+                    @slice_from_raw_parts_mut(
+                        virgin_mask.as_mut_ptr().add(cum_offset),
+                        sweep_len,
+                    )
+                };
+                total_unlocked +%= sweep_sancov_counters_simd(span_mut, virgin_sub);
+                slab.ever_hit_edges = saved_ever;
+                if sweep_len < span_len {
+                    unsafe {
+                        @memset(
+                            span.start.add(sweep_len) as *mut opaque,
+                            0_u8,
+                            span_len -% sweep_len,
+                        );
+                    }
+                }
+            } else {
+                unsafe {
+                    @memset(span.start as *mut opaque, 0_u8, span_len);
+                }
+            }
+            cum_offset +%= span_len;
+        }
+        span_i += 1;
+    }
+    total_unlocked
+}
+
+/| Returns `true` when active `__sanitizer_cov_8bit_counters_init` counters are registered in this binary.
+@std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+pub fn has_active_sancov_counters(): bool {
+    total_sancov_edges() > 0_usize
+}
+
+/| Stacked Havoc + Dictionary + `TORC4`/`TORC8` LE/BE `I2S` + `DIV`-to-zero mutator (`STD-04` §3.3, §3.6).
+@no_fuzz_instrument
+pub fn mutate_havoc_and_torc(
+    buf: &mut [u8],
+    cur_len: usize,
+    max_len: usize,
+    prng: &mut sim.SimPrng,
+    rings: &ValueProfileRings,
+    dictionary: &[&[u8]],
+    /,
+): usize {
+    let eff_max: usize = if max_len < buf.len() => max_len else buf.len();
+    if eff_max == 0_usize {
+        return 0_usize;
+    }
+    var len: usize = if cur_len < eff_max => cur_len else eff_max;
+    let stack_ops: usize = (prng.next_range(8_u64) as usize) +% 1_usize;
+    var step: usize = 0;
+
+    while step < stack_ops {
+        let op_kind: u64 = prng.next_range(8_u64);
+        match op_kind {
+            0_u64 => {
+                // Bit flip:
+                if len > 0_usize {
+                    let pos = prng.next_range(len as u64) as usize;
+                    let bit_shift = (prng.next_u64() & 7_u64) as u8;
+                    if pos < buf.len() {
+                        buf[pos] ^= 1_u8 << bit_shift;
+                    }
+                }
+            },
+            1_u64 => {
+                // 32-bit arithmetic delta (`+- 1..=35`, LE or BE):
+                if len >= 4_usize {
+                    let pos = prng.next_range((len -% 3_usize) as u64) as usize;
+                    let delta: u32 = (prng.next_range(35_u64) as u32) +% 1_u32;
+                    var word: u32 = read_u32_le_at(buf, pos);
+                    word = if prng.hit_ppm(500_000_u32) => word +% delta else word -% delta;
+                    if prng.hit_ppm(250_000_u32) {
+                        let be_bytes: [u8; 4] = @to_be_bytes(word);
+                        word = @from_le_bytes[u32](be_bytes);
+                    }
+                    write_u32_le_at(buf, pos, word);
+                }
+            },
+            2_u64 => {
+                // 4-byte random insertion:
+                if (len +% 4_usize) <= eff_max {
+                    let pos = prng.next_range((len +% 1_usize) as u64) as usize;
+                    var shift_i: usize = len;
+                    while shift_i > pos {
+                        shift_i -= 1;
+                        let dst_i: usize = shift_i +% 4_usize;
+                        if shift_i < buf.len() and dst_i < buf.len() {
+                            buf[dst_i] = buf[shift_i];
+                        }
+                    }
+                    let rnd_bytes: [u8; 4] = @to_le_bytes(prng.next_u64() as u32);
+                    var k: usize = 0;
+                    while k < 4_usize {
+                        let dst_i: usize = pos +% k;
+                        if dst_i < buf.len() {
+                            buf[dst_i] = rnd_bytes[k];
+                        }
+                        k += 1;
+                    }
+                    len +%= 4_usize;
+                }
+            },
+            3_u64 => {
+                // Random chunk deletion (`1..=16` bytes):
+                if len > 2_usize {
+                    let max_del: usize = if (len -% 1_usize) < 16_usize => len -% 1_usize
+                        else 16_usize;
+                    let del_n: usize = (prng.next_range(max_del as u64) as usize) +% 1_usize;
+                    let pos = prng.next_range((len -% del_n +% 1_usize) as u64) as usize;
+                    var move_i: usize = pos;
+                    while (move_i +% del_n) < len {
+                        let src_i: usize = move_i +% del_n;
+                        if move_i < buf.len() and src_i < buf.len() {
+                            buf[move_i] = buf[src_i];
+                        }
+                        move_i += 1;
+                    }
+                    len -%= del_n;
+                }
+            },
+            4_u64 => {
+                // Static dictionary token overwrite:
+                if not dictionary.is_empty() {
+                    let tok_idx = prng.next_range(dictionary.len() as u64) as usize;
+                    if tok_idx < dictionary.len() {
+                        let tok_bytes: &[u8] = dictionary[tok_idx];
+                        if not tok_bytes.is_empty() and len >= tok_bytes.len() {
+                            let pos = prng.next_range((len -% tok_bytes.len() +% 1_usize) as u64) as usize;
+                            var k: usize = 0;
+                            while k < tok_bytes.len() {
+                                let dst_i: usize = pos +% k;
+                                if dst_i < buf.len() {
+                                    buf[dst_i] = tok_bytes[k];
+                                }
+                                k += 1;
+                            }
+                        }
+                    }
+                }
+            },
+            5_u64 => {
+                // `TORC4` 32-bit Input-to-State (`I2S`) magic constant replacement (`LE` & `BE`, `arg1 +- 1`):
+                if len >= 4_usize {
+                    let slot = prng.next_range(1_024_u64) as usize;
+                    if slot < rings.torc4.len() {
+                        let pair: TorcPair4 = rings.torc4[slot];
+                        if pair.arg1 != pair.arg2 {
+                            let use_be: bool = prng.hit_ppm(500_000_u32);
+                            let needle4: [u8; 4] = if use_be => @to_be_bytes(pair.arg2)
+                                else @to_le_bytes(pair.arg2);
+                            let tweak: u64 = prng.next_range(3_u64);
+                            let target4: u32 = if tweak == 0_u64 => pair.arg1
+                                else if tweak == 1_u64 => pair.arg1 +% 1_u32
+                                else pair.arg1 -% 1_u32;
+                            let repl4: [u8; 4] = if use_be => @to_be_bytes(target4)
+                                else @to_le_bytes(target4);
+                            if find_bytes_offset(buf, len, &needle4) is .Some(match_off) {
+                                var k: usize = 0;
+                                while k < 4_usize {
+                                    let dst_i: usize = match_off +% k;
+                                    if dst_i < buf.len() {
+                                        buf[dst_i] = repl4[k];
+                                    }
+                                    k += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            6_u64 => {
+                // `TORC8` 64-bit Input-to-State (`I2S`) magic constant replacement (`LE` & `BE`):
+                if len >= 8_usize {
+                    let slot = prng.next_range(512_u64) as usize;
+                    if slot < rings.torc8.len() {
+                        let pair: TorcPair8 = rings.torc8[slot];
+                        if pair.arg1 != pair.arg2 {
+                            let use_be: bool = prng.hit_ppm(500_000_u32);
+                            let needle8: [u8; 8] = if use_be => @to_be_bytes(pair.arg2)
+                                else @to_le_bytes(pair.arg2);
+                            let repl8: [u8; 8] = if use_be => @to_be_bytes(pair.arg1)
+                                else @to_le_bytes(pair.arg1);
+                            if find_bytes_offset(buf, len, &needle8) is .Some(match_off) {
+                                var k: usize = 0;
+                                while k < 8_usize {
+                                    let dst_i: usize = match_off +% k;
+                                    if dst_i < buf.len() {
+                                        buf[dst_i] = repl8[k];
+                                    }
+                                    k += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {
+                // `DIV8` divisor-to-zero replacement (`divisor → 0` exposing divide-by-zero panics):
+                if len >= 4_usize {
+                    let slot = prng.next_range(128_u64) as usize;
+                    if slot < rings.div8.len() {
+                        let div_val: u64 = rings.div8[slot];
+                        if div_val > 0_u64 {
+                            if len >= 8_usize {
+                                let needle8: [u8; 8] = @to_le_bytes(div_val);
+                                if find_bytes_offset(buf, len, &needle8) is .Some(off8) {
+                                    var k: usize = 0;
+                                    while k < 8_usize {
+                                        let dst_i: usize = off8 +% k;
+                                        if dst_i < buf.len() {
+                                            buf[dst_i] = 0_u8;
+                                        }
+                                        k += 1;
+                                    }
+                                }
+                            }
+                            if div_val <= (u32.MAX as u64) {
+                                let needle4: [u8; 4] = @to_le_bytes(div_val as u32);
+                                if find_bytes_offset(buf, len, &needle4) is .Some(off4) {
+                                    var k: usize = 0;
+                                    while k < 4_usize {
+                                        let dst_i: usize = off4 +% k;
+                                        if dst_i < buf.len() {
+                                            buf[dst_i] = 0_u8;
+                                        }
+                                        k += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        step += 1;
+    }
+    len
+}
+
+/| Minimizes `initial` via 5 deterministic shortlex passes within `budget_ms` (`STD-04` §3.3, §3.6).
+pub fn shrink_shortlex(
+    initial: &[u8],
+    recorded_spans: &[ChoiceSpan],
+    is_reproducing: |&[u8]|: bool,
+    /,
+    *,
+    budget_ms: u64 = DEFAULT_SHRINK_BUDGET_MS,
+): Vec[u8] {
+    var best = Vec[u8].with_capacity(initial.len());
+    best.extend_from_slice(initial);
+    if best.is_empty() {
+        return own best;
+    }
+    let start_time = Instant.now();
+    let budget_ns: u64 = budget_ms *| 1_000_000_u64;
+    var scratch = Vec[u8].with_capacity(initial.len());
+
+    // [1] Pass 1a (`ChoiceSpan` subtree hoisting) + Pass 1b (whole-span `memset(0)` collapse):
+    var sp_i: usize = 0;
+    while sp_i < recorded_spans.len() {
+        if (start_time.elapsed().as_nanos() as u64) >= budget_ns {
+            return own best;
+        }
+        let outer: ChoiceSpan = recorded_spans[sp_i];
+        let o_start = outer.start_off as usize;
+        let o_end = outer.end_off as usize;
+        if o_start < o_end and o_end <= best.len() {
+            if outer.kind == .Group or outer.kind == .Variant {
+                var inner_i: usize = sp_i +% 1_usize;
+                while inner_i < recorded_spans.len() {
+                    let inner: ChoiceSpan = recorded_spans[inner_i];
+                    let i_start = inner.start_off as usize;
+                    let i_end = inner.end_off as usize;
+                    if i_start >= o_start
+                        and i_end <= o_end
+                        and (i_end -% i_start) < (o_end -% o_start)
+                        and inner.type_hash_lo == outer.type_hash_lo {
+                        scratch.clear();
+                        let cur_slice: &[u8] = best.as_slice();
+                        var p_idx: usize = 0;
+                        while p_idx < o_start and p_idx < cur_slice.len() {
+                            scratch.push(cur_slice[p_idx]);
+                            p_idx += 1;
+                        }
+                        var c_idx: usize = i_start;
+                        while c_idx < i_end and c_idx < cur_slice.len() {
+                            scratch.push(cur_slice[c_idx]);
+                            c_idx += 1;
+                        }
+                        var t_idx: usize = o_end;
+                        while t_idx < cur_slice.len() {
+                            scratch.push(cur_slice[t_idx]);
+                            t_idx += 1;
+                        }
+                        if try_accept_shrink(&mut best, scratch.as_slice(), is_reproducing) {
+                            break;
+                        }
+                    }
+                    inner_i += 1;
+                }
+            }
+            if o_end <= best.len() {
+                scratch.clear();
+                scratch.extend_from_slice(best.as_slice());
+                let sc_mut: &mut [u8] = scratch.as_mut_slice();
+                var z_i: usize = o_start;
+                while z_i < o_end and z_i < sc_mut.len() {
+                    sc_mut[z_i] = 0_u8;
+                    z_i += 1;
+                }
+                _ = try_accept_shrink(&mut best, scratch.as_slice(), is_reproducing);
+            }
+        }
+        sp_i += 1;
+    }
+
+    // Delete individual `ListElem` spans directly before entering iterative fixpoint loop:
+    var le_i: usize = recorded_spans.len();
+    while le_i > 0_usize {
+        le_i -= 1;
+        if (start_time.elapsed().as_nanos() as u64) >= budget_ns {
+            return own best;
+        }
+        if le_i < recorded_spans.len() {
+            let sp: ChoiceSpan = recorded_spans[le_i];
+            let s_off = sp.start_off as usize;
+            let e_off = sp.end_off as usize;
+            if sp.kind == .ListElem and s_off < e_off and e_off <= best.len() {
+                build_deleted_slice(&mut scratch, best.as_slice(), s_off, e_off);
+                _ = try_accept_shrink(&mut best, scratch.as_slice(), is_reproducing);
+            }
+        }
+    }
+
+    var made_progress = true;
+    while made_progress and not best.is_empty() {
+        made_progress = false;
+        if (start_time.elapsed().as_nanos() as u64) >= budget_ns {
+            break;
+        }
+
+        // [2] Pass 2 – Delta-Debugging (`ddmin`) exponential chunk deletion (`M/2, M/4, …, 1`):
+        var gran: usize = if best.len() >= 2_usize => best.len() / 2_usize else 1_usize;
+        while gran >= 1_usize and not best.is_empty() {
+            var pos: usize = 0;
+            while (pos +% gran) <= best.len() {
+                if (start_time.elapsed().as_nanos() as u64) >= budget_ns {
+                    return own best;
+                }
+                build_deleted_slice(&mut scratch, best.as_slice(), pos, pos +% gran);
+                if try_accept_shrink(&mut best, scratch.as_slice(), is_reproducing) {
+                    made_progress = true;
+                    if gran > best.len() and not best.is_empty() {
+                        gran = best.len();
+                    }
+                } else {
+                    pos +%= (if gran > 4_usize => gran / 2_usize else 1_usize);
+                }
+            }
+            if gran == 1_usize {
+                break;
+            }
+            gran /= 2_usize;
+        }
+
+        // [3] Pass 3 – Coupled Length-Header + Payload Deletion (`1 B` & `2 B` BE/LE length prefixes):
+        let del_sizes: [usize; 4] = [8_usize, 4_usize, 2_usize, 1_usize];
+        var ds_i: usize = 0;
+        while ds_i < del_sizes.len() {
+            let del_k: usize = del_sizes[ds_i];
+            var hdr_pos: usize = 0;
+            while (hdr_pos +% 1_usize +% del_k) <= best.len() {
+                if (start_time.elapsed().as_nanos() as u64) >= budget_ns {
+                    return own best;
+                }
+                var accepted_here = false;
+                // [3.a] 1-byte length prefix at `hdr_pos`:
+                var hdr1: u8 = 0;
+                {
+                    let cur_view: &[u8] = best.as_slice();
+                    if hdr_pos < cur_view.len() {
+                        hdr1 = cur_view[hdr_pos];
+                    }
+                }
+                if (hdr1 as usize) >= del_k {
+                    let raw_end1: usize = hdr_pos +% 1_usize +% (hdr1 as usize);
+                    let lim1: usize = if raw_end1 <= best.len() => raw_end1 else best.len();
+                    var del_start1: usize = hdr_pos +% 1_usize;
+                    while (del_start1 +% del_k) <= lim1 {
+                        build_deleted_slice(
+                            &mut scratch,
+                            best.as_slice(),
+                            del_start1,
+                            del_start1 +% del_k,
+                        );
+                        let sc_mut: &mut [u8] = scratch.as_mut_slice();
+                        if hdr_pos < sc_mut.len() {
+                            sc_mut[hdr_pos] = hdr1 -% (del_k as u8);
+                        }
+                        if try_accept_shrink(&mut best, scratch.as_slice(), is_reproducing) {
+                            made_progress = true;
+                            accepted_here = true;
+                            break;
+                        }
+                        del_start1 += 1;
+                    }
+                }
+                if accepted_here {
+                    continue;
+                }
+                // [3.b] 2-byte big-endian and little-endian length prefixes at `hdr_pos..hdr_pos + 2`:
+                if (hdr_pos +% 2_usize +% del_k) <= best.len() {
+                    let hdr_pos1: usize = hdr_pos +% 1_usize;
+                    var b0: u8 = 0;
+                    var b1: u8 = 0;
+                    {
+                        let cur_view: &[u8] = best.as_slice();
+                        if hdr_pos < cur_view.len() and hdr_pos1 < cur_view.len() {
+                            b0 = cur_view[hdr_pos];
+                            b1 = cur_view[hdr_pos1];
+                        }
+                    }
+                    var endian_mode: usize = 0;
+                    while endian_mode < 2_usize and not accepted_here {
+                        let hdr2: usize = if endian_mode == 0_usize {
+                            ((b0 as usize) << 8_usize) | (b1 as usize)
+                        } else {
+                            (b0 as usize) | ((b1 as usize) << 8_usize)
+                        };
+                        if hdr2 >= del_k and hdr2 <= best.len() {
+                            let raw_end2: usize = hdr_pos +% 2_usize +% hdr2;
+                            let lim2: usize = if raw_end2 <= best.len() => raw_end2 else best.len();
+                            let new_hdr2: usize = hdr2 -% del_k;
+                            var del_start2: usize = hdr_pos +% 2_usize;
+                            while (del_start2 +% del_k) <= lim2 {
+                                build_deleted_slice(
+                                    &mut scratch,
+                                    best.as_slice(),
+                                    del_start2,
+                                    del_start2 +% del_k,
+                                );
+                                let sc_mut: &mut [u8] = scratch.as_mut_slice();
+                                if hdr_pos < sc_mut.len() and hdr_pos1 < sc_mut.len() {
+                                    let hi_b = ((new_hdr2 >> 8_usize) & 0xFF_usize) as u8;
+                                    let lo_b = (new_hdr2 & 0xFF_usize) as u8;
+                                    if endian_mode == 0_usize {
+                                        sc_mut[hdr_pos] = hi_b;
+                                        sc_mut[hdr_pos1] = lo_b;
+                                    } else {
+                                        sc_mut[hdr_pos] = lo_b;
+                                        sc_mut[hdr_pos1] = hi_b;
+                                    }
+                                }
+                                if try_accept_shrink(
+                                    &mut best,
+                                    scratch.as_slice(),
+                                    is_reproducing,
+                                ) {
+                                    made_progress = true;
+                                    accepted_here = true;
+                                    break;
+                                }
+                                del_start2 += 1;
+                            }
+                        }
+                        endian_mode += 1;
+                    }
+                    if accepted_here {
+                        continue;
+                    }
+                }
+                hdr_pos += 1;
+            }
+            ds_i += 1;
+        }
+
+        // [4] Pass 4 – Float simplicity-tag stepping & multi-byte UTF-8 → 1-byte ASCII folding:
+        var utf_pos: usize = 0;
+        while utf_pos < best.len() {
+            if (start_time.elapsed().as_nanos() as u64) >= budget_ns {
+                return own best;
+            }
+            var lead: u8 = 0;
+            {
+                let cur_view: &[u8] = best.as_slice();
+                if utf_pos < cur_view.len() {
+                    lead = cur_view[utf_pos];
+                }
+            }
+            let seq_len: usize = if lead >= 0xC2_u8 and lead < 0xE0_u8 => 2_usize
+                else if lead >= 0xE0_u8 and lead < 0xF0_u8 => 3_usize
+                else if lead >= 0xF0_u8 and lead <= 0xF4_u8 => 4_usize
+                else 1_usize;
+            if seq_len > 1_usize and (utf_pos +% seq_len) <= best.len() {
+                scratch.clear();
+                let cur: &[u8] = best.as_slice();
+                var p_i: usize = 0;
+                while p_i < utf_pos and p_i < cur.len() {
+                    scratch.push(cur[p_i]);
+                    p_i += 1;
+                }
+                scratch.push(b'a');
+                var s_i: usize = utf_pos +% seq_len;
+                while s_i < cur.len() {
+                    scratch.push(cur[s_i]);
+                    s_i += 1;
+                }
+                if try_accept_shrink(&mut best, scratch.as_slice(), is_reproducing) {
+                    made_progress = true;
+                    continue;
+                }
+            }
+            if lead > b'0' {
+                let ascii_targets: [u8; 2] = [b'0', b'a'];
+                var at_i: usize = 0;
+                while at_i < ascii_targets.len() {
+                    let cand_ch: u8 = ascii_targets[at_i];
+                    if cand_ch < lead and utf_pos < best.len() {
+                        scratch.clear();
+                        scratch.extend_from_slice(best.as_slice());
+                        let sc_mut: &mut [u8] = scratch.as_mut_slice();
+                        if utf_pos < sc_mut.len() {
+                            sc_mut[utf_pos] = cand_ch;
+                        }
+                        if try_accept_shrink(&mut best, scratch.as_slice(), is_reproducing) {
+                            made_progress = true;
+                            break;
+                        }
+                    }
+                    at_i += 1;
+                }
+            }
+            utf_pos += 1;
+        }
+
+        // [5] Pass 5 – Per-byte shortlex binary search toward `0x00`:
+        var byte_idx: usize = 0;
+        while byte_idx < best.len() {
+            if (start_time.elapsed().as_nanos() as u64) >= budget_ns {
+                return own best;
+            }
+            var cur_byte: u8 = 0;
+            {
+                let cur_view: &[u8] = best.as_slice();
+                if byte_idx < cur_view.len() {
+                    cur_byte = cur_view[byte_idx];
+                }
+            }
+            if cur_byte != 0_u8 {
+                var lo = 0_u8;
+                var hi: u8 = cur_byte;
+                while lo < hi {
+                    let mid: u8 = lo +% ((hi -% lo) / 2_u8);
+                    scratch.clear();
+                    scratch.extend_from_slice(best.as_slice());
+                    let sc_mut: &mut [u8] = scratch.as_mut_slice();
+                    if byte_idx < sc_mut.len() {
+                        sc_mut[byte_idx] = mid;
+                    }
+                    if try_accept_shrink(&mut best, scratch.as_slice(), is_reproducing) {
+                        hi = mid;
+                        made_progress = true;
+                    } else {
+                        lo = mid +% 1_u8;
+                    }
+                }
+            }
+            byte_idx += 1;
+        }
+    }
+    own best
+}
+
+/| Atomically writes a minimized `.cxfuzz` reproducer to `tests/fuzz/corpus/<slug>/crash-<blake3_16hex>.cxfuzz`.
+pub fn save_crash_artifact(
+    target_name: str,
+    minimized: &[u8],
+    /,
+    *,
+    corpus_root: str = "tests/fuzz/corpus",
+): String!cx.fs.FsError {
+    let digest: [u8; 32] = blake3.hash(minimized);
+    var hex16_bytes: [u8; 16] = [0_u8; 16];
+    var i: usize = 0;
+    while i < 8_usize {
+        let byte_v: u8 = digest[i];
+        let hi_nib = (byte_v >> 4_u8) as usize;
+        let lo_nib = (byte_v & 0x0F_u8) as usize;
+        let out_hi: usize = i * 2_usize;
+        let out_lo: usize = out_hi +% 1_usize;
+        if out_hi < hex16_bytes.len() and hi_nib < HEX_DIGITS_LOWER.len() {
+            hex16_bytes[out_hi] = HEX_DIGITS_LOWER[hi_nib];
+        }
+        if out_lo < hex16_bytes.len() and lo_nib < HEX_DIGITS_LOWER.len() {
+            hex16_bytes[out_lo] = HEX_DIGITS_LOWER[lo_nib];
+        }
+        i += 1;
+    }
+    let hex16_str: str = str_from_valid_utf8(&hex16_bytes) orelse "0000000000000000";
+    let slug: String = sanitize_artifact_slug(target_name);
+    let dir_path = String.fmt(f"{corpus_root}/{slug.as_str()}");
+    cx.fs.create_dir_all(dir_path.as_str())?;
+    let artifact_path = String.fmt(f"{dir_path.as_str()}/crash-{hex16_str}.cxfuzz");
+    cx.fs.write_atomic(artifact_path.as_str(), minimized, durability: .CrashSafe)?;
+    .Ok(own artifact_path)
+}

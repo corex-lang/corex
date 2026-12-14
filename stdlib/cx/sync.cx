@@ -6,7 +6,7 @@
 /# Blocking paths carry `@std_cap_boundary(emits: [blocking_sync], …)` for compile-time `@no_block`
 /# verification (`E0322`) and route through `context.reactor` (`SIM_OP_FUTEX`) under `--sim`.
 
-pub use core.atomic.{
+pub use core/atomic.{
     AtomicBool,
     AtomicU32,
     AtomicU64,
@@ -16,14 +16,17 @@ pub use core.atomic.{
     fence,
 };
 
-use core.async.{
+pub use ./sync/futex;
+
+use core/async.{
     IoSubmission,
     Reactor,
     ReactorCtx,
     SIM_OP_FUTEX,
     SIM_UNHANDLED_SENTINEL,
 };
-use cx.time.{Duration, Instant, NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SEC};
+
+use ./time.{Duration, Instant, NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SEC};
 
 // ---------------------------------------- TYPES ----------------------------------------
 /| Typed C-ABI callback overlay matching the first four words of `ReactorVTable`.
@@ -36,7 +39,7 @@ struct FutexReactorSlots {
     /| Unused PRNG byte-fill slot (`word 2`).
     fill_rng: usize,
     /| Optional synchronous/simulated I/O and futex submission callback (`word 3`: `submit_io`).
-    submit_io: (extern "C" fn(*mut opaque, *IoSubmission) -> i64)?,
+    submit_io: (extern "C" fn(*mut opaque, *IoSubmission): i64)?,
 }
 
 /| 4-byte Ulrich Drepper 3-state OS-futex mutual exclusion lock (`0 = UNLOCKED`, `1 = LOCKED`, `2 = CONTENDED`).
@@ -74,7 +77,7 @@ pub struct Once {
 pub struct WaitGroup {
     /| Packed `(has_waiters: u64 << 32) | count: u32` state word.
     packed_state: AtomicU64,
-    /| Monotonic generation futex word incremented on every `1 -> 0` batch completion (`Critique H-01`).
+    /| Monotonic generation futex word incremented on every `1 → 0` batch completion (`Critique H-01`).
     futex_word: AtomicU32,
 }
 
@@ -145,13 +148,13 @@ const WASI_ERRNO_INTR_FUTEX: u16 = 27;
 // -------------------------------------- INTERNALS --------------------------------------
 // -------------------- Reactor Futex Bridge --------------------
 /| Extracts the active `FutexReactorSlots` pointer from `context.reactor` (`null` when unset).
-fn active_futex_reactor_slots() -> *FutexReactorSlots {
+fn active_futex_reactor_slots(): *FutexReactorSlots {
     let reactor_handle: Reactor = context.reactor;
     reactor_handle.vtable as *FutexReactorSlots
 }
 
 /| Extracts the active mutable state pointer from `context.reactor_ctx` (`null` when unset).
-fn active_futex_reactor_ctx() -> *mut opaque {
+fn active_futex_reactor_ctx(): *mut opaque {
     let reactor_ctx: ReactorCtx = context.reactor_ctx;
     reactor_ctx.state
 }
@@ -163,7 +166,7 @@ fn try_submit_sim_futex(
     op_flags: u8,
     timeout_ns: u64,
     /,
-) -> i64 {
+): i64 {
     let slots_ptr: *FutexReactorSlots = active_futex_reactor_slots();
     if slots_ptr.is_null() {
         return SIM_UNHANDLED_SENTINEL;
@@ -199,7 +202,7 @@ fn try_submit_sim_futex(
     indirect_opaque,
 ],)
 @no_alloc @no_panic
-fn futex_wait_impl(addr: &AtomicU32, expected: u32, /) {
+pub(super) fn futex_wait_impl(addr: &AtomicU32, expected: u32, /) {
     let uaddr = (&raw addr.*) as *u32;
     if try_submit_sim_futex(uaddr, expected, FUTEX_SIM_WAIT, u64.MAX) != SIM_UNHANDLED_SENTINEL {
         return;
@@ -221,7 +224,7 @@ fn futex_wait_impl(addr: &AtomicU32, expected: u32, /) {
     indirect_opaque,
 ],)
 @no_alloc @no_panic
-fn futex_wait_timeout_impl(addr: &AtomicU32, expected: u32, timeout: Duration, /) -> bool {
+pub(super) fn futex_wait_timeout_impl(addr: &AtomicU32, expected: u32, timeout: Duration, /): bool {
     let uaddr = (&raw addr.*) as *u32;
     let sim_rc: i64 = try_submit_sim_futex(
         uaddr,
@@ -244,7 +247,7 @@ fn futex_wait_timeout_impl(addr: &AtomicU32, expected: u32, timeout: Duration, /
 /| Routes a single-waiter 32-bit futex wake through `context.reactor` (`--sim`) or the host OS kernel.
 @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync, indirect_opaque])
 @inline @no_alloc @no_panic @no_block
-fn futex_wake_one_impl(addr: &AtomicU32, /) {
+pub(super) fn futex_wake_one_impl(addr: &AtomicU32, /) {
     let uaddr = (&raw addr.*) as *u32;
     if try_submit_sim_futex(uaddr, 0_u32, FUTEX_SIM_WAKE_ONE, 0_u64) != SIM_UNHANDLED_SENTINEL {
         return;
@@ -255,7 +258,7 @@ fn futex_wake_one_impl(addr: &AtomicU32, /) {
 /| Routes a broadcast 32-bit futex wake through `context.reactor` (`--sim`) or the host OS kernel.
 @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync, indirect_opaque])
 @inline @no_alloc @no_panic @no_block
-fn futex_wake_all_impl(addr: &AtomicU32, /) {
+pub(super) fn futex_wake_all_impl(addr: &AtomicU32, /) {
     let uaddr = (&raw addr.*) as *u32;
     if try_submit_sim_futex(uaddr, 0_u32, FUTEX_SIM_WAKE_ALL, 0_u64) != SIM_UNHANDLED_SENTINEL {
         return;
@@ -335,7 +338,7 @@ fn host_futex_wait_unbounded(uaddr: *u32, expected: u32, /) {
 
 /| Parks on Linux `FUTEX_WAIT_PRIVATE` up to relative `timeout`, returning `false` on `ETIMEDOUT`.
 @cfg(target.os == "linux")
-fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration, /) -> bool {
+fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration, /): bool {
     let raw_ns: u64 = timeout.as_nanos();
     let rel_ts = core.sys.linux.PosixTimespec {
         tv_sec: (raw_ns / NANOS_PER_SEC) as i64,
@@ -366,7 +369,7 @@ fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration,
 
 /| Parks on Darwin `__ulock_wait` in `u32` microsecond chunks up to `timeout`, returning `false` on timeout.
 @cfg(target.os == "macos")
-fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration, /) -> bool {
+fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration, /): bool {
     let ulock_op: u32 = core.sys.macos.UL_COMPARE_AND_WAIT
         | core.sys.macos.ULF_NO_ERRNO
         | core.sys.macos.ULF_WAIT_WORKQ_DATA_CONTENTION;
@@ -407,7 +410,7 @@ fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration,
 
 /| Parks on Win32 `WaitOnAddress` in `<= 0xFFFF_FFFE ms` chunks up to `timeout`, returning `false` on timeout.
 @cfg(target.os == "windows")
-fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration, /) -> bool {
+fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration, /): bool {
     let expected_copy: u32 = expected;
     let deadline: Instant = Instant.now().saturating_add(timeout);
     var remaining: Duration = timeout;
@@ -449,7 +452,7 @@ fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration,
 
 /| Sleeps up to `timeout` on `wasm32-wasi` when `*uaddr == expected`, returning `false` on timeout.
 @cfg(target.os == "wasi")
-fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration, /) -> bool {
+fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration, /): bool {
     if unsafe {
         @atomic_load(uaddr, 2_u8)
     }
@@ -503,7 +506,7 @@ fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration,
 
 /| Checks `*uaddr != expected` on freestanding targets lacking a host timer.
 @cfg(target.os == "freestanding")
-fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration, /) -> bool {
+fn has_futex_woken_before_timeout(uaddr: *u32, expected: u32, timeout: Duration, /): bool {
     _ = timeout;
     unsafe {
         @atomic_load(uaddr, 2_u8)
@@ -606,7 +609,7 @@ fn host_futex_wake_all(uaddr: *u32, /) {
 // ----------------- Host Hardware Concurrency ------------------
 /| Queries `sysconf(_SC_NPROCESSORS_ONLN)` on Linux, clamping invalid/zero results to `>= 1`.
 @cfg(target.os == "linux")
-fn host_hardware_concurrency() -> u32 {
+fn host_hardware_concurrency(): u32 {
     let raw_cpus: isize = unsafe {
         core.sys.linux.linux_sysconf(core.sys.linux.SC_NPROCESSORS_ONLN)
     };
@@ -621,7 +624,7 @@ fn host_hardware_concurrency() -> u32 {
 
 /| Queries `sysconf(_SC_NPROCESSORS_ONLN)` on macOS, clamping invalid/zero results to `>= 1`.
 @cfg(target.os == "macos")
-fn host_hardware_concurrency() -> u32 {
+fn host_hardware_concurrency(): u32 {
     let raw_cpus: isize = unsafe {
         core.sys.macos.darwin_sysconf(core.sys.macos.SC_NPROCESSORS_ONLN)
     };
@@ -636,7 +639,7 @@ fn host_hardware_concurrency() -> u32 {
 
 /| Queries `GetSystemInfo` (`dwNumberOfProcessors`) on Windows, clamping zero results to `>= 1`.
 @cfg(target.os == "windows")
-fn host_hardware_concurrency() -> u32 {
+fn host_hardware_concurrency(): u32 {
     var sys_info = @default_init[core.sys.windows.Win32SystemInfo]();
     unsafe {
         core.sys.windows.win32_get_system_info(&raw mut sys_info);
@@ -646,42 +649,13 @@ fn host_hardware_concurrency() -> u32 {
 
 /| Returns `1` logical processor on single-threaded `wasm32-wasi`.
 @cfg(target.os == "wasi")
-fn host_hardware_concurrency() -> u32 = 1_u32;
+fn host_hardware_concurrency(): u32 => 1_u32;
 
 /| Returns `1` logical processor on freestanding targets.
 @cfg(target.os == "freestanding")
-fn host_hardware_concurrency() -> u32 = 1_u32;
+fn host_hardware_concurrency(): u32 => 1_u32;
 
 // ------------------------------------- PUBLIC API --------------------------------------
-/| Low-level OS and `SimReactor` 32-bit futex park/wake primitives (`STD-03` §2.3).
-pub mod futex {
-    /| Atomically parks the calling thread while `addr` holds `expected` (`E0322` inside `@no_block`).
-    @std_cap_boundary(emits: [blocking_sync], clears: [ffi, unsafe_op]) @no_alloc @no_panic
-    pub fn wait(addr: &AtomicU32, expected: u32, /) {
-        futex_wait_impl(addr, expected);
-    }
-
-    /| Atomically parks while `addr` holds `expected` up to `timeout`, returning `false` on timeout.
-    @expect(bool-predicate-naming, reason: "interior-mutable timed wait returns false on timeout")
-    @std_cap_boundary(emits: [blocking_sync], clears: [ffi, unsafe_op])
-    @no_alloc @no_panic
-    pub fn wait_timeout(addr: &AtomicU32, expected: u32, timeout: Duration, /) -> bool {
-        futex_wait_timeout_impl(addr, expected, timeout)
-    }
-
-    /| Wakes up to one thread parked in `futex.wait` / `futex.wait_timeout` on `addr`.
-    @std_cap_boundary(clears: [ffi, unsafe_op]) @inline @no_alloc @no_panic @no_block
-    pub fn wake_one(addr: &AtomicU32, /) {
-        futex_wake_one_impl(addr);
-    }
-
-    /| Wakes all threads parked in `futex.wait` / `futex.wait_timeout` on `addr`.
-    @std_cap_boundary(clears: [ffi, unsafe_op]) @inline @no_alloc @no_panic @no_block
-    pub fn wake_all(addr: &AtomicU32, /) {
-        futex_wake_all_impl(addr);
-    }
-}
-
 /| Emits a low-power speculative spin-wait hint for bounded contention loops.
 @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic @no_block
 pub fn spin_loop_hint() {
@@ -693,7 +667,7 @@ pub fn spin_loop_hint() {
 /| Returns the number of online logical processors available to the process (`>= 1`).
 @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
 @no_alloc @no_panic @no_block
-pub fn hardware_concurrency() -> u32 {
+pub fn hardware_concurrency(): u32 {
     host_hardware_concurrency()
 }
 
@@ -701,11 +675,11 @@ pub fn hardware_concurrency() -> u32 {
 impl Mutex {
     /| Constructs an unlocked 4-byte `Mutex`.
     @no_alloc @no_panic @no_block
-    pub fn new() -> Mutex = Mutex { state: AtomicU32.new(MUTEX_UNLOCKED) };
+    pub fn new(): Mutex => Mutex { state: AtomicU32.new(MUTEX_UNLOCKED) };
 
     /| Attempts to acquire `self` without blocking, returning `true` on success.
     @inline @no_alloc @no_panic @no_block
-    pub fn try_lock(&self) -> bool {
+    pub fn try_lock(&self): bool {
         self.state.compare_exchange(
             MUTEX_UNLOCKED,
             MUTEX_LOCKED,
@@ -750,7 +724,7 @@ impl Mutex {
     }
 
     /| Executes `body` under `self`, guaranteeing `self.unlock()` on normal return and unwind.
-    pub fn with_lock[R](&self, body: || -> R, /) -> R {
+    pub fn with_lock[R](&self, body: ||: R, /): R {
         self.lock();
         defer self.unlock();
         body()
@@ -768,14 +742,14 @@ impl AutoDrop for Mutex {
 impl Default for Mutex {
     /| Returns an unlocked `Mutex`.
     @no_alloc @no_panic
-    pub fn default() -> Mutex = Mutex.new();
+    pub fn default(): Mutex => Mutex.new();
 }
 
 // --------------------------- RwLock ---------------------------
 impl RwLock {
     /| Constructs an unlocked 8-byte `RwLock`.
     @no_alloc @no_panic @no_block
-    pub fn new() -> RwLock {
+    pub fn new(): RwLock {
         RwLock {
             state: AtomicU32.new(0_u32),
             writer_wake_seq: AtomicU32.new(0_u32),
@@ -784,7 +758,7 @@ impl RwLock {
 
     /| Attempts to acquire a shared read lock without blocking (failing when writers hold or await `self`).
     @no_alloc @no_panic @no_block
-    pub fn try_read_lock(&self) -> bool {
+    pub fn try_read_lock(&self): bool {
         var cur_state: u32 = self.state.load(order: .Relaxed);
         loop {
             let readers: u32 = cur_state & RW_READER_MASK;
@@ -857,7 +831,7 @@ impl RwLock {
 
     /| Attempts to acquire an exclusive write lock without blocking.
     @inline @no_alloc @no_panic @no_block
-    pub fn try_write_lock(&self) -> bool {
+    pub fn try_write_lock(&self): bool {
         self.state.compare_exchange(
             0_u32,
             RW_WRITE_LOCKED,
@@ -939,14 +913,14 @@ impl RwLock {
     }
 
     /| Executes `body` under a shared read lock, guaranteeing `self.read_unlock()` on exit.
-    pub fn with_read[R](&self, body: || -> R, /) -> R {
+    pub fn with_read[R](&self, body: ||: R, /): R {
         self.read_lock();
         defer self.read_unlock();
         body()
     }
 
     /| Executes `body` under an exclusive write lock, guaranteeing `self.write_unlock()` on exit.
-    pub fn with_write[R](&self, body: || -> R, /) -> R {
+    pub fn with_write[R](&self, body: ||: R, /): R {
         self.write_lock();
         defer self.write_unlock();
         body()
@@ -964,14 +938,14 @@ impl AutoDrop for RwLock {
 impl Default for RwLock {
     /| Returns an unlocked `RwLock`.
     @no_alloc @no_panic
-    pub fn default() -> RwLock = RwLock.new();
+    pub fn default(): RwLock => RwLock.new();
 }
 
 // -------------------------- Condvar ---------------------------
 impl Condvar {
     /| Constructs a fresh 4-byte `Condvar`.
     @no_alloc @no_panic @no_block
-    pub fn new() -> Condvar = Condvar { seq: AtomicU32.new(0_u32) };
+    pub fn new(): Condvar => Condvar { seq: AtomicU32.new(0_u32) };
 
     /| Atomically unlocks `mutex`, parks until notified, and re-acquires `mutex` before returning.
     @std_cap_boundary(emits: [blocking_sync]) @no_alloc @no_panic
@@ -986,7 +960,7 @@ impl Condvar {
     @expect(bool-predicate-naming, reason: "interior-mutable timed wait returns false on timeout")
     @std_cap_boundary(emits: [blocking_sync])
     @no_alloc @no_panic
-    pub fn wait_timeout(&self, mutex: &Mutex, timeout: Duration, /) -> bool {
+    pub fn wait_timeout(&self, mutex: &Mutex, timeout: Duration, /): bool {
         let observed_seq: u32 = self.seq.load(order: .Acquire);
         mutex.unlock();
         defer mutex.lock();
@@ -1019,20 +993,20 @@ impl AutoDrop for Condvar {
 impl Default for Condvar {
     /| Returns a fresh `Condvar`.
     @no_alloc @no_panic
-    pub fn default() -> Condvar = Condvar.new();
+    pub fn default(): Condvar => Condvar.new();
 }
 
 // ---------------------------- Once ----------------------------
 impl Once {
     /| Constructs an incomplete 4-byte `Once` gate.
     @no_alloc @no_panic @no_block
-    pub fn new() -> Once = Once { state: AtomicU32.new(ONCE_INCOMPLETE) };
+    pub fn new(): Once => Once { state: AtomicU32.new(ONCE_INCOMPLETE) };
 
     /| Returns `true` once a `call_once` initializer has completed normally on `self`.
     @no_alloc @no_panic @no_block
-    pub fn is_completed(&self) -> bool = self.state.load(order: .Acquire) == ONCE_COMPLETE;
+    pub fn is_completed(&self): bool => self.state.load(order: .Acquire) == ONCE_COMPLETE;
 
-    /| Executes `init_fn` at most once; resets `1 -> 0` and wakes waiters if `init_fn` unwinds.
+    /| Executes `init_fn` at most once; resets `1 → 0` and wakes waiters if `init_fn` unwinds.
     @std_cap_boundary(emits: [blocking_sync])
     pub fn call_once(&self, init_fn: ||, /) {
         if self.is_completed() {
@@ -1079,14 +1053,14 @@ impl AutoDrop for Once {
 impl Default for Once {
     /| Returns an incomplete `Once` gate.
     @no_alloc @no_panic
-    pub fn default() -> Once = Once.new();
+    pub fn default(): Once => Once.new();
 }
 
 // ------------------------- WaitGroup --------------------------
 impl WaitGroup {
     /| Constructs an empty `WaitGroup` with count `0`.
     @no_alloc @no_panic @no_block
-    pub fn new() -> WaitGroup {
+    pub fn new(): WaitGroup {
         WaitGroup {
             packed_state: AtomicU64.new(0_u64),
             futex_word: AtomicU32.new(0_u32),
@@ -1186,7 +1160,7 @@ impl AutoDrop for WaitGroup {
 impl Default for WaitGroup {
     /| Returns an empty `WaitGroup`.
     @no_alloc @no_panic
-    pub fn default() -> WaitGroup = WaitGroup.new();
+    pub fn default(): WaitGroup => WaitGroup.new();
 }
 
 // ---------------------------------------- TESTS ----------------------------------------
@@ -1208,7 +1182,7 @@ test "Mutex, RwLock, Condvar, Once, WaitGroup, and hardware_concurrency invarian
     mutex.unlock();
 
     var counter: i32 = 0;
-    let computed: i32 = mutex.with_lock(|| -> i32 {
+    let computed: i32 = mutex.with_lock(||: i32 {
         counter += 21;
         counter * 2
     });
@@ -1223,16 +1197,13 @@ test "Mutex, RwLock, Condvar, Once, WaitGroup, and hardware_concurrency invarian
     rw.read_unlock();
     rw.read_unlock();
 
-    let write_res: i32 = rw.with_write(|| -> i32 {
+    let write_res: i32 = rw.with_write(||: i32 {
         assert(not rw.try_read_lock());
         99
     });
     assert(write_res == 99);
     assert(
-        rw.with_read(|| -> i32 {
-            7
-        })
-            == 7,
+        rw.with_read(||: i32 => 7) == 7,
     );
 
     let cond = Condvar.new();

@@ -107,13 +107,13 @@ const SYNTHETIC_PREAMBLE_32_LOC =
     "    pub count: i32,\n" ++
     "}\n" ++
     "\n" ++
-    "/| Generic `Number` pipeline helper exercising `D5` monomorphization and `R1` inlining.\n" ++
-    "pub fn pipe_boost(val: Number, factor: Number) -> Number {\n" ++
+    "/| Generic `Number` helper exercising `D5` monomorphization and `R1` inlining.\n" ++
+    "pub fn pipe_boost(val: Number, factor: Number): Number {\n" ++
     "    return val * factor + val;\n" ++
     "}\n" ++
     "\n" ++
     "/| Fallible helper exercising `T!E` `?` propagation and `catch` fallback.\n" ++
-    "pub fn lift_seed(val: i32) -> i32!u32 {\n" ++
+    "pub fn lift_seed(val: i32): i32!u32 {\n" ++
     "    if val < 0 {\n" ++
     "        return .Err(1);\n" ++
     "    }\n" ++
@@ -136,15 +136,15 @@ const SYNTHETIC_PREAMBLE_32_LOC =
 
 /// Representative 16-line `.cx` worker function repeated 126 times (`2 + 126 = 128` functions, `2,048` LOC).
 const SYNTHETIC_WORKER_16_LOC =
-    "/| Evaluates pipelines, `?`/`catch`, `match`, `for` loops, structs, and `defer`.\n" ++
-    "pub fn eval_phase5_work000(seed_val: i32, flag_byte: u8) -> i32!u32 {\n" ++
+    "/| Evaluates nested calls, `?`/`catch`, `match`, `for` loops, structs, and `defer`.\n" ++
+    "pub fn eval_phase5_work000(seed_val: i32, flag_byte: u8): i32!u32 {\n" ++
     "    var cleanup_acc: i32 = 0;\n" ++
     "    defer { cleanup_acc += 1; }\n" ++
-    "    let checked: i32 = lift_seed(seed_val |> pipe_boost(2))? + (lift_seed(seed_val) catch 5);\n" ++
+    "    let checked: i32 = lift_seed(pipe_boost(seed_val, 2))? + (lift_seed(seed_val) catch 5);\n" ++
     "    var pair = FramePair { sum: checked, count: 0 };\n" ++
     "    for step_idx in 0..4 {\n" ++
-    "        pair.sum = pair.sum + step_idx;\n" ++
-    "        pair.count = pair.count + 1;\n" ++
+    "        pair.sum += step_idx;\n" ++
+    "        pair.count += 1;\n" ++
     "    }\n" ++
     "    let bonus: i32 = match flag_byte {\n" ++
     "        0..=127 => 10,\n" ++
@@ -162,7 +162,7 @@ const SYNTHETIC_PHASE5_MODULE_64K: [SYNTHETIC_MODULE_LEN]u8 = blk: {
     var buf: [SYNTHETIC_MODULE_LEN]u8 = undefined;
     @memcpy(buf[0..SYNTHETIC_PREAMBLE_32_LOC.len], SYNTHETIC_PREAMBLE_32_LOC);
 
-    const worker_prefix_len = ("/| Evaluates pipelines, `?`/`catch`, `match`, `for` loops, structs, and `defer`.\n" ++
+    const worker_prefix_len = ("/| Evaluates nested calls, `?`/`catch`, `match`, `for` loops, structs, and `defer`.\n" ++
         "pub fn eval_phase5_work").len;
 
     var i: usize = 0;
@@ -179,10 +179,10 @@ const SYNTHETIC_PHASE5_MODULE_64K: [SYNTHETIC_MODULE_LEN]u8 = blk: {
 
 /// Pure contextless `.cx` kernel used for `MirVm.evalBody` + `Wyhash(0)` memoization benchmarking.
 const VM_MEMO_KERNEL_SRC =
-    "pub fn pure_inner_mix(val: i64, round_idx: i64) -> i64 {\n" ++
+    "pub fn pure_inner_mix(val: i64, round_idx: i64): i64 {\n" ++
     "    return (val * 13 + round_idx * 7) ^ (val >> 1);\n" ++
     "}\n" ++
-    "pub fn eval_memo_kernel(seed_val: i64) -> i64 {\n" ++
+    "pub fn eval_memo_kernel(seed_val: i64): i64 {\n" ++
     "    var acc: i64 = seed_val + 1;\n" ++
     "    var step: i64 = 0;\n" ++
     "    while step < 8 {\n" ++

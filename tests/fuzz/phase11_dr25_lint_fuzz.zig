@@ -36,7 +36,7 @@ const GLOB_FUZZ_ITERATIONS: usize = 240;
 
 /// Baseline `.cx` snippets covering lexical, CST, `TypeChecker`, and `MIR` lint sites.
 const SEED_CX_PROGRAMS = [_][]const u8{
-    \\pub fn compute_mask(seed: u32) -> u32 {
+    \\pub fn compute_mask(seed: u32): u32 {
     \\    let mask: u32 = 0xdead_beef_u32;
     \\    let big = 1000000_u32;
     \\    return seed ^ mask ^ big;
@@ -47,14 +47,14 @@ const SEED_CX_PROGRAMS = [_][]const u8{
     \\    pub y: i32,
     \\}
     \\
-    \\pub fn make_point(x: i32, flag: bool) -> Point {
+    \\pub fn make_point(x: i32, flag: bool): Point {
     \\    ;
     \\    var y = if flag => 10 else 20;
     \\    Point { x: x, y }
     \\}
     ++ "\n",
     \\/| Computes discounted total.
-    \\pub fn calc_total(maybe_v: i32?, cond_a: bool, cond_b: bool) -> i32 {
+    \\pub fn calc_total(maybe_v: i32?, cond_a: bool, cond_b: bool): i32 {
     \\    var acc = 0;
     \\    if cond_a {
     \\        if cond_b {
@@ -74,12 +74,12 @@ const SEED_CX_PROGRAMS = [_][]const u8{
     \\    pub id: u32,
     \\}
     \\
-    \\fn tag_value(item: &Tag4) -> u32 {
+    \\fn tag_value(item: &Tag4): u32 {
     \\    let cloned = item.clone();
     \\    cloned.id
     \\}
     \\
-    \\pub fn run_tag(item: Tag4, c: u32) -> u32 {
+    \\pub fn run_tag(item: Tag4, c: u32): u32 {
     \\    let _msg = f"static_label";
     \\    let _raw = r#"plain_raw"#;
     \\    tag_value(&item) + c
@@ -291,12 +291,13 @@ test "test_fuzz_dr25_suppression_glob_and_fixer_no_panic" {
         try db.setPackageLintFilterConfig(.root, "D:/ws", .{}, null);
 
         if (random.uintLessThan(u8, 5) == 0) {
-            const r_a: RuleId = @fromBackingInt(@intCast(random.uintLessThan(u8, 44)));
-            const r_b: RuleId = @fromBackingInt(@intCast(random.uintLessThan(u8, 44)));
+            const catalog = &corex.diagnostic.DIAGNOSTIC_LINT_CATALOG;
+            const rule_a: RuleId = catalog[random.uintLessThan(usize, catalog.len)].rule_id;
+            const rule_b: RuleId = catalog[random.uintLessThan(usize, catalog.len)].rule_id;
             db.setCliLintFilter(.{
                 .has_only = random.boolean(),
-                .only_mask = r_a.bit() | r_b.bit(),
-                .disable_mask = if (random.boolean()) r_b.bit() else 0,
+                .only_mask = rule_a.bit() | rule_b.bit(),
+                .disable_mask = if (random.boolean()) rule_b.bit() else 0,
             });
         }
 
@@ -304,7 +305,7 @@ test "test_fuzz_dr25_suppression_glob_and_fixer_no_panic" {
         const had_baseline_errors = pre_sink.hasErrors();
         for (pre_sink.asSlice()) |diag_item| {
             if (diag_item.code.asLintRuleId() != null) {
-                // Every built-in lint rule (`0..43`) MUST emit `Severity.warning`, never `.err`!
+                // Every built-in lint rule (`RuleId.COUNT == 49`) MUST emit `Severity.warning`, never `.err`:
                 try std.testing.expectEqual(Severity.warning, diag_item.severity);
             }
         }

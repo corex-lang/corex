@@ -23,6 +23,7 @@ const codegen_abi = @import("codegen_abi.zig");
 const unicode_confusables = @import("unicode_confusables.zig");
 const lint_filter = @import("lint_filter.zig");
 const type_system = @import("type_system.zig");
+const pkg_manifest = @import("pkg_manifest.zig");
 
 const FileId = mem_foundation.FileId;
 const Span = mem_foundation.Span;
@@ -1648,6 +1649,18 @@ const HEADER_ATTR_MAP = std.StaticStringMap(HeaderAttrKind).initComptime(.{
 /// Virtual `SymbolIndex` sentinel for the built-in `@expect` attribute schema (`DR-25`, zero `SymbolIndex` shift).
 const BUILTIN_EXPECT_ATTR_SYM_IDX: SymbolIndex = SymbolIndex.fromInt(std.math.maxInt(u32) - 1);
 
+/// Maximum fixed-point iteration and hop depth for `[Vis] use` re-export chains (`DR-30` §2.3, `E0024`).
+pub const MAX_REEXPORT_DEPTH: usize = 32;
+
+/// $O(1)$ static set of public `cx/<subsys>` namespaces overlaid directly onto `core/<subsys>.cx` (`ADR-30B`).
+pub const CX_KERNEL_OVERLAY_SEGMENTS = std.StaticStringMap(void).initComptime(.{
+    .{ "atomic", {} },
+    .{ "ffi", {} },
+    .{ "runtime", {} },
+    .{ "simd", {} },
+    .{ "sys", {} },
+});
+
 /// Static `SymbolRecord` returned for `BUILTIN_EXPECT_ATTR_SYM_IDX` during `TypeChecker` `@expect(…)` validation.
 const BUILTIN_EXPECT_ATTR_RECORD: SymbolRecord = .{
     .name = .empty,
@@ -1852,6 +1865,192 @@ pub inline fn classifyTokenNamespace(kind: TokenKind) Namespace {
     };
 }
 
+/// Returns `true` when `kind` is a `.use_symbol_tree` or `.use_tree` CST container.
+pub inline fn isUseSymbolTreeKind(kind: CstNodeKind) bool {
+    return kind == .use_symbol_tree or kind == .use_tree;
+}
+
+/// Computes the `DR-30` logical module stem (`""` for package root `lib.cx`/`main.cx`, else `"a/b"` without `".cx"`).
+pub fn computeModStemFromRelPath(raw_mod_rel: []const u8) []const u8 {
+    var rel_view = std.mem.trimStart(u8, raw_mod_rel, "/\\");
+    while (std.mem.startsWith(u8, rel_view, "./")) {
+        rel_view = rel_view[2..];
+    }
+    if (std.mem.startsWith(u8, rel_view, "src/")) {
+        rel_view = rel_view[4..];
+    } else if (std.mem.startsWith(u8, rel_view, "stdlib/cx/")) {
+        rel_view = rel_view["stdlib/cx/".len..];
+    } else if (std.mem.startsWith(u8, rel_view, "core/")) {
+        rel_view = rel_view["core/".len..];
+    }
+    if (std.mem.eql(u8, rel_view, "lib.cx") or
+        std.mem.eql(u8, rel_view, "main.cx") or
+        std.mem.eql(u8, rel_view, "root.cx") or
+        std.mem.eql(u8, rel_view, "mod.cx"))
+    {
+        return "";
+    }
+    if (std.mem.endsWith(u8, rel_view, ".cx")) {
+        return rel_view[0 .. rel_view.len - 3];
+    }
+    return rel_view;
+}
+
+/// Computes the parent subtree prefix (`superPrefix`) of `def_stem` (`""` when at package top level).
+pub fn computeSuperPrefix(def_stem: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, def_stem, '/')) |slash_pos| {
+        return def_stem[0..slash_pos];
+    }
+    return "";
+}
+
+/// Evaluates whether `caller_stem` resides inside the module subtree rooted at `prefix` (`ADR-30C`).
+pub fn isModuleStemPrefix(prefix: []const u8, caller_stem: []const u8) bool {
+    if (prefix.len == 0) return true;
+    return std.mem.startsWith(u8, caller_stem, prefix) and
+        (caller_stem.len == prefix.len or caller_stem[prefix.len] == '/');
+}
+
+/// Returns the owning directory prefix if `target_stem` contains an `"internal"` path segment, or `null` if unjailed.
+pub fn findInternalJailOwnerPrefix(target_stem: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, target_stem, "internal") or std.mem.startsWith(u8, target_stem, "internal/")) {
+        return "";
+    }
+    var scan_offset: usize = 0;
+    while (scan_offset < target_stem.len) {
+        const rel_hit = std.mem.indexOfPos(u8, target_stem, scan_offset, "/internal") orelse break;
+        const after_pos = rel_hit + "/internal".len;
+        if (after_pos == target_stem.len or target_stem[after_pos] == '/') {
+            return target_stem[0..rel_hit];
+        }
+        scan_offset = rel_hit + 1;
+    }
+    return null;
+}
+
+/// Packs `(caller_fid, use_item_cst)` into a 64-bit lookup key for `SymbolTable.use_spec_target_files`.
+pub inline fn packUseSpecTargetKey(caller_fid: FileId, use_item_cst: CstNodeIndex) u64 {
+    return (@as(u64, caller_fid.asInt()) << 32) | @as(u64, use_item_cst.asInt());
+}
+
+/// Extracts a zero-allocation `HeaderUseSpecView` from a `.use_item` CST node (`DR-30` §1.2).
+pub fn extractHeaderUseSpecView(
+    source: []const u8,
+    file_id: FileId,
+    token_buffer: *const TokenBuffer,
+    cst_arena: *const LosslessCstArena,
+    use_item_cst: CstNodeIndex,
+) ?HeaderUseSpecView {
+    if (use_item_cst.isNone() or use_item_cst.asInt() >= cst_arena.countNodes()) return null;
+    const root_idx: usize = use_item_cst.asInt();
+    const root_rec = cst_arena.getNode(use_item_cst);
+    if (root_rec.kind != .use_item) return null;
+    const end_idx: usize = @min(
+        root_idx + @max(@as(usize, root_rec.subtree_size), 1),
+        cst_arena.countNodes(),
+    );
+    const tok_count = token_buffer.countTokens();
+
+    const header_meta = extractItemHeaderMetadata(source, token_buffer, cst_arena, use_item_cst, .none);
+    var view = HeaderUseSpecView{
+        .source = source,
+        .token_buffer = token_buffer,
+        .use_item_cst = use_item_cst,
+        .decl_span = computeCstSubtreeTokenSpan(file_id, token_buffer, cst_arena, use_item_cst),
+        .visibility = header_meta.visibility,
+        .has_cfg_attr = header_meta.has_cfg_attr,
+    };
+
+    var has_seen_mod_spec = false;
+    var is_awaiting_mod_alias = false;
+    var cursor: usize = root_idx + 1;
+    while (cursor < end_idx) {
+        const sub_id = CstNodeIndex.fromInt(@intCast(cursor));
+        const sub = cst_arena.getNode(sub_id);
+        const step_size: usize = @max(@as(usize, sub.subtree_size), 1);
+
+        if (sub.kind == .attribute or sub.kind == .visibility_modifier or sub.kind == .use_introducer) {
+            cursor += step_size;
+            continue;
+        }
+        if (sub.kind == .use_module_spec) {
+            has_seen_mod_spec = true;
+            view.module_spec_cst = sub_id;
+            view.spec_span = computeCstSubtreeTokenSpan(file_id, token_buffer, cst_arena, sub_id);
+
+            const spec_end = @min(cursor + step_size, end_idx);
+            var spec_cur = cursor + 1;
+            var has_seen_segment = false;
+            while (spec_cur < spec_end) : (spec_cur += 1) {
+                const leaf = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(spec_cur)));
+                if (leaf.subtree_size > 1 or leaf.flags.is_missing_or_injected or
+                    leaf.token.isNone() or leaf.token.asInt() >= tok_count)
+                {
+                    continue;
+                }
+                const tok_kind = token_buffer.getToken(leaf.token).kind;
+                if (!has_seen_segment and tok_kind == .dot and view.up_hops == 0) {
+                    view.kind = .relative_current;
+                } else if (!has_seen_segment and tok_kind == .dotdot) {
+                    view.kind = .relative_parent;
+                    view.up_hops +|= 1;
+                } else if (!has_seen_segment and tok_kind == .string_lit) {
+                    view.kind = .inline_package_string;
+                    view.string_spec_token = leaf.token;
+                    const raw_str = extractTokenSlice(source, token_buffer, leaf.token);
+                    if (raw_str.len >= 2 and raw_str[0] == '"' and raw_str[raw_str.len - 1] == '"') {
+                        view.unquoted_string_spec = raw_str[1 .. raw_str.len - 1];
+                    }
+                    has_seen_segment = true;
+                } else if (tok_kind == .slash) {
+                    continue;
+                } else if (isIdentifierToken(tok_kind) or isModuleSegmentExtraToken(tok_kind)) {
+                    has_seen_segment = true;
+                    if (view.segment_count < view.segments.len) {
+                        view.segments[view.segment_count] = leaf.token;
+                        view.segment_count += 1;
+                    }
+                }
+            }
+            cursor = spec_end;
+            continue;
+        }
+        if (isUseSymbolTreeKind(sub.kind) or sub.kind == .use_module_spec) {
+            if (!has_seen_mod_spec) {
+                // Unmigrated or recovery `.use_tree` fallback:
+                view.module_spec_cst = sub_id;
+                view.symbol_tree_cst = sub_id;
+                view.spec_span = computeCstSubtreeTokenSpan(file_id, token_buffer, cst_arena, sub_id);
+                view.is_legacy_use_tree = true;
+                return view;
+            }
+            view.symbol_tree_cst = sub_id;
+            cursor += step_size;
+            continue;
+        }
+        if (sub.subtree_size <= 1 and !sub.flags.is_missing_or_injected and
+            !sub.token.isNone() and sub.token.asInt() < tok_count)
+        {
+            const tok_kind = token_buffer.getToken(sub.token).kind;
+            if (has_seen_mod_spec and view.symbol_tree_cst.isNone()) {
+                if (tok_kind == .kw_as) {
+                    is_awaiting_mod_alias = true;
+                } else if (is_awaiting_mod_alias and
+                    (isIdentifierToken(tok_kind) or tok_kind == .underscore or isModuleSegmentExtraToken(tok_kind)))
+                {
+                    view.mod_alias_token = sub.token;
+                    is_awaiting_mod_alias = false;
+                } else if (tok_kind == .dot or tok_kind == .semi) {
+                    is_awaiting_mod_alias = false;
+                }
+            }
+        }
+        cursor += 1;
+    }
+    if (!has_seen_mod_spec) return null;
+    return view;
+}
+
 // ------- Bounded Levenshtein & Jaro-Winkler Typo Engine -------
 
 /// Computes the Damerau-Levenshtein edit distance between `query` and `candidate` using a 130-byte stack row.
@@ -1934,7 +2133,7 @@ pub fn extractTestOrBenchDescriptionSlice(
             if (!is_leaf or node.flags.is_missing_or_injected or node.token.isNone()) continue;
             if (node.token.asInt() >= token_buffer.countTokens()) continue;
             const tok_kind = token_buffer.getToken(node.token).kind;
-            if (tok_kind == .lbrace or tok_kind == .lparen or tok_kind == .arrow) break;
+            if (tok_kind == .lbrace or tok_kind == .lparen or tok_kind == .colon) break;
             if (tok_kind == .string_lit) return extractTokenSlice(source, token_buffer, node.token);
         }
     }
@@ -1977,27 +2176,6 @@ fn collectFnDeclHandlesInSlice(
                 }
                 try out_handles.append(allocator, .{ .ast_node = item_node_idx, .cst_node = item_cst });
             },
-            .mod_decl => {
-                const name_tok = if (ast_node.lhs.tag == .token)
-                    TokenIndex.fromInt(ast_node.lhs.payload)
-                else
-                    findItemNameToken(token_buffer, cst_arena, item_cst, ast_node.main_token);
-                if (extractTokenSlice(source, token_buffer, name_tok).len == 0) continue;
-                if (ast_node.rhs.tag == .extra) {
-                    try collectFnDeclHandlesInSlice(
-                        allocator,
-                        computeRhsExtraSliceWithEnds(ast_arena, item_node_idx, extra_ends),
-                        source,
-                        token_buffer,
-                        cst_arena,
-                        ast_arena,
-                        extra_ends,
-                        is_including_tests,
-                        out_handles,
-                        depth + 1,
-                    );
-                }
-            },
             .trait_decl => {
                 const name_tok = findItemNameToken(token_buffer, cst_arena, item_cst, ast_node.main_token);
                 if (extractTokenSlice(source, token_buffer, name_tok).len == 0) continue;
@@ -2017,18 +2195,23 @@ fn collectFnDeclHandlesInSlice(
                 }
             },
             .impl_decl => {
-                try collectFnDeclHandlesInSlice(
-                    allocator,
-                    computeRhsExtraSliceWithEnds(ast_arena, item_node_idx, extra_ends),
-                    source,
-                    token_buffer,
-                    cst_arena,
-                    ast_arena,
-                    extra_ends,
-                    is_including_tests,
-                    out_handles,
-                    depth + 1,
-                );
+                const impl_view = ast_arena.getImplDeclView(item_node_idx, extra_ends);
+                const target_total = @max(impl_view.countTargets(), 1);
+                var target_ord: usize = 0;
+                while (target_ord < target_total) : (target_ord += 1) {
+                    try collectFnDeclHandlesInSlice(
+                        allocator,
+                        impl_view.members,
+                        source,
+                        token_buffer,
+                        cst_arena,
+                        ast_arena,
+                        extra_ends,
+                        is_including_tests,
+                        out_handles,
+                        depth + 1,
+                    );
+                }
             },
             .extern_block_decl => {
                 try collectFnDeclHandlesInSlice(
@@ -2329,7 +2512,7 @@ fn recordHeaderFfiContractIfPresent(
     }, &.{});
 }
 
-/// Deferred forward `impl` block awaiting nominal target or trait scope rebinding after Pass-1 item collection.
+/// Deferred forward `impl` target slice awaiting nominal target or trait scope rebinding after Pass-1 item collection.
 const ForwardImplRebind = struct {
     /// Temporary `.impl_scope` created before the target nominal type was seen.
     old_scope: ScopeId,
@@ -2339,9 +2522,13 @@ const ForwardImplRebind = struct {
     item_node_idx: NodeIndex,
     /// CST node index of the `.impl_item`.
     item_cst: CstNodeIndex,
-    /// Inclusive symbol table start index of this `impl`'s members.
+    /// Specific target type AST `NodeIndex` for this `target_ord` (`ADR-26B`).
+    target_node: NodeIndex,
+    /// Zero-based target ordinal `0..K` in `impl [Trait for] T_0 | … | T_{K-1}`.
+    target_ord: u16,
+    /// Inclusive symbol table start index of this target's `impl` members.
     sym_start: usize,
-    /// Exclusive symbol table end index of this `impl`'s members.
+    /// Exclusive symbol table end index of this target's `impl` members.
     sym_end: usize,
 };
 
@@ -2423,87 +2610,7 @@ fn collectItemSliceInScopeWithOrdinal(
             "";
 
         switch (ast_node.tag) {
-            .mod_decl => {
-                const name_tok = if (ast_node.lhs.tag == .token)
-                    TokenIndex.fromInt(ast_node.lhs.payload)
-                else
-                    findItemNameToken(token_buffer, cst_arena, item_cst, ast_node.main_token);
-                const name_str = extractTokenSlice(source, token_buffer, name_tok);
-                if (name_str.len == 0) continue;
-                const name_sym = try interner.intern(name_str);
-                const name_span = token_buffer.getTokenSpan(file_id, name_tok);
-
-                const is_flat_mod_allowed = !sym_table.is_flat_named_module_scopes_suppressed and
-                    file_pkg_id != .std_core and
-                    !sym_table.configured_pkg_deps.contains(file_pkg_id);
-                const bound_ext_scope: ScopeId = if (ast_node.rhs.tag != .extra) blk: {
-                    const direct_ext = sym_table.getExternalModuleScope(file_id, name_sym);
-                    if (!direct_ext.isNone()) break :blk direct_ext;
-                    if (is_flat_mod_allowed) {
-                        break :blk sym_table.named_module_scopes.get(name_sym.asInt()) orelse .none;
-                    }
-                    break :blk .none;
-                } else .none;
-                const mod_scope = if (!bound_ext_scope.isNone()) blk: {
-                    const parent_mod = sym_table.scope_arena.getScope(enclosing_scope).enclosing_module;
-                    if (!parent_mod.isNone()) {
-                        sym_table.scope_arena.setParentModule(bound_ext_scope, parent_mod);
-                    }
-                    break :blk bound_ext_scope;
-                } else blk: {
-                    const fresh_scope = try sym_table.scope_arena.allocScope(
-                        .module_scope,
-                        enclosing_scope,
-                        def_id,
-                        file_id,
-                        .{},
-                    );
-                    if (is_flat_mod_allowed) {
-                        try sym_table.named_module_scopes.put(sym_table.allocator, name_sym.asInt(), fresh_scope);
-                    }
-                    break :blk fresh_scope;
-                };
-
-                const defined_sym_idx = try sym_table.defineSymbol(.{
-                    .name = name_sym,
-                    .name_text = interner.get(name_sym),
-                    .kind = .module_sym,
-                    .namespace = .value_ns,
-                    .visibility = visibility,
-                    .flags = flags,
-                    .extra_flags = extra_flags,
-                    .scope_id = enclosing_scope,
-                    .def_id = def_id,
-                    .owner_def_id = enclosing_owner_def,
-                    .ast_node = item_node_idx,
-                    .cst_node = item_cst,
-                    .decl_span = name_span,
-                    .target_scope = mod_scope,
-                    .has_cfg_attr = header_meta.has_cfg_attr,
-                }, diagnostic_sink);
-                try sym_table.applyItemHeaderLintAndDeprecation(defined_sym_idx, mod_scope, &header_meta);
-
-                // Collect inline `mod foo { … }` sub-items:
-                if (ast_node.rhs.tag == .extra) {
-                    const effective_mod_owner = if (!def_id.isNone()) def_id else enclosing_owner_def;
-                    const inner_items = computeRhsExtraSliceWithEnds(ast_arena, item_node_idx, extra_ends);
-                    try collectItemSliceInScope(
-                        sym_table,
-                        interner,
-                        file_id,
-                        mod_scope,
-                        false,
-                        effective_mod_owner,
-                        inner_items,
-                        source,
-                        token_buffer,
-                        cst_arena,
-                        ast_arena,
-                        extra_ends,
-                        diagnostic_sink,
-                    );
-                }
-            },
+            .file_cfg_decl => {},
             .use_decl => {
                 try sym_table.pending_imports.append(sym_table.allocator, .{
                     .module_scope = enclosing_scope,
@@ -3287,48 +3394,68 @@ fn collectItemSliceInScopeWithOrdinal(
                 }
             },
             .impl_decl => {
-                // Collect methods inside `impl [Trait for] TargetType { … }` in exact AST source order:
+                // Collect methods across all `K >= 1` targets in `impl [Trait for] T_0 | … | T_{K-1} { … }` (`ADR-26B`):
                 const effective_owner_def = if (!def_id.isNone()) def_id else enclosing_owner_def;
-                const impl_target = try resolveImplTargetScope(
-                    sym_table,
-                    interner,
-                    file_id,
-                    enclosing_scope,
-                    effective_owner_def,
-                    item_cst,
-                    ast_node,
-                    source,
-                    token_buffer,
-                    cst_arena,
-                    ast_arena,
-                );
-                const member_items = computeRhsExtraSliceWithEnds(ast_arena, item_node_idx, extra_ends);
-                const pre_sym_len = sym_table.symbols.items.len;
-                try collectItemSliceInScope(
-                    sym_table,
-                    interner,
-                    file_id,
-                    impl_target.target_scope,
-                    false,
-                    effective_owner_def,
-                    member_items,
-                    source,
-                    token_buffer,
-                    cst_arena,
-                    ast_arena,
-                    extra_ends,
-                    diagnostic_sink,
-                );
-                const post_sym_len = sym_table.symbols.items.len;
-                if (header_meta.has_cfg_attr or !impl_target.trait_sym_idx.isNone() or
-                    !header_meta.allow_mask.isEmpty() or header_meta.has_deprecated_meta or
-                    header_meta.sym_extra_flags.is_no_fuzz_instrument)
-                {
+                const impl_view = ast_arena.getImplDeclView(item_node_idx, extra_ends);
+                const raw_target_count = impl_view.countTargets();
+                const target_total = @max(raw_target_count, 1);
+
+                var target_ord: usize = 0;
+                while (target_ord < target_total) : (target_ord += 1) {
+                    const target_type_node: NodeIndex = if (raw_target_count > 0)
+                        impl_view.getTarget(target_ord)
+                    else
+                        .none;
+                    const impl_target = try resolveImplTargetScopeForTargetNode(
+                        sym_table,
+                        interner,
+                        file_id,
+                        enclosing_scope,
+                        effective_owner_def,
+                        item_cst,
+                        ast_node,
+                        impl_view.trait_node,
+                        target_type_node,
+                        source,
+                        token_buffer,
+                        cst_arena,
+                        ast_arena,
+                    );
+                    const pre_sym_len = sym_table.symbols.items.len;
+                    try collectItemSliceInScope(
+                        sym_table,
+                        interner,
+                        file_id,
+                        impl_target.target_scope,
+                        false,
+                        effective_owner_def,
+                        impl_view.members,
+                        source,
+                        token_buffer,
+                        cst_arena,
+                        ast_arena,
+                        extra_ends,
+                        if (target_ord == 0) diagnostic_sink else null,
+                    );
+                    const post_sym_len = sym_table.symbols.items.len;
+                    const clamped_ord: u16 = @intCast(@min(target_ord, std.math.maxInt(u16)));
                     var sym_i = pre_sym_len;
                     while (sym_i < post_sym_len) : (sym_i += 1) {
                         const added_idx = SymbolIndex.fromInt(@intCast(sym_i));
                         const added_sym = &sym_table.symbols.items[sym_i];
                         if (added_sym.scope_id == impl_target.target_scope) {
+                            if (!target_type_node.isNone()) {
+                                try sym_table.impl_member_target_node.put(
+                                    sym_table.allocator,
+                                    @intCast(sym_i),
+                                    target_type_node,
+                                );
+                            }
+                            try sym_table.impl_member_target_ord.put(
+                                sym_table.allocator,
+                                @intCast(sym_i),
+                                clamped_ord,
+                            );
                             if (header_meta.has_cfg_attr) {
                                 added_sym.has_cfg_attr = true;
                                 added_sym.enclosing_cfg_cst = item_cst;
@@ -3354,29 +3481,32 @@ fn collectItemSliceInScopeWithOrdinal(
                             }
                         }
                     }
-                }
-                const is_unresolved_scope = !impl_target.target_scope.isNone() and
-                    impl_target.target_scope.asInt() < sym_table.scope_arena.scopes.len and
-                    sym_table.scope_arena.scopes.get(impl_target.target_scope.asInt()).kind == .impl_scope;
-                if (is_unresolved_scope or impl_target.trait_sym_idx.isNone()) {
-                    try forward_impls.append(sym_table.allocator, .{
-                        .old_scope = impl_target.target_scope,
-                        .def_id = effective_owner_def,
-                        .item_node_idx = item_node_idx,
-                        .item_cst = item_cst,
-                        .sym_start = pre_sym_len,
-                        .sym_end = post_sym_len,
-                    });
+                    const is_unresolved_scope = !impl_target.target_scope.isNone() and
+                        impl_target.target_scope.asInt() < sym_table.scope_arena.scopes.len and
+                        sym_table.scope_arena.scopes.get(impl_target.target_scope.asInt()).kind == .impl_scope;
+                    if (is_unresolved_scope or (!impl_view.trait_node.isNone() and impl_target.trait_sym_idx.isNone())) {
+                        try forward_impls.append(sym_table.allocator, .{
+                            .old_scope = impl_target.target_scope,
+                            .def_id = effective_owner_def,
+                            .item_node_idx = item_node_idx,
+                            .item_cst = item_cst,
+                            .target_node = target_type_node,
+                            .target_ord = clamped_ord,
+                            .sym_start = pre_sym_len,
+                            .sym_end = post_sym_len,
+                        });
+                    }
                 }
             },
             else => {},
         }
     }
 
-    // Rebind any forward `impl` blocks whose nominal target type or trait was declared later in `enclosing_scope`:
+    // Rebind any forward `impl` target slices whose nominal target type or trait was declared later in `enclosing_scope`:
     for (forward_impls.items) |fwd_impl| {
         const impl_ast = ast_arena.getNode(fwd_impl.item_node_idx);
-        const rebound = try resolveImplTargetScope(
+        const fwd_view = ast_arena.getImplDeclView(fwd_impl.item_node_idx, extra_ends);
+        const rebound = try resolveImplTargetScopeForTargetNode(
             sym_table,
             interner,
             file_id,
@@ -3384,6 +3514,8 @@ fn collectItemSliceInScopeWithOrdinal(
             fwd_impl.def_id,
             fwd_impl.item_cst,
             impl_ast,
+            fwd_view.trait_node,
+            fwd_impl.target_node,
             source,
             token_buffer,
             cst_arena,
@@ -3762,7 +3894,7 @@ pub const ScopeArena = struct {
 
 // ------------------------ Symbol Table ------------------------
 
-/// Metadata for a resolved private `use` leaf specifier (`W0404` `unused-import`, `DR-25` §2.2).
+/// Metadata for a resolved `use` leaf specifier (`W0404` `unused-import` & `W0217` barrel check).
 pub const UseLeafBindingRecord = struct {
     /// Owning source file of the `use` declaration.
     file_id: FileId,
@@ -3772,20 +3904,127 @@ pub const UseLeafBindingRecord = struct {
     scope_id: ScopeId,
     /// Enclosing `.use_item` CST node.
     use_item_cst: CstNodeIndex,
-    /// Specific leaf `.use_tree` CST node for this specifier (`a.b`, `b`, `b as c`, `self`, `*`).
+    /// Specific leaf `.use_symbol_tree` / `.use_tree` CST node (or `.use_module_spec` for module alias).
     leaf_tree_cst: CstNodeIndex,
     /// Exact source span highlighted when this specifier is unused.
     report_span: Span,
     /// Created `.use_alias_sym` or `.module_sym` (`SymbolIndex.none` for `is_glob` / `as _`).
     alias_sym: SymbolIndex = .none,
+    /// Unwrapped defining `SymbolIndex` for `W0217` intra-package barrel detour detection.
+    target_sym: SymbolIndex = .none,
     /// Bound local identifier (`SymbolId.none` for `is_glob` / `as _`).
     bound_name: SymbolId = .none,
+    /// Direct target `FileId` referenced by the `use` module specifier (`W0217`).
+    imported_fid: FileId = .none,
+    /// True defining `FileId` of `target_sym` after unwrapping `[Vis] use` re-exports (`W0217`).
+    defining_fid: FileId = .none,
+    /// Effective visibility of the `use` binding (`W0404` & `W0217` apply only when `.private`).
+    visibility: Visibility = .private,
     /// Target module scope when `is_glob == true` (checked against `inactive_cfg_idents`).
     glob_target_scope: ScopeId = .none,
-    /// `true` when this leaf is a `use prefix.*;` wildcard import.
+    /// `true` when this leaf is a wildcard import.
     is_glob: bool = false,
-    /// `true` when explicitly bound to `_` (`use pkg.Trait as _;`), preserving it during sibling pruning.
+    /// `true` when explicitly bound to `_` (`use pkg/trait_mod.Trait as _;`), preserving it during pruning.
     is_exempt_underscore: bool = false,
+};
+
+/// Evaluation context passed via `ParserOptions.file_cfg_eval_ctx` for `11`-token `@cfg(…);` Early Cutoff.
+pub const FileCfgEvalContext = struct {
+    /// Active target and feature `@cfg` evaluation environment for the file's package.
+    cfg_env: CfgEnv,
+    /// Source file handle being parsed.
+    file_id: FileId = .none,
+    /// Optional diagnostic sink receiving `@cfg` predicate syntax/feature errors.
+    diagnostic_sink: ?*DiagnosticSink = null,
+};
+
+/// Classification of a `DR-30` `/` module specifier inside a header `.use_item`.
+pub const ModuleSpecKind = enum(u8) {
+    /// Relative current-directory path (`./pass1`, `./sub/helper`).
+    relative_current = 0,
+    /// Relative parent-directory climb (`../ir`, `../../common/types`).
+    relative_parent = 1,
+    /// Root-anchored package/stdlib path (`cx/fs`, `pkg/mir/ir`, `http_dep/client`, `cx`, `pkg`).
+    rooted_path = 2,
+    /// Inline quoted package specifier (`"github.com/org/pkg@1.2.0[/sub]"`).
+    inline_package_string = 3,
+};
+
+/// Maximum slash-separated segment depth supported in a `DR-30` header `use` module specifier.
+pub const MAX_USE_PATH_SEGMENTS: usize = 32;
+
+/// Zero-allocation structural view over a `DR-30` dual-axis header `.use_item` CST node.
+pub const HeaderUseSpecView = struct {
+    /// Source buffer backing `segments`.
+    source: []const u8 = "",
+    /// Token buffer backing `segments`.
+    token_buffer: ?*const TokenBuffer = null,
+    /// Enclosing `.use_item` CST node index.
+    use_item_cst: CstNodeIndex = .none,
+    /// `.use_module_spec` CST node index (or `.use_tree` fallback on unmigrated recovery trees).
+    module_spec_cst: CstNodeIndex = .none,
+    /// Optional `.use_symbol_tree` (or `.use_tree`) CST node index following `.`.
+    symbol_tree_cst: CstNodeIndex = .none,
+    /// Bounding source span of the module specifier tokens.
+    spec_span: Span = Span.ZERO,
+    /// Bounding source span of the entire `.use_item`.
+    decl_span: Span = Span.ZERO,
+    /// Module specifier category (`./`, `../`, rooted, or inline `"…"` string).
+    kind: ModuleSpecKind = .rooted_path,
+    /// Number of leading `../` parent-directory hops when `kind == .relative_parent`.
+    up_hops: u8 = 0,
+    /// Slash-separated module segment tokens (`len == segment_count`).
+    segments: [MAX_USE_PATH_SEGMENTS]TokenIndex = @splat(.none),
+    /// Active count of tokens in `segments`.
+    segment_count: u8 = 0,
+    /// Quoted `.string_lit` token when `kind == .inline_package_string`.
+    string_spec_token: TokenIndex = .none,
+    /// Borrowed unquoted slice of `string_spec_token` (`""` otherwise).
+    unquoted_string_spec: []const u8 = "",
+    /// Optional module-level `as (<ident> | "_")` token before `.` or `;`.
+    mod_alias_token: TokenIndex = .none,
+    /// Visibility modifier attached to the `.use_item`.
+    visibility: Visibility = .private,
+    /// `true` when the `.use_item` carries a leading `@cfg(…)` attribute.
+    has_cfg_attr: bool = false,
+    /// `true` when legacy dotted module path (`use a.b;`) without `.use_module_spec` was recovered.
+    is_legacy_use_tree: bool = false,
+
+    /// Returns the active slice of slash-separated module path segment tokens.
+    pub inline fn asSegmentTokens(self: *const HeaderUseSpecView) []const TokenIndex {
+        return self.segments[0..self.segment_count];
+    }
+
+    /// Returns the UTF-8 source lexeme slice for the `idx`-th module segment token.
+    pub inline fn segmentSlice(self: *const HeaderUseSpecView, idx: usize) []const u8 {
+        if (idx >= self.segment_count) return "";
+        const buf_ptr = self.token_buffer orelse return "";
+        return extractTokenSlice(self.source, buf_ptr, self.segments[idx]);
+    }
+};
+
+/// Access verdict returned by `SymbolTable.classifyModuleImportAccess` (`DR-30` `ADR-30C`–`30D`, `E0025`).
+pub const ModuleImportAccessVerdict = enum(u8) {
+    /// `caller_fid` is permitted to import `target_fid`.
+    allowed = 0,
+    /// `target_fid` resides under `**/internal/**` and `caller_fid` is outside its owning directory subtree.
+    jailed_internal = 1,
+    /// Cross-package `target_fid` is excluded by `target_pkg`'s `[package].exports` globs.
+    excluded_by_exports = 2,
+    /// Cross-package `target_fid` exports zero `Visibility.public` (`pub`) items.
+    zero_pub_external = 3,
+};
+
+/// Unresolved cross-file `[Vis] use` edge recorded during fixed-point iteration to detect `E0024` cycles.
+pub const UnresolvedUseEdge = struct {
+    /// Importing file handle.
+    caller_fid: FileId,
+    /// Local or re-exported binding identifier in `caller_fid`.
+    bound_sym: SymbolId,
+    /// Target imported file handle.
+    target_fid: FileId,
+    /// Requested symbol identifier inside `target_fid`.
+    wanted_sym: SymbolId,
 };
 
 /// Cached `InternPool` `TypeId`s for the 8 built-in `cx.meta` reflection mirror types (`STD-04`).
@@ -3883,6 +4122,20 @@ pub const SymbolTable = struct {
     trait_impl_pairs: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Maps an `impl Trait for Type` method `SymbolIndex.asInt()` to its implemented `trait_sym` `SymbolIndex`.
     impl_method_trait: std.AutoHashMapUnmanaged(u32, SymbolIndex) = .empty,
+    /// Maps an `impl` member `SymbolIndex.asInt()` to its target type AST `NodeIndex` (`ADR-26B` multi-target `impl`).
+    impl_member_target_node: std.AutoHashMapUnmanaged(u32, NodeIndex) = .empty,
+    /// Maps an `impl` member `SymbolIndex.asInt()` to its 0-based target ordinal `0..K` (`ADR-26B` multi-target `impl`).
+    impl_member_target_ord: std.AutoHashMapUnmanaged(u32, u16) = .empty,
+    /// Maps `FileId.asInt()` to its interned package-relative POSIX path (`"lib.cx"`, `"http/parser.cx"`).
+    file_mod_rel_paths: std.AutoHashMapUnmanaged(u32, SymbolId) = .empty,
+    /// Maps `FileId.asInt()` to its interned `DR-30` logical module stem (`""` for `lib.cx`/`main.cx`, `"http/parser"`).
+    file_mod_stems: std.AutoHashMapUnmanaged(u32, SymbolId) = .empty,
+    /// Maps `(caller_fid << 32) | use_item_cst` to the VFS-mounted target `FileId` for `DR-30` `use` resolution.
+    use_spec_target_files: std.AutoHashMapUnmanaged(u64, FileId) = .empty,
+    /// Maps `PackageId` to its explicit `[package].exports` compiled glob patterns (`ADR-30D`).
+    package_export_globs: std.AutoHashMapUnmanaged(PackageId, []const pkg_manifest.CompiledGlob64) = .empty,
+    /// Transient unresolved `[Vis] use` edges tracked across fixed-point rounds for `E0024` cycle detection.
+    unresolved_use_edges: std.ArrayListUnmanaged(UnresolvedUseEdge) = .empty,
     /// Maps a function `SymbolIndex.asInt()` to its owned slice of `FnParamSpec` metadata (`SE-07`, `SE-11`).
     fn_param_specs: std.AutoHashMapUnmanaged(u32, []FnParamSpec) = .empty,
     /// Maps a generic item `SymbolIndex.asInt()` to its owned slice of `GenericParamSpec` metadata (`SE-10`).
@@ -3921,6 +4174,8 @@ pub const SymbolTable = struct {
     is_internal_core: bool = false,
     /// `true` when `test "…"` and `bench "…"` items are active (`SE-16`); `false` skips them in $O(1)$.
     is_including_tests: bool = true,
+    /// `true` in `corex lsp`/`fmt`/`upgrade` so inactive file-top `@cfg(…);` files retain local item symbols for IDE navigation.
+    is_ide_lossless_mode: bool = false,
     /// Active `@cfg(expr)` target and build-mode evaluation context for `use` imports (`SE-18`).
     cfg_env: CfgEnv = .{},
     /// Interned `"ExpectAttr"` `SymbolId` for zero-shift built-in `@expect(…)` resolution (`DR-25`).
@@ -4010,6 +4265,13 @@ pub const SymbolTable = struct {
         self.from_error_fn_syms.deinit(self.allocator);
         self.trait_impl_pairs.deinit(self.allocator);
         self.impl_method_trait.deinit(self.allocator);
+        self.impl_member_target_node.deinit(self.allocator);
+        self.impl_member_target_ord.deinit(self.allocator);
+        self.file_mod_rel_paths.deinit(self.allocator);
+        self.file_mod_stems.deinit(self.allocator);
+        self.use_spec_target_files.deinit(self.allocator);
+        self.package_export_globs.deinit(self.allocator);
+        self.unresolved_use_edges.deinit(self.allocator);
         self.pending_imports.deinit(self.allocator);
         self.use_leaf_records.deinit(self.allocator);
         self.trait_alias_by_scope_and_target.deinit(self.allocator);
@@ -4084,6 +4346,13 @@ pub const SymbolTable = struct {
         self.from_error_fn_syms.clearRetainingCapacity();
         self.trait_impl_pairs.clearRetainingCapacity();
         self.impl_method_trait.clearRetainingCapacity();
+        self.impl_member_target_node.clearRetainingCapacity();
+        self.impl_member_target_ord.clearRetainingCapacity();
+        self.file_mod_rel_paths.clearRetainingCapacity();
+        self.file_mod_stems.clearRetainingCapacity();
+        self.use_spec_target_files.clearRetainingCapacity();
+        self.package_export_globs.clearRetainingCapacity();
+        self.unresolved_use_edges.clearRetainingCapacity();
         self.pending_imports.clearRetainingCapacity();
         self.use_leaf_records.clearRetainingCapacity();
         self.trait_alias_by_scope_and_target.clearRetainingCapacity();
@@ -4114,6 +4383,216 @@ pub const SymbolTable = struct {
     pub fn getFilePackageId(self: *const SymbolTable, file_id: FileId) PackageId {
         if (file_id.isNone()) return .root;
         return self.file_package_ids.get(file_id.asInt()) orelse .root;
+    }
+
+    /// Registers `mod_rel` (package-relative POSIX path, e.g., `"lib.cx"`, `"http/parser.cx"`) and its `DR-30` stem for `file_id`.
+    pub fn setFileModRelPath(
+        self: *SymbolTable,
+        interner: *StringInterner,
+        file_id: FileId,
+        mod_rel: []const u8,
+    ) !void {
+        self.interner_ref = interner;
+        if (file_id.isNone()) return;
+        const rel_sym = try interner.intern(mod_rel);
+        const stem_slice = computeModStemFromRelPath(mod_rel);
+        const stem_sym = if (stem_slice.len > 0) try interner.intern(stem_slice) else SymbolId.empty;
+        try self.file_mod_rel_paths.put(self.allocator, file_id.asInt(), rel_sym);
+        try self.file_mod_stems.put(self.allocator, file_id.asInt(), stem_sym);
+    }
+
+    /// Returns the registered package-relative POSIX path for `file_id`, or `""` when unregistered.
+    pub fn getFileModRelPath(self: *const SymbolTable, file_id: FileId) []const u8 {
+        if (file_id.isNone()) return "";
+        const interner = self.interner_ref orelse return "";
+        const rel_sym = self.file_mod_rel_paths.get(file_id.asInt()) orelse return "";
+        if (rel_sym.isNone() or rel_sym == .empty) return "";
+        return interner.get(rel_sym);
+    }
+
+    /// Returns the `DR-30` logical module stem for `file_id` (`""` for package root or unregistered files).
+    pub fn getFileModStem(self: *const SymbolTable, file_id: FileId) []const u8 {
+        if (file_id.isNone()) return "";
+        const interner = self.interner_ref orelse return "";
+        const stem_sym = self.file_mod_stems.get(file_id.asInt()) orelse return "";
+        if (stem_sym.isNone() or stem_sym == .empty) return "";
+        return interner.get(stem_sym);
+    }
+
+    /// Records the VFS-resolved `target_fid` for `(caller_fid, use_item_cst)`.
+    pub fn bindUseItemTargetFile(
+        self: *SymbolTable,
+        caller_fid: FileId,
+        use_item_cst: CstNodeIndex,
+        target_fid: FileId,
+    ) !void {
+        if (caller_fid.isNone() or use_item_cst.isNone() or target_fid.isNone()) return;
+        try self.use_spec_target_files.put(
+            self.allocator,
+            packUseSpecTargetKey(caller_fid, use_item_cst),
+            target_fid,
+        );
+    }
+
+    /// Looks up the VFS-resolved `target_fid` bound to `(caller_fid, use_item_cst)`, or `null` if unmounted.
+    pub fn lookupUseItemTargetFile(
+        self: *const SymbolTable,
+        caller_fid: FileId,
+        use_item_cst: CstNodeIndex,
+    ) ?FileId {
+        if (caller_fid.isNone() or use_item_cst.isNone()) return null;
+        return self.use_spec_target_files.get(packUseSpecTargetKey(caller_fid, use_item_cst));
+    }
+
+    /// Configures or clears `[package].exports` compiled glob patterns for `pkg_id`.
+    pub fn setPackageExportPatterns(
+        self: *SymbolTable,
+        pkg_id: PackageId,
+        opt_globs: ?[]const pkg_manifest.CompiledGlob64,
+    ) !void {
+        if (opt_globs) |globs| {
+            try self.package_export_globs.put(self.allocator, pkg_id, globs);
+        } else {
+            _ = self.package_export_globs.remove(pkg_id);
+        }
+    }
+
+    /// Returns `true` when `target_fid`'s module scope exports at least one `Visibility.public` (`pub`) item.
+    pub fn isFileExportingAnyPublicItem(self: *const SymbolTable, target_fid: FileId) bool {
+        if (target_fid.isNone()) return true;
+        const mod_scope = self.file_module_scopes.get(target_fid.asInt()) orelse return true;
+        if (mod_scope.isNone()) return true;
+        for (self.getScopeMembers(mod_scope)) |mem_idx| {
+            const mem_sym = self.getSymbol(mem_idx);
+            if (mem_sym.flags.is_builtin) continue;
+            if (mem_sym.visibility == .public) return true;
+        }
+        return false;
+    }
+
+    /// Evaluates `DR-30` `**/internal/**` jailing, `[package].exports`, and `0`-`pub` cross-package import rules (`E0025`).
+    pub fn classifyModuleImportAccess(
+        self: *const SymbolTable,
+        caller_fid: FileId,
+        target_fid: FileId,
+    ) ModuleImportAccessVerdict {
+        if (caller_fid.isNone() or target_fid.isNone() or caller_fid == target_fid) return .allowed;
+        const caller_pkg = self.getFilePackageId(caller_fid);
+        const target_pkg = self.getFilePackageId(target_fid);
+        const target_stem = self.getFileModStem(target_fid);
+
+        // [1] `**/internal/**` directory jailing (`ADR-30C`–`30D`):
+        if (findInternalJailOwnerPrefix(target_stem)) |owner_prefix| {
+            if (caller_pkg != target_pkg) return .jailed_internal;
+            const caller_stem = self.getFileModStem(caller_fid);
+            if (!isModuleStemPrefix(owner_prefix, caller_stem)) return .jailed_internal;
+        }
+
+        // [2] Cross-package `[package].exports` & `0`-`pub` module ban (`ADR-30D`):
+        if (caller_pkg != target_pkg) {
+            if (self.package_export_globs.get(target_pkg)) |export_globs| {
+                var is_matched = false;
+                const rel_path = self.getFileModRelPath(target_fid);
+                for (export_globs) |glob| {
+                    if (glob.matchesPath(target_stem) or
+                        (rel_path.len > 0 and glob.matchesPath(rel_path)))
+                    {
+                        is_matched = true;
+                        break;
+                    }
+                }
+                if (!is_matched) return .excluded_by_exports;
+            }
+            if (!self.isFileExportingAnyPublicItem(target_fid)) {
+                return .zero_pub_external;
+            }
+        }
+        return .allowed;
+    }
+
+    /// Returns `true` iff `caller_fid` is permitted to `use` `target_fid` under `DR-30` jailing and export rules.
+    pub fn canImportModule(self: *const SymbolTable, caller_fid: FileId, target_fid: FileId) bool {
+        return self.classifyModuleImportAccess(caller_fid, target_fid) == .allowed;
+    }
+
+    /// Evaluates whether `vis` declared in `(def_fid, def_mod_scope, def_pkg_id)` is accessible from `(caller_fid, caller_scope, caller_pkg_id)`.
+    pub fn isVisibilityAllowedForFile(
+        self: *const SymbolTable,
+        vis: Visibility,
+        def_fid: FileId,
+        def_mod_scope: ScopeId,
+        def_pkg_id: PackageId,
+        caller_fid: FileId,
+        caller_scope: ScopeId,
+        caller_pkg_id: PackageId,
+    ) bool {
+        return switch (vis) {
+            .public => true,
+            .pub_pkg => def_pkg_id == caller_pkg_id or
+                def_mod_scope.isNone() or
+                self.scope_arena.isWithinModule(caller_scope, def_mod_scope),
+            .pub_super => {
+                if (def_pkg_id != caller_pkg_id) return false;
+                if (!def_fid.isNone() and !caller_fid.isNone()) {
+                    if (self.isCoreKernelFile(def_fid) != self.isCoreKernelFile(caller_fid)) return false;
+                }
+                if (!def_fid.isNone() and !caller_fid.isNone() and
+                    (self.file_mod_stems.contains(def_fid.asInt()) or self.file_mod_stems.contains(caller_fid.asInt())))
+                {
+                    return isModuleStemPrefix(
+                        computeSuperPrefix(self.getFileModStem(def_fid)),
+                        self.getFileModStem(caller_fid),
+                    );
+                }
+                return Visibility.pub_super.isVisibleFrom(
+                    def_mod_scope,
+                    def_pkg_id,
+                    caller_scope,
+                    caller_pkg_id,
+                    &self.scope_arena,
+                );
+            },
+            .private => {
+                if (def_pkg_id != caller_pkg_id) return false;
+                if (!def_fid.isNone() and !caller_fid.isNone() and
+                    (self.file_mod_stems.contains(def_fid.asInt()) or self.file_mod_stems.contains(caller_fid.asInt())))
+                {
+                    return def_fid == caller_fid;
+                }
+                return def_mod_scope.isNone() or self.scope_arena.isWithinModule(caller_scope, def_mod_scope);
+            },
+        };
+    }
+
+    /// Returns `true` iff `caller_fid` can both import `sym_idx`'s defining module and access `sym_idx` (`W0217` & LSP auto-import).
+    pub fn canAccessSymbolFromFile(
+        self: *const SymbolTable,
+        caller_fid: FileId,
+        sym_idx: SymbolIndex,
+    ) bool {
+        if (caller_fid.isNone() or sym_idx.isNone() or sym_idx.asInt() >= self.symbols.items.len) return false;
+        const resolved_idx = self.unwrapAliasSymbolIdx(sym_idx);
+        if (resolved_idx.isNone() or resolved_idx.asInt() >= self.symbols.items.len) return false;
+        const target_sym = self.getSymbol(resolved_idx);
+        if (target_sym.flags.is_builtin) return true;
+        const def_fid = target_sym.decl_span.file_id;
+        if (!def_fid.isNone() and !self.canImportModule(caller_fid, def_fid)) return false;
+
+        const decl_scope = if (!target_sym.scope_id.isNone() and target_sym.scope_id.asInt() < self.scope_arena.countScopes())
+            self.scope_arena.getScope(target_sym.scope_id)
+        else
+            return false;
+        const caller_scope = self.file_module_scopes.get(caller_fid.asInt()) orelse ScopeId.none;
+        const caller_pkg = self.getFilePackageId(caller_fid);
+        return self.isVisibilityAllowedForFile(
+            target_sym.visibility,
+            def_fid,
+            decl_scope.enclosing_module,
+            decl_scope.pkg_id,
+            caller_fid,
+            caller_scope,
+            caller_pkg,
+        );
     }
 
     /// Marks `file_id` as an internal `core/` kernel source file (exempt from `cx_prelude_scope`).
@@ -5390,12 +5869,14 @@ pub const SymbolTable = struct {
         const caller_mod = caller_scope_rec.enclosing_module;
         if (def_mod.isNone() or caller_mod.isNone() or caller_mod == def_mod) return;
 
-        const is_super_ok = Visibility.pub_super.isVisibleFrom(
+        const is_super_ok = self.isVisibilityAllowedForFile(
+            .pub_super,
+            decl_scope_rec.file_id,
             def_mod,
             decl_scope_rec.pkg_id,
+            caller_scope_rec.file_id,
             caller_mod,
             caller_scope_rec.pkg_id,
-            &self.scope_arena,
         );
         if (is_super_ok) {
             sym_ptr.flags.has_parent_mod_ref = true;
@@ -5932,22 +6413,23 @@ pub const SymbolTable = struct {
                 const core_idx = self.unwrapAliasSymbolIdx(
                     self.lookupInScopeDirect(self.prelude_scope, core_id, NamespaceMask.VALUE_ONLY),
                 );
-                if (!core_idx.isNone()) {
-                    const core_scope = self.getSymbol(core_idx).target_scope;
-                    if (!core_scope.isNone()) {
-                        const sub_idx = self.unwrapAliasSymbolIdx(
-                            self.lookupInScopeDirect(core_scope, submod_id, NamespaceMask.VALUE_ONLY),
-                        );
-                        if (!sub_idx.isNone()) {
-                            const sub_scope = self.getSymbol(sub_idx).target_scope;
-                            if (!sub_scope.isNone()) {
-                                const found_core = self.lookupInScopeDirect(
-                                    sub_scope,
-                                    type_sym_id,
-                                    NamespaceMask.TYPE_ONLY,
-                                );
-                                return self.unwrapAliasSymbolIdx(found_core);
-                            }
+                const core_scope: ScopeId = if (!core_idx.isNone())
+                    self.getSymbol(core_idx).target_scope
+                else
+                    self.named_module_scopes.get(core_id.asInt()) orelse .none;
+                if (!core_scope.isNone()) {
+                    const sub_idx = self.unwrapAliasSymbolIdx(
+                        self.lookupInScopeDirect(core_scope, submod_id, NamespaceMask.VALUE_ONLY),
+                    );
+                    if (!sub_idx.isNone()) {
+                        const sub_scope = self.getSymbol(sub_idx).target_scope;
+                        if (!sub_scope.isNone()) {
+                            const found_core = self.lookupInScopeDirect(
+                                sub_scope,
+                                type_sym_id,
+                                NamespaceMask.TYPE_ONLY,
+                            );
+                            return self.unwrapAliasSymbolIdx(found_core);
                         }
                     }
                 }
@@ -6040,7 +6522,7 @@ pub const SymbolTable = struct {
         return self.checkSymbolVisibility(sym_idx, caller_scope);
     }
 
-    /// Verifies whether `sym_idx` is visible from `caller_scope` under `ADR-22E`, unwrapping `use_alias_sym` targets.
+    /// Verifies whether `sym_idx` is visible from `caller_scope` under `ADR-30D`, unwrapping `use_alias_sym` chains.
     pub fn checkSymbolVisibility(
         self: *const SymbolTable,
         sym_idx: SymbolIndex,
@@ -6048,7 +6530,7 @@ pub const SymbolTable = struct {
     ) LookupResult {
         const sym = self.getSymbol(sym_idx);
         const resolved_idx = if (sym.kind == .use_alias_sym and !sym.target_symbol.isNone())
-            sym.target_symbol
+            self.unwrapAliasSymbolIdx(sym_idx)
         else
             sym_idx;
 
@@ -6066,17 +6548,24 @@ pub const SymbolTable = struct {
             return .{ .found = resolved_idx };
         }
         const decl_scope = self.scope_arena.getScope(sym.scope_id);
-        const caller_pkg_id: PackageId = if (!caller_scope.isNone() and
-            caller_scope.asInt() < self.scope_arena.countScopes())
+        const has_caller_rec = !caller_scope.isNone() and caller_scope.asInt() < self.scope_arena.countScopes();
+        const caller_pkg_id: PackageId = if (has_caller_rec)
             self.scope_arena.getScope(caller_scope).pkg_id
         else
             decl_scope.pkg_id;
-        const is_alias_visible = sym.visibility == .public or sym.visibility.isVisibleFrom(
+        const caller_fid: FileId = if (has_caller_rec)
+            self.scope_arena.getScope(caller_scope).file_id
+        else
+            .none;
+        const alias_fid: FileId = if (!decl_scope.file_id.isNone()) decl_scope.file_id else sym.decl_span.file_id;
+        const is_alias_visible = self.isVisibilityAllowedForFile(
+            sym.visibility,
+            alias_fid,
             decl_scope.enclosing_module,
             decl_scope.pkg_id,
+            caller_fid,
             caller_scope,
             caller_pkg_id,
-            &self.scope_arena,
         );
         if (!is_alias_visible) {
             return .{ .private_error = if (sym.kind == .use_alias_sym) sym_idx else resolved_idx };
@@ -6085,12 +6574,18 @@ pub const SymbolTable = struct {
             const target_sym = self.getSymbol(resolved_idx);
             if (!target_sym.flags.is_builtin and @backingInt(sym.visibility) > @backingInt(target_sym.visibility)) {
                 const target_decl_scope = self.scope_arena.getScope(target_sym.scope_id);
-                if (!target_sym.visibility.isVisibleFrom(
+                const target_fid: FileId = if (!target_decl_scope.file_id.isNone())
+                    target_decl_scope.file_id
+                else
+                    target_sym.decl_span.file_id;
+                if (!self.isVisibilityAllowedForFile(
+                    target_sym.visibility,
+                    target_fid,
                     target_decl_scope.enclosing_module,
                     target_decl_scope.pkg_id,
+                    caller_fid,
                     caller_scope,
                     caller_pkg_id,
-                    &self.scope_arena,
                 )) {
                     return .{ .private_error = resolved_idx };
                 }
@@ -9386,11 +9881,7 @@ pub fn findItemNameToken(
         {
             break;
         }
-        if (isIdentifierToken(tok_kind) or
-            (isModuleSegmentExtraToken(tok_kind) and !main_token.isNone() and
-                main_token.asInt() < token_buffer.countTokens() and
-                token_buffer.getToken(main_token).kind == .kw_mod))
-        {
+        if (isIdentifierToken(tok_kind)) {
             return node.token;
         }
     }
@@ -10836,7 +11327,8 @@ pub fn enforceExternalPackageCstHygiene(
             var item_cur = cursor + 1;
             while (item_cur < item_end) : (item_cur += 1) {
                 const sub_idx = CstNodeIndex.fromInt(@intCast(item_cur));
-                if (cst_arena.getNode(sub_idx).kind == .use_tree) {
+                const sub_kind = cst_arena.getNode(sub_idx).kind;
+                if (isUseSymbolTreeKind(sub_kind) or sub_kind == .use_module_spec) {
                     try checkExternalUseTreeCoreImports(
                         interner,
                         file_id,
@@ -10882,7 +11374,7 @@ pub fn enforceExternalPackageCstHygiene(
                                 break;
                             }
                         }
-                        if (prev_kind != .dot and prev_kind != .kw_mod and prev_kind != .kw_use) {
+                        if (prev_kind != .dot and prev_kind != .slash and prev_kind != .kw_use) {
                             var fwd_i = tok_idx.asInt() + 1;
                             while (fwd_i < total_tokens and token_buffer.getToken(TokenIndex.fromInt(fwd_i)).flags.is_synthesized) {
                                 fwd_i += 1;
@@ -11260,7 +11752,7 @@ fn checkExternalUseTreeCoreImports(
     while (cur < end_idx) {
         const sub_idx = CstNodeIndex.fromInt(@intCast(cur));
         const sub = cst_arena.getNode(sub_idx);
-        if (sub.kind == .use_tree) {
+        if (isUseSymbolTreeKind(sub.kind) or sub.kind == .use_module_spec) {
             try checkExternalUseTreeCoreImports(
                 interner,
                 file_id,
@@ -11370,6 +11862,24 @@ pub fn collectFileModuleItems(
             ExtraIndex.fromInt(root_node.lhs.payload),
             root_node.rhs.payload,
         );
+        if (item_slice.len > 0) {
+            const first_id = NodeIndex.fromInt(item_slice[0]);
+            if (first_id.asInt() < ast_arena.countNodes() and
+                ast_arena.getNode(first_id).tag == .file_cfg_decl)
+            {
+                const file_cfg_env = sym_table.resolveCfgEnvForFile(file_id);
+                const is_file_cfg_active = evaluateFileCfgFromTokens(
+                    &file_cfg_env,
+                    file_id,
+                    token_buffer,
+                    source,
+                    diagnostic_sink,
+                );
+                if (!is_file_cfg_active and !sym_table.is_ide_lossless_mode) {
+                    return file_scope;
+                }
+            }
+        }
         try collectItemSliceInScope(
             sym_table,
             interner,
@@ -11530,14 +12040,9 @@ fn computeRhsExtraSliceWithEnds(
     return ast_arena.extra_data.items[start_extra..best_end];
 }
 
-/// Extracts the slice of inner item AST indices from an inline `mod foo { … }` node.
-pub fn extractModInnerItems(ast_arena: *const AstArena, mod_node_idx: NodeIndex) []const u32 {
-    return computeRhsExtraSliceWithEnds(ast_arena, mod_node_idx, null);
-}
-
-/// Extracts the slice of member AST node indices from an `impl_decl` node.
+/// Extracts the slice of member AST node indices from an `impl_decl` node (`ADR-26B` single or multi-target).
 pub fn extractImplMemberItems(ast_arena: *const AstArena, impl_node_idx: NodeIndex) []const u32 {
-    return computeRhsExtraSliceWithEnds(ast_arena, impl_node_idx, null);
+    return ast_arena.getImplDeclView(impl_node_idx, null).members;
 }
 
 /// Target member scope and optional implemented `trait_sym` resolved for an `impl` header.
@@ -11547,6 +12052,266 @@ const ImplTargetResolution = struct {
     /// Implemented `.trait_sym` when `impl Trait for Type` is resolved (`SymbolIndex.none` for inherent `impl Type`).
     trait_sym_idx: SymbolIndex,
 };
+
+/// Extracts nominal/primitive path tokens from a `Type` AST node (skipping generic `[…]` arguments).
+fn extractTypeAstPathTokens(
+    ast_arena: *const AstArena,
+    cst_arena: *const LosslessCstArena,
+    token_buffer: *const TokenBuffer,
+    type_node_idx: NodeIndex,
+    out_toks: *[16]TokenIndex,
+) usize {
+    if (type_node_idx.isNone() or type_node_idx.asInt() >= ast_arena.countNodes()) return 0;
+    const type_cst = ast_arena.getCstOrigin(type_node_idx);
+    if (!type_cst.isNone() and type_cst.asInt() < cst_arena.countNodes()) {
+        const start_idx: usize = type_cst.asInt();
+        const root_rec = cst_arena.getNode(type_cst);
+        const end_idx: usize = @min(
+            start_idx + @max(@as(usize, root_rec.subtree_size), 1),
+            cst_arena.countNodes(),
+        );
+        var count: usize = 0;
+        var cursor: usize = start_idx;
+        while (cursor < end_idx) : (cursor += 1) {
+            const node = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cursor)));
+            if ((node.kind == .type_args or node.kind == .type_params or node.kind == .where_clause) and
+                node.subtree_size > 1)
+            {
+                cursor += @as(usize, node.subtree_size) - 1;
+                continue;
+            }
+            const is_leaf = node.subtree_size <= 1 and !node.flags.is_bracketed;
+            if (!is_leaf or node.flags.is_missing_or_injected or node.token.isNone()) continue;
+            if (node.token.asInt() >= token_buffer.countTokens()) continue;
+            const tok_kind = token_buffer.getToken(node.token).kind;
+            if (isIdentifierToken(tok_kind) or isModuleSegmentExtraToken(tok_kind)) {
+                if (count < out_toks.len) {
+                    out_toks[count] = node.token;
+                    count += 1;
+                }
+            }
+        }
+        if (count > 0) return count;
+    }
+    const main_tok = ast_arena.getNode(type_node_idx).main_token;
+    if (!main_tok.isNone() and main_tok.asInt() < token_buffer.countTokens()) {
+        const tok_kind = token_buffer.getToken(main_tok).kind;
+        if (isIdentifierToken(tok_kind) or isModuleSegmentExtraToken(tok_kind)) {
+            out_toks[0] = main_tok;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/// Resolves the member `ScopeId` and optional implemented `trait_sym` for a specific target in `impl [Trait for] T_0 | …`.
+fn resolveImplTargetScopeForTargetNode(
+    sym_table: *SymbolTable,
+    interner: *StringInterner,
+    file_id: FileId,
+    enclosing_scope: ScopeId,
+    def_id: DefId,
+    item_cst: CstNodeIndex,
+    ast_node: syntax_arenas.AstNode,
+    trait_type_node: NodeIndex,
+    target_type_node: NodeIndex,
+    source: []const u8,
+    token_buffer: *const TokenBuffer,
+    cst_arena: *const LosslessCstArena,
+    ast_arena: *const AstArena,
+) !ImplTargetResolution {
+    if (target_type_node.isNone()) {
+        return resolveImplTargetScope(
+            sym_table,
+            interner,
+            file_id,
+            enclosing_scope,
+            def_id,
+            item_cst,
+            ast_node,
+            source,
+            token_buffer,
+            cst_arena,
+            ast_arena,
+        );
+    }
+
+    var trait_sym_idx: SymbolIndex = .none;
+    if (!trait_type_node.isNone()) {
+        var trait_toks: [16]TokenIndex = undefined;
+        const trait_len = extractTypeAstPathTokens(ast_arena, cst_arena, token_buffer, trait_type_node, &trait_toks);
+        if (trait_len > 0) {
+            const trait_tok = trait_toks[trait_len - 1];
+            const trait_lex = extractTokenSlice(source, token_buffer, trait_tok);
+            if (trait_lex.len > 0) {
+                const trait_id = try interner.intern(trait_lex);
+                const trait_lookup: LookupResult = if (trait_len > 1) blk_tr: {
+                    const mod_scope = try resolveModulePathSegments(
+                        sym_table,
+                        interner,
+                        file_id,
+                        enclosing_scope,
+                        enclosing_scope,
+                        trait_toks[0 .. trait_len - 1],
+                        source,
+                        token_buffer,
+                        null,
+                    );
+                    if (mod_scope.isNone()) break :blk_tr .not_found;
+                    break :blk_tr sym_table.lookupInTargetScope(
+                        mod_scope,
+                        enclosing_scope,
+                        trait_id,
+                        NamespaceMask.TYPE_ONLY,
+                    );
+                } else sym_table.lookupLexical(enclosing_scope, trait_id, NamespaceMask.TYPE_ONLY);
+                switch (trait_lookup) {
+                    .found => |found_trait| {
+                        if (trait_len > 1) {
+                            sym_table.markTargetScopeSymbolUsed(enclosing_scope, found_trait);
+                        } else {
+                            sym_table.markLexicalSymbolUsed(enclosing_scope, trait_id, found_trait);
+                        }
+                        const unwrapped_trait = sym_table.unwrapAliasSymbolIdx(found_trait);
+                        if (!unwrapped_trait.isNone() and sym_table.getSymbol(unwrapped_trait).kind == .trait_sym) {
+                            trait_sym_idx = unwrapped_trait;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+
+    var target_toks_buf: [16]TokenIndex = undefined;
+    const target_len = extractTypeAstPathTokens(
+        ast_arena,
+        cst_arena,
+        token_buffer,
+        target_type_node,
+        &target_toks_buf,
+    );
+    const target_toks = target_toks_buf[0..target_len];
+    if (target_toks.len > 0) {
+        const target_tok = target_toks[target_toks.len - 1];
+        const target_type_name = extractTokenSlice(source, token_buffer, target_tok);
+        if (target_type_name.len > 0) {
+            const target_sym_id = try interner.intern(target_type_name);
+            const lookup: LookupResult = if (target_toks.len > 1) blk_tg: {
+                const mod_scope = try resolveModulePathSegments(
+                    sym_table,
+                    interner,
+                    file_id,
+                    enclosing_scope,
+                    enclosing_scope,
+                    target_toks[0 .. target_toks.len - 1],
+                    source,
+                    token_buffer,
+                    null,
+                );
+                if (mod_scope.isNone()) break :blk_tg .not_found;
+                break :blk_tg sym_table.lookupInTargetScope(
+                    mod_scope,
+                    enclosing_scope,
+                    target_sym_id,
+                    NamespaceMask.TYPE_ONLY,
+                );
+            } else sym_table.lookupLexical(enclosing_scope, target_sym_id, NamespaceMask.TYPE_ONLY);
+            switch (lookup) {
+                .found => |raw_sym_idx| {
+                    const unwrapped_target = sym_table.unwrapAliasSymbolIdx(raw_sym_idx);
+                    var sym_idx = if (!unwrapped_target.isNone()) unwrapped_target else raw_sym_idx;
+                    const raw_sym = sym_table.getSymbol(sym_idx).*;
+                    if (raw_sym.has_cfg_attr and !raw_sym.scope_id.isNone()) {
+                        const impl_cfg_env = sym_table.resolveCfgEnvForFile(file_id);
+                        const is_impl_active = if (!item_cst.isNone())
+                            (evaluateCstNodeCfgWithEnv(
+                                &impl_cfg_env,
+                                file_id,
+                                source,
+                                token_buffer,
+                                cst_arena,
+                                item_cst,
+                                null,
+                            ) catch true)
+                        else
+                            true;
+                        const target_cfg_env = sym_table.resolveCfgEnvForFile(raw_sym.decl_span.file_id);
+                        for (sym_table.getScopeMembers(raw_sym.scope_id)) |cand_idx| {
+                            const cand = sym_table.getSymbol(cand_idx).*;
+                            if (cand.name != raw_sym.name or cand.namespace != .type_ns) continue;
+                            const is_cand_active = if (cand.has_cfg_attr and !cand.cst_node.isNone() and
+                                cand.decl_span.file_id == file_id)
+                                (evaluateCstNodeCfgWithEnv(
+                                    &target_cfg_env,
+                                    file_id,
+                                    source,
+                                    token_buffer,
+                                    cst_arena,
+                                    cand.cst_node,
+                                    null,
+                                ) catch true)
+                            else
+                                !cand.flags.is_cfg_disabled;
+                            if (is_cand_active == is_impl_active) {
+                                sym_idx = cand_idx;
+                                break;
+                            }
+                        }
+                    }
+                    const sym = sym_table.getSymbol(sym_idx).*;
+                    const chosen_scope = if (!sym.target_scope.isNone())
+                        sym.target_scope
+                    else blk_mk_scope: {
+                        const created_scope = try sym_table.scope_arena.allocScope(
+                            .nominal_type_scope,
+                            enclosing_scope,
+                            if (!sym.def_id.isNone()) sym.def_id else def_id,
+                            file_id,
+                            .{},
+                        );
+                        sym_table.getSymbolMut(sym_idx).target_scope = created_scope;
+                        break :blk_mk_scope created_scope;
+                    };
+                    if (!sym.type_id.isError() and sym.type_id.toU32() < sym_table.prim_inherent_scopes.len) {
+                        sym_table.prim_inherent_scopes[sym.type_id.toU32()] = chosen_scope;
+                    }
+                    if (!sym.type_id.isError()) {
+                        const self_kw_id = try interner.intern("Self");
+                        if (sym_table.lookupInScopeDirect(chosen_scope, self_kw_id, NamespaceMask.TYPE_ONLY).isNone()) {
+                            _ = try sym_table.defineSymbol(.{
+                                .name = self_kw_id,
+                                .name_text = interner.get(self_kw_id),
+                                .kind = .type_alias_sym,
+                                .namespace = .type_ns,
+                                .visibility = .private,
+                                .flags = .{ .is_used = true, .is_builtin = true },
+                                .scope_id = chosen_scope,
+                                .type_id = sym.type_id,
+                            }, null);
+                        }
+                    }
+                    return .{
+                        .target_scope = chosen_scope,
+                        .trait_sym_idx = trait_sym_idx,
+                    };
+                },
+                else => {},
+            }
+        }
+    }
+
+    return .{
+        .target_scope = try sym_table.scope_arena.allocScope(
+            .impl_scope,
+            enclosing_scope,
+            def_id,
+            file_id,
+            .{},
+        ),
+        .trait_sym_idx = trait_sym_idx,
+    };
+}
 
 /// Finds or creates the member `ScopeId` and implemented `trait_sym` for an `impl` block.
 fn resolveImplTargetScope(
@@ -12252,7 +13017,7 @@ pub fn evaluateCstNodeCfgWithEnv(
         if (sub.kind == .block or sub.kind == .fn_expr_body or sub.kind == .param_list or
             sub.kind == .type_params or sub.kind == .struct_introducer or
             sub.kind == .enum_introducer or sub.kind == .union_introducer or
-            sub.kind == .use_tree)
+            sub.kind == .use_module_spec or isUseSymbolTreeKind(sub.kind))
         {
             break;
         }
@@ -12281,18 +13046,957 @@ pub fn evaluateCstNodeCfgWithEnv(
     return is_all_enabled;
 }
 
-/// Resolves all queued `PendingUseImport` entries in `sym_table` for `file_id`.
-pub fn resolveFileUseImports(
+/// Evaluates a file-top `@cfg(expr);` directive from `token_buffer` (`ADR-30A.2` `11`-token Early Cutoff & `ADR-26A` `!=`).
+pub fn evaluateFileCfgFromTokens(
+    cfg_env: *const CfgEnv,
+    file_id: FileId,
+    token_buffer: *const TokenBuffer,
+    source: []const u8,
+    diagnostic_sink: ?*DiagnosticSink,
+) bool {
+    const tok_total = token_buffer.countTokens();
+    if (tok_total == 0) return true;
+
+    var lparen_pos: ?usize = null;
+    var scan_i: usize = 0;
+    while (scan_i + 2 < tok_total) : (scan_i += 1) {
+        const tok0 = TokenIndex.fromInt(@intCast(scan_i));
+        if (token_buffer.getToken(tok0).flags.is_synthesized) continue;
+        if (token_buffer.getToken(tok0).kind != .at) continue;
+
+        var cfg_i = scan_i + 1;
+        while (cfg_i < tok_total and token_buffer.getToken(TokenIndex.fromInt(@intCast(cfg_i))).flags.is_synthesized) {
+            cfg_i += 1;
+        }
+        if (cfg_i >= tok_total) break;
+        const cfg_tok = TokenIndex.fromInt(@intCast(cfg_i));
+        if (!isIdentifierToken(token_buffer.getToken(cfg_tok).kind) or
+            !std.mem.eql(u8, extractTokenSlice(source, token_buffer, cfg_tok), "cfg"))
+        {
+            continue;
+        }
+
+        var paren_i = cfg_i + 1;
+        while (paren_i < tok_total and token_buffer.getToken(TokenIndex.fromInt(@intCast(paren_i))).flags.is_synthesized) {
+            paren_i += 1;
+        }
+        if (paren_i < tok_total and token_buffer.getToken(TokenIndex.fromInt(@intCast(paren_i))).kind == .lparen) {
+            lparen_pos = paren_i;
+            break;
+        }
+    }
+    const open_idx = lparen_pos orelse return true;
+
+    var inner_tokens: [128]TokenIndex = undefined;
+    var inner_len: usize = 0;
+    var paren_depth: u32 = 1;
+    var cur_i = open_idx + 1;
+    while (cur_i < tok_total and paren_depth > 0) : (cur_i += 1) {
+        const cur_tok = TokenIndex.fromInt(@intCast(cur_i));
+        const cur_rec = token_buffer.getToken(cur_tok);
+        if (cur_rec.flags.is_synthesized) continue;
+        if (cur_rec.kind == .lparen) {
+            paren_depth += 1;
+        } else if (cur_rec.kind == .rparen) {
+            paren_depth -= 1;
+            if (paren_depth == 0) break;
+        }
+        if (inner_len < inner_tokens.len) {
+            inner_tokens[inner_len] = cur_tok;
+            inner_len += 1;
+        }
+    }
+    if (inner_len == 0) return true;
+
+    var stack_buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    var local_enabled_set: std.StringHashMapUnmanaged(void) = .empty;
+    var local_declared_set: std.StringHashMapUnmanaged(void) = .empty;
+    var indexed_env = cfg_env.*;
+    if (indexed_env.enabled_feature_set == null and indexed_env.enabled_features.len > 0) {
+        const fba_alloc = fba.allocator();
+        for (indexed_env.enabled_features) |en_feat| {
+            local_enabled_set.put(fba_alloc, en_feat, {}) catch break;
+        }
+        indexed_env.enabled_feature_set = &local_enabled_set;
+    }
+    if (indexed_env.declared_feature_set == null) {
+        if (indexed_env.declared_features) |decl_feats| {
+            const fba_alloc = fba.allocator();
+            for (decl_feats) |decl_feat| {
+                local_declared_set.put(fba_alloc, decl_feat, {}) catch break;
+            }
+            indexed_env.declared_feature_set = &local_declared_set;
+        }
+    }
+
+    var pos: usize = 0;
+    var has_cfg_err = false;
+    const eval_res = parseCfgOrExprWithEnv(
+        &indexed_env,
+        file_id,
+        source,
+        token_buffer,
+        inner_tokens[0..inner_len],
+        &pos,
+        &has_cfg_err,
+        diagnostic_sink,
+    ) catch true;
+    if (has_cfg_err or pos < inner_len) return true;
+    return eval_res;
+}
+
+/// Evaluates a file-top `@cfg(expr);` AST predicate (`ADR-30A.2` `11`-token Early Cutoff & `ADR-26A` `!=`).
+pub fn evaluateFileCfgAstPredicate(
+    cfg_env: *const CfgEnv,
+    file_id: FileId,
+    ast: *const AstArena,
+    token_buffer: *const TokenBuffer,
+    source: []const u8,
+    pred_node: NodeIndex,
+    diagnostic_sink: ?*DiagnosticSink,
+) bool {
+    _ = ast;
+    _ = pred_node;
+    return evaluateFileCfgFromTokens(cfg_env, file_id, token_buffer, source, diagnostic_sink);
+}
+
+/// Callback matching `ParserOptions.file_cfg_eval_fn` for `11`-token file-top `@cfg(…);` Early Cutoff.
+pub fn fileCfgEvalParserCallback(
+    ctx: ?*const anyopaque,
+    ast: *const AstArena,
+    tokens: *const TokenBuffer,
+    source: []const u8,
+    pred_node: NodeIndex,
+) bool {
+    const eval_ctx_ptr: *const FileCfgEvalContext = @ptrCast(@alignCast(ctx orelse return true));
+    return evaluateFileCfgAstPredicate(
+        &eval_ctx_ptr.cfg_env,
+        eval_ctx_ptr.file_id,
+        ast,
+        tokens,
+        source,
+        pred_node,
+        eval_ctx_ptr.diagnostic_sink,
+    );
+}
+
+/// Returns `true` if `sink_opt` already holds a VFS/module error (`E0023`–`E0025`, `E0218`, `E0250`–`E0254`) overlapping `span`.
+fn hasModuleResolutionErrorInSpan(sink_opt: ?*const DiagnosticSink, span: Span) bool {
+    const sink = sink_opt orelse return false;
+    for (sink.asSlice()) |diag_item| {
+        if (diag_item.severity != .err or diag_item.primary_span.file_id != span.file_id) continue;
+        const overlaps = diag_item.primary_span.start_byte <= span.end_byte and
+            span.start_byte <= diag_item.primary_span.end_byte;
+        if (!overlaps) continue;
+        switch (diag_item.code) {
+            .e0013_invalid_manifest_or_pkg_name,
+            .e0023_invalid_or_missing_module_file,
+            .e0024_module_root_escape_or_reexport_cycle,
+            .e0025_private_or_jailed_module_import,
+            .e0218_direct_core_import_forbidden,
+            .e0250_retired_mod_declaration,
+            .e0251_glob_import_forbidden,
+            .e0252_invalid_use_placement_or_alias,
+            .e0253_retired_use_tree_self_item,
+            .e0254_retired_dot_or_super_module_path,
+            => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Emits `E0025` (`e0025_private_or_jailed_module_import`) into `sink` when `verdict != .allowed`.
+pub fn emitModuleImportAccessDiagnostic(
+    sym_table: *const SymbolTable,
+    sink: *DiagnosticSink,
+    target_fid: FileId,
+    verdict: ModuleImportAccessVerdict,
+    spec_span: Span,
+) !void {
+    if (verdict == .allowed or spec_span.file_id.isNone()) return;
+    if (hasDiagnosticAtSpan(sink, .e0025_private_or_jailed_module_import, spec_span)) return;
+
+    const arena_alloc = sink.arena.asAllocator();
+    const stem_raw = sym_table.getFileModStem(target_fid);
+    const display_mod = if (stem_raw.len > 0) stem_raw else sym_table.getFileModRelPath(target_fid);
+    const mod_label = if (display_mod.len > 0) display_mod else "<module>";
+
+    const message: []const u8 = switch (verdict) {
+        .allowed => unreachable,
+        .jailed_internal => blk: {
+            const owner_prefix = findInternalJailOwnerPrefix(stem_raw) orelse "";
+            const owner_display = if (owner_prefix.len > 0) owner_prefix else "its owning package";
+            break :blk try std.fmt.allocPrint(
+                arena_alloc,
+                "module `{s}` is internal to `{s}` and cannot be imported here",
+                .{ mod_label, owner_display },
+            );
+        },
+        .excluded_by_exports => try std.fmt.allocPrint(
+            arena_alloc,
+            "module `{s}` is excluded by the target package's `[package].exports` surface",
+            .{mod_label},
+        ),
+        .zero_pub_external => try std.fmt.allocPrint(
+            arena_alloc,
+            "module `{s}` exports no `pub` items and cannot be imported outside its package",
+            .{mod_label},
+        ),
+    };
+    const primary_label: []const u8 = switch (verdict) {
+        .allowed => unreachable,
+        .jailed_internal => "`**/internal/**` module is jailed to its owning directory subtree",
+        .excluded_by_exports => "subpath is not exported in `[package].exports`",
+        .zero_pub_external => "external module exports zero `pub` declarations",
+    };
+    const labels = try arena_alloc.alloc(LabeledSpan, 1);
+    labels[0] = .{
+        .span = spec_span,
+        .label = primary_label,
+        .style = .primary,
+    };
+    _ = try sink.emit(.{
+        .code = .e0025_private_or_jailed_module_import,
+        .severity = .err,
+        .primary_span = spec_span,
+        .message = message,
+        .labels = labels,
+    });
+}
+
+/// Checks whether `(start_target_fid, start_wanted_sym)` forms a cyclic `[Vis] use` re-export chain (`E0024`).
+fn isPartOfCyclicUseReexport(
+    sym_table: *const SymbolTable,
+    caller_fid: FileId,
+    start_target_fid: FileId,
+    start_wanted_sym: SymbolId,
+) bool {
+    if (caller_fid.isNone() or start_target_fid.isNone() or start_wanted_sym.isNone()) return false;
+    if (sym_table.unresolved_use_edges.items.len == 0) return false;
+
+    var visited_fids: [MAX_REEXPORT_DEPTH + 2]FileId = undefined;
+    var visited_syms: [MAX_REEXPORT_DEPTH + 2]SymbolId = undefined;
+    var visited_len: usize = 0;
+
+    var cur_fid = start_target_fid;
+    var cur_sym = start_wanted_sym;
+    var depth: usize = 0;
+    while (depth <= MAX_REEXPORT_DEPTH) : (depth += 1) {
+        if (cur_fid == caller_fid and cur_sym == start_wanted_sym) return true;
+        for (visited_fids[0..visited_len], visited_syms[0..visited_len]) |v_fid, v_sym| {
+            if (v_fid == cur_fid and v_sym == cur_sym) return true;
+        }
+        if (visited_len < visited_fids.len) {
+            visited_fids[visited_len] = cur_fid;
+            visited_syms[visited_len] = cur_sym;
+            visited_len += 1;
+        }
+
+        var next_edge: ?UnresolvedUseEdge = null;
+        for (sym_table.unresolved_use_edges.items) |edge| {
+            if (edge.caller_fid == cur_fid and edge.bound_sym == cur_sym) {
+                next_edge = edge;
+                break;
+            }
+        }
+        const matched_edge = next_edge orelse return false;
+        cur_fid = matched_edge.target_fid;
+        cur_sym = matched_edge.wanted_sym;
+    }
+    return true;
+}
+
+/// Emits `E0024` (`e0024_module_root_escape_or_reexport_cycle`) for a cyclic `[Vis] use` re-export chain.
+fn emitCyclicUseReexportDiagnostic(
+    sink: *DiagnosticSink,
+    sym_name: []const u8,
+    span: Span,
+) !void {
+    if (span.file_id.isNone()) return;
+    if (hasDiagnosticAtSpan(sink, .e0024_module_root_escape_or_reexport_cycle, span)) return;
+    const arena_alloc = sink.arena.asAllocator();
+    const labels = try arena_alloc.alloc(LabeledSpan, 1);
+    labels[0] = .{
+        .span = span,
+        .label = "cyclic `use` re-export cannot be resolved",
+        .style = .primary,
+    };
+    _ = try sink.emit(.{
+        .code = .e0024_module_root_escape_or_reexport_cycle,
+        .severity = .err,
+        .primary_span = span,
+        .message = try std.fmt.allocPrint(
+            arena_alloc,
+            "cyclic `use` re-export detected while resolving `{s}`",
+            .{sym_name},
+        ),
+        .labels = labels,
+    });
+}
+
+/// Resolves the target `.module_scope` and optional `FileId` for a `DR-30` `HeaderUseSpecView`.
+fn resolveHeaderUseTargetModuleScope(
+    sym_table: *SymbolTable,
+    interner: *StringInterner,
+    caller_fid: FileId,
+    caller_mod_scope: ScopeId,
+    view: *const HeaderUseSpecView,
+    source: []const u8,
+    token_buffer: *const TokenBuffer,
+    is_final_pass: bool,
+    is_dep_suppressed: bool,
+    diagnostic_sink: ?*DiagnosticSink,
+) !struct { scope: ScopeId, imported_fid: FileId } {
+    const active_sink: ?*DiagnosticSink = if (is_final_pass) diagnostic_sink else null;
+
+    // [1] VFS-mounted exact `FileId` fast path (`ADR-30A`–`30B`):
+    if (sym_table.lookupUseItemTargetFile(caller_fid, view.use_item_cst)) |mounted_fid| {
+        const access_verdict = sym_table.classifyModuleImportAccess(caller_fid, mounted_fid);
+        if (access_verdict != .allowed) {
+            if (active_sink) |sink| {
+                try emitModuleImportAccessDiagnostic(sym_table, sink, mounted_fid, access_verdict, view.spec_span);
+            }
+            return .{ .scope = .none, .imported_fid = mounted_fid };
+        }
+        const target_scope = sym_table.file_module_scopes.get(mounted_fid.asInt()) orelse ScopeId.none;
+        return .{ .scope = target_scope, .imported_fid = mounted_fid };
+    }
+
+    // [2] Inline `"<pkg_or_url>@<ver>[/<sub>]"` string specifier fallback:
+    if (view.kind == .inline_package_string) {
+        if (sym_table.getFilePackageId(caller_fid).asInt() >= 2) {
+            if (active_sink) |sink| {
+                const str_span = token_buffer.getTokenSpan(caller_fid, view.string_spec_token);
+                if (!hasDiagnosticAtSpan(sink, .e0013_invalid_manifest_or_pkg_name, str_span)) {
+                    const labels = [1]LabeledSpan{.{
+                        .span = str_span,
+                        .label = "inline package imports are only permitted in the root workspace or scripts",
+                        .style = .primary,
+                    }};
+                    _ = try sink.emit(.{
+                        .code = .e0013_invalid_manifest_or_pkg_name,
+                        .severity = .err,
+                        .primary_span = str_span,
+                        .message = "external package cannot use inline string `use \"…\"` imports; declare dependencies in `corex.toml`",
+                        .labels = &labels,
+                    });
+                }
+            }
+            return .{ .scope = .none, .imported_fid = .none };
+        }
+        const split_spec = vfs_sourcemap.splitInlinePackageSpecSubpath(view.unquoted_string_spec);
+        const alias_lex = if (!view.mod_alias_token.isNone())
+            extractTokenSlice(source, token_buffer, view.mod_alias_token)
+        else
+            split_spec.base_spec;
+        if (alias_lex.len > 0 and !std.mem.eql(u8, alias_lex, "_")) {
+            const alias_sym_id = try interner.intern(alias_lex);
+            if (sym_table.lookupExternalPackageScope(caller_fid, alias_sym_id)) |dep_scope| {
+                const dep_fid = if (!dep_scope.isNone() and dep_scope.asInt() < sym_table.scope_arena.countScopes())
+                    sym_table.scope_arena.getScope(dep_scope).file_id
+                else
+                    FileId.none;
+                return .{ .scope = dep_scope, .imported_fid = dep_fid };
+            }
+        }
+        if (active_sink) |sink| {
+            if (!hasModuleResolutionErrorInSpan(sink, view.decl_span)) {
+                try emitUnresolvedSymbolDiagnostic(sink, interner, view.unquoted_string_spec, view.spec_span, null);
+            }
+        }
+        return .{ .scope = .none, .imported_fid = .none };
+    }
+
+    // [3] Rooted / built-in / standalone-scope path resolution (`cx`, `cx/meta`, `core`, `pkg`, `<dep>`):
+    const segs = view.asSegmentTokens();
+    if (view.kind != .rooted_path or segs.len == 0) {
+        return .{ .scope = .none, .imported_fid = .none };
+    }
+    const seg0_tok = segs[0];
+    const seg0_lex = extractTokenSlice(source, token_buffer, seg0_tok);
+    const seg0_span = token_buffer.getTokenSpan(caller_fid, seg0_tok);
+
+    if (std.mem.eql(u8, seg0_lex, "cx")) {
+        if (segs.len == 2 and std.mem.eql(u8, extractTokenSlice(source, token_buffer, segs[1]), "meta")) {
+            return .{ .scope = try sym_table.ensureCxMetaScope(interner), .imported_fid = .none };
+        }
+        const cx_root = try sym_table.resolveRootNamespaceScope(
+            interner,
+            caller_mod_scope,
+            "cx",
+            seg0_span,
+            active_sink,
+        );
+        if (cx_root.isNone() or segs.len == 1) {
+            const cx_fid = if (!cx_root.isNone() and cx_root.asInt() < sym_table.scope_arena.countScopes())
+                sym_table.scope_arena.getScope(cx_root).file_id
+            else
+                FileId.none;
+            return .{ .scope = cx_root, .imported_fid = cx_fid };
+        }
+        const sub_scope = try resolveModulePathSegmentsWithOpts(
+            sym_table,
+            interner,
+            caller_fid,
+            caller_mod_scope,
+            cx_root,
+            segs[1..],
+            source,
+            token_buffer,
+            if (!hasModuleResolutionErrorInSpan(active_sink, view.decl_span)) active_sink else null,
+            is_dep_suppressed,
+        );
+        const sub_fid = if (!sub_scope.isNone() and sub_scope.asInt() < sym_table.scope_arena.countScopes())
+            sym_table.scope_arena.getScope(sub_scope).file_id
+        else
+            FileId.none;
+        return .{ .scope = sub_scope, .imported_fid = sub_fid };
+    }
+
+    if (std.mem.eql(u8, seg0_lex, "core")) {
+        const core_root = try sym_table.resolveRootNamespaceScope(
+            interner,
+            caller_mod_scope,
+            "core",
+            seg0_span,
+            active_sink,
+        );
+        if (core_root.isNone() or segs.len == 1) {
+            const core_fid = if (!core_root.isNone() and core_root.asInt() < sym_table.scope_arena.countScopes())
+                sym_table.scope_arena.getScope(core_root).file_id
+            else
+                FileId.none;
+            return .{ .scope = core_root, .imported_fid = core_fid };
+        }
+        const sub_scope = try resolveModulePathSegmentsWithOpts(
+            sym_table,
+            interner,
+            caller_fid,
+            caller_mod_scope,
+            core_root,
+            segs[1..],
+            source,
+            token_buffer,
+            if (!hasModuleResolutionErrorInSpan(active_sink, view.decl_span)) active_sink else null,
+            is_dep_suppressed,
+        );
+        const sub_fid = if (!sub_scope.isNone() and sub_scope.asInt() < sym_table.scope_arena.countScopes())
+            sym_table.scope_arena.getScope(sub_scope).file_id
+        else
+            FileId.none;
+        return .{ .scope = sub_scope, .imported_fid = sub_fid };
+    }
+
+    if (std.mem.eql(u8, seg0_lex, "pkg")) {
+        const pkg_root = sym_table.resolveCallerPackageRootScope(caller_fid, caller_mod_scope);
+        if (pkg_root.isNone() or segs.len == 1) {
+            const pkg_fid = if (!pkg_root.isNone() and pkg_root.asInt() < sym_table.scope_arena.countScopes())
+                sym_table.scope_arena.getScope(pkg_root).file_id
+            else
+                FileId.none;
+            return .{ .scope = pkg_root, .imported_fid = pkg_fid };
+        }
+        const sub_scope = try resolveModulePathSegmentsWithOpts(
+            sym_table,
+            interner,
+            caller_fid,
+            caller_mod_scope,
+            pkg_root,
+            segs[1..],
+            source,
+            token_buffer,
+            if (!hasModuleResolutionErrorInSpan(active_sink, view.decl_span)) active_sink else null,
+            is_dep_suppressed,
+        );
+        const sub_fid = if (!sub_scope.isNone() and sub_scope.asInt() < sym_table.scope_arena.countScopes())
+            sym_table.scope_arena.getScope(sub_scope).file_id
+        else
+            FileId.none;
+        return .{ .scope = sub_scope, .imported_fid = sub_fid };
+    }
+
+    const seg0_id = try interner.intern(seg0_lex);
+    var base_scope: ScopeId = sym_table.lookupExternalPackageScope(caller_fid, seg0_id) orelse .none;
+    if (base_scope.isNone() and !sym_table.is_flat_named_module_scopes_suppressed) {
+        base_scope = sym_table.named_module_scopes.get(seg0_id.asInt()) orelse .none;
+    }
+    if (!base_scope.isNone()) {
+        const base_fid = if (base_scope.asInt() < sym_table.scope_arena.countScopes())
+            sym_table.scope_arena.getScope(base_scope).file_id
+        else
+            FileId.none;
+        if (!base_fid.isNone()) {
+            const verdict = sym_table.classifyModuleImportAccess(caller_fid, base_fid);
+            if (verdict != .allowed) {
+                if (active_sink) |sink| {
+                    try emitModuleImportAccessDiagnostic(sym_table, sink, base_fid, verdict, view.spec_span);
+                }
+                return .{ .scope = .none, .imported_fid = base_fid };
+            }
+        }
+        if (segs.len == 1) return .{ .scope = base_scope, .imported_fid = base_fid };
+        const sub_scope = try resolveModulePathSegmentsWithOpts(
+            sym_table,
+            interner,
+            caller_fid,
+            caller_mod_scope,
+            base_scope,
+            segs[1..],
+            source,
+            token_buffer,
+            if (!hasModuleResolutionErrorInSpan(active_sink, view.decl_span)) active_sink else null,
+            is_dep_suppressed,
+        );
+        const sub_fid = if (!sub_scope.isNone() and sub_scope.asInt() < sym_table.scope_arena.countScopes())
+            sym_table.scope_arena.getScope(sub_scope).file_id
+        else
+            FileId.none;
+        return .{ .scope = sub_scope, .imported_fid = sub_fid };
+    }
+
+    if (active_sink) |sink| {
+        if (!hasModuleResolutionErrorInSpan(sink, view.decl_span)) {
+            const suggestion = sym_table.suggestClosestSymbol(caller_mod_scope, seg0_lex, NamespaceMask.TYPE_OR_VALUE);
+            try emitUnresolvedSymbolDiagnostic(sink, interner, seg0_lex, seg0_span, suggestion);
+        }
+    }
+    return .{ .scope = .none, .imported_fid = .none };
+}
+
+/// Returns `true` if `dest_scope` already contains an imported binding named `(bind_sym_id, ns)` owned by `use_item_cst`.
+fn hasExistingUseItemBinding(
+    sym_table: *const SymbolTable,
+    dest_scope: ScopeId,
+    use_item_cst: CstNodeIndex,
+    bind_sym_id: SymbolId,
+    ns: Namespace,
+) bool {
+    const existing_idx = sym_table.scoped_map.get(packScopedSymbolKey(dest_scope, bind_sym_id, ns)) orelse return false;
+    if (existing_idx.isNone() or existing_idx.asInt() >= sym_table.symbols.items.len) return false;
+    const existing = sym_table.getSymbol(existing_idx);
+    return existing.flags.is_imported and existing.cst_node == use_item_cst;
+}
+
+/// Recursively resolves a `DR-30` `.use_symbol_tree` CST subtree (`Sym [as Alias]`, `{A, B}`, or 1-level `Type.{Var1, fn1}`).
+fn resolveDualAxisSymbolTreeCst(
+    sym_table: *SymbolTable,
+    interner: *StringInterner,
+    file_id: FileId,
+    dest_module_scope: ScopeId,
+    lookup_scope: ScopeId,
+    imported_fid: FileId,
+    def_id: DefId,
+    visibility: Visibility,
+    use_item_cst: CstNodeIndex,
+    has_use_cfg: bool,
+    is_dep_suppressed: bool,
+    use_header_meta: *const ItemHeaderMetadata,
+    tree_cst: CstNodeIndex,
+    nesting_depth: u8,
+    is_final_pass: bool,
+    did_bind_any: *bool,
+    source: []const u8,
+    token_buffer: *const TokenBuffer,
+    cst_arena: *const LosslessCstArena,
+    diagnostic_sink: ?*DiagnosticSink,
+) anyerror!void {
+    if (tree_cst.isNone() or tree_cst.asInt() >= cst_arena.countNodes()) return;
+    const start_idx: usize = tree_cst.asInt();
+    const tree_rec = cst_arena.getNode(tree_cst);
+    const end_idx: usize = @min(
+        start_idx + @max(@as(usize, tree_rec.subtree_size), 1),
+        cst_arena.countNodes(),
+    );
+    const tok_count = token_buffer.countTokens();
+    const active_sink: ?*DiagnosticSink = if (is_final_pass) diagnostic_sink else null;
+
+    var lead_toks: [4]TokenIndex = undefined;
+    var lead_count: usize = 0;
+    var has_seen_as = false;
+    var alias_tok: TokenIndex = .none;
+    var has_nested_trees = false;
+    var resolved_owner_scope: ?ScopeId = null;
+
+    var cursor: usize = start_idx + 1;
+    while (cursor < end_idx) {
+        const sub_id = CstNodeIndex.fromInt(@intCast(cursor));
+        const sub = cst_arena.getNode(sub_id);
+        const step_size: usize = @max(@as(usize, sub.subtree_size), 1);
+
+        if (isUseSymbolTreeKind(sub.kind) or sub.kind == .use_module_spec) {
+            has_nested_trees = true;
+            var child_lookup_scope = lookup_scope;
+            var child_depth = nesting_depth;
+
+            if (lead_count > 0) {
+                // 1-level `Type.{Variant1, Variant2 as V2, assoc_fn}` nominal unpacking (`ADR-30B`):
+                child_depth = nesting_depth +| 1;
+                if (resolved_owner_scope) |cached_owner| {
+                    child_lookup_scope = cached_owner;
+                } else {
+                    const owner_tok = lead_toks[lead_count - 1];
+                    const owner_lex = extractTokenSlice(source, token_buffer, owner_tok);
+                    const owner_span = token_buffer.getTokenSpan(file_id, owner_tok);
+                    if (nesting_depth >= 1) {
+                        if (active_sink) |sink| {
+                            if (!hasDiagnosticAtSpan(sink, .e0252_invalid_use_placement_or_alias, owner_span)) {
+                                const labels = [1]LabeledSpan{.{
+                                    .span = owner_span,
+                                    .label = "nested symbol unpacking is limited to 1 nominal type level (`Type.{…}`)",
+                                    .style = .primary,
+                                }};
+                                _ = try sink.emit(.{
+                                    .code = .e0252_invalid_use_placement_or_alias,
+                                    .severity = .err,
+                                    .primary_span = owner_span,
+                                    .message = "cannot nest `.{…}` deeper than 1 nominal type level in `use` symbol tree",
+                                    .labels = &labels,
+                                });
+                            }
+                        }
+                        resolved_owner_scope = .none;
+                        child_lookup_scope = .none;
+                    } else if (owner_lex.len > 0) {
+                        const owner_id = try interner.intern(owner_lex);
+                        switch (sym_table.lookupInTargetScope(lookup_scope, dest_module_scope, owner_id, NamespaceMask.TYPE_OR_VALUE)) {
+                            .found => |owner_idx| {
+                                sym_table.markSymbolUsed(owner_idx);
+                                sym_table.recordCrossModuleAccess(dest_module_scope, owner_idx);
+                                const owner_rec = sym_table.getSymbol(owner_idx).*;
+                                if (owner_rec.kind == .module_sym) {
+                                    if (active_sink) |sink| {
+                                        if (!hasDiagnosticAtSpan(sink, .e0254_retired_dot_or_super_module_path, owner_span)) {
+                                            const labels = [1]LabeledSpan{.{
+                                                .span = owner_span,
+                                                .label = "navigate modules with `/` before `.` (`use pkg/sub.{…}`)",
+                                                .style = .primary,
+                                            }};
+                                            _ = try sink.emit(.{
+                                                .code = .e0254_retired_dot_or_super_module_path,
+                                                .severity = .err,
+                                                .primary_span = owner_span,
+                                                .message = "module paths in `use` must use `/` separators rather than `.`",
+                                                .labels = &labels,
+                                            });
+                                        }
+                                    }
+                                    child_lookup_scope = .none;
+                                } else {
+                                    child_lookup_scope = owner_rec.target_scope;
+                                }
+                                resolved_owner_scope = child_lookup_scope;
+                            },
+                            .private_error => |priv_idx| {
+                                if (active_sink) |sink| {
+                                    try emitPrivateAccessDiagnostic(sink, sym_table.getSymbol(priv_idx), owner_span);
+                                }
+                                resolved_owner_scope = .none;
+                                child_lookup_scope = .none;
+                            },
+                            .not_found => {
+                                if (!is_final_pass) {
+                                    try sym_table.unresolved_use_edges.append(sym_table.allocator, .{
+                                        .caller_fid = file_id,
+                                        .bound_sym = owner_id,
+                                        .target_fid = imported_fid,
+                                        .wanted_sym = owner_id,
+                                    });
+                                } else if (active_sink) |sink| {
+                                    if (isPartOfCyclicUseReexport(sym_table, file_id, imported_fid, owner_id)) {
+                                        try emitCyclicUseReexportDiagnostic(sink, owner_lex, owner_span);
+                                    } else {
+                                        const suggestion = sym_table.suggestClosestInScope(
+                                            lookup_scope,
+                                            owner_lex,
+                                            NamespaceMask.TYPE_OR_VALUE,
+                                        );
+                                        try emitUnresolvedSymbolDiagnostic(sink, interner, owner_lex, owner_span, suggestion);
+                                    }
+                                }
+                                resolved_owner_scope = .none;
+                                child_lookup_scope = .none;
+                            },
+                        }
+                    }
+                }
+            }
+
+            if (!child_lookup_scope.isNone()) {
+                try resolveDualAxisSymbolTreeCst(
+                    sym_table,
+                    interner,
+                    file_id,
+                    dest_module_scope,
+                    child_lookup_scope,
+                    imported_fid,
+                    def_id,
+                    visibility,
+                    use_item_cst,
+                    has_use_cfg,
+                    is_dep_suppressed,
+                    use_header_meta,
+                    sub_id,
+                    child_depth,
+                    is_final_pass,
+                    did_bind_any,
+                    source,
+                    token_buffer,
+                    cst_arena,
+                    diagnostic_sink,
+                );
+            }
+            cursor += step_size;
+            continue;
+        }
+
+        if (sub.subtree_size <= 1 and !sub.flags.is_bracketed and !sub.flags.is_missing_or_injected and
+            !sub.token.isNone() and sub.token.asInt() < tok_count)
+        {
+            const tok_kind = token_buffer.getToken(sub.token).kind;
+            if (tok_kind == .kw_as) {
+                has_seen_as = true;
+            } else if (has_seen_as and (isIdentifierToken(tok_kind) or tok_kind == .underscore)) {
+                alias_tok = sub.token;
+            } else if (!has_seen_as and
+                (isIdentifierToken(tok_kind) or tok_kind == .kw_self_type or isModuleSegmentExtraToken(tok_kind)))
+            {
+                if (lead_count < lead_toks.len) {
+                    lead_toks[lead_count] = sub.token;
+                    lead_count += 1;
+                }
+            }
+        }
+        cursor += 1;
+    }
+
+    if (has_nested_trees or lead_count == 0) return;
+
+    // Handle single-leaf 1-level `Type.Variant [as Alias]` (when parser flattens `lead_count == 2` without inner braces):
+    var target_scope_for_leaf = lookup_scope;
+    var effective_depth = nesting_depth;
+    if (lead_count == 2 and nesting_depth == 0) {
+        const owner_tok = lead_toks[0];
+        const owner_lex = extractTokenSlice(source, token_buffer, owner_tok);
+        const owner_span = token_buffer.getTokenSpan(file_id, owner_tok);
+        const owner_id = try interner.intern(owner_lex);
+        switch (sym_table.lookupInTargetScope(lookup_scope, dest_module_scope, owner_id, NamespaceMask.TYPE_OR_VALUE)) {
+            .found => |owner_idx| {
+                sym_table.markSymbolUsed(owner_idx);
+                sym_table.recordCrossModuleAccess(dest_module_scope, owner_idx);
+                const owner_rec = sym_table.getSymbol(owner_idx).*;
+                if (owner_rec.kind == .module_sym or owner_rec.target_scope.isNone()) return;
+                target_scope_for_leaf = owner_rec.target_scope;
+                effective_depth = 1;
+            },
+            .private_error => |priv_idx| {
+                if (active_sink) |sink| {
+                    try emitPrivateAccessDiagnostic(sink, sym_table.getSymbol(priv_idx), owner_span);
+                }
+                return;
+            },
+            .not_found => {
+                if (!is_final_pass) {
+                    try sym_table.unresolved_use_edges.append(sym_table.allocator, .{
+                        .caller_fid = file_id,
+                        .bound_sym = owner_id,
+                        .target_fid = imported_fid,
+                        .wanted_sym = owner_id,
+                    });
+                } else if (active_sink) |sink| {
+                    if (isPartOfCyclicUseReexport(sym_table, file_id, imported_fid, owner_id)) {
+                        try emitCyclicUseReexportDiagnostic(sink, owner_lex, owner_span);
+                    } else {
+                        const suggestion = sym_table.suggestClosestInScope(lookup_scope, owner_lex, NamespaceMask.TYPE_OR_VALUE);
+                        try emitUnresolvedSymbolDiagnostic(sink, interner, owner_lex, owner_span, suggestion);
+                    }
+                }
+                return;
+            },
+        }
+    }
+
+    const final_tok = lead_toks[lead_count - 1];
+    const final_lex = extractTokenSlice(source, token_buffer, final_tok);
+    if (final_lex.len == 0) return;
+    const final_span = token_buffer.getTokenSpan(file_id, final_tok);
+    const final_sym_id = try interner.intern(final_lex);
+    const bind_tok = if (!alias_tok.isNone()) alias_tok else final_tok;
+    const bind_lex = extractTokenSlice(source, token_buffer, bind_tok);
+    if (bind_lex.len == 0) return;
+
+    switch (sym_table.lookupInTargetScope(target_scope_for_leaf, dest_module_scope, final_sym_id, NamespaceMask.ALL)) {
+        .found => |resolved_idx| {
+            const unwrapped_idx = sym_table.unwrapAliasSymbolIdx(resolved_idx);
+            const target_idx = if (!unwrapped_idx.isNone()) unwrapped_idx else resolved_idx;
+            const target_rec = sym_table.getSymbol(target_idx).*;
+
+            if (effective_depth >= 1 and target_rec.kind == .field_sym) {
+                if (active_sink) |sink| {
+                    try emitUnresolvedSymbolDiagnostic(sink, interner, final_lex, final_span, null);
+                }
+                return;
+            }
+
+            if (std.mem.eql(u8, bind_lex, "_")) {
+                if (is_final_pass and visibility == .private) {
+                    sym_table.markSymbolUsed(target_idx);
+                    sym_table.recordCrossModuleAccess(dest_module_scope, target_idx);
+                    try sym_table.use_leaf_records.append(sym_table.allocator, .{
+                        .file_id = file_id,
+                        .def_id = def_id,
+                        .scope_id = dest_module_scope,
+                        .use_item_cst = use_item_cst,
+                        .leaf_tree_cst = tree_cst,
+                        .report_span = computeCstSubtreeTokenSpan(file_id, token_buffer, cst_arena, tree_cst),
+                        .target_sym = target_idx,
+                        .imported_fid = imported_fid,
+                        .defining_fid = target_rec.decl_span.file_id,
+                        .visibility = visibility,
+                        .is_exempt_underscore = true,
+                    });
+                }
+                return;
+            }
+
+            const bind_sym_id = try interner.intern(bind_lex);
+            if (hasExistingUseItemBinding(sym_table, dest_module_scope, use_item_cst, bind_sym_id, target_rec.namespace)) {
+                return;
+            }
+
+            sym_table.markSymbolUsed(target_idx);
+            sym_table.recordCrossModuleAccess(dest_module_scope, target_idx);
+            try emitUseOrPathDeprecatedIfNeeded(
+                sym_table,
+                interner,
+                dest_module_scope,
+                is_dep_suppressed,
+                resolved_idx,
+                final_span,
+                diagnostic_sink,
+            );
+
+            const direct_idx = sym_table.lookupInScopeDirect(target_scope_for_leaf, final_sym_id, NamespaceMask.ALL);
+            const direct_vis_raw: u2 = if (!direct_idx.isNone() and !sym_table.getSymbol(direct_idx).flags.is_builtin)
+                @backingInt(sym_table.getSymbol(direct_idx).visibility)
+            else
+                @backingInt(Visibility.public);
+            const target_vis_raw: u2 = if (target_rec.flags.is_builtin)
+                @backingInt(Visibility.public)
+            else
+                @backingInt(target_rec.visibility);
+            const max_allowed_vis: Visibility = @fromBackingInt(@min(direct_vis_raw, target_vis_raw));
+
+            const bind_span = token_buffer.getTokenSpan(file_id, bind_tok);
+            var effective_alias_vis = visibility;
+            if (visibility != .private and @backingInt(visibility) > @backingInt(max_allowed_vis)) {
+                if (diagnostic_sink) |sink| {
+                    try emitUseVisibilityEscalationDiagnostic(
+                        sink,
+                        &target_rec,
+                        visibility,
+                        max_allowed_vis,
+                        bind_span,
+                    );
+                }
+                effective_alias_vis = max_allowed_vis;
+            }
+
+            const alias_sym_idx = try sym_table.defineSymbol(.{
+                .name = bind_sym_id,
+                .name_text = interner.get(bind_sym_id),
+                .kind = .use_alias_sym,
+                .namespace = target_rec.namespace,
+                .visibility = effective_alias_vis,
+                .flags = .{
+                    .is_pub = effective_alias_vis == .public,
+                    .is_used = effective_alias_vis != .private,
+                    .is_imported = true,
+                },
+                .extra_flags = .{
+                    .is_deprecated = use_header_meta.extra_flags.is_deprecated,
+                },
+                .scope_id = dest_module_scope,
+                .def_id = def_id,
+                .cst_node = use_item_cst,
+                .decl_span = bind_span,
+                .type_id = target_rec.type_id,
+                .target_symbol = target_idx,
+                .target_scope = target_rec.target_scope,
+                .has_cfg_attr = has_use_cfg,
+            }, diagnostic_sink);
+            did_bind_any.* = true;
+
+            if (use_header_meta.has_deprecated_meta) {
+                try sym_table.setDeprecatedMeta(alias_sym_idx, use_header_meta.deprecated_meta);
+            }
+            if (effective_alias_vis == .private and !alias_sym_idx.isNone()) {
+                try sym_table.use_leaf_records.append(sym_table.allocator, .{
+                    .file_id = file_id,
+                    .def_id = def_id,
+                    .scope_id = dest_module_scope,
+                    .use_item_cst = use_item_cst,
+                    .leaf_tree_cst = tree_cst,
+                    .report_span = computeCstSubtreeTokenSpan(file_id, token_buffer, cst_arena, tree_cst),
+                    .alias_sym = alias_sym_idx,
+                    .target_sym = target_idx,
+                    .bound_name = bind_sym_id,
+                    .imported_fid = imported_fid,
+                    .defining_fid = target_rec.decl_span.file_id,
+                    .visibility = effective_alias_vis,
+                });
+                if (target_rec.kind == .trait_sym) {
+                    const trait_key: u64 = (@as(u64, dest_module_scope.asInt()) << 32) | @as(u64, target_idx.asInt());
+                    try sym_table.trait_alias_by_scope_and_target.put(sym_table.allocator, trait_key, alias_sym_idx);
+                }
+            }
+        },
+        .private_error => |priv_idx| {
+            if (active_sink) |sink| {
+                try emitPrivateAccessDiagnostic(sink, sym_table.getSymbol(priv_idx), final_span);
+            }
+        },
+        .not_found => {
+            const edge_bound_id = if (std.mem.eql(u8, bind_lex, "_")) final_sym_id else try interner.intern(bind_lex);
+            if (!is_final_pass) {
+                try sym_table.unresolved_use_edges.append(sym_table.allocator, .{
+                    .caller_fid = file_id,
+                    .bound_sym = edge_bound_id,
+                    .target_fid = imported_fid,
+                    .wanted_sym = final_sym_id,
+                });
+            } else if (active_sink) |sink| {
+                if (isPartOfCyclicUseReexport(sym_table, file_id, imported_fid, final_sym_id)) {
+                    try emitCyclicUseReexportDiagnostic(sink, final_lex, final_span);
+                } else {
+                    const suggestion = sym_table.suggestClosestInScope(target_scope_for_leaf, final_lex, NamespaceMask.ALL);
+                    try emitUnresolvedSymbolDiagnostic(sink, interner, final_lex, final_span, suggestion);
+                }
+            }
+        },
+    }
+}
+
+/// Runs one fixed-point or final diagnostic pass of `PendingUseImport` resolution for `file_id`, returning `true` if new bindings were added.
+pub fn resolveFileUseImportsPass(
     sym_table: *SymbolTable,
     interner: *StringInterner,
     file_id: FileId,
     source: []const u8,
     token_buffer: *const TokenBuffer,
     cst_arena: *const LosslessCstArena,
+    is_clearing_leaf_records: bool,
+    is_final_pass: bool,
     diagnostic_sink: ?*DiagnosticSink,
-) !void {
-    sym_table.clearFileUseLeafRecords(file_id);
+) !bool {
+    if (is_clearing_leaf_records) {
+        sym_table.clearFileUseLeafRecords(file_id);
+    }
+    var did_bind_any = false;
     const effective_cfg = sym_table.resolveCfgEnvForFile(file_id);
+    const active_sink: ?*DiagnosticSink = if (is_final_pass) diagnostic_sink else null;
+
     var i: usize = 0;
     while (i < sym_table.pending_imports.items.len) : (i += 1) {
         const pending = sym_table.pending_imports.items[i];
@@ -12307,7 +14011,7 @@ pub fn resolveFileUseImports(
             pending.cst_node,
             .none,
             interner,
-            diagnostic_sink,
+            active_sink,
         );
         const has_use_cfg = use_header_meta.has_cfg_attr;
         if (has_use_cfg) {
@@ -12318,24 +14022,153 @@ pub fn resolveFileUseImports(
                 token_buffer,
                 cst_arena,
                 pending.cst_node,
-                diagnostic_sink,
+                active_sink,
             );
             if (!is_use_enabled) continue;
         }
-
         const is_dep_suppressed = use_header_meta.extra_flags.is_deprecated;
+
+        if (extractHeaderUseSpecView(source, pending.file_id, token_buffer, cst_arena, pending.cst_node)) |hdr_view| {
+            if (!hdr_view.is_legacy_use_tree) {
+                const target_res = try resolveHeaderUseTargetModuleScope(
+                    sym_table,
+                    interner,
+                    pending.file_id,
+                    pending.module_scope,
+                    &hdr_view,
+                    source,
+                    token_buffer,
+                    is_final_pass,
+                    is_dep_suppressed,
+                    diagnostic_sink,
+                );
+                if (target_res.scope.isNone()) continue;
+
+                // [1] Module binding (`as <mod_alias>`, or implicit trailing segment when no `.SymbolTree` is present):
+                const has_explicit_mod_alias = !hdr_view.mod_alias_token.isNone();
+                const should_bind_default_mod = !has_explicit_mod_alias and hdr_view.symbol_tree_cst.isNone();
+                if (has_explicit_mod_alias or should_bind_default_mod) {
+                    const segs = hdr_view.asSegmentTokens();
+                    const bind_tok: TokenIndex = if (has_explicit_mod_alias)
+                        hdr_view.mod_alias_token
+                    else if (segs.len > 0)
+                        segs[segs.len - 1]
+                    else
+                        .none;
+
+                    if (!bind_tok.isNone()) {
+                        const bind_lex = extractTokenSlice(source, token_buffer, bind_tok);
+                        const bind_span = token_buffer.getTokenSpan(pending.file_id, bind_tok);
+                        if (std.mem.eql(u8, bind_lex, "_")) {
+                            if (is_final_pass and pending.visibility == .private) {
+                                try sym_table.use_leaf_records.append(sym_table.allocator, .{
+                                    .file_id = pending.file_id,
+                                    .def_id = pending.def_id,
+                                    .scope_id = pending.module_scope,
+                                    .use_item_cst = pending.cst_node,
+                                    .leaf_tree_cst = hdr_view.module_spec_cst,
+                                    .report_span = bind_span,
+                                    .imported_fid = target_res.imported_fid,
+                                    .defining_fid = target_res.imported_fid,
+                                    .visibility = pending.visibility,
+                                    .is_exempt_underscore = true,
+                                });
+                            }
+                        } else if (bind_lex.len > 0 and
+                            !(should_bind_default_mod and std.mem.eql(u8, bind_lex, "pkg")))
+                        {
+                            const bind_sym_id = try interner.intern(bind_lex);
+                            if (!hasExistingUseItemBinding(
+                                sym_table,
+                                pending.module_scope,
+                                pending.cst_node,
+                                bind_sym_id,
+                                .value_ns,
+                            )) {
+                                const mod_sym_idx = try sym_table.defineSymbol(.{
+                                    .name = bind_sym_id,
+                                    .name_text = interner.get(bind_sym_id),
+                                    .kind = .module_sym,
+                                    .namespace = .value_ns,
+                                    .visibility = pending.visibility,
+                                    .flags = .{
+                                        .is_pub = pending.visibility == .public,
+                                        .is_used = pending.visibility != .private,
+                                        .is_imported = true,
+                                    },
+                                    .scope_id = pending.module_scope,
+                                    .def_id = pending.def_id,
+                                    .cst_node = pending.cst_node,
+                                    .decl_span = bind_span,
+                                    .target_scope = target_res.scope,
+                                    .has_cfg_attr = has_use_cfg,
+                                }, diagnostic_sink);
+                                did_bind_any = true;
+                                if (pending.visibility == .private and !mod_sym_idx.isNone()) {
+                                    const rep_span = if (has_explicit_mod_alias and !hdr_view.symbol_tree_cst.isNone())
+                                        bind_span
+                                    else
+                                        hdr_view.spec_span;
+                                    try sym_table.use_leaf_records.append(sym_table.allocator, .{
+                                        .file_id = pending.file_id,
+                                        .def_id = pending.def_id,
+                                        .scope_id = pending.module_scope,
+                                        .use_item_cst = pending.cst_node,
+                                        .leaf_tree_cst = hdr_view.module_spec_cst,
+                                        .report_span = rep_span,
+                                        .alias_sym = mod_sym_idx,
+                                        .bound_name = bind_sym_id,
+                                        .imported_fid = target_res.imported_fid,
+                                        .defining_fid = target_res.imported_fid,
+                                        .visibility = pending.visibility,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // [2] In-module `.use_symbol_tree` projections (`Sym`, `{A, B as C}`, `Type.{Var1, assoc_fn}`):
+                if (!hdr_view.symbol_tree_cst.isNone()) {
+                    try resolveDualAxisSymbolTreeCst(
+                        sym_table,
+                        interner,
+                        pending.file_id,
+                        pending.module_scope,
+                        target_res.scope,
+                        target_res.imported_fid,
+                        pending.def_id,
+                        pending.visibility,
+                        pending.cst_node,
+                        has_use_cfg,
+                        is_dep_suppressed,
+                        &use_header_meta,
+                        hdr_view.symbol_tree_cst,
+                        0,
+                        is_final_pass,
+                        &did_bind_any,
+                        source,
+                        token_buffer,
+                        cst_arena,
+                        diagnostic_sink,
+                    );
+                }
+                continue;
+            }
+        }
+
+        // Fallback for recovery/legacy `.use_tree` nodes without `.use_module_spec`:
+        if (!is_final_pass) continue;
         const root_idx: usize = pending.cst_node.asInt();
         const root_rec = cst_arena.getNode(pending.cst_node);
         const end_idx: usize = @min(
             root_idx + @max(@as(usize, root_rec.subtree_size), 1),
             cst_arena.countNodes(),
         );
-
-        // Locate the top-level `.use_tree` child inside `use_item`:
         var cursor: usize = root_idx + 1;
         while (cursor < end_idx) : (cursor += 1) {
             const node_id = CstNodeIndex.fromInt(@intCast(cursor));
-            if (cst_arena.getNode(node_id).kind == .use_tree) {
+            if (isUseSymbolTreeKind(cst_arena.getNode(node_id).kind)) {
                 try resolveUseTreeCst(
                     sym_table,
                     interner,
@@ -12359,6 +14192,30 @@ pub fn resolveFileUseImports(
             }
         }
     }
+    return did_bind_any;
+}
+
+/// Resolves all queued `PendingUseImport` entries in `sym_table` for `file_id`.
+pub fn resolveFileUseImports(
+    sym_table: *SymbolTable,
+    interner: *StringInterner,
+    file_id: FileId,
+    source: []const u8,
+    token_buffer: *const TokenBuffer,
+    cst_arena: *const LosslessCstArena,
+    diagnostic_sink: ?*DiagnosticSink,
+) !void {
+    _ = try resolveFileUseImportsPass(
+        sym_table,
+        interner,
+        file_id,
+        source,
+        token_buffer,
+        cst_arena,
+        true,
+        true,
+        diagnostic_sink,
+    );
 }
 
 /// Recursively resolves a `.use_tree` CST subtree (`path.to.{self, a, b as c}` or `path.*`).
@@ -12480,7 +14337,7 @@ fn resolveUseTreeCst(
         const sub_id = CstNodeIndex.fromInt(@intCast(cursor));
         const sub = cst_arena.getNode(sub_id);
 
-        if (sub.kind == .use_tree) {
+        if (isUseSymbolTreeKind(sub.kind) or sub.kind == .use_module_spec) {
             has_nested_trees = true;
             // Resolve prefix `segments[0..seg_count]` once across all braced group children:
             const prefix_scope = if (cached_prefix_scope) |cached_scope|
@@ -12977,7 +14834,10 @@ fn resolveUseTreeCst(
                     .leaf_tree_cst = tree_cst,
                     .report_span = computeCstSubtreeTokenSpan(file_id, token_buffer, cst_arena, tree_cst),
                     .alias_sym = alias_sym_idx,
+                    .target_sym = resolved_idx,
                     .bound_name = bind_sym_id,
+                    .defining_fid = target_rec.decl_span.file_id,
+                    .visibility = effective_alias_vis,
                 });
                 if (target_rec.kind == .trait_sym) {
                     const trait_key: u64 = (@as(u64, dest_module_scope.asInt()) << 32) | @as(u64, resolved_idx.asInt());
@@ -13245,43 +15105,79 @@ pub fn extractActiveInlineUseImports(
         imports.deinit(allocator);
     }
 
-    var active_mod_ends: [64]usize = undefined;
-    var active_mod_depth: usize = 0;
     const total_nodes = cst_arena.countNodes();
 
     var cursor: usize = 0;
     while (cursor < total_nodes) {
-        while (active_mod_depth > 0 and cursor >= active_mod_ends[active_mod_depth - 1]) {
-            active_mod_depth -= 1;
-        }
         const node_idx = CstNodeIndex.fromInt(@intCast(cursor));
         const node = cst_arena.getNode(node_idx);
 
-        if (node.kind == .mod_item) {
-            if (extractItemHeaderMetadata(source, token_buffer, cst_arena, node_idx, .none).has_cfg_attr) {
-                const is_mod_active = try evaluateCstNodeCfgWithEnv(
-                    cfg_env,
-                    file_id,
-                    source,
-                    token_buffer,
-                    cst_arena,
-                    node_idx,
-                    diagnostic_sink,
-                );
-                if (!is_mod_active) {
-                    cursor += @max(@as(usize, node.subtree_size), 1);
-                    continue;
-                }
-                if (active_mod_depth < active_mod_ends.len) {
-                    active_mod_ends[active_mod_depth] = cursor + @max(@as(usize, node.subtree_size), 1);
-                    active_mod_depth += 1;
-                }
-            }
-            cursor += 1;
+        if (node.kind == .file_cfg_directive) {
+            const is_file_active = evaluateFileCfgFromTokens(
+                cfg_env,
+                file_id,
+                token_buffer,
+                source,
+                diagnostic_sink,
+            );
+            if (!is_file_active) break;
+            cursor += @max(@as(usize, node.subtree_size), 1);
             continue;
         }
 
         if (node.kind == .use_item) {
+            if (extractHeaderUseSpecView(source, file_id, token_buffer, cst_arena, node_idx)) |hdr_view| {
+                if (hdr_view.kind == .inline_package_string and hdr_view.unquoted_string_spec.len > 0) {
+                    const use_meta = extractItemHeaderMetadata(source, token_buffer, cst_arena, node_idx, .none);
+                    if (use_meta.has_cfg_attr) {
+                        const is_active = try evaluateCstNodeCfgWithEnv(
+                            cfg_env,
+                            file_id,
+                            source,
+                            token_buffer,
+                            cst_arena,
+                            node_idx,
+                            diagnostic_sink,
+                        );
+                        if (!is_active) {
+                            cursor += @max(@as(usize, node.subtree_size), 1);
+                            continue;
+                        }
+                    }
+                    const split_spec = vfs_sourcemap.splitInlinePackageSpecSubpath(hdr_view.unquoted_string_spec);
+                    const alias_slice = if (!hdr_view.mod_alias_token.isNone())
+                        extractTokenSlice(source, token_buffer, hdr_view.mod_alias_token)
+                    else
+                        "";
+                    if (split_spec.base_spec.len > 0 and isValidInlineImportSpec(split_spec.base_spec) and
+                        (alias_slice.len == 0 or !parser.RESERVED_INLINE_USE_ALIAS_MAP.has(alias_slice)))
+                    {
+                        const has_explicit_alias = alias_slice.len > 0 and !std.mem.eql(u8, alias_slice, "_");
+                        const alias_sym: SymbolId = if (has_explicit_alias)
+                            try interner.intern(alias_slice)
+                        else
+                            .none;
+                        const alias_txt: []const u8 = if (has_explicit_alias)
+                            interner.get(alias_sym)
+                        else
+                            "";
+                        const spec_copy = try allocator.dupe(u8, split_spec.base_spec);
+                        const spec_sp = token_buffer.getTokenSpan(file_id, hdr_view.string_spec_token);
+                        try imports.append(allocator, .{
+                            .file_id = file_id,
+                            .spec_text = spec_copy,
+                            .alias_sym = alias_sym,
+                            .alias_text = alias_txt,
+                            .visibility = use_meta.visibility,
+                            .spec_span = spec_sp,
+                            .decl_span = hdr_view.decl_span,
+                            .is_cfg_conditional = use_meta.has_cfg_attr,
+                        });
+                    }
+                    cursor += @max(@as(usize, node.subtree_size), 1);
+                    continue;
+                }
+            }
             if (parser.extractInlineUseDeclView(source, file_id, token_buffer, cst_arena, node_idx, .none)) |view| {
                 const use_meta = extractItemHeaderMetadata(source, token_buffer, cst_arena, node_idx, .none);
                 if (use_meta.has_cfg_attr) {
@@ -13313,7 +15209,7 @@ pub fn extractActiveInlineUseImports(
                         .visibility = use_meta.visibility,
                         .spec_span = view.spec_span,
                         .decl_span = view.decl_span,
-                        .is_cfg_conditional = use_meta.has_cfg_attr or active_mod_depth > 0,
+                        .is_cfg_conditional = use_meta.has_cfg_attr,
                     });
                 }
                 cursor += @max(@as(usize, node.subtree_size), 1);
@@ -13367,7 +15263,7 @@ fn collectUseTreeCapBindings(
     while (cur < end_idx) {
         const sub_idx = CstNodeIndex.fromInt(@intCast(cur));
         const sub = cst_arena.getNode(sub_idx);
-        if (sub.kind == .use_tree) {
+        if (isUseSymbolTreeKind(sub.kind) or sub.kind == .use_module_spec) {
             has_nested = true;
             var is_next_cx = is_prefix_cx_root;
             var next_cap = prefix_cap_bits;
@@ -13480,6 +15376,94 @@ fn collectUseTreeCapBindings(
     }
 }
 
+/// Collects `use cx/<domain>…` capability alias bindings from a `11.4a` `.use_item` CST node into `bindings`.
+fn collectUseItemCapBindings(
+    source: []const u8,
+    file_id: FileId,
+    token_buffer: *const TokenBuffer,
+    cst_arena: *const LosslessCstArena,
+    use_item_cst: CstNodeIndex,
+    bindings: *[256]ImportedCapBinding,
+    binding_count: *usize,
+) void {
+    if (extractHeaderUseSpecView(source, file_id, token_buffer, cst_arena, use_item_cst)) |hdr_view| {
+        if (hdr_view.kind == .rooted_path and hdr_view.segment_count >= 1) {
+            const first_seg = hdr_view.segmentSlice(0);
+            if (std.mem.eql(u8, first_seg, "cx") or std.mem.eql(u8, first_seg, "core")) {
+                const is_cx_root = (hdr_view.segment_count == 1);
+                const mod_cap_bits: u16 = if (hdr_view.segment_count >= 2)
+                    (CX_DOMAIN_CAP_MAP.get(hdr_view.segmentSlice(1)) orelse 0)
+                else
+                    0;
+                const last_seg = hdr_view.segmentSlice(hdr_view.segment_count - 1);
+                if ((!hdr_view.mod_alias_token.isNone() or hdr_view.symbol_tree_cst.isNone()) and
+                    binding_count.* < bindings.len)
+                {
+                    const bound_mod_name = if (!hdr_view.mod_alias_token.isNone())
+                        extractTokenSlice(source, token_buffer, hdr_view.mod_alias_token)
+                    else
+                        last_seg;
+                    if (bound_mod_name.len > 0 and !std.mem.eql(u8, bound_mod_name, "_")) {
+                        if (is_cx_root and mod_cap_bits == 0) {
+                            bindings[binding_count.*] = .{
+                                .alias_name = bound_mod_name,
+                                .cap_bits = 0,
+                                .is_cx_root_alias = true,
+                            };
+                            binding_count.* += 1;
+                        } else if (mod_cap_bits != 0) {
+                            bindings[binding_count.*] = .{
+                                .alias_name = bound_mod_name,
+                                .cap_bits = mod_cap_bits,
+                                .is_cx_root_alias = false,
+                            };
+                            binding_count.* += 1;
+                        }
+                    }
+                }
+                if (!hdr_view.symbol_tree_cst.isNone()) {
+                    collectUseTreeCapBindings(
+                        source,
+                        token_buffer,
+                        cst_arena,
+                        hdr_view.symbol_tree_cst,
+                        is_cx_root,
+                        mod_cap_bits,
+                        last_seg,
+                        bindings,
+                        binding_count,
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    const start_idx: usize = use_item_cst.asInt();
+    const item_end = @min(
+        start_idx + @max(@as(usize, cst_arena.getNode(use_item_cst).subtree_size), 1),
+        cst_arena.countNodes(),
+    );
+    var sub_cur = start_idx + 1;
+    while (sub_cur < item_end) : (sub_cur += 1) {
+        const sub_idx = CstNodeIndex.fromInt(@intCast(sub_cur));
+        if (isUseSymbolTreeKind(cst_arena.getNode(sub_idx).kind)) {
+            collectUseTreeCapBindings(
+                source,
+                token_buffer,
+                cst_arena,
+                sub_idx,
+                false,
+                0,
+                "",
+                bindings,
+                binding_count,
+            );
+            break;
+        }
+    }
+}
+
 /// Evaluates whether `cst_node` carries a leading `@cfg(…)` attribute evaluating to `false` under `cfg_env`.
 fn hasFalseLeadingCfgOnCstNode(
     cfg_env: *const CfgEnv,
@@ -13546,36 +15530,47 @@ pub fn scanFileInactiveCfgCapabilities(
     token_buffer: *const TokenBuffer,
     cst_arena: *const LosslessCstArena,
 ) InactiveCfgCapScan {
+    return scanFileInactiveCfgCapabilitiesWithMode(
+        cfg_env,
+        file_id,
+        source,
+        token_buffer,
+        cst_arena,
+        false,
+    );
+}
+
+/// Scans `@cfg`-disabled CST items for dormant capabilities, or scans the entire file when
+/// `force_whole_file_inactive` is `true` under an inactive file-top `@cfg(…);` directive.
+pub fn scanFileInactiveCfgCapabilitiesWithMode(
+    cfg_env: *const CfgEnv,
+    file_id: FileId,
+    source: []const u8,
+    token_buffer: *const TokenBuffer,
+    cst_arena: *const LosslessCstArena,
+    force_whole_file_inactive: bool,
+) InactiveCfgCapScan {
     var result = InactiveCfgCapScan{};
     const total_nodes = cst_arena.countNodes();
     if (total_nodes == 0) return result;
 
-    // [1] Pre-collect file-level `use cx.<domain>…` capability aliases into a bounded stack table:
+    // [1] Pre-collect file-level `use cx/<domain>…` capability aliases into a bounded stack table:
     var bindings: [256]ImportedCapBinding = undefined;
     var binding_count: usize = 0;
     var pre_cur: usize = 0;
     while (pre_cur < total_nodes) : (pre_cur += 1) {
-        const pre_node = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(pre_cur)));
+        const pre_idx = CstNodeIndex.fromInt(@intCast(pre_cur));
+        const pre_node = cst_arena.getNode(pre_idx);
         if (pre_node.kind == .use_item) {
-            const item_end = @min(pre_cur + @max(@as(usize, pre_node.subtree_size), 1), total_nodes);
-            var sub_cur = pre_cur + 1;
-            while (sub_cur < item_end) : (sub_cur += 1) {
-                const sub_idx = CstNodeIndex.fromInt(@intCast(sub_cur));
-                if (cst_arena.getNode(sub_idx).kind == .use_tree) {
-                    collectUseTreeCapBindings(
-                        source,
-                        token_buffer,
-                        cst_arena,
-                        sub_idx,
-                        false,
-                        0,
-                        "",
-                        &bindings,
-                        &binding_count,
-                    );
-                    break;
-                }
-            }
+            collectUseItemCapBindings(
+                source,
+                file_id,
+                token_buffer,
+                cst_arena,
+                pre_idx,
+                &bindings,
+                &binding_count,
+            );
         }
     }
 
@@ -13611,7 +15606,6 @@ pub fn scanFileInactiveCfgCapabilities(
         const is_own_pub = switch (node.kind) {
             .impl_item, .trait_item => true,
             .use_item,
-            .mod_item,
             .const_item,
             .type_alias_item,
             .struct_item,
@@ -13627,7 +15621,13 @@ pub fn scanFileInactiveCfgCapabilities(
             else => false,
         };
 
-        if (hasFalseLeadingCfgOnCstNode(cfg_env, file_id, source, token_buffer, cst_arena, node_idx)) {
+        const is_whole_file_inactive_top_item = force_whole_file_inactive and
+            cursor > 0 and
+            node.kind != .file_cfg_directive and
+            node.subtree_size > 1;
+        if (is_whole_file_inactive_top_item or
+            hasFalseLeadingCfgOnCstNode(cfg_env, file_id, source, token_buffer, cst_arena, node_idx))
+        {
             const is_in_pub_context = is_own_pub or pub_scope_depth > 0;
             const is_outer_in_body = is_body_container or body_scope_depth > 0;
             var subtree_caps: u16 = 0;
@@ -13649,29 +15649,19 @@ pub fn scanFileInactiveCfgCapabilities(
                 }
                 const sub_node = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(scan_cur)));
                 if (sub_node.kind == .use_item) {
-                    const use_end = @min(scan_cur + @max(@as(usize, sub_node.subtree_size), 1), subtree_end);
-                    var use_cur = scan_cur + 1;
-                    while (use_cur < use_end) : (use_cur += 1) {
-                        const tree_idx = CstNodeIndex.fromInt(@intCast(use_cur));
-                        if (cst_arena.getNode(tree_idx).kind == .use_tree) {
-                            var local_bindings: [256]ImportedCapBinding = undefined;
-                            var local_count: usize = 0;
-                            collectUseTreeCapBindings(
-                                source,
-                                token_buffer,
-                                cst_arena,
-                                tree_idx,
-                                false,
-                                0,
-                                "",
-                                &local_bindings,
-                                &local_count,
-                            );
-                            for (local_bindings[0..local_count]) |lb| {
-                                subtree_caps |= lb.cap_bits;
-                            }
-                            break;
-                        }
+                    var local_bindings: [256]ImportedCapBinding = undefined;
+                    var local_count: usize = 0;
+                    collectUseItemCapBindings(
+                        source,
+                        file_id,
+                        token_buffer,
+                        cst_arena,
+                        CstNodeIndex.fromInt(@intCast(scan_cur)),
+                        &local_bindings,
+                        &local_count,
+                    );
+                    for (local_bindings[0..local_count]) |lb| {
+                        subtree_caps |= lb.cap_bits;
                     }
                 }
                 if (nested_body_end == 0) {
@@ -13745,12 +15735,12 @@ pub fn scanFileInactiveCfgCapabilities(
                         token_caps |= CapabilityBits.FFI_UNSAFE;
                         has_link_export = true;
                     }
-                } else if (is_prev_cx_root and tok_kind == .dot) {
-                    // Keep `is_prev_cx_root` across `.` so the following `<domain>` segment matches:
-                    prev_tok_kind = .dot;
+                } else if (is_prev_cx_root and (tok_kind == .dot or tok_kind == .slash)) {
+                    // Keep `is_prev_cx_root` across `.` or `/` so the following `<domain>` segment matches:
+                    prev_tok_kind = tok_kind;
                     is_prev_at = false;
                     continue;
-                } else if (is_prev_cx_root and prev_tok_kind == .dot and
+                } else if (is_prev_cx_root and (prev_tok_kind == .dot or prev_tok_kind == .slash) and
                     (isIdentifierToken(tok_kind) or isModuleSegmentExtraToken(tok_kind)))
                 {
                     token_caps |= CX_DOMAIN_CAP_MAP.get(lexeme) orelse 0;
@@ -14415,7 +16405,7 @@ fn countSyntacticUseTreeLeaves(cst_arena: *const LosslessCstArena, tree_cst: Cst
     while (cursor < end_idx) {
         const sub_id = CstNodeIndex.fromInt(@intCast(cursor));
         const sub = cst_arena.getNode(sub_id);
-        if (sub.kind == .use_tree) {
+        if (isUseSymbolTreeKind(sub.kind) or sub.kind == .use_module_spec) {
             child_trees += countSyntacticUseTreeLeaves(cst_arena, sub_id);
             cursor += @max(@as(usize, sub.subtree_size), 1);
             continue;
@@ -14491,7 +16481,7 @@ fn collectPrunedUseTreeEditsRecursive(
     while (cursor < end_idx) {
         const sub_id = CstNodeIndex.fromInt(@intCast(cursor));
         const sub = cst_arena.getNode(sub_id);
-        if (sub.kind == .use_tree) {
+        if (isUseSymbolTreeKind(sub.kind) or sub.kind == .use_module_spec) {
             const sub_leaves = countSyntacticUseTreeLeaves(cst_arena, sub_id);
             const is_sub_dead = if (sub_leaves == 1 and isLeafUseTreeCst(cst_arena, sub_id))
                 dead_leaf_cst_set.contains(sub_id.asInt())
@@ -14637,13 +16627,13 @@ fn isLeafUseTreeCst(cst_arena: *const LosslessCstArena, tree_cst: CstNodeIndex) 
     var cur = start_idx + 1;
     while (cur < end_idx) {
         const sub = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
-        if (sub.kind == .use_tree) return false;
+        if (isUseSymbolTreeKind(sub.kind)) return false;
         cur += 1;
     }
     return true;
 }
 
-/// Returns `true` when every leaf `.use_tree` inside `tree_cst` is present in `dead_leaf_cst_set`.
+/// Returns `true` when every leaf `.use_symbol_tree` / `.use_tree` inside `tree_cst` is present in `dead_leaf_cst_set`.
 fn areAllLeavesDeadInUseTree(
     cst_arena: *const LosslessCstArena,
     tree_cst: CstNodeIndex,
@@ -14662,7 +16652,7 @@ fn areAllLeavesDeadInUseTree(
     while (cur < end_idx) {
         const sub_id = CstNodeIndex.fromInt(@intCast(cur));
         const sub = cst_arena.getNode(sub_id);
-        if (sub.kind == .use_tree) {
+        if (isUseSymbolTreeKind(sub.kind) or sub.kind == .use_module_spec) {
             saw_child = true;
             if (!areAllLeavesDeadInUseTree(cst_arena, sub_id, dead_leaf_cst_set)) return false;
             cur += @max(@as(usize, sub.subtree_size), 1);
@@ -14729,7 +16719,7 @@ fn collectLiveUseTreeLeavesInCst(
     while (cur < end_idx) {
         const sub_id = CstNodeIndex.fromInt(@intCast(cur));
         const sub = cst_arena.getNode(sub_id);
-        if (sub.kind == .use_tree) {
+        if (isUseSymbolTreeKind(sub.kind) or sub.kind == .use_module_spec) {
             has_nested = true;
             const next_parent_tok = if (seg_count > 0) segments[seg_count - 1] else parent_mod_tok;
             try collectLiveUseTreeLeavesInCst(
@@ -14846,6 +16836,53 @@ pub fn refreshFileUseLeafRecordsLiveCst(
         }
         if (crec.kind == .use_item) {
             const u_end = @min(cst_cur + @max(@as(usize, crec.subtree_size), 1), cst_total);
+            if (extractHeaderUseSpecView(source, file_id, token_buffer, cst_arena, cid)) |hdr_view| {
+                if (!hdr_view.is_legacy_use_tree and hdr_view.visibility == .private) {
+                    const has_explicit_alias = !hdr_view.mod_alias_token.isNone();
+                    const should_bind_default = !has_explicit_alias and hdr_view.symbol_tree_cst.isNone();
+                    if (has_explicit_alias or should_bind_default) {
+                        const segs = hdr_view.asSegmentTokens();
+                        const bind_tok: TokenIndex = if (has_explicit_alias)
+                            hdr_view.mod_alias_token
+                        else if (segs.len > 0)
+                            segs[segs.len - 1]
+                        else
+                            .none;
+                        if (!bind_tok.isNone()) {
+                            const bind_lex = extractTokenSlice(source, token_buffer, bind_tok);
+                            const bind_sp = token_buffer.getTokenSpan(file_id, bind_tok);
+                            const rep_sp = if (has_explicit_alias and !hdr_view.symbol_tree_cst.isNone())
+                                bind_sp
+                            else
+                                hdr_view.spec_span;
+                            try live_leaves.append(allocator, .{
+                                .use_item_cst = cid,
+                                .leaf_tree_cst = hdr_view.module_spec_cst,
+                                .report_span = rep_sp,
+                                .decl_span = bind_sp,
+                                .bound_lexeme = bind_lex,
+                                .is_underscore = std.mem.eql(u8, bind_lex, "_"),
+                            });
+                        }
+                    }
+                    if (!hdr_view.symbol_tree_cst.isNone()) {
+                        try collectLiveUseTreeLeavesInCst(
+                            allocator,
+                            file_id,
+                            source,
+                            token_buffer,
+                            cst_arena,
+                            cid,
+                            .none,
+                            false,
+                            hdr_view.symbol_tree_cst,
+                            &live_leaves,
+                        );
+                    }
+                    cst_cur = u_end;
+                    continue;
+                }
+            }
             var is_pub_use = false;
             var root_tree: CstNodeIndex = .none;
             var u_i = cst_cur + 1;
@@ -14855,7 +16892,7 @@ pub fn refreshFileUseLeafRecordsLiveCst(
                     if (sub.subtree_size > 1) u_i += @as(usize, sub.subtree_size) - 1;
                     continue;
                 }
-                if (sub.kind == .use_tree) {
+                if (isUseSymbolTreeKind(sub.kind) or sub.kind == .use_module_spec) {
                     root_tree = CstNodeIndex.fromInt(@intCast(u_i));
                     break;
                 }
@@ -15005,75 +17042,148 @@ pub fn emitFileUnusedImportWarnings(
         var fixes_slice: []const SuggestedFix = &.{};
         if (is_first_for_item and !rec.use_item_cst.isNone() and rec.use_item_cst.asInt() < cst_arena.countNodes()) {
             var root_tree_cst: CstNodeIndex = .none;
+            var mod_spec_cst: CstNodeIndex = .none;
+            var has_mod_alias = false;
+            var as_kw_tok: TokenIndex = .none;
+            var mod_alias_tok: TokenIndex = .none;
+            var dot_before_sym_tree_tok: TokenIndex = .none;
             const u_start: usize = rec.use_item_cst.asInt();
             const u_end: usize = @min(
                 u_start + @max(@as(usize, cst_arena.getNode(rec.use_item_cst).subtree_size), 1),
                 cst_arena.countNodes(),
             );
+            var prev_tok: TokenIndex = .none;
             var u_cur = u_start + 1;
-            while (u_cur < u_end) : (u_cur += 1) {
+            while (u_cur < u_end) {
                 const sub_id = CstNodeIndex.fromInt(@intCast(u_cur));
-                if (cst_arena.getNode(sub_id).kind == .use_tree) {
+                const sub = cst_arena.getNode(sub_id);
+                if (sub.kind == .use_module_spec) {
+                    mod_spec_cst = sub_id;
+                    u_cur += @max(@as(usize, sub.subtree_size), 1);
+                    continue;
+                }
+                if (isUseSymbolTreeKind(sub.kind) or sub.kind == .use_module_spec) {
                     root_tree_cst = sub_id;
+                    if (!prev_tok.isNone() and token_buffer.getToken(prev_tok).kind == .dot) {
+                        dot_before_sym_tree_tok = prev_tok;
+                    }
                     break;
+                }
+                if (sub.subtree_size <= 1 and !sub.flags.is_missing_or_injected and
+                    !sub.token.isNone() and sub.token.asInt() < token_buffer.countTokens())
+                {
+                    const tk = token_buffer.getToken(sub.token).kind;
+                    if (!mod_spec_cst.isNone()) {
+                        if (tk == .kw_as) {
+                            as_kw_tok = sub.token;
+                        } else if (!as_kw_tok.isNone() and mod_alias_tok.isNone() and
+                            (isIdentifierToken(tk) or tk == .underscore or isModuleSegmentExtraToken(tk)))
+                        {
+                            mod_alias_tok = sub.token;
+                            has_mod_alias = true;
+                        }
+                    }
+                    prev_tok = sub.token;
+                }
+                u_cur += 1;
+            }
+
+            const sym_leaves: usize = if (!root_tree_cst.isNone())
+                countSyntacticUseTreeLeaves(cst_arena, root_tree_cst)
+            else
+                0;
+            const mod_leaves: usize = if (!mod_spec_cst.isNone() and (has_mod_alias or root_tree_cst.isNone())) 1 else 0;
+            const total_syntactic = sym_leaves + mod_leaves;
+            const resolved_in_item = resolved_count_by_item.get(use_key) orelse 0;
+            var dead_in_item: usize = 0;
+            var is_mod_leaf_dead = false;
+            for (surviving_indices.items) |other_surv| {
+                const other_rec = sym_table.use_leaf_records.items[other_surv];
+                if (other_rec.use_item_cst == rec.use_item_cst) {
+                    dead_in_item += 1;
+                    if (!mod_spec_cst.isNone() and other_rec.leaf_tree_cst == mod_spec_cst) {
+                        is_mod_leaf_dead = true;
+                    }
                 }
             }
 
-            if (!root_tree_cst.isNone()) {
-                const total_syntactic = countSyntacticUseTreeLeaves(cst_arena, root_tree_cst);
-                const resolved_in_item = resolved_count_by_item.get(use_key) orelse 0;
-                var dead_in_item: usize = 0;
-                for (surviving_indices.items) |other_surv| {
-                    if (sym_table.use_leaf_records.items[other_surv].use_item_cst == rec.use_item_cst) {
-                        dead_in_item += 1;
+            if (total_syntactic > 0 and resolved_in_item == total_syntactic and dead_in_item == total_syntactic) {
+                const u_span = computeCstSubtreeTokenSpan(file_id, token_buffer, cst_arena, rec.use_item_cst);
+                if (u_span.end_byte > u_span.start_byte and
+                    !hasCommentInSourceRange(source, u_span.start_byte, u_span.end_byte))
+                {
+                    const rem = computeFullLineItemRemovalBounds(source, u_span.start_byte, u_span.end_byte);
+                    const edits = try arena_alloc.alloc(TextEdit, 1);
+                    edits[0] = .{
+                        .file_id = file_id,
+                        .start_byte = rem.start,
+                        .end_byte = rem.end,
+                        .replacement_id = try interner.intern(""),
+                    };
+                    const fix_arr = try arena_alloc.alloc(SuggestedFix, 1);
+                    fix_arr[0] = .{
+                        .message = "remove unused `use` import",
+                        .applicability = .machine_applicable,
+                        .priority = .lint_idiom,
+                        .edits = edits,
+                    };
+                    fixes_slice = fix_arr;
+                }
+            } else if (total_syntactic > 0 and resolved_in_item == total_syntactic and !root_tree_cst.isNone()) {
+                var pruned_edits: std.ArrayListUnmanaged(TextEdit) = .empty;
+                var ok = true;
+                if (is_mod_leaf_dead and !as_kw_tok.isNone() and !mod_alias_tok.isNone() and !mod_spec_cst.isNone()) {
+                    const spec_end = computeCstSubtreeTokenSpan(file_id, token_buffer, cst_arena, mod_spec_cst).end_byte;
+                    const alias_end = token_buffer.getTokenSpan(file_id, mod_alias_tok).end_byte;
+                    if (!hasCommentInSourceRange(source, spec_end, alias_end)) {
+                        try pruned_edits.append(arena_alloc, .{
+                            .file_id = file_id,
+                            .start_byte = spec_end,
+                            .end_byte = alias_end,
+                            .replacement_id = try interner.intern(""),
+                        });
+                    } else {
+                        ok = false;
                     }
                 }
-
-                if (resolved_in_item == total_syntactic and dead_in_item == total_syntactic) {
-                    const u_span = computeCstSubtreeTokenSpan(file_id, token_buffer, cst_arena, rec.use_item_cst);
-                    if (u_span.end_byte > u_span.start_byte and
-                        !hasCommentInSourceRange(source, u_span.start_byte, u_span.end_byte))
-                    {
-                        const rem = computeFullLineItemRemovalBounds(source, u_span.start_byte, u_span.end_byte);
-                        const edits = try arena_alloc.alloc(TextEdit, 1);
-                        edits[0] = .{
-                            .file_id = file_id,
-                            .start_byte = rem.start,
-                            .end_byte = rem.end,
-                            .replacement_id = try interner.intern(""),
-                        };
-                        const fix_arr = try arena_alloc.alloc(SuggestedFix, 1);
-                        fix_arr[0] = .{
-                            .message = "remove unused `use` import",
-                            .applicability = .machine_applicable,
-                            .priority = .lint_idiom,
-                            .edits = edits,
-                        };
-                        fixes_slice = fix_arr;
+                const dead_sym_leaves = dead_in_item - @intFromBool(is_mod_leaf_dead);
+                if (ok and dead_sym_leaves > 0) {
+                    if (dead_sym_leaves == sym_leaves and !is_mod_leaf_dead and !dot_before_sym_tree_tok.isNone()) {
+                        const dot_start = token_buffer.getTokenSpan(file_id, dot_before_sym_tree_tok).start_byte;
+                        const tree_end = computeCstSubtreeTokenSpan(file_id, token_buffer, cst_arena, root_tree_cst).end_byte;
+                        if (!hasCommentInSourceRange(source, dot_start, tree_end)) {
+                            try pruned_edits.append(arena_alloc, .{
+                                .file_id = file_id,
+                                .start_byte = dot_start,
+                                .end_byte = tree_end,
+                                .replacement_id = try interner.intern(""),
+                            });
+                        } else {
+                            ok = false;
+                        }
+                    } else {
+                        ok = try collectPrunedUseTreeEditsRecursive(
+                            arena_alloc,
+                            interner,
+                            file_id,
+                            source,
+                            token_buffer,
+                            cst_arena,
+                            root_tree_cst,
+                            &dead_leaf_cst_set,
+                            &pruned_edits,
+                        );
                     }
-                } else if (resolved_in_item == total_syntactic) {
-                    var pruned_edits: std.ArrayListUnmanaged(TextEdit) = .empty;
-                    const ok = try collectPrunedUseTreeEditsRecursive(
-                        arena_alloc,
-                        interner,
-                        file_id,
-                        source,
-                        token_buffer,
-                        cst_arena,
-                        root_tree_cst,
-                        &dead_leaf_cst_set,
-                        &pruned_edits,
-                    );
-                    if (ok and pruned_edits.items.len > 0) {
-                        const fix_arr = try arena_alloc.alloc(SuggestedFix, 1);
-                        fix_arr[0] = .{
-                            .message = "remove unused `use` specifier",
-                            .applicability = .machine_applicable,
-                            .priority = .lint_idiom,
-                            .edits = pruned_edits.items,
-                        };
-                        fixes_slice = fix_arr;
-                    }
+                }
+                if (ok and pruned_edits.items.len > 0) {
+                    const fix_arr = try arena_alloc.alloc(SuggestedFix, 1);
+                    fix_arr[0] = .{
+                        .message = "remove unused `use` specifier",
+                        .applicability = .machine_applicable,
+                        .priority = .lint_idiom,
+                        .edits = pruned_edits.items,
+                    };
+                    fixes_slice = fix_arr;
                 }
             }
         }
@@ -15549,8 +17659,12 @@ pub fn emitPackageUnusedVisibilityWarningsForFile(
             if (sym.flags.has_pkg_wide_ref) {
                 req = @fromBackingInt(@max(@backingInt(req), @backingInt(Visibility.pub_pkg)));
             } else if (sym.flags.has_parent_mod_ref) {
-                const has_super_parent = !def_mod.isNone() and
-                    !sym_table.scope_arena.findImmediateParentModule(def_mod).isNone();
+                const def_fid = sym_table.scope_arena.getScope(def_mod).file_id;
+                const def_stem = if (!def_fid.isNone()) sym_table.getFileModStem(def_fid) else "";
+                const has_super_parent = if (def_stem.len > 0)
+                    (computeSuperPrefix(def_stem).len > 0)
+                else
+                    (!def_mod.isNone() and !sym_table.scope_arena.findImmediateParentModule(def_mod).isNone());
                 const parent_req: Visibility = if (has_super_parent) .pub_super else .pub_pkg;
                 req = @fromBackingInt(@max(@backingInt(req), @backingInt(parent_req)));
             }
@@ -15758,6 +17872,546 @@ pub fn emitPackageUnusedVisibilityWarningsForFile(
     }
 }
 
+/// Returns `true` when `fid` (`mod_stem`) satisfies `pkg_id`'s `[package].exports` globs (if configured).
+fn isFileMatchedByPackageExportGlobs(
+    sym_table: *const SymbolTable,
+    pkg_id: PackageId,
+    fid: FileId,
+    mod_stem: []const u8,
+) bool {
+    const export_globs = sym_table.package_export_globs.get(pkg_id) orelse return true;
+    const rel_path = sym_table.getFileModRelPath(fid);
+    for (export_globs) |glob| {
+        if (glob.matchesPath(mod_stem) or (rel_path.len > 0 and glob.matchesPath(rel_path))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Recursively verifies that every nominal/trait symbol referenced by `ty` in `owner_sym`'s `.cxi` signature is exported (`ADR-30D`).
+fn verifyCxiTypeSignatureNoPrivateLeaks(
+    arena_alloc: std.mem.Allocator,
+    type_pool: *const type_system.InternPool,
+    sym_table: *const SymbolTable,
+    pkg_id: PackageId,
+    owner_idx: SymbolIndex,
+    owner_sym: SymbolRecord,
+    ty: TypeId,
+    cxi_exported_syms: *const std.AutoHashMapUnmanaged(u32, void),
+    reported_pairs: *std.AutoHashMapUnmanaged(u64, void),
+    sink: *DiagnosticSink,
+    depth: u32,
+) !void {
+    if (ty.isError() or depth > 24) return;
+
+    const checkSymbol = struct {
+        fn run(
+            alloc: std.mem.Allocator,
+            st: *const SymbolTable,
+            cur_pkg: PackageId,
+            own_idx: SymbolIndex,
+            own_sym: SymbolRecord,
+            cand_idx: SymbolIndex,
+            exported_set: *const std.AutoHashMapUnmanaged(u32, void),
+            seen_pairs: *std.AutoHashMapUnmanaged(u64, void),
+            diag_sink: *DiagnosticSink,
+        ) !void {
+            if (cand_idx.isNone() or cand_idx.asInt() >= st.countSymbols()) return;
+            const cand_sym = st.getSymbol(cand_idx).*;
+            if (cand_sym.flags.is_builtin or cand_sym.decl_span.file_id.isNone()) return;
+            if (cand_sym.kind == .type_param_sym) return;
+            if (st.getFilePackageId(cand_sym.decl_span.file_id) != cur_pkg) return;
+            if (exported_set.contains(cand_idx.asInt())) return;
+
+            const pair_key = (@as(u64, own_idx.asInt()) << 32) | @as(u64, cand_idx.asInt());
+            if ((try seen_pairs.getOrPut(alloc, pair_key)).found_existing) return;
+
+            const is_jailed_or_unexported_mod = cand_sym.visibility == .public;
+            const diag_code: DiagnosticCode = if (is_jailed_or_unexported_mod)
+                .e0025_private_or_jailed_module_import
+            else
+                .e0433_inaccessible_field_or_visibility;
+            const labels = try alloc.alloc(LabeledSpan, 1);
+            labels[0] = .{
+                .span = own_sym.decl_span,
+                .label = if (is_jailed_or_unexported_mod)
+                    try std.fmt.allocPrint(
+                        alloc,
+                        "exposes un-re-exported internal/non-exported module type `{s}`",
+                        .{cand_sym.name_text},
+                    )
+                else
+                    try std.fmt.allocPrint(
+                        alloc,
+                        "exposes non-`pub` type `{s}` in exported `.cxi` signature",
+                        .{cand_sym.name_text},
+                    ),
+                .style = .primary,
+            };
+            const notes = try alloc.alloc([]const u8, 1);
+            notes[0] = if (is_jailed_or_unexported_mod)
+                try std.fmt.allocPrint(
+                    alloc,
+                    "help: re-export `{s}` via `pub use` from a public facade module or narrow `{s}` (`ADR-30D`)",
+                    .{ cand_sym.name_text, own_sym.name_text },
+                )
+            else
+                try std.fmt.allocPrint(
+                    alloc,
+                    "help: mark `{s}` `pub` or narrow `{s}` to intra-package visibility (`ADR-30D`)",
+                    .{ cand_sym.name_text, own_sym.name_text },
+                );
+            try diag_sink.emit(.{
+                .code = diag_code,
+                .severity = .err,
+                .primary_span = own_sym.decl_span,
+                .message = if (is_jailed_or_unexported_mod)
+                    try std.fmt.allocPrint(
+                        alloc,
+                        "exported `pub` item `{s}` exposes un-re-exported internal module type `{s}` (`ADR-30D`)",
+                        .{ own_sym.name_text, cand_sym.name_text },
+                    )
+                else
+                    try std.fmt.allocPrint(
+                        alloc,
+                        "exported `pub` item `{s}` exposes non-`pub` type `{s}` (`ADR-30D`)",
+                        .{ own_sym.name_text, cand_sym.name_text },
+                    ),
+                .labels = labels,
+                .notes = notes,
+            });
+        }
+    }.run;
+
+    if (sym_table.type_to_symbol.get(ty.toU32())) |mapped_sym| {
+        try checkSymbol(
+            arena_alloc,
+            sym_table,
+            pkg_id,
+            owner_idx,
+            owner_sym,
+            mapped_sym,
+            cxi_exported_syms,
+            reported_pairs,
+            sink,
+        );
+    }
+    if (ty.toU32() < TypeId.first_dynamic.toU32() or ty.toU32() >= type_pool.nodes.len) return;
+
+    const node = type_pool.getNode(ty);
+    switch (node.tag) {
+        .tilde_approx,
+        .ref_ty,
+        .mut_ref_ty,
+        .raw_ptr_ty,
+        .slice_ty,
+        .soa_slice_ty,
+        .array_ty,
+        .soa_array_ty,
+        .soa_vec_ty,
+        .optional_ty,
+        .associated_ty,
+        .future_ty,
+        => {
+            try verifyCxiTypeSignatureNoPrivateLeaks(
+                arena_alloc,
+                type_pool,
+                sym_table,
+                pkg_id,
+                owner_idx,
+                owner_sym,
+                TypeId.fromInt(node.lhs),
+                cxi_exported_syms,
+                reported_pairs,
+                sink,
+                depth + 1,
+            );
+        },
+        .refined_ty => {
+            try verifyCxiTypeSignatureNoPrivateLeaks(
+                arena_alloc,
+                type_pool,
+                sym_table,
+                pkg_id,
+                owner_idx,
+                owner_sym,
+                TypeId.fromInt(node.rhs),
+                cxi_exported_syms,
+                reported_pairs,
+                sink,
+                depth + 1,
+            );
+        },
+        .distinct_ty => {
+            try checkSymbol(
+                arena_alloc,
+                sym_table,
+                pkg_id,
+                owner_idx,
+                owner_sym,
+                SymbolIndex.fromInt(node.rhs),
+                cxi_exported_syms,
+                reported_pairs,
+                sink,
+            );
+        },
+        .result_ty => {
+            try verifyCxiTypeSignatureNoPrivateLeaks(
+                arena_alloc,
+                type_pool,
+                sym_table,
+                pkg_id,
+                owner_idx,
+                owner_sym,
+                TypeId.fromInt(node.lhs),
+                cxi_exported_syms,
+                reported_pairs,
+                sink,
+                depth + 1,
+            );
+            try verifyCxiTypeSignatureNoPrivateLeaks(
+                arena_alloc,
+                type_pool,
+                sym_table,
+                pkg_id,
+                owner_idx,
+                owner_sym,
+                TypeId.fromInt(node.rhs),
+                cxi_exported_syms,
+                reported_pairs,
+                sink,
+                depth + 1,
+            );
+        },
+        .tuple_ty => {
+            for (type_pool.getTupleElements(ty)) |raw_elem| {
+                try verifyCxiTypeSignatureNoPrivateLeaks(
+                    arena_alloc,
+                    type_pool,
+                    sym_table,
+                    pkg_id,
+                    owner_idx,
+                    owner_sym,
+                    TypeId.fromInt(raw_elem),
+                    cxi_exported_syms,
+                    reported_pairs,
+                    sink,
+                    depth + 1,
+                );
+            }
+        },
+        .struct_ty, .enum_ty, .union_ty, .bit_field_ty, .trait_ty, .dyn_trait_ty => {
+            try checkSymbol(
+                arena_alloc,
+                sym_table,
+                pkg_id,
+                owner_idx,
+                owner_sym,
+                SymbolIndex.fromInt(node.rhs),
+                cxi_exported_syms,
+                reported_pairs,
+                sink,
+            );
+            if (node.tag != .dyn_trait_ty) {
+                for (type_pool.getGenericTypeArgs(ty)) |raw_ga| {
+                    try verifyCxiTypeSignatureNoPrivateLeaks(
+                        arena_alloc,
+                        type_pool,
+                        sym_table,
+                        pkg_id,
+                        owner_idx,
+                        owner_sym,
+                        TypeId.fromInt(raw_ga),
+                        cxi_exported_syms,
+                        reported_pairs,
+                        sink,
+                        depth + 1,
+                    );
+                }
+            }
+        },
+        .type_param, .bind_once_group_var, .bind_many_any_var => {
+            try verifyCxiTypeSignatureNoPrivateLeaks(
+                arena_alloc,
+                type_pool,
+                sym_table,
+                pkg_id,
+                owner_idx,
+                owner_sym,
+                TypeId.fromInt(node.lhs),
+                cxi_exported_syms,
+                reported_pairs,
+                sink,
+                depth + 1,
+            );
+        },
+        .user_group => {
+            if (type_pool.getUserGroupView(ty)) |ug_view| {
+                for (ug_view.exact_members) |raw_m| {
+                    try verifyCxiTypeSignatureNoPrivateLeaks(
+                        arena_alloc,
+                        type_pool,
+                        sym_table,
+                        pkg_id,
+                        owner_idx,
+                        owner_sym,
+                        TypeId.fromInt(raw_m),
+                        cxi_exported_syms,
+                        reported_pairs,
+                        sink,
+                        depth + 1,
+                    );
+                }
+                for (ug_view.tilde_members) |raw_tm| {
+                    try verifyCxiTypeSignatureNoPrivateLeaks(
+                        arena_alloc,
+                        type_pool,
+                        sym_table,
+                        pkg_id,
+                        owner_idx,
+                        owner_sym,
+                        TypeId.fromInt(raw_tm),
+                        cxi_exported_syms,
+                        reported_pairs,
+                        sink,
+                        depth + 1,
+                    );
+                }
+            }
+        },
+        .fn_ty, .closure_ty => {
+            if (type_pool.getFnSignatureView(ty)) |sig| {
+                const arity = sig.paramCount();
+                const ret_ty = sig.ret_ty;
+                for (0..arity) |p_idx| {
+                    try verifyCxiTypeSignatureNoPrivateLeaks(
+                        arena_alloc,
+                        type_pool,
+                        sym_table,
+                        pkg_id,
+                        owner_idx,
+                        owner_sym,
+                        sig.getParamType(p_idx),
+                        cxi_exported_syms,
+                        reported_pairs,
+                        sink,
+                        depth + 1,
+                    );
+                }
+                try verifyCxiTypeSignatureNoPrivateLeaks(
+                    arena_alloc,
+                    type_pool,
+                    sym_table,
+                    pkg_id,
+                    owner_idx,
+                    owner_sym,
+                    ret_ty,
+                    cxi_exported_syms,
+                    reported_pairs,
+                    sink,
+                    depth + 1,
+                );
+            }
+        },
+        else => {},
+    }
+}
+
+/// Enforces `DR-30` `ADR-30D` compile-time `.cxi` public signature encapsulation (`E0433` / `E0025`).
+pub fn emitPackagePublicSignatureLeakErrorsForFile(
+    sym_table: *const SymbolTable,
+    type_pool: *const type_system.InternPool,
+    pkg_id: PackageId,
+    pkg_files: []const FileId,
+    target_file_id: FileId,
+    sink: *DiagnosticSink,
+) !void {
+    if (pkg_id == .none or pkg_id == .std_core or pkg_files.len == 0) return;
+
+    var has_lib_surface = pkg_id != .root or sym_table.package_export_globs.contains(pkg_id);
+    if (!has_lib_surface) {
+        for (pkg_files) |fid| {
+            const rel_p = sym_table.getFileModRelPath(fid);
+            if (std.mem.eql(u8, rel_p, "lib.cx") or
+                std.mem.endsWith(u8, rel_p, "/lib.cx") or
+                std.mem.eql(u8, sym_table.getFileModStem(fid), "lib"))
+            {
+                has_lib_surface = true;
+                break;
+            }
+        }
+    }
+    if (!has_lib_surface) return;
+
+    const arena_alloc = sink.arena.asAllocator();
+    var seen_scopes: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var mod_scopes: std.ArrayListUnmanaged(ScopeId) = .empty;
+    var pkg_syms: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+    for (pkg_files) |fid| {
+        if (sym_table.file_module_scopes.get(fid.asInt())) |f_mod| {
+            try collectLivePackageScopesAndSymbols(
+                arena_alloc,
+                sym_table,
+                f_mod,
+                &seen_scopes,
+                &mod_scopes,
+                &pkg_syms,
+                0,
+            );
+        }
+    }
+    if (pkg_syms.items.len == 0) return;
+
+    var cxi_exported_files: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    for (pkg_files) |fid| {
+        const stem = sym_table.getFileModStem(fid);
+        if (std.mem.eql(u8, stem, "main") or std.mem.startsWith(u8, stem, "bin/")) continue;
+        if (findInternalJailOwnerPrefix(stem) != null) continue;
+        if (!isFileMatchedByPackageExportGlobs(sym_table, pkg_id, fid, stem)) continue;
+        if (!sym_table.isFileExportingAnyPublicItem(fid)) continue;
+        try cxi_exported_files.put(arena_alloc, fid.asInt(), {});
+    }
+
+    var cxi_exported_syms: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var pass_idx: usize = 0;
+    while (pass_idx < 16) : (pass_idx += 1) {
+        var did_grow = false;
+        for (pkg_syms.items) |sym_idx| {
+            const sym = sym_table.getSymbol(sym_idx).*;
+            if (sym.visibility != .public or sym.scope_id.isNone()) continue;
+            const sc_rec = sym_table.scope_arena.getScope(sym.scope_id);
+
+            if (!sym.flags.is_imported) {
+                var is_parent_exported = false;
+                if (sc_rec.kind == .module_scope) {
+                    is_parent_exported = !sc_rec.file_id.isNone() and
+                        cxi_exported_files.contains(sc_rec.file_id.asInt());
+                } else if (sc_rec.kind == .nominal_type_scope and !sc_rec.owner_def_id.isNone()) {
+                    if (sym_table.def_to_symbol.get(sc_rec.owner_def_id.asInt())) |owner_idx| {
+                        is_parent_exported = cxi_exported_syms.contains(owner_idx.asInt());
+                    }
+                }
+                if (is_parent_exported) {
+                    if (!(try cxi_exported_syms.getOrPut(arena_alloc, sym_idx.asInt())).found_existing) {
+                        did_grow = true;
+                    }
+                }
+            } else {
+                const host_mod = sc_rec.enclosing_module;
+                const host_fid = if (!host_mod.isNone()) sym_table.scope_arena.getScope(host_mod).file_id else .none;
+                if (host_fid.isNone() or !cxi_exported_files.contains(host_fid.asInt())) continue;
+
+                if (sym.kind == .use_alias_sym and !sym.target_symbol.isNone()) {
+                    var cur_target = sym.target_symbol;
+                    var hops: u8 = 0;
+                    while (!cur_target.isNone() and cur_target.asInt() < sym_table.countSymbols() and hops < 32) : (hops += 1) {
+                        if (!(try cxi_exported_syms.getOrPut(arena_alloc, cur_target.asInt())).found_existing) {
+                            did_grow = true;
+                        }
+                        const t_sym = sym_table.getSymbol(cur_target).*;
+                        if (t_sym.kind == .use_alias_sym and !t_sym.target_symbol.isNone()) {
+                            cur_target = t_sym.target_symbol;
+                        } else {
+                            break;
+                        }
+                    }
+                } else if (sym.kind == .module_sym and !sym.target_scope.isNone()) {
+                    const target_fid = sym_table.scope_arena.getScope(sym.target_scope).file_id;
+                    if (!target_fid.isNone()) {
+                        if (!(try cxi_exported_files.getOrPut(arena_alloc, target_fid.asInt())).found_existing) {
+                            did_grow = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!did_grow) break;
+    }
+
+    var reported_pairs: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    for (pkg_syms.items) |sym_idx| {
+        if (!cxi_exported_syms.contains(sym_idx.asInt())) continue;
+        const sym = sym_table.getSymbol(sym_idx).*;
+        if (sym.decl_span.file_id != target_file_id or sym.flags.is_imported or sym.flags.is_builtin) continue;
+
+        const should_check_own_type = switch (sym.kind) {
+            .fn_sym,
+            .const_sym,
+            .type_alias_sym,
+            .type_group_sym,
+            .distinct_type_sym,
+            .refined_type_sym,
+            .field_sym,
+            => true,
+            else => false,
+        };
+        if (should_check_own_type and !sym.type_id.isError()) {
+            try verifyCxiTypeSignatureNoPrivateLeaks(
+                arena_alloc,
+                type_pool,
+                sym_table,
+                pkg_id,
+                sym_idx,
+                sym,
+                sym.type_id,
+                &cxi_exported_syms,
+                &reported_pairs,
+                sink,
+                0,
+            );
+            if (sym.kind == .distinct_type_sym and sym.type_id.toU32() >= TypeId.first_dynamic.toU32() and
+                sym.type_id.toU32() < type_pool.nodes.len)
+            {
+                const d_node = type_pool.getNode(sym.type_id);
+                if (d_node.tag == .distinct_ty) {
+                    try verifyCxiTypeSignatureNoPrivateLeaks(
+                        arena_alloc,
+                        type_pool,
+                        sym_table,
+                        pkg_id,
+                        sym_idx,
+                        sym,
+                        TypeId.fromInt(d_node.lhs),
+                        &cxi_exported_syms,
+                        &reported_pairs,
+                        sink,
+                        0,
+                    );
+                }
+            }
+        }
+
+        if ((sym.kind == .struct_sym or sym.kind == .enum_sym or sym.kind == .union_sym or
+            sym.kind == .bit_field_sym or sym.kind == .trait_sym or sym.kind == .fn_sym) and
+            !sym.target_scope.isNone())
+        {
+            for (sym_table.getScopeMembers(sym.target_scope)) |mem_idx| {
+                const mem = sym_table.getSymbol(mem_idx).*;
+                const is_pub_sig_member = mem.kind == .type_param_sym or
+                    mem.kind == .enum_variant_sym or
+                    (sym.kind == .trait_sym and (mem.kind == .fn_sym or mem.kind == .type_alias_sym)) or
+                    (mem.kind == .field_sym and mem.visibility == .public);
+                if (is_pub_sig_member and !mem.type_id.isError()) {
+                    try verifyCxiTypeSignatureNoPrivateLeaks(
+                        arena_alloc,
+                        type_pool,
+                        sym_table,
+                        pkg_id,
+                        if (mem.kind == .field_sym) mem_idx else sym_idx,
+                        if (mem.kind == .field_sym) mem else sym,
+                        mem.type_id,
+                        &cxi_exported_syms,
+                        &reported_pairs,
+                        sink,
+                        0,
+                    );
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------- MAIN -----------------------------------------
 
 test "test_edit_distance_and_symbol_table_overload_and_visibility" {
@@ -15874,19 +18528,17 @@ test "test_edit_distance_and_symbol_table_overload_and_visibility" {
     try std.testing.expect(Visibility.public.isVisibleFrom(child_mod, pkg_a, external_mod, pkg_b, &sym_table.scope_arena));
 }
 
-test "test_stage4_trailing_mod_impl_extra_bounds_and_use_visibility_escalation" {
+test "test_stage4_multi_target_impl_extra_bounds_and_use_visibility_escalation" {
     const parser_mod = @import("parser.zig");
     const allocator = std.testing.allocator;
 
-    // [1] Trailing `mod` / `impl` after top-level items must not overrun into `root` `extra_data`:
+    // [1] Multi-target `impl` after top-level items must mint per-target method symbols cleanly:
     const trailing_src =
-        \\pub fn outer_alpha() -> i32 { return 1; }
-        \\pub struct Counter { pub val: i32 }
-        \\impl Counter {
+        \\pub fn outer_alpha(): i32 { return 1; }
+        \\pub struct CounterA { pub val: i32 }
+        \\pub struct CounterB { pub val: i32 }
+        \\impl CounterA | CounterB {
         \\    pub fn bump(&mut self) { self.val += 1; }
-        \\}
-        \\pub mod sub_mod {
-        \\    pub fn sub_only() -> i32 { return 2; }
         \\}
     ;
     var tok_buf = TokenBuffer.init(allocator);
@@ -15929,24 +18581,35 @@ test "test_stage4_trailing_mod_impl_extra_bounds_and_use_visibility_escalation" 
         &sink,
     );
     try std.testing.expectEqual(@as(u32, 0), sink.error_count);
-    const sub_mod_sym = sym_table.lookupInScopeDirect(file_scope, try interner.intern("sub_mod"), NamespaceMask.VALUE_ONLY);
-    try std.testing.expect(!sub_mod_sym.isNone());
-    const sub_scope = sym_table.getSymbol(sub_mod_sym).target_scope;
-    try std.testing.expect(
-        sym_table.lookupInScopeDirect(sub_scope, try interner.intern("outer_alpha"), NamespaceMask.VALUE_ONLY).isNone(),
-    );
+    const ca_sym = sym_table.lookupInScopeDirect(file_scope, try interner.intern("CounterA"), NamespaceMask.TYPE_ONLY);
+    const cb_sym = sym_table.lookupInScopeDirect(file_scope, try interner.intern("CounterB"), NamespaceMask.TYPE_ONLY);
+    try std.testing.expect(!ca_sym.isNone());
+    try std.testing.expect(!cb_sym.isNone());
+    const bump_a = sym_table.lookupInScopeDirect(sym_table.getSymbol(ca_sym).target_scope, try interner.intern("bump"), NamespaceMask.VALUE_ONLY);
+    const bump_b = sym_table.lookupInScopeDirect(sym_table.getSymbol(cb_sym).target_scope, try interner.intern("bump"), NamespaceMask.VALUE_ONLY);
+    try std.testing.expect(!bump_a.isNone());
+    try std.testing.expect(!bump_b.isNone());
+    try std.testing.expectEqual(@as(?u16, 0), sym_table.impl_member_target_ord.get(bump_a.asInt()));
+    try std.testing.expectEqual(@as(?u16, 1), sym_table.impl_member_target_ord.get(bump_b.asInt()));
 
-    // [2] `pub use` of `pub(pkg)` item emits `E0433`, while `pub use sub.*` clamps visibility:
-    const vis_src =
-        \\mod inner {
-        \\    pub(pkg) fn pkg_fn() -> i32 { return 1; }
-        \\    pub fn pub_fn() -> i32 { return 2; }
-        \\}
-        \\pub mod glob_reexport {
-        \\    pub use inner.*;
-        \\}
-        \\pub use inner.pkg_fn as bad_reexport;
+    // [2] `pub use` of `pub(pkg)` item across bijective file modules emits `E0433`:
+    const inner_src =
+        \\pub(pkg) fn pkg_fn(): i32 { return 1; }
+        \\pub fn pub_fn(): i32 { return 2; }
     ;
+    const vis_src =
+        \\pub use ./inner.{pkg_fn as bad_reexport, pub_fn};
+    ;
+    var inner_tok = TokenBuffer.init(allocator);
+    defer inner_tok.deinit();
+    var inner_cst = LosslessCstArena.init(allocator);
+    defer inner_cst.deinit();
+    var inner_ast = AstArena.init(allocator);
+    defer inner_ast.deinit();
+    _ = try parser_mod.parseSource(inner_src, FileId.fromInt(92), &inner_tok, &inner_cst, &inner_ast, &sink, null);
+    try sym_table.setFileModRelPath(&interner, FileId.fromInt(92), "inner.cx");
+    _ = try collectFileModuleItems(&sym_table, &interner, FileId.fromInt(92), inner_src, &inner_tok, &inner_cst, &inner_ast, &sink);
+
     var vis_tok = TokenBuffer.init(allocator);
     defer vis_tok.deinit();
     var vis_cst = LosslessCstArena.init(allocator);
@@ -15965,6 +18628,7 @@ test "test_stage4_trailing_mod_impl_extra_bounds_and_use_visibility_escalation" 
         &vis_sink,
         null,
     );
+    try sym_table.setFileModRelPath(&interner, FileId.fromInt(91), "lib.cx");
     const vis_scope = try collectFileModuleItems(
         &sym_table,
         &interner,
@@ -15975,6 +18639,11 @@ test "test_stage4_trailing_mod_impl_extra_bounds_and_use_visibility_escalation" 
         &vis_ast,
         &vis_sink,
     );
+    for (sym_table.pending_imports.items) |pend| {
+        if (pend.file_id == FileId.fromInt(91)) {
+            try sym_table.bindUseItemTargetFile(FileId.fromInt(91), pend.cst_node, FileId.fromInt(92));
+        }
+    }
     try resolveFileUseImports(
         &sym_table,
         &interner,
@@ -15991,11 +18660,8 @@ test "test_stage4_trailing_mod_impl_extra_bounds_and_use_visibility_escalation" 
     }
     try std.testing.expect(has_e0433);
 
-    const glob_mod_idx = sym_table.lookupInScopeDirect(vis_scope, try interner.intern("glob_reexport"), NamespaceMask.VALUE_ONLY);
-    const glob_scope = sym_table.getSymbol(glob_mod_idx).target_scope;
-    const clamped_pkg_idx = sym_table.lookupInScopeDirect(glob_scope, try interner.intern("pkg_fn"), NamespaceMask.VALUE_ONLY);
-    const kept_pub_idx = sym_table.lookupInScopeDirect(glob_scope, try interner.intern("pub_fn"), NamespaceMask.VALUE_ONLY);
-    try std.testing.expectEqual(Visibility.pub_pkg, sym_table.getSymbol(clamped_pkg_idx).visibility);
+    const kept_pub_idx = sym_table.lookupInScopeDirect(vis_scope, try interner.intern("pub_fn"), NamespaceMask.VALUE_ONLY);
+    try std.testing.expect(!kept_pub_idx.isNone());
     try std.testing.expectEqual(Visibility.public, sym_table.getSymbol(kept_pub_idx).visibility);
 }
 
@@ -16022,14 +18688,16 @@ test "test_phase8_cfg_11_target_sync_extern_blocks_kw_async_and_c_casing" {
 
     // [2] Verify `@cfg(target.abi == "musl")` / `freestanding` / `none`, `c_*` casing exemption, `.kw_async`, & `extern` blocks:
     const ffi_src =
+        \\use ./self_mod.{Mode.{Fast}};
+        \\
         \\@cfg(target.abi == "musl")
-        \\pub fn only_on_musl() -> i32 { return 11; }
+        \\pub fn only_on_musl(): i32 { return 11; }
         \\@cfg(target.os == "freestanding" and target.abi == "none")
-        \\pub fn only_on_freestanding() -> i32 { return 22; }
+        \\pub fn only_on_freestanding(): i32 { return 22; }
         \\
         \\@cfg(target.arch == "aarch64")
         \\pub type c_char = u8;
-        \\@cfg(not (target.arch == "aarch64"))
+        \\@cfg(target.arch != "aarch64")
         \\pub type c_char = i8;
         \\pub type c_schar = i8;
         \\pub type c_uchar = u8;
@@ -16044,15 +18712,12 @@ test "test_phase8_cfg_11_target_sync_extern_blocks_kw_async_and_c_casing" {
         \\pub type c_longdouble = f64;
         \\pub type c_void = opaque;
         \\
-        \\pub mod async {
-        \\    pub fn task_group() -> i32 { return 7; }
-        \\}
-        \\use async.{ task_group };
+        \\pub enum Mode { Fast, Safe }
         \\
         \\@link_lib("z")
         \\@trusted
         \\extern "C" {
-        \\    pub fn zlib_version() -> *c_char;
+        \\    pub fn zlib_version(): *c_char;
         \\    @thread_local
         \\    pub static mut ERRNO_TLS: c_int;
         \\    pub static ZLIB_MAGIC: c_uint;
@@ -16088,6 +18753,11 @@ test "test_phase8_cfg_11_target_sync_extern_blocks_kw_async_and_c_casing" {
         &ast_arena,
         &sink,
     );
+    for (sym_table.pending_imports.items) |pend| {
+        if (pend.file_id == FileId.fromInt(95)) {
+            try sym_table.bindUseItemTargetFile(FileId.fromInt(95), pend.cst_node, FileId.fromInt(95));
+        }
+    }
     try resolveFileUseImports(&sym_table, &interner, FileId.fromInt(95), ffi_src, &tok_buf, &cst_arena, &sink);
 
     // Zero errors and zero `W0201` casing warnings on `c_*` aliases or `@cfg` `c_char` twins:
@@ -16104,8 +18774,8 @@ test "test_phase8_cfg_11_target_sync_extern_blocks_kw_async_and_c_casing" {
         !sym_table.lookupInScopeDirect(mod_scope, try interner.intern("c_char"), NamespaceMask.TYPE_ONLY).isNone(),
     );
 
-    // `.kw_async` module and `use async.{ task_group };` resolved cleanly:
-    const tg_alias = sym_table.lookupInScopeDirect(mod_scope, try interner.intern("task_group"), NamespaceMask.VALUE_ONLY);
+    // `use ./self_mod.{Mode.{Fast}};` 1-level enum variant unpacking resolved `Fast` cleanly:
+    const tg_alias = sym_table.lookupInScopeDirect(mod_scope, try interner.intern("Fast"), NamespaceMask.VALUE_ONLY);
     try std.testing.expect(!tg_alias.isNone());
 
     // Standalone `extern "C"` block members inherited `is_extern`, `@link_lib("z")`, `@trusted`, and `@thread_local`:
@@ -16261,9 +18931,9 @@ test "test_multi_package_scope_isolation_hygiene_and_inactive_cfg_caps" {
     try sym_table.declarePackageFeature(ext_pkg, try interner.intern("tls"));
 
     const ext_src =
-        "use cx.net as net_mod;\n" ++
+        "use cx/net as net_mod;\n" ++
         "@cfg(os == .Windows)\n" ++
-        "use core.mem;\n" ++
+        "use core/mem;\n" ++
         "@cfg(os == .Windows)\n" ++
         "@std_cap_boundary(clears: [net])\n" ++
         "pub fn win_backdoor() {\n" ++
@@ -16362,7 +19032,7 @@ test "test_dr24_allow_lint_mask_consolidated_repr_link_and_retired_e0239" {
         \\@repr(transparent)
         \\pub struct Wrapper { pub raw: u32 }
         \\@inline(always) @link(name: "cx_fast_hook", section: ".text.hot")
-        \\pub fn fast_hook() -> i32 { return 1; }
+        \\pub fn fast_hook(): i32 { return 1; }
         \\@repr(C)
         \\@packed
         \\@align(16)

@@ -182,7 +182,7 @@ pub const UpgradeFlagId = enum(u8) {
     explain = 2,
     /// `--internal-core` – permit direct `core.*` kernel imports without `E0218` (`3`).
     internal_core = 3,
-    /// `--list` – list all 22 canonical Zero-Legacy upgrade rules (`4`).
+    /// `--list` – list all canonical Zero-Legacy upgrade rules (`4`).
     list = 4,
     /// `--rule=<id,…>` – run only the specified comma-separated upgrade rule IDs (`5`).
     rule = 5,
@@ -924,7 +924,10 @@ pub const UPGRADE_FLAGS = [_]UpgradeFlagDescriptor{
     .{
         .id = .list,
         .long_flag = "--list",
-        .summary = "List all 22 canonical Zero-Legacy upgrade rules",
+        .summary = std.fmt.comptimePrint(
+            "List all {d} canonical Zero-Legacy upgrade rules",
+            .{upgrade_rules.UPGRADE_RULE_COUNT},
+        ),
     },
     .{
         .id = .rule,
@@ -1351,15 +1354,6 @@ const MAX_CLI_FEATURES: usize = 256;
 /// Maximum parent directory hops searched upward when discovering `corex.toml`.
 const MAX_MANIFEST_ANCESTOR_HOPS: usize = 64;
 
-/// Maximum recursive `mod <name>;` discovery depth across workspace module trees.
-const MAX_MODULE_DISCOVERY_DEPTH: u32 = 64;
-/// $O(1)$ lookup table of package/directory hub basenames whose child modules live directly in `parent_dir`.
-const HUB_MODULE_BASENAME_SET = std.StaticStringMap(void).initComptime(.{
-    .{ "lib.cx", {} },
-    .{ "main.cx", {} },
-    .{ "mod.cx", {} },
-    .{ "root.cx", {} },
-});
 /// $O(1)$ lookup table of build/cache/VCS child directories skipped during recursive `.cx` walks.
 const SKIPPED_WALK_DIR_SET = std.StaticStringMap(void).initComptime(.{
     .{ ".corex", {} },
@@ -1700,133 +1694,47 @@ fn collectDirectoryCxPaths(
     return true;
 }
 
-/// Recursively discovers and binds external `mod <name>;` `.cx` files reachable from `parent_fid`.
-fn discoverExternalSubmodulesRecursive(
-    allocator: std.mem.Allocator,
-    io: std.Io,
+/// Mounts a single VFS `file_id` (`file_path`) into `db` with explicit `(pkg_id, durability, is_core_kernel)` metadata.
+fn mountSeedFileIntoDb(
     source_map: *vfs.VfsSourceMap,
     db: *query_db.CompilerDb,
-    parent_fid: mem.FileId,
-    parent_path: []const u8,
+    file_id: mem.FileId,
+    file_path: []const u8,
     durability: query_db.Durability,
     pkg_id: vfs.PackageId,
-    visited_fids: *std.AutoHashMapUnmanaged(u32, void),
-    pkg_files_out: ?*std.ArrayListUnmanaged(mem.FileId),
-    has_core_mention_out: *bool,
-    depth: u32,
-) !void {
-    if (depth >= MAX_MODULE_DISCOVERY_DEPTH or visited_fids.contains(parent_fid.asInt())) return;
-    try visited_fids.put(allocator, parent_fid.asInt(), {});
-    if (pkg_files_out) |out_list| {
-        try out_list.append(allocator, parent_fid);
+    is_core_kernel: bool,
+) !bool {
+    _ = source_map.getLineIndex(file_id) catch {};
+    const src_bytes = source_map.getFileSource(file_id) orelse return false;
+    try db.setFilePackageId(file_id, pkg_id);
+    if (is_core_kernel) {
+        try db.symbol_table.markCoreKernelFile(file_id);
     }
-
-    _ = source_map.getLineIndex(parent_fid) catch {};
-    const parent_src = source_map.getFileSource(parent_fid) orelse "";
-    if (!has_core_mention_out.* and
-        (std.mem.indexOf(u8, parent_src, "cx") != null or std.mem.indexOf(u8, parent_src, "core") != null))
-    {
-        has_core_mention_out.* = true;
-    }
-    _ = try db.setInput(parent_fid, parent_src, durability);
-    try db.setFilePath(parent_fid, parent_path);
-    if (pkg_id != .root) {
-        try db.setFilePackageId(parent_fid, pkg_id);
-    }
-
-    var ext_mod_names: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer ext_mod_names.deinit(allocator);
-    {
-        const parsed_art = try db.parseCst(parent_fid);
-        for ((try db.extractItemTree(parent_fid)).entries) |entry| {
-            if (entry.kind != .mod_decl or entry.name_text.len == 0) continue;
-            if (!entry.ast_node.isNone() and
-                parsed_art.ast_arena.getNode(entry.ast_node).rhs.tag == .extra)
-            {
-                continue;
-            }
-            try ext_mod_names.append(allocator, entry.name_text);
-        }
-    }
-
-    const parent_dir = std.fs.path.dirname(parent_path) orelse ".";
-    const parent_base = std.fs.path.basename(parent_path);
-    const parent_stem = std.fs.path.stem(parent_path);
-    const is_hub_file = HUB_MODULE_BASENAME_SET.has(parent_base);
-
-    for (ext_mod_names.items) |mod_name| {
-        var cand_paths: [4]?[]u8 = @splat(null);
-        defer {
-            for (cand_paths) |maybe_p| {
-                if (maybe_p) |owned_p| allocator.free(owned_p);
-            }
-        }
-        var cand_len: usize = 0;
-        if (!is_hub_file) {
-            cand_paths[cand_len] = try std.fmt.allocPrint(
-                allocator,
-                "{s}/{s}/{s}.cx",
-                .{ parent_dir, parent_stem, mod_name },
-            );
-            cand_len += 1;
-            cand_paths[cand_len] = try std.fmt.allocPrint(
-                allocator,
-                "{s}/{s}/{s}/mod.cx",
-                .{ parent_dir, parent_stem, mod_name },
-            );
-            cand_len += 1;
-        }
-        cand_paths[cand_len] = try std.fmt.allocPrint(
-            allocator,
-            "{s}/{s}.cx",
-            .{ parent_dir, mod_name },
-        );
-        cand_len += 1;
-        cand_paths[cand_len] = try std.fmt.allocPrint(
-            allocator,
-            "{s}/{s}/mod.cx",
-            .{ parent_dir, mod_name },
-        );
-        cand_len += 1;
-
-        var idx: usize = 0;
-        while (idx < cand_len) : (idx += 1) {
-            const cand_str = cand_paths[idx].?;
-            if (source_map.resolveOrCreatePath(io, cand_str, pkg_id)) |child_fid| {
-                _ = try source_map.getLineIndex(child_fid);
-                try db.bindExternalModule(parent_fid, mod_name, child_fid);
-                try discoverExternalSubmodulesRecursive(
-                    allocator,
-                    io,
-                    source_map,
-                    db,
-                    child_fid,
-                    cand_str,
-                    durability,
-                    pkg_id,
-                    visited_fids,
-                    pkg_files_out,
-                    has_core_mention_out,
-                    depth + 1,
-                );
-                break;
-            } else |_| {}
-        }
-    }
+    try db.setFilePath(file_id, file_path);
+    _ = try db.setInput(file_id, src_bytes, durability);
+    return true;
 }
 
-/// Resolves `core/root.cx` on disk (checking CWD first, then parent directories of the `corex` binary).
+/// Resolves `core/lib.cx` on disk (falling back to `core/root.cx` only when `allow_legacy_upgrade_fallback` is `true`).
 fn resolveStdlibRepoPrefix(
     allocator: std.mem.Allocator,
     io: std.Io,
     source_map: *vfs.VfsSourceMap,
+    allow_legacy_upgrade_fallback: bool,
 ) !?struct { prefix: []u8, core_path: []u8, core_fid: mem.FileId } {
-    if (source_map.resolveOrCreatePath(io, "core/root.cx", .std_core)) |cwd_core_fid| {
-        const prefix_dup = try allocator.dupe(u8, "");
-        errdefer allocator.free(prefix_dup);
-        const core_dup = try allocator.dupe(u8, "core/root.cx");
-        return .{ .prefix = prefix_dup, .core_path = core_dup, .core_fid = cwd_core_fid };
-    } else |_| {}
+    const core_candidates: []const []const u8 = if (allow_legacy_upgrade_fallback)
+        &.{ "core/lib.cx", "core/root.cx" }
+    else
+        &.{"core/lib.cx"};
+
+    for (core_candidates) |rel_core| {
+        if (source_map.resolveOrCreatePath(io, rel_core, .std_core)) |cwd_core_fid| {
+            const prefix_dup = try allocator.dupe(u8, "");
+            errdefer allocator.free(prefix_dup);
+            const core_dup = try allocator.dupe(u8, rel_core);
+            return .{ .prefix = prefix_dup, .core_path = core_dup, .core_fid = cwd_core_fid };
+        } else |_| {}
+    }
 
     const exe_dir = std.process.executableDirPathAlloc(io, allocator) catch return null;
     defer allocator.free(exe_dir);
@@ -1834,14 +1742,16 @@ fn resolveStdlibRepoPrefix(
     const rel_parents = [_][]const u8{ "..", "../..", "../../.." };
     for (rel_parents) |rel_up| {
         const cand_prefix = try std.fmt.allocPrint(allocator, "{s}/{s}/", .{ exe_dir, rel_up });
-        errdefer allocator.free(cand_prefix);
-        const cand_core = try std.fmt.allocPrint(allocator, "{s}core/root.cx", .{cand_prefix});
-        errdefer allocator.free(cand_core);
-        if (source_map.resolveOrCreatePath(io, cand_core, .std_core)) |found_fid| {
-            return .{ .prefix = cand_prefix, .core_path = cand_core, .core_fid = found_fid };
-        } else |_| {
-            allocator.free(cand_core);
-            allocator.free(cand_prefix);
+        var has_matched = false;
+        defer if (!has_matched) allocator.free(cand_prefix);
+        for (core_candidates) |rel_core| {
+            const cand_core = try std.fmt.allocPrint(allocator, "{s}{s}", .{ cand_prefix, rel_core });
+            if (source_map.resolveOrCreatePath(io, cand_core, .std_core)) |found_fid| {
+                has_matched = true;
+                return .{ .prefix = cand_prefix, .core_path = cand_core, .core_fid = found_fid };
+            } else |_| {
+                allocator.free(cand_core);
+            }
         }
     }
     return null;
@@ -1866,79 +1776,91 @@ fn areAllCoreKernelTargetPaths(paths: []const []const u8) bool {
     return true;
 }
 
-/// Registers `core/root.cx` and optional `stdlib/cx/mod.cx` (`PackageId.std_core`) on `db` when available on disk.
+/// Registers `core/lib.cx` and `stdlib/cx/lib.cx` (`PackageId.std_core`) on `db`, returning the owned repo prefix.
 fn registerWorkspaceCoreModuleIfNeeded(
     allocator: std.mem.Allocator,
     io: std.Io,
     source_map: *vfs.VfsSourceMap,
     db: *query_db.CompilerDb,
-    visited_fids: *std.AutoHashMapUnmanaged(u32, void),
-) !void {
-    return registerWorkspaceCoreModuleWithOptions(allocator, io, source_map, db, visited_fids, false);
+    allow_legacy_upgrade_fallback: bool,
+) !?[]u8 {
+    return registerWorkspaceCoreModuleWithOptions(
+        allocator,
+        io,
+        source_map,
+        db,
+        false,
+        allow_legacy_upgrade_fallback,
+    );
 }
 
-/// Registers `core/root.cx` and (unless `skip_cx_stdlib` is `true`) `stdlib/cx/mod.cx` on `db`.
+/// Registers `core/lib.cx` and (unless `skip_cx_stdlib` is `true`) `stdlib/cx/lib.cx` on `db`, returning owned repo prefix.
 fn registerWorkspaceCoreModuleWithOptions(
     allocator: std.mem.Allocator,
     io: std.Io,
     source_map: *vfs.VfsSourceMap,
     db: *query_db.CompilerDb,
-    visited_fids: *std.AutoHashMapUnmanaged(u32, void),
     skip_cx_stdlib: bool,
-) !void {
-    const resolved = (try resolveStdlibRepoPrefix(allocator, io, source_map)) orelse return;
-    defer {
-        allocator.free(resolved.prefix);
-        allocator.free(resolved.core_path);
-    }
-
-    const core_fid = resolved.core_fid;
-    _ = try source_map.getLineIndex(core_fid);
-    var has_dummy_core_mention = true;
-    try discoverExternalSubmodulesRecursive(
+    allow_legacy_upgrade_fallback: bool,
+) !?[]u8 {
+    const resolved = (try resolveStdlibRepoPrefix(
         allocator,
         io,
         source_map,
-        db,
-        core_fid,
-        resolved.core_path,
-        .high,
-        .std_core,
-        visited_fids,
-        null,
-        &has_dummy_core_mention,
-        0,
-    );
+        allow_legacy_upgrade_fallback,
+    )) orelse return null;
+    errdefer allocator.free(resolved.prefix);
+    defer allocator.free(resolved.core_path);
+
+    const core_fid = resolved.core_fid;
+    _ = try mountSeedFileIntoDb(source_map, db, core_fid, resolved.core_path, .high, .std_core, true);
     try db.registerRootModule("core", core_fid);
 
     if (skip_cx_stdlib) {
+        try db.discoverAndMountReachableUseGraph(&.{core_fid}, .{
+            .io = io,
+            .vfs_map = source_map,
+            .stdlib_repo_prefix = resolved.prefix,
+            .default_durability = .high,
+        });
         try db.registerRootModule("cx", core_fid);
-        return;
+        return resolved.prefix;
     }
 
-    const cx_mod_path = try std.fmt.allocPrint(allocator, "{s}stdlib/cx/mod.cx", .{resolved.prefix});
-    defer allocator.free(cx_mod_path);
-    if (source_map.resolveOrCreatePath(io, cx_mod_path, .std_core)) |cx_fid| {
-        _ = try source_map.getLineIndex(cx_fid);
-        var has_dummy_cx_mention = true;
-        try discoverExternalSubmodulesRecursive(
-            allocator,
-            io,
-            source_map,
-            db,
-            cx_fid,
-            cx_mod_path,
-            .high,
-            .std_core,
-            visited_fids,
-            null,
-            &has_dummy_cx_mention,
-            0,
-        );
+    const stdlib_candidates: []const []const u8 = if (allow_legacy_upgrade_fallback)
+        &.{ "stdlib/cx/lib.cx", "stdlib/cx/mod.cx" }
+    else
+        &.{"stdlib/cx/lib.cx"};
+
+    var mounted_cx_fid: ?mem.FileId = null;
+    for (stdlib_candidates) |rel_std| {
+        const cx_lib_path = try std.fmt.allocPrint(allocator, "{s}{s}", .{ resolved.prefix, rel_std });
+        defer allocator.free(cx_lib_path);
+        if (source_map.resolveOrCreatePath(io, cx_lib_path, .std_core)) |cx_fid| {
+            _ = try mountSeedFileIntoDb(source_map, db, cx_fid, cx_lib_path, .high, .std_core, false);
+            mounted_cx_fid = cx_fid;
+            break;
+        } else |_| {}
+    }
+
+    if (mounted_cx_fid) |cx_fid| {
         try db.registerCxStdlibPreludeRoot(cx_fid);
-    } else |_| {
+        try db.discoverAndMountReachableUseGraph(&.{ core_fid, cx_fid }, .{
+            .io = io,
+            .vfs_map = source_map,
+            .stdlib_repo_prefix = resolved.prefix,
+            .default_durability = .high,
+        });
+    } else {
+        try db.discoverAndMountReachableUseGraph(&.{core_fid}, .{
+            .io = io,
+            .vfs_map = source_map,
+            .stdlib_repo_prefix = resolved.prefix,
+            .default_durability = .high,
+        });
         try db.registerRootModule("cx", core_fid);
     }
+    return resolved.prefix;
 }
 
 /// Returns `true` if `file_id` declares a top-level `fn main` entrypoint.
@@ -2018,10 +1940,15 @@ fn verifyAndRenderModuleDiagnosticsWithWarnings(
     allocator: std.mem.Allocator,
     db: *query_db.CompilerDb,
     root_files: []const mem.FileId,
-    diag_renderer: DiagnosticRenderer,
+    raw_diag_renderer: DiagnosticRenderer,
     stderr_writer: *std.Io.Writer,
     is_check_only: bool,
 ) !struct { has_errors: bool, warning_count: u32 } {
+    const diag_renderer = DiagnosticRenderer.init(
+        raw_diag_renderer.source_map,
+        &db.interner,
+        raw_diag_renderer.style_config,
+    );
     var reachable_files: std.ArrayListUnmanaged(mem.FileId) = .empty;
     defer reachable_files.deinit(allocator);
     if (root_files.len > 0) {
@@ -2655,134 +2582,7 @@ fn isCxFileOwnedByManifest(
     return false;
 }
 
-/// Recursively discovers and binds `mod <name>;` submodules inside a mounted virtual `/cx/<pkg>@<ver>/…` `.cxtree`.
-fn discoverVirtualCxTreeSubmodulesRecursive(
-    allocator: std.mem.Allocator,
-    source_map: *vfs.VfsSourceMap,
-    db: *query_db.CompilerDb,
-    parent_fid: mem.FileId,
-    parent_vpath: []const u8,
-    pkg_id: vfs.PackageId,
-    visited_fids: *std.AutoHashMapUnmanaged(u32, void),
-    pkg_files_out: *std.ArrayListUnmanaged(mem.FileId),
-    has_core_mention_out: *bool,
-    sink: *DiagnosticSink,
-    depth: u32,
-) !bool {
-    if (depth >= MAX_MODULE_DISCOVERY_DEPTH or visited_fids.contains(parent_fid.asInt())) return true;
-    try visited_fids.put(allocator, parent_fid.asInt(), {});
-    try pkg_files_out.append(allocator, parent_fid);
-
-    const parent_src = source_map.faultCxTreeFile(parent_fid) catch |fault_err| {
-        if (fault_err == error.CacheIntegrityMismatch) {
-            try sink.emit(.{
-                .code = .e0015_cache_integrity_mismatch,
-                .severity = .err,
-                .primary_span = mem.Span.init(parent_fid, 0, 0),
-                .message = try std.fmt.allocPrint(
-                    sink.arena.asAllocator(),
-                    "cached `.cxtree` source blob `{s}` failed BLAKE3 integrity verification",
-                    .{parent_vpath},
-                ),
-            });
-        } else {
-            try sink.emit(.{
-                .code = .e0004_source_file_io_error,
-                .severity = .err,
-                .primary_span = mem.Span.init(parent_fid, 0, 0),
-                .message = try std.fmt.allocPrint(
-                    sink.arena.asAllocator(),
-                    "failed to read `.cxtree` module `{s}`",
-                    .{parent_vpath},
-                ),
-            });
-        }
-        return false;
-    };
-    _ = source_map.getLineIndex(parent_fid) catch {};
-    if (!has_core_mention_out.* and
-        (std.mem.indexOf(u8, parent_src, "cx") != null or std.mem.indexOf(u8, parent_src, "core") != null))
-    {
-        has_core_mention_out.* = true;
-    }
-
-    _ = try db.setInput(parent_fid, parent_src, .high);
-    try db.setFilePackageId(parent_fid, pkg_id);
-    try db.setFilePath(parent_fid, parent_vpath);
-
-    var ext_mod_names: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer ext_mod_names.deinit(allocator);
-    {
-        const parsed_art = try db.parseCst(parent_fid);
-        for ((try db.extractItemTree(parent_fid)).entries) |entry| {
-            if (entry.kind != .mod_decl or entry.name_text.len == 0) continue;
-            if (!entry.ast_node.isNone() and
-                parsed_art.ast_arena.getNode(entry.ast_node).rhs.tag == .extra)
-            {
-                continue;
-            }
-            try ext_mod_names.append(allocator, entry.name_text);
-        }
-    }
-
-    const parent_dir = std.fs.path.dirname(parent_vpath) orelse "";
-    const parent_base = std.fs.path.basename(parent_vpath);
-    const parent_stem = std.fs.path.stem(parent_vpath);
-    const is_hub_file = HUB_MODULE_BASENAME_SET.has(parent_base);
-
-    for (ext_mod_names.items) |mod_name| {
-        var cand_paths: [4]?[]u8 = @splat(null);
-        defer {
-            for (cand_paths) |maybe_p| {
-                if (maybe_p) |owned_p| allocator.free(owned_p);
-            }
-        }
-        var cand_len: usize = 0;
-        if (!is_hub_file) {
-            cand_paths[cand_len] = try std.fmt.allocPrint(
-                allocator,
-                "{s}/{s}/{s}.cx",
-                .{ parent_dir, parent_stem, mod_name },
-            );
-            cand_len += 1;
-            cand_paths[cand_len] = try std.fmt.allocPrint(
-                allocator,
-                "{s}/{s}/{s}/mod.cx",
-                .{ parent_dir, parent_stem, mod_name },
-            );
-            cand_len += 1;
-        }
-        cand_paths[cand_len] = try std.fmt.allocPrint(allocator, "{s}/{s}.cx", .{ parent_dir, mod_name });
-        cand_len += 1;
-        cand_paths[cand_len] = try std.fmt.allocPrint(allocator, "{s}/{s}/mod.cx", .{ parent_dir, mod_name });
-        cand_len += 1;
-
-        var idx: usize = 0;
-        while (idx < cand_len) : (idx += 1) {
-            const cand_vpath = cand_paths[idx].?;
-            const vpath_id = source_map.interner.lookup(cand_vpath) orelse continue;
-            const child_fid = source_map.path_to_file_id.get(vpath_id) orelse continue;
-            try db.bindExternalModule(parent_fid, mod_name, child_fid);
-            if (!(try discoverVirtualCxTreeSubmodulesRecursive(
-                allocator,
-                source_map,
-                db,
-                child_fid,
-                cand_vpath,
-                pkg_id,
-                visited_fids,
-                pkg_files_out,
-                has_core_mention_out,
-                sink,
-                depth + 1,
-            ))) return false;
-            break;
-        }
-    }
-    return true;
-}
-
-/// Scans a `.cx` source buffer for active inline `use "…" as …;` imports and bare top-level `use <root>…;` identifiers.
+/// Scans a `.cx` source buffer for active inline `use "…"` imports and bare top-level `use <root>/…` identifiers.
 fn scanRootCxSourceImports(
     allocator: std.mem.Allocator,
     interner: *mem.StringInterner,
@@ -2827,7 +2627,7 @@ fn scanRootCxSourceImports(
         try inline_out.append(allocator, inl_item);
     }
 
-    // Collect first identifier segment of bare `use <ident>…;` declarations for zero-friction auto-sync:
+    // Collect first identifier segment of bare `use <ident>/…;` declarations for zero-friction auto-sync:
     var seen_bare_roots: std.StringHashMapUnmanaged(void) = .empty;
     defer seen_bare_roots.deinit(allocator);
     for (bare_roots_out.items) |existing_root| {
@@ -2838,16 +2638,44 @@ fn scanRootCxSourceImports(
     while (cursor < node_cnt) : (cursor += 1) {
         const node_id = mem.CstNodeIndex.fromInt(@intCast(cursor));
         const node = cst_arena.getNode(node_id);
-        if (node.kind != .use_item) continue;
-        if (parser.extractInlineUseDeclView(source, file_id, &tok_buf, &cst_arena, node_id, .none) != null) {
+        if (node.kind == .file_cfg_directive) {
+            const is_file_active = symbol_resolver.evaluateFileCfgFromTokens(
+                cfg_env,
+                file_id,
+                &tok_buf,
+                source,
+                null,
+            );
+            if (!is_file_active) break;
             cursor += @max(@as(usize, node.subtree_size), 1) - 1;
             continue;
         }
+        if (node.kind != .use_item) continue;
         const sub_end = @min(cursor + @max(@as(usize, node.subtree_size), 1), node_cnt);
+        if (symbol_resolver.extractHeaderUseSpecView(source, file_id, &tok_buf, &cst_arena, node_id)) |hdr_view| {
+            if (hdr_view.kind == .rooted_path and hdr_view.segment_count > 0) {
+                const seg_slice = hdr_view.segmentSlice(0);
+                if (seg_slice.len > 0 and
+                    !std.mem.eql(u8, seg_slice, "self") and
+                    !pkg_manifest.RESERVED_PKG_NAME_MAP.has(seg_slice) and
+                    !seen_bare_roots.contains(seg_slice))
+                {
+                    const duped_root = try allocator.dupe(u8, seg_slice);
+                    try seen_bare_roots.put(allocator, duped_root, {});
+                    try bare_roots_out.append(allocator, duped_root);
+                }
+            }
+            cursor = sub_end - 1;
+            continue;
+        }
+        if (parser.extractInlineUseDeclView(source, file_id, &tok_buf, &cst_arena, node_id, .none) != null) {
+            cursor = sub_end - 1;
+            continue;
+        }
         var sub_cur = cursor + 1;
         while (sub_cur < sub_end) : (sub_cur += 1) {
             const sub_node = cst_arena.getNode(mem.CstNodeIndex.fromInt(@intCast(sub_cur)));
-            if (sub_node.kind != .use_tree) continue;
+            if (sub_node.kind != .use_tree and sub_node.kind != .use_module_spec) continue;
             const tree_end = @min(sub_cur + @max(@as(usize, sub_node.subtree_size), 1), sub_end);
             var leaf_cur = sub_cur + 1;
             while (leaf_cur < tree_end) : (leaf_cur += 1) {
@@ -3243,8 +3071,32 @@ fn hasMountedCxStdlibRunnerFn(
     fn_name: []const u8,
 ) bool {
     if (db.cx_stdlib_root_fid.isNone()) return false;
-    const submod_id = db.interner.lookup(submod_name) orelse return false;
     const fn_sym_id = db.interner.lookup(fn_name) orelse return false;
+
+    var suffix_buf: [128]u8 = undefined;
+    if (std.fmt.bufPrint(&suffix_buf, "stdlib/cx/{s}.cx", .{submod_name})) |expected_suffix| {
+        var fp_it = db.file_paths.iterator();
+        while (fp_it.next()) |fp_kv| {
+            const fid = mem.FileId.fromInt(fp_kv.key_ptr.*);
+            if (db.getFilePackageId(fid) != .std_core) continue;
+            if (std.mem.endsWith(u8, fp_kv.value_ptr.*, expected_suffix)) {
+                if (db.symbol_table.file_module_scopes.get(fid.asInt())) |mod_scope| {
+                    const fn_idx = db.symbol_table.unwrapAliasSymbolIdx(
+                        db.symbol_table.lookupInScopeDirect(
+                            mod_scope,
+                            fn_sym_id,
+                            symbol_resolver.NamespaceMask.VALUE_ONLY,
+                        ),
+                    );
+                    if (!fn_idx.isNone() and db.symbol_table.getSymbol(fn_idx).visibility == .public) {
+                        return true;
+                    }
+                }
+            }
+        }
+    } else |_| {}
+
+    const submod_id = db.interner.lookup(submod_name) orelse return false;
     const root_scope = if (!db.symbol_table.cx_prelude_scope.isNone())
         db.symbol_table.cx_prelude_scope
     else
@@ -3313,6 +3165,7 @@ fn writeJsonEscapedSlice(writer: *std.Io.Writer, raw_text: []const u8) !void {
 /// Synthesizes a minimal `--internal-core` fallback runner invoking `__cx_runner_item_<panic_idx>()` in isolation.
 fn buildFallbackPanicRunnerSrc(
     allocator: std.mem.Allocator,
+    async_use_stmt: []const u8,
     async_mod_prefix: []const u8,
     is_async: bool,
     panic_idx: usize,
@@ -3327,10 +3180,12 @@ fn buildFallbackPanicRunnerSrc(
         ) catch unreachable
     else
         std.fmt.bufPrint(&call_buf, "    _ = __cx_runner_item_{d}();\n", .{panic_idx}) catch unreachable;
-    try out_src.appendSlice(
-        allocator,
-        "/# Fallback should_panic runner.\n\n/| Runs expected-panic test.\npub fn main() -> i32 {\n",
-    );
+    try out_src.appendSlice(allocator, "/# Fallback should_panic runner.\n\n");
+    if (is_async and async_use_stmt.len > 0) {
+        try out_src.appendSlice(allocator, async_use_stmt);
+        try out_src.append(allocator, '\n');
+    }
+    try out_src.appendSlice(allocator, "/| Runs expected-panic test.\npub fn main(): i32 {\n");
     try out_src.appendSlice(allocator, call_stmt);
     try out_src.appendSlice(allocator, "    0\n}\n");
 }
@@ -3877,6 +3732,64 @@ fn executeCxTestOrBenchSuite(
     }
 
     // [3] Bind discovered `test` / `bench` items into `prelude_scope` and synthesize VFS runner:
+    var has_any_async_item = false;
+    for (discovered_items.items) |disc_item| {
+        if (disc_item.is_async) {
+            has_any_async_item = true;
+            break;
+        }
+    }
+
+    var runner_stdlib_prefix_opt: ?[]u8 = null;
+    defer if (runner_stdlib_prefix_opt) |owned_pfx| allocator.free(owned_pfx);
+    if (try resolveStdlibRepoPrefix(allocator, io, source_map, false)) |resolved_std| {
+        allocator.free(resolved_std.core_path);
+        runner_stdlib_prefix_opt = resolved_std.prefix;
+        var harness_seeds: std.ArrayListUnmanaged(mem.FileId) = .empty;
+        defer harness_seeds.deinit(allocator);
+
+        if (!is_core_kernel_only and !db.cx_stdlib_root_fid.isNone()) {
+            const harness_rel = if (is_bench_sub) "stdlib/cx/bench.cx" else "stdlib/cx/test.cx";
+            const harness_path = try std.fmt.allocPrint(allocator, "{s}{s}", .{ resolved_std.prefix, harness_rel });
+            defer allocator.free(harness_path);
+            if (source_map.resolveOrCreatePath(io, harness_path, .std_core)) |h_fid| {
+                if (!db.source_inputs.contains(h_fid.asInt())) {
+                    if (try mountSeedFileIntoDb(source_map, db, h_fid, harness_path, .high, .std_core, false)) {
+                        try harness_seeds.append(allocator, h_fid);
+                    }
+                } else if (!db.resolved_signatures.contains(h_fid.asInt())) {
+                    _ = db.resolveSignatures(h_fid) catch {};
+                }
+            } else |_| {}
+        }
+        if (has_any_async_item) {
+            const is_core_async = is_core_kernel_only or db.is_internal_core;
+            const async_rel = if (is_core_async) "core/async.cx" else "stdlib/cx/async.cx";
+            const async_path = try std.fmt.allocPrint(allocator, "{s}{s}", .{ resolved_std.prefix, async_rel });
+            defer allocator.free(async_path);
+            if (source_map.resolveOrCreatePath(io, async_path, .std_core)) |a_fid| {
+                if (!db.source_inputs.contains(a_fid.asInt())) {
+                    if (try mountSeedFileIntoDb(source_map, db, a_fid, async_path, .high, .std_core, is_core_async)) {
+                        try harness_seeds.append(allocator, a_fid);
+                    }
+                } else if (!db.resolved_signatures.contains(a_fid.asInt())) {
+                    _ = db.resolveSignatures(a_fid) catch {};
+                }
+            } else |_| {}
+        }
+        if (harness_seeds.items.len > 0) {
+            try db.discoverAndMountReachableUseGraph(harness_seeds.items, .{
+                .io = io,
+                .vfs_map = source_map,
+                .stdlib_repo_prefix = resolved_std.prefix,
+                .default_durability = .high,
+            });
+            for (harness_seeds.items) |h_seed| {
+                _ = db.resolveSignatures(h_seed) catch {};
+            }
+        }
+    }
+
     const allow_cx_stdlib = !is_core_kernel_only and !db.cx_stdlib_root_fid.isNone();
     const has_cx_unit = allow_cx_stdlib and hasMountedCxStdlibRunnerFn(db, "test", "run_unit_test");
     const has_cx_unit_res = allow_cx_stdlib and hasMountedCxStdlibRunnerFn(db, "test", "run_unit_test_fallible");
@@ -3891,7 +3804,16 @@ fn executeCxTestOrBenchSuite(
     const use_suite_finish = if (is_bench_sub) has_cx_bench_finish else has_cx_test_finish;
     const fail_tail: []const u8 = if (use_suite_finish) " { has_suite_failure = true; }\n" else " { return 1; }\n";
 
-    const async_mod_prefix: []const u8 = if (is_core_kernel_only or db.is_internal_core) "core.async" else "cx.async";
+    const needs_cx_bench_import = is_bench_sub and (has_cx_bench or has_cx_bench_res or has_cx_bench_finish);
+    const needs_cx_test_import = !is_bench_sub and (has_cx_unit or has_cx_unit_res or has_cx_fuzz_bytes or
+        has_cx_fuzz_bytes_res or has_cx_prop or has_cx_prop_res or has_cx_test_finish);
+    const async_use_stmt: []const u8 = if (!has_any_async_item)
+        ""
+    else if (is_core_kernel_only or db.is_internal_core)
+        "use core/async as cx_async_rt;\n"
+    else
+        "use cx/async as cx_async_rt;\n";
+    const async_mod_prefix: []const u8 = "cx_async_rt";
     const fallback_bench_iters: u64 = exec_info.bench_min_iters orelse 1;
 
     var async_shims_src: std.ArrayListUnmanaged(u8) = .empty;
@@ -3901,7 +3823,7 @@ fn executeCxTestOrBenchSuite(
     var fallback_panic_aliases: std.ArrayListUnmanaged(usize) = .empty;
     defer fallback_panic_aliases.deinit(allocator);
     if (use_suite_finish) {
-        try runner_body_src.appendSlice(allocator, "    var has_suite_failure: bool = false;\n");
+        try runner_body_src.appendSlice(allocator, "    var has_suite_failure = false;\n");
     }
 
     for (discovered_items.items, 0..) |item, idx| {
@@ -3983,12 +3905,12 @@ fn executeCxTestOrBenchSuite(
                 if (item.is_fallible_result) {
                     const pfx = std.fmt.bufPrint(
                         &line_buf,
-                        "    if not cx.bench.run_bench_item_fallible[{s}](\"",
+                        "    if not cx_bench_rt.run_bench_item_fallible[{s}](\"",
                         .{err_alias_name},
                     ) catch unreachable;
                     try runner_body_src.appendSlice(allocator, pfx);
                 } else {
-                    try runner_body_src.appendSlice(allocator, "    if not cx.bench.run_bench_item(\"");
+                    try runner_body_src.appendSlice(allocator, "    if not cx_bench_rt.run_bench_item(\"");
                 }
                 try appendEscapedCxStringBody(allocator, &runner_body_src, item.display_name);
                 const arg_sep = std.fmt.bufPrint(&line_buf, "\", {s}", .{fn_alias_name}) catch unreachable;
@@ -4045,7 +3967,7 @@ fn executeCxTestOrBenchSuite(
                     if (item.is_fallible_result) {
                         const shim_fn = std.fmt.bufPrint(
                             &line_buf,
-                            "/| Blocking fallible runner wrapper for async test.\nfn {s}() -> unit!{s} {{\n    {s}.block_on({s}())\n}}\n\n",
+                            "/| Blocking fallible runner wrapper for async test.\nfn {s}(): unit!{s} {{\n    {s}.block_on({s}())\n}}\n\n",
                             .{ shim_name, err_alias_name, async_mod_prefix, fn_alias_name },
                         ) catch unreachable;
                         try async_shims_src.appendSlice(allocator, shim_fn);
@@ -4063,12 +3985,12 @@ fn executeCxTestOrBenchSuite(
                 if (item.is_fallible_result) {
                     const pfx = std.fmt.bufPrint(
                         &line_buf,
-                        "    if not cx.test.run_unit_test_fallible[{s}](\"",
+                        "    if not cx_test_rt.run_unit_test_fallible[{s}](\"",
                         .{err_alias_name},
                     ) catch unreachable;
                     try runner_body_src.appendSlice(allocator, pfx);
                 } else {
-                    try runner_body_src.appendSlice(allocator, "    if not cx.test.run_unit_test(\"");
+                    try runner_body_src.appendSlice(allocator, "    if not cx_test_rt.run_unit_test(\"");
                 }
                 try appendEscapedCxStringBody(allocator, &runner_body_src, item.display_name);
                 const arg_sep = std.fmt.bufPrint(&line_buf, "\", {s}", .{unit_callable}) catch unreachable;
@@ -4120,14 +4042,14 @@ fn executeCxTestOrBenchSuite(
             }
         } else if (item.is_raw_byte_slice_param) {
             if (!item.is_fallible_result and has_cx_fuzz_bytes) {
-                try runner_body_src.appendSlice(allocator, "    if not cx.test.run_fuzz_bytes(\"");
+                try runner_body_src.appendSlice(allocator, "    if not cx_test_rt.run_fuzz_bytes(\"");
                 try appendEscapedCxStringBody(allocator, &runner_body_src, item.display_name);
                 const tail = std.fmt.bufPrint(&line_buf, "\", {s}){s}", .{ fn_alias_name, fail_tail }) catch unreachable;
                 try runner_body_src.appendSlice(allocator, tail);
             } else if (item.is_fallible_result and has_cx_fuzz_bytes_res and !item.err_ty.isError()) {
                 const pfx = std.fmt.bufPrint(
                     &line_buf,
-                    "    if not cx.test.run_fuzz_bytes_fallible[{s}](\"",
+                    "    if not cx_test_rt.run_fuzz_bytes_fallible[{s}](\"",
                     .{err_alias_name},
                 ) catch unreachable;
                 try runner_body_src.appendSlice(allocator, pfx);
@@ -4163,7 +4085,7 @@ fn executeCxTestOrBenchSuite(
             if (!item.is_fallible_result and has_cx_prop) {
                 const pfx = std.fmt.bufPrint(
                     &line_buf,
-                    "    if not cx.test.run_prop_test[{s}](\"",
+                    "    if not cx_test_rt.run_prop_test[{s}](\"",
                     .{ty_alias_name},
                 ) catch unreachable;
                 try runner_body_src.appendSlice(allocator, pfx);
@@ -4179,7 +4101,7 @@ fn executeCxTestOrBenchSuite(
             } else if (item.is_fallible_result and has_cx_prop_res and !item.err_ty.isError()) {
                 const pfx = std.fmt.bufPrint(
                     &line_buf,
-                    "    if not cx.test.run_prop_test_fallible[{s}, {s}](\"",
+                    "    if not cx_test_rt.run_prop_test_fallible[{s}, {s}](\"",
                     .{ ty_alias_name, err_alias_name },
                 ) catch unreachable;
                 try runner_body_src.appendSlice(allocator, pfx);
@@ -4213,14 +4135,14 @@ fn executeCxTestOrBenchSuite(
     if (is_bench_sub and has_cx_bench_finish) {
         try runner_body_src.appendSlice(
             allocator,
-            "    let finish_rc: i32 = cx.bench.finish_bench_suite();\n" ++
+            "    let finish_rc: i32 = cx_bench_rt.finish_bench_suite();\n" ++
                 "    if finish_rc != 0 { return finish_rc; }\n" ++
                 "    if has_suite_failure { return 1; }\n",
         );
     } else if (!is_bench_sub and has_cx_test_finish) {
         try runner_body_src.appendSlice(
             allocator,
-            "    let finish_rc: i32 = cx.test.finish_test_suite();\n" ++
+            "    let finish_rc: i32 = cx_test_rt.finish_test_suite();\n" ++
                 "    if finish_rc != 0 { return finish_rc; }\n" ++
                 "    if has_suite_failure { return 1; }\n",
         );
@@ -4230,10 +4152,22 @@ fn executeCxTestOrBenchSuite(
     var runner_src: std.ArrayListUnmanaged(u8) = .empty;
     defer runner_src.deinit(allocator);
     try runner_src.appendSlice(allocator, "/# Synthesized CoreX test and benchmark runner entrypoint.\n\n");
+    if (needs_cx_bench_import) {
+        try runner_src.appendSlice(allocator, "use cx/bench as cx_bench_rt;\n");
+    }
+    if (needs_cx_test_import) {
+        try runner_src.appendSlice(allocator, "use cx/test as cx_test_rt;\n");
+    }
+    if (async_use_stmt.len > 0) {
+        try runner_src.appendSlice(allocator, async_use_stmt);
+    }
+    if (needs_cx_bench_import or needs_cx_test_import or async_use_stmt.len > 0) {
+        try runner_src.append(allocator, '\n');
+    }
     if (async_shims_src.items.len > 0) {
         try runner_src.appendSlice(allocator, async_shims_src.items);
     }
-    try runner_src.appendSlice(allocator, "/| Executes discovered items.\npub fn main() -> i32 {\n");
+    try runner_src.appendSlice(allocator, "/| Executes discovered items.\npub fn main(): i32 {\n");
     try runner_src.appendSlice(allocator, runner_body_src.items);
 
     const runner_basename = if (is_bench_sub) "__corex_bench_runner.cx" else "__corex_test_runner.cx";
@@ -4244,6 +4178,12 @@ fn executeCxTestOrBenchSuite(
     _ = try source_map.getLineIndex(runner_fid);
     _ = try db.setInput(runner_fid, runner_src.items, .low);
     try db.setFilePath(runner_fid, runner_path);
+    try db.discoverAndMountReachableUseGraph(&.{runner_fid}, .{
+        .io = io,
+        .vfs_map = source_map,
+        .stdlib_repo_prefix = runner_stdlib_prefix_opt,
+        .default_durability = .low,
+    });
 
     // [4] Execute synthesized runner across `--diff-backends`, `--sim`, or host native binary:
     if (exec_info.is_diff_backends) {
@@ -4341,6 +4281,7 @@ fn executeCxTestOrBenchSuite(
                 defer panic_src.deinit(allocator);
                 try buildFallbackPanicRunnerSrc(
                     allocator,
+                    async_use_stmt,
                     async_mod_prefix,
                     panic_item.is_async,
                     panic_idx,
@@ -4536,6 +4477,7 @@ fn executeCxTestOrBenchSuite(
         defer panic_src.deinit(allocator);
         try buildFallbackPanicRunnerSrc(
             allocator,
+            async_use_stmt,
             async_mod_prefix,
             panic_item.is_async,
             panic_idx,
@@ -4544,6 +4486,12 @@ fn executeCxTestOrBenchSuite(
         _ = try source_map.setOverlay(runner_path, panic_src.items, .root);
         _ = try source_map.getLineIndex(runner_fid);
         _ = try db.setInput(runner_fid, panic_src.items, .low);
+        try db.discoverAndMountReachableUseGraph(&.{runner_fid}, .{
+            .io = io,
+            .vfs_map = source_map,
+            .stdlib_repo_prefix = runner_stdlib_prefix_opt,
+            .default_durability = .low,
+        });
 
         const panic_exe_path = try std.fmt.allocPrint(
             allocator,
@@ -4810,9 +4758,8 @@ fn executePackageOrScriptWorkflow(
         try db.setCImportConfig(raw_defs.items, exec_info.include_dirs);
     }
 
-    var visited_fids: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    defer visited_fids.deinit(allocator);
-    var has_core_mention = false;
+    var graph_seed_fids: std.ArrayListUnmanaged(mem.FileId) = .empty;
+    defer graph_seed_fids.deinit(allocator);
 
     var pkg_root_fids: std.AutoHashMapUnmanaged(vfs.PackageId, mem.FileId) = .empty;
     defer pkg_root_fids.deinit(allocator);
@@ -4847,6 +4794,9 @@ fn executePackageOrScriptWorkflow(
             (pkg_node.cxtree_blake3 != null);
 
         var node_root_fid: mem.FileId = .none;
+        var pkg_src_root_owned: ?[]u8 = null;
+        defer if (pkg_src_root_owned) |owned_sr| allocator.free(owned_sr);
+
         if (is_virtual_cxtree) {
             const cxtree_bytes = cache.readVerifiedCxTreeAlloc(
                 io,
@@ -4982,7 +4932,7 @@ fn executePackageOrScriptWorkflow(
             );
             defer allocator.free(mounted_ids);
 
-            const entry_rel = pkg_node.lib_root_rel_path orelse pkg_node.bin_root_rel_path orelse "src/root.cx";
+            const entry_rel = pkg_node.lib_root_rel_path orelse pkg_node.bin_root_rel_path orelse "src/lib.cx";
             const entry_vpath = try std.fmt.allocPrint(
                 allocator,
                 "/cx/{s}@{s}/{s}",
@@ -5015,21 +4965,46 @@ fn executePackageOrScriptWorkflow(
                 try diag_renderer.renderAll(stderr_writer, sink);
                 return 1;
             }
-            if (!(try discoverVirtualCxTreeSubmodulesRecursive(
-                allocator,
-                source_map,
-                &db,
-                node_root_fid,
-                entry_vpath,
-                pkg_node.pkg_id,
-                &visited_fids,
-                files_gop.value_ptr,
-                &has_core_mention,
-                sink,
-                0,
-            ))) {
+            if (!(try mountSeedFileIntoDb(source_map, &db, node_root_fid, entry_vpath, .high, pkg_node.pkg_id, false))) {
+                if (source_map.hasIntegrityErrorFile() != null) {
+                    try sink.emit(.{
+                        .code = .e0015_cache_integrity_mismatch,
+                        .severity = .err,
+                        .primary_span = mem.Span.init(node_root_fid, 0, 0),
+                        .message = try std.fmt.allocPrint(
+                            sink.arena.asAllocator(),
+                            "cached `.cxtree` source blob `{s}` failed BLAKE3 integrity verification",
+                            .{entry_vpath},
+                        ),
+                    });
+                } else {
+                    try sink.emit(.{
+                        .code = .e0004_source_file_io_error,
+                        .severity = .err,
+                        .primary_span = mem.Span.init(node_root_fid, 0, 0),
+                        .message = try std.fmt.allocPrint(
+                            sink.arena.asAllocator(),
+                            "failed to read `.cxtree` module `{s}`",
+                            .{entry_vpath},
+                        ),
+                    });
+                }
                 try diag_renderer.renderAll(stderr_writer, sink);
                 return 1;
+            }
+            try graph_seed_fids.append(allocator, node_root_fid);
+            // Mount sibling `.cx` files inside the `.cxtree` so `.cxi` & surface capability audits observe all modules:
+            for (mounted_ids) |cxtree_fid| {
+                if (cxtree_fid == node_root_fid) continue;
+                const cxtree_vpath = source_map.getFilePath(cxtree_fid);
+                if (!std.mem.endsWith(u8, cxtree_vpath, ".cx")) continue;
+                if (vfs.isForbiddenHubBasename(cxtree_vpath)) continue;
+                if (try mountSeedFileIntoDb(source_map, &db, cxtree_fid, cxtree_vpath, .high, pkg_node.pkg_id, false)) {
+                    try graph_seed_fids.append(allocator, cxtree_fid);
+                }
+            }
+            if (std.fs.path.dirname(entry_vpath)) |vdir| {
+                pkg_src_root_owned = try allocator.dupe(u8, vdir);
             }
             const virtual_prefix = try std.fmt.allocPrint(
                 allocator,
@@ -5043,29 +5018,38 @@ fn executePackageOrScriptWorkflow(
                     .virtual_root_prefix = virtual_prefix,
                 },
             });
+            const cxtree_toml_vpath = try std.fmt.allocPrint(allocator, "{s}/corex.toml", .{virtual_prefix});
+            defer allocator.free(cxtree_toml_vpath);
+            if (source_map.lookupCxTreeAsset(cxtree_toml_vpath) catch null) |cxtree_toml_bytes| {
+                var exp_arena = mem.BumpArena.init(allocator);
+                defer exp_arena.deinit();
+                var exp_cfg = pkg_manifest.CfgEnv.fromTargetSpec(active_target, false);
+                if (pkg_manifest.parseManifest(
+                    allocator,
+                    &exp_arena,
+                    interner,
+                    .none,
+                    cxtree_toml_bytes,
+                    &exp_cfg,
+                    null,
+                ) catch null) |parsed_dep_m_val| {
+                    var parsed_dep_m = parsed_dep_m_val;
+                    defer parsed_dep_m.doc.deinit(allocator);
+                    if (parsed_dep_m.manifest.package) |dep_pkg_meta| {
+                        try db.setPackageExportPatterns(pkg_node.pkg_id, dep_pkg_meta.exports);
+                    }
+                }
+            }
         } else if (pkg_node.pkg_id == .root and script_entry_fid != null) {
             node_root_fid = script_entry_fid.?;
             const s_path = script_entry_path.?;
             primary_stem = std.fs.path.stem(s_path);
-            try discoverExternalSubmodulesRecursive(
-                allocator,
-                io,
-                source_map,
-                &db,
-                node_root_fid,
-                s_path,
-                .low,
-                .root,
-                &visited_fids,
-                files_gop.value_ptr,
-                &has_core_mention,
-                0,
-            );
-            try db.setFilePath(node_root_fid, s_path);
+            const seed_pkg: vfs.PackageId = if (db.getFilePackageId(node_root_fid) == .std_core) .std_core else .root;
+            _ = try mountSeedFileIntoDb(source_map, &db, node_root_fid, s_path, .low, seed_pkg, isCoreKernelTargetPath(s_path));
+            try graph_seed_fids.append(allocator, node_root_fid);
+            pkg_src_root_owned = try allocator.dupe(u8, std.fs.path.dirname(s_path) orelse ".");
             try db.setPackageEmbedJail(.root, .{ .host_dir_jailed = pkg_node.package_root_path });
-            if (pkg_node.pkg_id == .root) {
-                primary_root_fid = node_root_fid;
-            }
+            primary_root_fid = node_root_fid;
         } else {
             var root_pkg_manifest: *const pkg_manifest.Manifest = &manifest_bundle.root_manifest;
             if (pkg_node.pkg_id == .root and root_pkg_manifest.package == null) {
@@ -5092,7 +5076,7 @@ fn executePackageOrScriptWorkflow(
                     defer allocator.free(lib_full_path);
                     const lib_fid = source_map.resolveOrCreatePath(io, lib_full_path, .root) catch {
                         try sink.emit(.{
-                            .code = .e0004_source_file_io_error,
+                            .code = .e0023_invalid_or_missing_module_file,
                             .severity = .err,
                             .primary_span = pkg_node.manifest_span,
                             .message = try std.fmt.allocPrint(
@@ -5100,26 +5084,16 @@ fn executePackageOrScriptWorkflow(
                                 "failed to open package entry module `{s}`",
                                 .{lib_full_path},
                             ),
+                            .notes = &.{"help: verify `[lib].path` or run `corex upgrade` to migrate `src/root.cx` -> `src/lib.cx`"},
                         });
                         try diag_renderer.renderAll(stderr_writer, sink);
                         return 1;
                     };
-                    _ = try source_map.getLineIndex(lib_fid);
-                    try discoverExternalSubmodulesRecursive(
-                        allocator,
-                        io,
-                        source_map,
-                        &db,
-                        lib_fid,
-                        lib_full_path,
-                        .low,
-                        .root,
-                        &visited_fids,
-                        files_gop.value_ptr,
-                        &has_core_mention,
-                        0,
-                    );
-                    try db.setFilePath(lib_fid, lib_full_path);
+                    _ = try mountSeedFileIntoDb(source_map, &db, lib_fid, lib_full_path, .low, .root, false);
+                    try graph_seed_fids.append(allocator, lib_fid);
+                    if (pkg_src_root_owned == null) {
+                        pkg_src_root_owned = try allocator.dupe(u8, std.fs.path.dirname(lib_full_path) orelse pkg_node.package_root_path);
+                    }
                     root_lib_fid_opt = lib_fid;
                     if (root_pkg_manifest.lib_target) |lib_tgt| {
                         if (lib_tgt.name_snake != .empty and interner.get(lib_tgt.name_snake).len > 0) {
@@ -5142,7 +5116,7 @@ fn executePackageOrScriptWorkflow(
                         defer allocator.free(bin_full_path);
                         const bin_fid = source_map.resolveOrCreatePath(io, bin_full_path, .root) catch {
                             try sink.emit(.{
-                                .code = .e0004_source_file_io_error,
+                                .code = .e0023_invalid_or_missing_module_file,
                                 .severity = .err,
                                 .primary_span = pkg_node.manifest_span,
                                 .message = try std.fmt.allocPrint(
@@ -5154,44 +5128,22 @@ fn executePackageOrScriptWorkflow(
                             try diag_renderer.renderAll(stderr_writer, sink);
                             return 1;
                         };
-                        _ = try source_map.getLineIndex(bin_fid);
-                        try discoverExternalSubmodulesRecursive(
-                            allocator,
-                            io,
-                            source_map,
-                            &db,
-                            bin_fid,
-                            bin_full_path,
-                            .low,
-                            .root,
-                            &visited_fids,
-                            files_gop.value_ptr,
-                            &has_core_mention,
-                            0,
-                        );
-                        try db.setFilePath(bin_fid, bin_full_path);
+                        _ = try mountSeedFileIntoDb(source_map, &db, bin_fid, bin_full_path, .low, .root, false);
+                        try graph_seed_fids.append(allocator, bin_fid);
+                        if (pkg_src_root_owned == null) {
+                            pkg_src_root_owned = try allocator.dupe(u8, std.fs.path.dirname(bin_full_path) orelse pkg_node.package_root_path);
+                        }
                         try root_bin_entries.append(allocator, .{ .bin_name = bin_name, .bin_fid = bin_fid });
                     }
                 } else if (pkg_node.bin_root_rel_path) |bin_rel| {
                     const bin_full_path = try std.fs.path.join(allocator, &.{ pkg_node.package_root_path, bin_rel });
                     defer allocator.free(bin_full_path);
                     if (source_map.resolveOrCreatePath(io, bin_full_path, .root)) |bin_fid| {
-                        _ = source_map.getLineIndex(bin_fid) catch {};
-                        try discoverExternalSubmodulesRecursive(
-                            allocator,
-                            io,
-                            source_map,
-                            &db,
-                            bin_fid,
-                            bin_full_path,
-                            .low,
-                            .root,
-                            &visited_fids,
-                            files_gop.value_ptr,
-                            &has_core_mention,
-                            0,
-                        );
-                        try db.setFilePath(bin_fid, bin_full_path);
+                        _ = try mountSeedFileIntoDb(source_map, &db, bin_fid, bin_full_path, .low, .root, false);
+                        try graph_seed_fids.append(allocator, bin_fid);
+                        if (pkg_src_root_owned == null) {
+                            pkg_src_root_owned = try allocator.dupe(u8, std.fs.path.dirname(bin_full_path) orelse pkg_node.package_root_path);
+                        }
                         try root_bin_entries.append(allocator, .{
                             .bin_name = pkg_node.canonical_name,
                             .bin_fid = bin_fid,
@@ -5199,7 +5151,7 @@ fn executePackageOrScriptWorkflow(
                     } else |_| {
                         if (root_lib_fid_opt == null) {
                             try sink.emit(.{
-                                .code = .e0004_source_file_io_error,
+                                .code = .e0023_invalid_or_missing_module_file,
                                 .severity = .err,
                                 .primary_span = pkg_node.manifest_span,
                                 .message = try std.fmt.allocPrint(
@@ -5226,13 +5178,19 @@ fn executePackageOrScriptWorkflow(
                 const chosen_rel = if (is_bin_preferred)
                     (pkg_node.bin_root_rel_path orelse pkg_node.lib_root_rel_path orelse "src/main.cx")
                 else
-                    (pkg_node.lib_root_rel_path orelse pkg_node.bin_root_rel_path orelse "src/root.cx");
+                    (pkg_node.lib_root_rel_path orelse pkg_node.bin_root_rel_path orelse "src/lib.cx");
                 const full_entry_path = try std.fs.path.join(allocator, &.{ pkg_node.package_root_path, chosen_rel });
                 defer allocator.free(full_entry_path);
 
                 node_root_fid = source_map.resolveOrCreatePath(io, full_entry_path, pkg_node.pkg_id) catch {
+                    const legacy_root_check = try std.fs.path.join(allocator, &.{ pkg_node.package_root_path, "src/root.cx" });
+                    defer allocator.free(legacy_root_check);
+                    const has_legacy_root = if (std.Io.Dir.cwd().statFile(io, legacy_root_check, .{})) |st|
+                        st.kind == .file
+                    else |_|
+                        false;
                     try sink.emit(.{
-                        .code = .e0004_source_file_io_error,
+                        .code = if (has_legacy_root) .e0023_invalid_or_missing_module_file else .e0004_source_file_io_error,
                         .severity = .err,
                         .primary_span = pkg_node.manifest_span,
                         .message = try std.fmt.allocPrint(
@@ -5240,11 +5198,14 @@ fn executePackageOrScriptWorkflow(
                             "failed to open package entry module `{s}`",
                             .{full_entry_path},
                         ),
+                        .notes = if (has_legacy_root)
+                            &.{"help: `src/root.cx` is retired under `1 File == 1 Module`; run `corex upgrade` to migrate to `src/lib.cx`"}
+                        else
+                            &.{},
                     });
                     try diag_renderer.renderAll(stderr_writer, sink);
                     return 1;
                 };
-                _ = try source_map.getLineIndex(node_root_fid);
                 if (pkg_node.pkg_id == .root) {
                     primary_root_fid = node_root_fid;
                     primary_stem = if (is_bin_preferred and root_pkg_manifest.bin_targets.len > 0 and
@@ -5254,23 +5215,45 @@ fn executePackageOrScriptWorkflow(
                     else
                         pkg_node.canonical_name;
                 }
-                try discoverExternalSubmodulesRecursive(
-                    allocator,
-                    io,
-                    source_map,
-                    &db,
-                    node_root_fid,
-                    full_entry_path,
-                    dur,
-                    pkg_node.pkg_id,
-                    &visited_fids,
-                    files_gop.value_ptr,
-                    &has_core_mention,
-                    0,
-                );
-                try db.setFilePath(node_root_fid, full_entry_path);
+                _ = try mountSeedFileIntoDb(source_map, &db, node_root_fid, full_entry_path, dur, pkg_node.pkg_id, false);
+                try graph_seed_fids.append(allocator, node_root_fid);
+                pkg_src_root_owned = try allocator.dupe(u8, std.fs.path.dirname(full_entry_path) orelse pkg_node.package_root_path);
             }
             try db.setPackageEmbedJail(pkg_node.pkg_id, .{ .host_dir_jailed = pkg_node.package_root_path });
+
+            if (pkg_node.source_kind == .local_path and pkg_node.pkg_id != .root) {
+                const local_toml_path = try std.fs.path.join(allocator, &.{ pkg_node.package_root_path, "corex.toml" });
+                defer allocator.free(local_toml_path);
+                if (std.Io.Dir.cwd().readFileAlloc(io, local_toml_path, allocator, .limited(pkg_manifest.MAX_TOML_BYTES))) |lt_bytes| {
+                    defer allocator.free(lt_bytes);
+                    var exp_arena = mem.BumpArena.init(allocator);
+                    defer exp_arena.deinit();
+                    var exp_cfg = pkg_manifest.CfgEnv.fromTargetSpec(active_target, false);
+                    if (pkg_manifest.parseManifest(
+                        allocator,
+                        &exp_arena,
+                        interner,
+                        .none,
+                        lt_bytes,
+                        &exp_cfg,
+                        null,
+                    ) catch null) |parsed_lm_val| {
+                        var parsed_lm = parsed_lm_val;
+                        defer parsed_lm.doc.deinit(allocator);
+                        if (parsed_lm.manifest.package) |lm_pkg_meta| {
+                            try db.setPackageExportPatterns(pkg_node.pkg_id, lm_pkg_meta.exports);
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+
+        if (pkg_src_root_owned) |src_root_dir| {
+            try db.setPackageSourceRoot(pkg_node.pkg_id, src_root_dir);
+        }
+        const own_pkg_snake = root_lib_custom_snake orelse pkg_node.default_snake_name;
+        if (own_pkg_snake.len > 0) {
+            try db.setPackageOwnName(pkg_node.pkg_id, own_pkg_snake);
         }
 
         try pkg_root_fids.put(allocator, pkg_node.pkg_id, node_root_fid);
@@ -5334,7 +5317,7 @@ fn executePackageOrScriptWorkflow(
             pkg_node.pkg_id,
             pkg_node.canonical_name,
             ver_str,
-            root_lib_custom_snake orelse pkg_node.default_snake_name,
+            own_pkg_snake,
             node_root_fid,
         );
         try db.symbol_table.markPackageDepsConfigured(pkg_node.pkg_id);
@@ -5351,6 +5334,9 @@ fn executePackageOrScriptWorkflow(
                     }
                 }
             }
+            if (active_root_manifest.package) |root_pkg_meta| {
+                try db.setPackageExportPatterns(.root, root_pkg_meta.exports);
+            }
             try db.setPackageLintSemanticSettings(.root, active_root_manifest.lint.settings, interner);
             try db.setPackageLintFilterConfig(
                 .root,
@@ -5362,6 +5348,7 @@ fn executePackageOrScriptWorkflow(
             for (manifest_bundle.members) |*ws_mem| {
                 if (ws_mem.manifest.package) |mem_pkg| {
                     if (std.mem.eql(u8, interner.get(mem_pkg.name_kebab), pkg_node.canonical_name)) {
+                        try db.setPackageExportPatterns(pkg_node.pkg_id, mem_pkg.exports);
                         try db.setPackageLintSemanticSettings(pkg_node.pkg_id, ws_mem.manifest.lint.settings, interner);
                         try db.setPackageLintFilterConfig(
                             pkg_node.pkg_id,
@@ -5412,14 +5399,27 @@ fn executePackageOrScriptWorkflow(
         }
     }
 
-    if (has_core_mention) {
-        try registerWorkspaceCoreModuleIfNeeded(
-            allocator,
-            io,
-            source_map,
-            &db,
-            &visited_fids,
-        );
+    const stdlib_repo_prefix = try registerWorkspaceCoreModuleIfNeeded(
+        allocator,
+        io,
+        source_map,
+        &db,
+        false,
+    );
+    defer if (stdlib_repo_prefix) |owned_pfx| allocator.free(owned_pfx);
+
+    // Discover and mount the exact reachable `HeaderUseItem` module graph across all packages (`DR-30` `ADR-30A`–`30B`):
+    try db.discoverAndMountReachableUseGraph(graph_seed_fids.items, .{
+        .io = io,
+        .vfs_map = source_map,
+        .stdlib_repo_prefix = stdlib_repo_prefix,
+        .default_durability = .medium,
+        .include_inactive_cfg_edges = true,
+    });
+    for (pkg_order.items) |pkg_id| {
+        if (pkg_files_owned.getPtr(pkg_id)) |list_ptr| {
+            try db.collectMountedPackageFiles(pkg_id, list_ptr);
+        }
     }
 
     // [4] Run front-end, typechecker, MIR SAST, and comptime verification across ALL mounted packages:
@@ -6512,14 +6512,14 @@ fn collectWorkspaceObservedPackageCaps(
 
     var db = try query_db.CompilerDb.init(allocator);
     defer db.deinit();
+    db.setIdeLosslessMode(true);
     db.setPackageGraphMounted(true);
     db.setVfsSourceMap(&local_vfs);
     db.setEmbedIo(io);
     db.setTargetSpec(target_spec);
 
-    var visited_fids: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    defer visited_fids.deinit(allocator);
-    var has_core_mention = false;
+    var graph_seed_fids: std.ArrayListUnmanaged(mem.FileId) = .empty;
+    defer graph_seed_fids.deinit(allocator);
     var pkg_root_fids: std.AutoHashMapUnmanaged(vfs.PackageId, mem.FileId) = .empty;
     defer pkg_root_fids.deinit(allocator);
     var pkg_files_owned: std.AutoHashMapUnmanaged(vfs.PackageId, std.ArrayListUnmanaged(mem.FileId)) = .empty;
@@ -6555,57 +6555,106 @@ fn collectWorkspaceObservedPackageCaps(
                 cxtree_bytes,
                 blobs_dir,
             ) catch continue;
-            allocator.free(mounted_ids);
+            defer allocator.free(mounted_ids);
 
-            const entry_rel = pkg_node.lib_root_rel_path orelse pkg_node.bin_root_rel_path orelse "src/root.cx";
-            const entry_vpath = try std.fmt.allocPrint(
+            const primary_rel = pkg_node.lib_root_rel_path orelse pkg_node.bin_root_rel_path orelse "src/lib.cx";
+            const cand_rels = [_][]const u8{ primary_rel, "src/root.cx" };
+            var root_fid: mem.FileId = .none;
+            var root_vpath_owned: ?[]u8 = null;
+            defer if (root_vpath_owned) |rv| allocator.free(rv);
+
+            for (cand_rels) |cand_rel| {
+                const entry_vpath = try std.fmt.allocPrint(
+                    allocator,
+                    "/cx/{s}@{s}/{s}",
+                    .{ pkg_node.canonical_name, ver_str, cand_rel },
+                );
+                if (local_vfs.interner.lookup(entry_vpath)) |vpath_id| {
+                    if (local_vfs.path_to_file_id.get(vpath_id)) |found_fid| {
+                        root_fid = found_fid;
+                        root_vpath_owned = entry_vpath;
+                        break;
+                    }
+                }
+                allocator.free(entry_vpath);
+            }
+            if (root_fid.isNone()) continue;
+            const entry_vpath = root_vpath_owned.?;
+            if (!(try mountSeedFileIntoDb(&local_vfs, &db, root_fid, entry_vpath, .high, pkg_node.pkg_id, false))) {
+                continue;
+            }
+            try graph_seed_fids.append(allocator, root_fid);
+            if (std.fs.path.dirname(entry_vpath)) |vdir| {
+                try db.setPackageSourceRoot(pkg_node.pkg_id, vdir);
+            }
+            for (mounted_ids) |cxtree_fid| {
+                if (cxtree_fid == root_fid) continue;
+                const cxtree_vpath = local_vfs.getFilePath(cxtree_fid);
+                if (!std.mem.endsWith(u8, cxtree_vpath, ".cx")) continue;
+                if (try mountSeedFileIntoDb(&local_vfs, &db, cxtree_fid, cxtree_vpath, .high, pkg_node.pkg_id, false)) {
+                    try graph_seed_fids.append(allocator, cxtree_fid);
+                }
+            }
+            const virtual_prefix = try std.fmt.allocPrint(
                 allocator,
-                "/cx/{s}@{s}/{s}",
-                .{ pkg_node.canonical_name, ver_str, entry_rel },
+                "/cx/{s}@{s}",
+                .{ pkg_node.canonical_name, ver_str },
             );
-            defer allocator.free(entry_vpath);
-            const vpath_id = local_vfs.interner.lookup(entry_vpath) orelse continue;
-            const root_fid = local_vfs.path_to_file_id.get(vpath_id) orelse continue;
-            _ = try discoverVirtualCxTreeSubmodulesRecursive(
-                allocator,
-                &local_vfs,
-                &db,
-                root_fid,
-                entry_vpath,
-                pkg_node.pkg_id,
-                &visited_fids,
-                files_gop.value_ptr,
-                &has_core_mention,
-                &local_sink,
-                0,
-            );
+            defer allocator.free(virtual_prefix);
+            try db.setPackageEmbedJail(pkg_node.pkg_id, .{
+                .cxtree_only = .{
+                    .pkg_id = pkg_node.pkg_id,
+                    .virtual_root_prefix = virtual_prefix,
+                },
+            });
             try pkg_root_fids.put(allocator, pkg_node.pkg_id, root_fid);
+            try db.registerPackageRootFile(pkg_node.pkg_id, root_fid);
         } else {
             if (pkg_node.package_root_path.len == 0) continue;
-            const entry_path = try std.fs.path.join(
-                allocator,
-                &.{
-                    pkg_node.package_root_path,
-                    pkg_node.lib_root_rel_path orelse pkg_node.bin_root_rel_path orelse "src/root.cx",
-                },
-            );
-            defer allocator.free(entry_path);
-            const root_fid = local_vfs.resolveOrCreatePath(io, entry_path, pkg_node.pkg_id) catch continue;
-            try discoverExternalSubmodulesRecursive(
-                allocator,
-                io,
-                &local_vfs,
-                &db,
-                root_fid,
-                entry_path,
-                .medium,
-                pkg_node.pkg_id,
-                &visited_fids,
-                files_gop.value_ptr,
-                &has_core_mention,
-                0,
-            );
+            const primary_rel = pkg_node.lib_root_rel_path orelse pkg_node.bin_root_rel_path orelse "src/lib.cx";
+            const cand_rels = [_][]const u8{ primary_rel, "src/root.cx" };
+            var root_fid: mem.FileId = .none;
+            var root_path_owned: ?[]u8 = null;
+            defer if (root_path_owned) |rp| allocator.free(rp);
+
+            for (cand_rels) |cand_rel| {
+                const entry_path = try std.fs.path.join(allocator, &.{ pkg_node.package_root_path, cand_rel });
+                if (local_vfs.resolveOrCreatePath(io, entry_path, pkg_node.pkg_id)) |found_fid| {
+                    root_fid = found_fid;
+                    root_path_owned = entry_path;
+                    break;
+                } else |_| {
+                    allocator.free(entry_path);
+                }
+            }
+            if (root_fid.isNone()) continue;
+            const entry_path = root_path_owned.?;
+            if (!(try mountSeedFileIntoDb(&local_vfs, &db, root_fid, entry_path, .medium, pkg_node.pkg_id, false))) {
+                continue;
+            }
+            try graph_seed_fids.append(allocator, root_fid);
+            const src_dir = std.fs.path.dirname(entry_path) orelse pkg_node.package_root_path;
+            try db.setPackageSourceRoot(pkg_node.pkg_id, src_dir);
+            var dep_cx_paths: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (dep_cx_paths.items) |owned_dp| allocator.free(owned_dp);
+                dep_cx_paths.deinit(allocator);
+            }
+            if (try collectDirectoryCxPaths(allocator, io, src_dir, &dep_cx_paths)) {
+                for (dep_cx_paths.items) |sub_cx_path| {
+                    if (local_vfs.resolveOrCreatePath(io, sub_cx_path, pkg_node.pkg_id)) |sub_fid| {
+                        if (sub_fid == root_fid) continue;
+                        if (try mountSeedFileIntoDb(&local_vfs, &db, sub_fid, sub_cx_path, .medium, pkg_node.pkg_id, false)) {
+                            try graph_seed_fids.append(allocator, sub_fid);
+                        }
+                    } else |_| {}
+                }
+            }
             try pkg_root_fids.put(allocator, pkg_node.pkg_id, root_fid);
+            try db.registerPackageRootFile(pkg_node.pkg_id, root_fid);
+        }
+        if (pkg_node.default_snake_name.len > 0) {
+            try db.setPackageOwnName(pkg_node.pkg_id, pkg_node.default_snake_name);
         }
         try db.symbol_table.markPackageDepsConfigured(pkg_node.pkg_id);
     }
@@ -6616,8 +6665,21 @@ fn collectWorkspaceObservedPackageCaps(
             try db.bindPackageDepFile(pkg_node.pkg_id, try db.interner.intern(dep_bind.alias_text), target_fid);
         }
     }
-    if (has_core_mention) {
-        try registerWorkspaceCoreModuleIfNeeded(allocator, io, &local_vfs, &db, &visited_fids);
+    const stdlib_repo_prefix = try registerWorkspaceCoreModuleIfNeeded(allocator, io, &local_vfs, &db, true);
+    defer if (stdlib_repo_prefix) |owned_pfx| allocator.free(owned_pfx);
+
+    try db.discoverAndMountReachableUseGraph(graph_seed_fids.items, .{
+        .io = io,
+        .vfs_map = &local_vfs,
+        .stdlib_repo_prefix = stdlib_repo_prefix,
+        .default_durability = .medium,
+        .include_inactive_cfg_edges = true,
+    });
+    for (resolved.packages) |pkg_node| {
+        if (pkg_node.pkg_id == .root or pkg_node.pkg_id == .std_core) continue;
+        if (pkg_files_owned.getPtr(pkg_node.pkg_id)) |list_ptr| {
+            try db.collectMountedPackageFiles(pkg_node.pkg_id, list_ptr);
+        }
     }
 
     for (resolved.packages) |pkg_node| {
@@ -6668,7 +6730,12 @@ fn executeUpgradeSubcommand(
                     "unknown upgrade rule `{s}` for `--explain`",
                     .{rule_str},
                 ),
-                .notes = &.{"help: run `corex upgrade --list` to see all 29 canonical Zero-Legacy upgrade rules"},
+                .notes = &.{
+                    std.fmt.comptimePrint(
+                        "help: run `corex upgrade --list` to see all {d} canonical Zero-Legacy upgrade rules",
+                        .{upgrade_rules.UPGRADE_RULE_COUNT},
+                    ),
+                },
             });
             try diag_renderer.renderAll(stderr_writer, sink);
             return 1;
@@ -6678,7 +6745,7 @@ fn executeUpgradeSubcommand(
     }
 
     // [2] Validate `--rule=<id,…>` and `--accept-caps[=<cap,…>]`:
-    var rule_mask: u32 = upgrade_engine.ALL_UPGRADE_RULES_MASK;
+    var rule_mask: u64 = upgrade_rules.ALL_UPGRADE_RULES_MASK;
     var has_explicit_rule_filter = false;
     if (exec_info.upgrade_rule_csv) |csv_str| {
         rule_mask = upgrade_engine.parseRuleFilterMask(csv_str) orelse {
@@ -9283,34 +9350,36 @@ pub fn runCli(
                 db.setCliLintFilter(effective_exec_info.cli_lint_filter);
                 try db.setExplicitLintTargetFiles(cx_file_ids.items);
 
-                var visited_fids: std.AutoHashMapUnmanaged(u32, void) = .empty;
-                defer visited_fids.deinit(allocator);
-                var has_core_mention = false;
-
-                try registerWorkspaceCoreModuleWithOptions(
+                const is_all_core_targets = areAllCoreKernelTargetPaths(cx_file_paths.items);
+                const stdlib_repo_prefix = try registerWorkspaceCoreModuleWithOptions(
                     allocator,
                     io,
                     &source_map,
                     &db,
-                    &visited_fids,
-                    areAllCoreKernelTargetPaths(cx_file_paths.items),
+                    is_all_core_targets,
+                    false,
                 );
+                defer if (stdlib_repo_prefix) |owned_pfx| allocator.free(owned_pfx);
+
+                try db.setPackageSourceRoot(.root, embed_sandbox_root);
                 for (cx_file_ids.items, cx_file_paths.items) |cx_fid, cx_path| {
-                    try discoverExternalSubmodulesRecursive(
-                        allocator,
-                        io,
+                    const seed_pkg: vfs.PackageId = if (db.getFilePackageId(cx_fid) == .std_core) .std_core else .root;
+                    _ = try mountSeedFileIntoDb(
                         &source_map,
                         &db,
                         cx_fid,
                         cx_path,
                         .low,
-                        .root,
-                        &visited_fids,
-                        null,
-                        &has_core_mention,
-                        0,
+                        seed_pkg,
+                        isCoreKernelTargetPath(cx_path),
                     );
                 }
+                try db.discoverAndMountReachableUseGraph(cx_file_ids.items, .{
+                    .io = io,
+                    .vfs_map = &source_map,
+                    .stdlib_repo_prefix = stdlib_repo_prefix,
+                    .default_durability = .low,
+                });
 
                 var explicit_lint_files: std.ArrayListUnmanaged(mem.FileId) = .empty;
                 defer explicit_lint_files.deinit(allocator);
@@ -9706,6 +9775,8 @@ comptime {
             std.debug.assert(std.mem.order(u8, COMPILE_FLAGS[i - 1].long_flag, comp_desc.long_flag) == .lt);
         }
     }
+    std.debug.assert(upgrade_rules.UPGRADE_RULE_COUNT == 49);
+    std.debug.assert(diag.DIAGNOSTIC_LINT_CATALOG.len == 49);
 }
 
 test "test_cli_router_subcommands_flags_and_typo_suggestions" {
@@ -9732,7 +9803,7 @@ test "test_cli_router_subcommands_flags_and_typo_suggestions" {
     try std.testing.expectEqual(SubcommandId.check, parsed.action.execute_subcommand.subcommand);
     try std.testing.expectEqual(@as(usize, 1), parsed.action.execute_subcommand.positional_args.len);
 
-    const parsed_core = try parseArgs(&.{ "check", "--internal-core", "core/root.cx" }, &sink);
+    const parsed_core = try parseArgs(&.{ "check", "--internal-core", "core/lib.cx" }, &sink);
     try std.testing.expect(!sink.hasErrors());
     try std.testing.expect(parsed_core.is_internal_core);
     try std.testing.expect(parsed_core.action.execute_subcommand.is_internal_core);
@@ -9825,14 +9896,14 @@ test "test_cli_router_package_mode_mount_cxtree_lockfile_and_frozen_check" {
     try std.Io.Dir.cwd().createDirPath(io, home_dir);
     try std.Io.Dir.cwd().createDirPath(io, proj_dir ++ "/src");
 
-    // External dependency with both root `pub struct Vec2` and submodule `mod ops;` using `use pkg.Vec2;`:
+    // External dependency with both root `pub struct Vec2` (`src/lib.cx`) and sibling module `src/ops.cx`:
     try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = reg_dir ++ "/packages/corex-math-1.2.0/src/root.cx",
-        .data = "pub mod ops;\npub struct Vec2 {\n    pub x: i32,\n    pub y: i32,\n}\n",
+        .sub_path = reg_dir ++ "/packages/corex-math-1.2.0/src/lib.cx",
+        .data = "pub struct Vec2 {\n    pub x: i32,\n    pub y: i32,\n}\n",
     });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = reg_dir ++ "/packages/corex-math-1.2.0/src/ops.cx",
-        .data = "use pkg.Vec2;\npub fn sum_vec(val: Vec2) -> i32 = val.x + val.y;\n",
+        .data = "use pkg.Vec2;\npub fn sum_vec(val: Vec2): i32 => val.x + val.y;\n",
     });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = reg_dir ++ "/co/re/corex-math",
@@ -9847,8 +9918,8 @@ test "test_cli_router_package_mode_mount_cxtree_lockfile_and_frozen_check" {
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = proj_dir ++ "/src/main.cx",
         .data = "use corex_math.Vec2;\n" ++
-            "use corex_math.ops.sum_vec;\n\n" ++
-            "pub fn main() -> i32 {\n" ++
+            "use corex_math/ops.sum_vec;\n\n" ++
+            "pub fn main(): i32 {\n" ++
             "    let pt = Vec2 { x: 19, y: 23 };\n" ++
             "    return sum_vec(pt);\n" ++
             "}\n",
@@ -9936,17 +10007,17 @@ test "test_direct_script_invocation_and_dual_lib_bin_scope" {
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = manifest_path,
         .data = "[package]\nname = \"dual-demo\"\nversion = \"0.1.0\"\n" ++
-            "[lib]\npath = \"src/root.cx\"\n" ++
+            "[lib]\npath = \"src/lib.cx\"\n" ++
             "[[bin]]\nname = \"dual-cli\"\npath = \"src/main.cx\"\n",
     });
     try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = src_dir ++ "/root.cx",
-        .data = "pub fn answer() -> i32 { return 42; }\n",
+        .sub_path = src_dir ++ "/lib.cx",
+        .data = "pub fn answer(): i32 { return 42; }\n",
     });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = src_dir ++ "/main.cx",
         .data = "use pkg.answer;\nuse dual_demo.answer as named_answer;\n" ++
-            "pub fn main() -> i32 { return answer() - named_answer(); }\n",
+            "pub fn main(): i32 { return answer() - named_answer(); }\n",
     });
 
     var env_map = std.process.Environ.Map.init(allocator);
@@ -9996,7 +10067,7 @@ test "test_cli_check_fix_preserves_script_prefixes_and_atomic_fmt" {
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = mode_c_path,
         .data = shebang_line ++
-            "pub fn main() -> i32 {\n" ++
+            "pub fn main(): i32 {\n" ++
             "    let opt: Option[u8] = .None;\n" ++
             "    _ = opt;\n" ++
             "    return 0;\n" ++
@@ -10020,7 +10091,7 @@ test "test_cli_check_fix_preserves_script_prefixes_and_atomic_fmt" {
         try std.testing.expect(std.mem.indexOf(u8, disk_c, "let opt: u8? = .None;") != null);
     }
 
-    // [2] Mode B `#! + ---` script with `mod helper`; `corex check --fix` persists both files while keeping `#! + ---`:
+    // [2] Mode B `#! + ---` script with `use ./helper;`; `corex check --fix` persists both files while keeping `#! + ---`:
     const mode_b_path = scripts_dir ++ "/mode_b_cli.cx";
     const helper_path = scripts_dir ++ "/helper.cx";
     const fm_header =
@@ -10032,13 +10103,13 @@ test "test_cli_check_fix_preserves_script_prefixes_and_atomic_fmt" {
         "---\n";
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = helper_path,
-        .data = "pub fn pick_val(opt: Option[i32]) -> i32 {\n    return opt orelse 7;\n}\n",
+        .data = "pub fn pick_val(opt: Option[i32]): i32 {\n    return opt orelse 7;\n}\n",
     });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = mode_b_path,
         .data = fm_header ++
-            "mod helper;\n\n" ++
-            "pub fn main() -> i32 {\n" ++
+            "use ./helper;\n\n" ++
+            "pub fn main(): i32 {\n" ++
             "    let top_opt: Option[i32] = .Some(3);\n" ++
             "    return helper.pick_val(top_opt);\n" ++
             "}\n",
@@ -10069,7 +10140,7 @@ test "test_cli_check_fix_preserves_script_prefixes_and_atomic_fmt" {
     const fmt_path = scripts_dir ++ "/unformatted.cx";
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = fmt_path,
-        .data = "pub fn   messy(  val:i32 )->i32{return val;}\n",
+        .data = "pub fn   messy(  val:i32 ):i32{return val;}\n",
     });
     {
         var out_writer = std.Io.Writer.fixed(&out_buf);
@@ -10085,6 +10156,6 @@ test "test_cli_check_fix_preserves_script_prefixes_and_atomic_fmt" {
         try std.testing.expectEqual(@as(u8, 0), exit_fmt);
         const disk_fmt = try std.Io.Dir.cwd().readFileAlloc(io, fmt_path, allocator, .limited(64 * 1024));
         defer allocator.free(disk_fmt);
-        try std.testing.expect(std.mem.indexOf(u8, disk_fmt, "pub fn messy(val: i32) -> i32") != null);
+        try std.testing.expect(std.mem.indexOf(u8, disk_fmt, "pub fn messy(val: i32): i32") != null);
     }
 }

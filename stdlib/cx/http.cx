@@ -9,25 +9,21 @@
 /# touching the caller's `Writer` (`fetch_blake3_verified`) or stream 1 KiB pre-order `.obao` leaves
 /# through `BaoVerifier` (`fetch_bao_verified`), rejecting unauthenticated or oversized payloads.
 
-use cx.async.with_timeout;
-use cx.col.{Vec, wyhash_bytes};
-use cx.crypto.{
-    CryptoError,
-    Digest256,
-    blake3,
-    constant_time_eq,
-};
-use cx.io.{IoError, Writer};
-use cx.mem.{Arena, OwnPtr, Span16};
-use cx.net.{
+use ./async.with_timeout;
+use ./col.{Vec, wyhash_bytes};
+use ./crypto.{CryptoError, Digest256, constant_time_eq};
+use ./crypto/blake3;
+use ./io.{IoError, Writer};
+use ./mem.{Arena, OwnPtr, Span16};
+use ./net.{
     CertBundle,
     TcpStream,
     TlsClientConfig,
     TlsClientStream,
     TlsError,
 };
-use cx.str.{String, from_utf8};
-use cx.time.{Duration, Instant};
+use ./str.{String, from_utf8};
+use ./time.{Duration, Instant};
 
 // ---------------------------------------- TYPES ----------------------------------------
 // ---------------- Protocol Enums & Wire Views -----------------
@@ -411,7 +407,7 @@ comptime {
 // ---------------- Character Classes & Scanners ----------------
 /| Returns a canonical static zero-length `&[(str, str)]` slice with zero frame provenance.
 @std_cap_boundary(clears: [unsafe_op])
-fn empty_extra_headers() -> &[(str, str)] {
+fn empty_extra_headers(): &[(str, str)] {
     unsafe {
         @slice_from_raw_parts(8_usize as *(str, str), 0_usize)
     }
@@ -419,17 +415,17 @@ fn empty_extra_headers() -> &[(str, str)] {
 
 /| Returns a canonical static zero-length `&[u8]` slice with zero frame provenance.
 @std_cap_boundary(clears: [unsafe_op])
-fn empty_body_bytes() -> &[u8] {
+fn empty_body_bytes(): &[u8] {
     unsafe {
         @slice_from_raw_parts(1_usize as *u8, 0_usize)
     }
 }
 
 /| Returns the numeric base address of `bytes` as an opaque `usize` handle.
-fn slice_addr(bytes: &[u8], /) -> usize = bytes.as_ptr() as usize;
+fn slice_addr(bytes: &[u8], /): usize => bytes.as_ptr() as usize;
 
 /| Reconstructs `HttpError` as a fresh region-free value so borrow provenance never taints `.Err` returns.
-fn clone_http_err(err: HttpError, /) -> HttpError = match err {
+fn clone_http_err(err: HttpError, /): HttpError => match err {
     .InvalidUrl => .InvalidUrl,
     .UnsupportedScheme => .UnsupportedScheme,
     .HeaderTooLarge => .HeaderTooLarge,
@@ -468,7 +464,7 @@ fn raw_subslice_const(
     start: usize,
     end_idx: usize,
     /,
-) -> &[u8] {
+): &[u8] {
     if base_ptr.is_null() or start >= end_idx or end_idx > total_len {
         return unsafe {
             @slice_from_raw_parts(1_usize as *u8, 0_usize)
@@ -481,7 +477,7 @@ fn raw_subslice_const(
 
 /| Safe byte-slice projection `bytes[start..end]` returning an empty `&[u8]` when out of bounds.
 @std_cap_boundary(clears: [unsafe_op])
-fn subslice_bytes(bytes: &[u8], start: usize, end_idx: usize, /) -> &[u8] {
+fn subslice_bytes(bytes: &[u8], start: usize, end_idx: usize, /): &[u8] {
     if start >= end_idx or end_idx > bytes.len() {
         return unsafe {
             @slice_from_raw_parts(1_usize as *u8, 0_usize)
@@ -500,7 +496,7 @@ fn raw_subslice_mut(
     start: usize,
     end_idx: usize,
     /,
-) -> &mut [u8] {
+): &mut [u8] {
     if base_ptr.is_null() or start >= end_idx or end_idx > total_len {
         return unsafe {
             @slice_from_raw_parts_mut(1_usize as *mut u8, 0_usize)
@@ -512,7 +508,7 @@ fn raw_subslice_mut(
 }
 
 /| Returns `true` when `byte_val` is an RFC 9110 §5.6.2 token character (`tchar`).
-fn is_tchar(byte_val: u8, /) -> bool = match byte_val {
+fn is_tchar(byte_val: u8, /): bool => match byte_val {
     b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => true,
     b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' => true,
     b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' => true,
@@ -520,11 +516,11 @@ fn is_tchar(byte_val: u8, /) -> bool = match byte_val {
 };
 
 /| Folds ASCII uppercase `A..Z` to lowercase `a..z`, leaving all other bytes unchanged.
-fn ascii_to_lower(byte_val: u8, /) -> u8 =
+fn ascii_to_lower(byte_val: u8, /): u8 =>
     if byte_val >= b'A' and byte_val <= b'Z' => byte_val +% 32_u8 else byte_val;
 
 /| Compares `lhs` and `rhs` for ASCII case-insensitive byte equality in `O(N)`.
-fn is_ascii_eq_ignore_case(lhs: &[u8], rhs: &[u8], /) -> bool {
+fn is_ascii_eq_ignore_case(lhs: &[u8], rhs: &[u8], /): bool {
     if lhs.len() != rhs.len() {
         return false;
     }
@@ -539,11 +535,11 @@ fn is_ascii_eq_ignore_case(lhs: &[u8], rhs: &[u8], /) -> bool {
 }
 
 /| Returns `true` when `byte_val` is valid inside an HTTP header field value (`HTAB` / `0x20..0x7E` / `obs-text`).
-fn is_valid_field_value_byte(byte_val: u8, /) -> bool =
+fn is_valid_field_value_byte(byte_val: u8, /): bool =>
     (byte_val >= 0x20_u8 or byte_val == b'\t') and byte_val != 0x7F_u8;
 
 /| Validates an outgoing `(name, value)` header pair against RFC 9110 `tchar` and CRLF-injection rules.
-fn validate_outgoing_header(name: str, val: str, /) -> unit!HttpError {
+fn validate_outgoing_header(name: str, val: str, /): unit!HttpError {
     let name_bytes: &[u8] = name.as_bytes();
     if name_bytes.is_empty() {
         return .Err(.MalformedHeaderLine);
@@ -567,7 +563,7 @@ fn validate_outgoing_header(name: str, val: str, /) -> unit!HttpError {
 }
 
 /| Parses non-empty pure ASCII decimal digits into `u64`, rejecting signs, whitespace, and overflow.
-fn parse_decimal_u64(digits: &[u8], /) -> u64? {
+fn parse_decimal_u64(digits: &[u8], /): u64? {
     if digits.is_empty() {
         return .None;
     }
@@ -589,7 +585,7 @@ fn parse_decimal_u64(digits: &[u8], /) -> u64? {
 }
 
 /| Parses `1..=5` ASCII decimal digits into a non-zero TCP port `1..=65,535`.
-fn parse_port_u16(digits: &[u8], /) -> u16? {
+fn parse_port_u16(digits: &[u8], /): u16? {
     if digits.is_empty() or digits.len() > 5_usize {
         return .None;
     }
@@ -601,7 +597,7 @@ fn parse_port_u16(digits: &[u8], /) -> u16? {
 }
 
 /| Locates the next strict `\r\n` inside `buf[start..end]`, returning `.None` on bare `\r` or bare `\n`.
-fn find_strict_crlf(buf: &[u8], start: usize, end_idx: usize, /) -> usize? {
+fn find_strict_crlf(buf: &[u8], start: usize, end_idx: usize, /): usize? {
     let clamped_end: usize = if end_idx <= buf.len() => end_idx else buf.len();
     var i: usize = start;
     while i < clamped_end and i < buf.len() {
@@ -616,13 +612,13 @@ fn find_strict_crlf(buf: &[u8], start: usize, end_idx: usize, /) -> usize? {
         if byte_val == b'\n' {
             return .None;
         }
-        i = i +% 1_usize;
+        i +%= 1_usize;
     }
     .None
 }
 
 /| Checks whether comma-separated `Connection` value `val_slice` contains ASCII token `token_lower`.
-fn has_connection_token(val_slice: &[u8], token_lower: &[u8], /) -> bool {
+fn has_connection_token(val_slice: &[u8], token_lower: &[u8], /): bool {
     var pos: usize = 0;
     let total: usize = val_slice.len();
     while pos < total {
@@ -656,7 +652,7 @@ fn has_connection_token(val_slice: &[u8], token_lower: &[u8], /) -> bool {
 
 // -------------------- URL & Origin Helpers --------------------
 /| Returns `true` when `scheme_bytes` is a syntactically valid RFC 3986 scheme (`ALPHA *(ALPHA/DIGIT/+/-/.)`).
-fn is_valid_scheme_syntax(scheme_bytes: &[u8], /) -> bool {
+fn is_valid_scheme_syntax(scheme_bytes: &[u8], /): bool {
     if scheme_bytes.is_empty() {
         return false;
     }
@@ -683,7 +679,7 @@ fn is_valid_scheme_syntax(scheme_bytes: &[u8], /) -> bool {
 }
 
 /| Validates an unbracketed DNS hostname or IPv4 literal (`1..=253` ASCII hostname characters).
-fn is_valid_reg_host(host_bytes: &[u8], /) -> bool {
+fn is_valid_reg_host(host_bytes: &[u8], /): bool {
     if host_bytes.is_empty() or host_bytes.len() > 253_usize {
         return false;
     }
@@ -705,7 +701,7 @@ fn is_valid_reg_host(host_bytes: &[u8], /) -> bool {
 }
 
 /| Validates the inner characters of a bracketed `[ipv6]` URL host literal.
-fn is_valid_ipv6_host_chars(ipv6_bytes: &[u8], /) -> bool {
+fn is_valid_ipv6_host_chars(ipv6_bytes: &[u8], /): bool {
     if ipv6_bytes.len() < 2_usize or ipv6_bytes.len() > 45_usize {
         return false;
     }
@@ -730,7 +726,7 @@ fn is_valid_ipv6_host_chars(ipv6_bytes: &[u8], /) -> bool {
 }
 
 /| Formats `val_u64` right-aligned into `digits_out`, returning the start index in `0..20`.
-fn encode_u64_decimal_tail(val_u64: u64, digits_out: &mut [u8; 20], /) -> usize {
+fn encode_u64_decimal_tail(val_u64: u64, digits_out: &mut [u8; 20], /): usize {
     if val_u64 == 0_u64 {
         digits_out[19] = b'0';
         return 19_usize;
@@ -806,7 +802,7 @@ fn write_origin_prefix(base: &ParsedUrl, out_buf: &mut String, /) {
 }
 
 /| Computes a case-insensitive 64-bit `wyhash` key for `(scheme, port, ascii_lower(host))`.
-fn compute_origin_hash(parsed: &ParsedUrl, /) -> u64 {
+fn compute_origin_hash(parsed: &ParsedUrl, /): u64 {
     let seed_init: u64 = ((parsed.scheme as u64) << 16_u64) | (parsed.port as u64);
     let host_bytes: &[u8] = parsed.host.as_bytes();
     var hash_acc: u64 = wyhash_bytes(b"", seed_init);
@@ -831,7 +827,7 @@ fn compute_origin_hash(parsed: &ParsedUrl, /) -> u64 {
 
 // --------------- Transport & Framing Internals ----------------
 /| Converts `dur` to `u32` milliseconds for `Response.idle_timeout_ms` (`>= 1 ms` for sub-ms non-zero).
-fn duration_to_nonzero_ms_u32(dur: Duration, /) -> u32 {
+fn duration_to_nonzero_ms_u32(dur: Duration, /): u32 {
     if dur.is_zero() {
         return 0_u32;
     }
@@ -884,13 +880,13 @@ fn vec_consume_prefix(buf: &mut Vec[u8], drop_prefix: usize, /) {
 
 impl ActiveConn {
     /| Returns `true` when the underlying TCP or TLS socket reports peer closure.
-    fn is_peer_closed(&self) -> bool = match self {
+    fn is_peer_closed(&self): bool => match self {
         .Plain(&tcp_ref) => tcp_ref.is_peer_closed(),
         .Tls(&tls_box) => tls_box.as_ref().is_peer_closed(),
     };
 
     /| Reads up to `dst.len()` decrypted/cleartext bytes (`0` on clean EOF).
-    async fn read(&mut self, dst: &mut [u8], /) -> usize!HttpError {
+    async fn read(&mut self, dst: &mut [u8], /): usize!HttpError {
         match self {
             .Plain(&mut tcp_mut) => {
                 let n: usize = tcp_mut.read(dst).await catch |io_err| return .Err(.Io(io_err));
@@ -905,7 +901,7 @@ impl ActiveConn {
     }
 
     /| Reads up to `dst.len()` bytes bounded by `timeout` (`Duration.ZERO` disables timeout).
-    async fn read_timed(&mut self, dst: &mut [u8], timeout: Duration, /) -> usize!HttpError {
+    async fn read_timed(&mut self, dst: &mut [u8], timeout: Duration, /): usize!HttpError {
         if timeout.is_zero() {
             return self.read(dst).await;
         }
@@ -916,7 +912,7 @@ impl ActiveConn {
     }
 
     /| Writes all bytes of `data` to the underlying TCP or TLS stream.
-    async fn write_all(&mut self, data: &[u8], /) -> unit!HttpError {
+    async fn write_all(&mut self, data: &[u8], /): unit!HttpError {
         match self {
             .Plain(&mut tcp_mut) => {
                 tcp_mut.write_all(data).await catch |io_err| return .Err(.Io(io_err));
@@ -931,7 +927,7 @@ impl ActiveConn {
     }
 
     /| Writes all bytes of `data` bounded by `timeout` (`Duration.ZERO` disables timeout).
-    async fn write_all_timed(&mut self, data: &[u8], timeout: Duration, /) -> unit!HttpError {
+    async fn write_all_timed(&mut self, data: &[u8], timeout: Duration, /): unit!HttpError {
         if timeout.is_zero() {
             return self.write_all(data).await;
         }
@@ -982,7 +978,7 @@ fn close_slot_if_stale(slot: &mut PooledConn?, now_inst: Instant, /) {
 
 impl PoolSlots8 {
     /| Constructs an empty 8-slot pool.
-    fn new() -> Self = Self {
+    fn new(): Self => Self {
         slot0: .None,
         slot1: .None,
         slot2: .None,
@@ -995,7 +991,7 @@ impl PoolSlots8 {
     };
 
     /| Borrows pool slot `idx` (`0..7`) mutably, defaulting to `slot7`.
-    fn slot_mut(&mut self, idx: usize, /) -> &mut PooledConn? = match idx {
+    fn slot_mut(&mut self, idx: usize, /): &mut PooledConn? => match idx {
         0_usize => &mut self.slot0,
         1_usize => &mut self.slot1,
         2_usize => &mut self.slot2,
@@ -1017,7 +1013,7 @@ impl PoolSlots8 {
     }
 
     /| Checks out the most recently inserted live connection matching `origin_hash`.
-    fn checkout(&mut self, origin_hash: u64, /) -> ActiveConn? {
+    fn checkout(&mut self, origin_hash: u64, /): ActiveConn? {
         self.evict_stale();
         var best_idx: usize = MAX_POOL_CAPACITY;
         var best_seq: u64 = 0;
@@ -1072,7 +1068,7 @@ impl PoolSlots8 {
         }
         let chosen_idx: usize = if target_idx < eff_cap => target_idx else oldest_idx;
         let seq_val: u64 = self.next_seq;
-        self.next_seq = self.next_seq +% 1_u64;
+        self.next_seq +%= 1_u64;
         var replacement: PooledConn? = .Some(
             PooledConn {
                 origin_hash,
@@ -1146,7 +1142,7 @@ fn build_http11_request_bytes(
     strip_sensitive_auth: bool,
     body: &[u8],
     /,
-) -> unit!HttpError {
+): unit!HttpError {
     out_req.clear();
     out_req.reserve(256_usize +% body.len());
 
@@ -1221,7 +1217,7 @@ fn build_http11_request_bytes(
 }
 
 /| Allocates a `blake3.BaoVerifier` on the heap (`24 B` `Vec` handle) to keep async frames `< 16 KiB`.
-fn new_boxed_bao(obao: &[u8], expected_root: Digest256, /) -> Vec[blake3.BaoVerifier]!HttpError {
+fn new_boxed_bao(obao: &[u8], expected_root: Digest256, /): Vec[blake3.BaoVerifier]!HttpError {
     let verifier: blake3.BaoVerifier = blake3.BaoVerifier.new(obao, expected_root)
         catch |err| return .Err(.BaoVerifyFailed(err));
     var box_vec = Vec[blake3.BaoVerifier].with_capacity(1);
@@ -1237,7 +1233,7 @@ fn verify_and_write_bao_chunk(
     chunk_len: usize,
     out_sink: &mut Writer,
     /,
-) -> usize!HttpError {
+): usize!HttpError {
     if chunk_len > BAO_CHUNK_BYTES or chunk_len > chunk_wire.len() {
         return .Err(.BaoVerifyFailed(.OutputTooLong));
     }
@@ -1262,7 +1258,7 @@ fn verify_and_write_bao_chunk(
 }
 
 /| Finalizes the heap-boxed `blake3.BaoVerifier` in `box_vec[0]`.
-fn finish_boxed_bao(box_vec: &mut Vec[blake3.BaoVerifier], obao: &[u8], /) -> u64!HttpError {
+fn finish_boxed_bao(box_vec: &mut Vec[blake3.BaoVerifier], obao: &[u8], /): u64!HttpError {
     let ver_slice: &mut [blake3.BaoVerifier] = box_vec.as_mut_slice();
     if ver_slice.is_empty() {
         return .Err(.BaoVerifyFailed(.AuthenticationFailed));
@@ -1278,7 +1274,7 @@ fn inspect_buffered_head(
     method: Method,
     interim_count: &mut u8,
     /,
-) -> u8!HttpError {
+): u8!HttpError {
     var parsed_head = ResponseHead { .. };
     let ready: bool = parse_response_head(raw_buf.as_slice(), method, &out parsed_head)?;
     if not ready {
@@ -1303,7 +1299,7 @@ fn build_response_from_raw(
     origin_hash: u64,
     idle_timeout: Duration,
     /,
-) -> Response!HttpError {
+): Response!HttpError {
     var parsed_head = ResponseHead { .. };
     let ready: bool = match parse_response_head(raw_buf.as_slice(), method, &out parsed_head) {
         .Ok(ok_ready) => ok_ready,
@@ -1372,7 +1368,7 @@ fn build_response_from_raw(
 impl Method {
     /| Returns the canonical uppercase HTTP/1.1 wire token (`"GET"`, `"HEAD"`, `"POST"`, `"PUT"`).
     @no_alloc @no_panic @no_block
-    pub fn as_str(self) -> str = match self {
+    pub fn as_str(self): str => match self {
         .Get => "GET",
         .Head => "HEAD",
         .Post => "POST",
@@ -1383,37 +1379,27 @@ impl Method {
 impl Display for Method {
     /| Formats `self` as its uppercase HTTP/1.1 method token.
     @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         out.write_padded(self.*.as_str().as_bytes(), spec)
     }
 }
 
-impl TrivialDrop for Method {}
-
-impl TrivialDrop for StatusCode {}
-
-impl TrivialDrop for HeaderSpan {}
-
-impl TrivialDrop for BodyFraming {}
-
-impl TrivialDrop for HttpError {}
-
-impl TrivialDrop for ResponseHead {}
-
-impl TrivialDrop for ChunkPhase {}
-
-impl TrivialDrop for ChunkDecoder {}
-
-impl TrivialDrop for Scheme {}
-
-impl TrivialDrop for ParsedUrl {}
-
-impl TrivialDrop for ClientConfig {}
+impl TrivialDrop for Method
+    | StatusCode
+    | HeaderSpan
+    | BodyFraming
+    | HttpError
+    | ResponseHead
+    | ChunkPhase
+    | ChunkDecoder
+    | Scheme
+    | ParsedUrl
+    | ClientConfig {}
 
 impl Display for HttpError {
     /| Streams a concise human-readable diagnostic message for `self` into `out`.
     @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         if self.* is .UnexpectedStatus(code) {
             return @fmt_write(out, f"unexpected HTTP status {code}");
         }
@@ -1448,17 +1434,17 @@ impl Display for HttpError {
 impl HeaderSpan {
     /| Returns an empty `(Span16.EMPTY, Span16.EMPTY)` header span pair.
     @no_alloc @no_panic @no_block
-    pub fn new() -> Self = Self { .. };
+    pub fn new(): Self => Self { .. };
 }
 
 impl ResponseHead {
     /| Returns a zero-initialized `ResponseHead`.
     @no_alloc @no_panic @no_block
-    pub fn new() -> Self = Self { .. };
+    pub fn new(): Self => Self { .. };
 
     /| Looks up the first header matching `target_name_ascii` (ASCII case-insensitive) as UTF-8 `str`.
     @no_alloc @no_panic @no_block
-    pub fn header_value(&self, raw_buf: &[u8], target_name_ascii: str, /) -> str? {
+    pub fn header_value(&self, raw_buf: &[u8], target_name_ascii: str, /): str? {
         let count = self.header_count as usize;
         let limit: usize = if count <= 64_usize => count else 64_usize;
         let target_bytes: &[u8] = target_name_ascii.as_bytes();
@@ -1486,7 +1472,7 @@ pub fn parse_response_head(
     method: Method,
     out_head: &out ResponseHead,
     /,
-) -> bool!HttpError {
+): bool!HttpError {
     out_head.* = ResponseHead { .. };
 
     let scan_limit: usize = if raw_buf.len() > MAX_HEADER_BYTES => MAX_HEADER_BYTES
@@ -1741,7 +1727,7 @@ pub fn parse_response_head(
 impl ChunkDecoder {
     /| Returns a fresh `ChunkDecoder` in its initial `ReadSizeHex` state.
     @no_alloc @no_panic @no_block
-    pub fn new() -> Self = Self { .. };
+    pub fn new(): Self => Self { .. };
 }
 
 /| Advances `decoder` across `src` into `dst`, returning `(consumed, produced, is_done)` (`STD-03` §3.6).
@@ -1751,11 +1737,11 @@ pub fn decode_chunked_step(
     src: &[u8],
     dst: &mut [u8],
     /,
-) -> (usize, usize, bool)!HttpError {
+): (usize, usize, bool)!HttpError {
     var src_idx: usize = 0;
     var dst_idx: usize = 0;
 
-    fsm: match decoder.phase {
+    ^fsm match decoder.phase {
         .ReadSizeHex => {
             if src_idx >= src.len() {
                 decoder.phase = .ReadSizeHex;
@@ -1763,13 +1749,13 @@ pub fn decode_chunked_step(
             }
             let byte_val: u8 = src[src_idx];
             if byte_val == b';' and decoder.hex_digits > 0_u8 {
-                src_idx = src_idx +% 1_usize;
+                src_idx +%= 1_usize;
                 decoder.ext_bytes = 0_u16;
-                continue :fsm .SkipChunkExt;
+                continue ^fsm .SkipChunkExt;
             }
             if byte_val == b'\r' and decoder.hex_digits > 0_u8 {
-                src_idx = src_idx +% 1_usize;
-                continue :fsm .ExpectSizeLf;
+                src_idx +%= 1_usize;
+                continue ^fsm .ExpectSizeLf;
             }
             let nibble: u64 = match byte_val {
                 b'0'..=b'9' => (byte_val -% b'0') as u64,
@@ -1781,9 +1767,9 @@ pub fn decode_chunked_step(
                 return .Err(.InvalidChunkEncoding);
             }
             decoder.rem_in_chunk = (decoder.rem_in_chunk << 4_u64) | nibble;
-            decoder.hex_digits = decoder.hex_digits +% 1_u8;
-            src_idx = src_idx +% 1_usize;
-            continue :fsm .ReadSizeHex;
+            decoder.hex_digits +%= 1_u8;
+            src_idx +%= 1_usize;
+            continue ^fsm .ReadSizeHex;
         },
         .SkipChunkExt => {
             if src_idx >= src.len() {
@@ -1791,9 +1777,9 @@ pub fn decode_chunked_step(
                 return .Ok((src_idx, dst_idx, false));
             }
             let byte_val: u8 = src[src_idx];
-            src_idx = src_idx +% 1_usize;
+            src_idx +%= 1_usize;
             if byte_val == b'\r' {
-                continue :fsm .ExpectSizeLf;
+                continue ^fsm .ExpectSizeLf;
             }
             if byte_val == b'\n' or not is_valid_field_value_byte(byte_val) {
                 return .Err(.InvalidChunkEncoding);
@@ -1801,8 +1787,8 @@ pub fn decode_chunked_step(
             if decoder.ext_bytes >= MAX_CHUNK_EXT_BYTES {
                 return .Err(.InvalidChunkEncoding);
             }
-            decoder.ext_bytes = decoder.ext_bytes +% 1_u16;
-            continue :fsm .SkipChunkExt;
+            decoder.ext_bytes +%= 1_u16;
+            continue ^fsm .SkipChunkExt;
         },
         .ExpectSizeLf => {
             if src_idx >= src.len() {
@@ -1812,18 +1798,18 @@ pub fn decode_chunked_step(
             if src[src_idx] != b'\n' {
                 return .Err(.InvalidChunkEncoding);
             }
-            src_idx = src_idx +% 1_usize;
+            src_idx +%= 1_usize;
             decoder.hex_digits = 0_u8;
             decoder.ext_bytes = 0_u16;
             if decoder.rem_in_chunk == 0_u64 {
                 decoder.trailer_bytes = 0_u16;
-                continue :fsm .TrailerStart;
+                continue ^fsm .TrailerStart;
             }
-            continue :fsm .CopyPayload;
+            continue ^fsm .CopyPayload;
         },
         .CopyPayload => {
             if decoder.rem_in_chunk == 0_u64 {
-                continue :fsm .ExpectDataCr;
+                continue ^fsm .ExpectDataCr;
             }
             if src_idx >= src.len() or dst_idx >= dst.len() {
                 decoder.phase = .CopyPayload;
@@ -1842,13 +1828,13 @@ pub fn decode_chunked_step(
                 if d_pos < dst.len() and s_pos < src.len() {
                     dst[d_pos] = src[s_pos];
                 }
-                k = k +% 1_usize;
+                k +%= 1_usize;
             }
-            src_idx = src_idx +% n;
-            dst_idx = dst_idx +% n;
-            decoder.rem_in_chunk = decoder.rem_in_chunk -% (n as u64);
+            src_idx +%= n;
+            dst_idx +%= n;
+            decoder.rem_in_chunk -%= (n as u64);
             if decoder.rem_in_chunk == 0_u64 {
-                continue :fsm .ExpectDataCr;
+                continue ^fsm .ExpectDataCr;
             }
             decoder.phase = .CopyPayload;
             return .Ok((src_idx, dst_idx, false));
@@ -1861,8 +1847,8 @@ pub fn decode_chunked_step(
             if src[src_idx] != b'\r' {
                 return .Err(.InvalidChunkEncoding);
             }
-            src_idx = src_idx +% 1_usize;
-            continue :fsm .ExpectDataLf;
+            src_idx +%= 1_usize;
+            continue ^fsm .ExpectDataLf;
         },
         .ExpectDataLf => {
             if src_idx >= src.len() {
@@ -1872,8 +1858,8 @@ pub fn decode_chunked_step(
             if src[src_idx] != b'\n' {
                 return .Err(.InvalidChunkEncoding);
             }
-            src_idx = src_idx +% 1_usize;
-            continue :fsm .ReadSizeHex;
+            src_idx +%= 1_usize;
+            continue ^fsm .ReadSizeHex;
         },
         .TrailerStart => {
             if src_idx >= src.len() {
@@ -1881,9 +1867,9 @@ pub fn decode_chunked_step(
                 return .Ok((src_idx, dst_idx, false));
             }
             let byte_val: u8 = src[src_idx];
-            src_idx = src_idx +% 1_usize;
+            src_idx +%= 1_usize;
             if byte_val == b'\r' {
-                continue :fsm .TrailerEndLf;
+                continue ^fsm .TrailerEndLf;
             }
             if not is_tchar(byte_val) {
                 return .Err(.InvalidChunkEncoding);
@@ -1891,8 +1877,8 @@ pub fn decode_chunked_step(
             if decoder.trailer_bytes >= MAX_TRAILER_BYTES {
                 return .Err(.InvalidChunkEncoding);
             }
-            decoder.trailer_bytes = decoder.trailer_bytes +% 1_u16;
-            continue :fsm .TrailerHeader;
+            decoder.trailer_bytes +%= 1_u16;
+            continue ^fsm .TrailerHeader;
         },
         .TrailerHeader => {
             if src_idx >= src.len() {
@@ -1900,18 +1886,18 @@ pub fn decode_chunked_step(
                 return .Ok((src_idx, dst_idx, false));
             }
             let byte_val: u8 = src[src_idx];
-            src_idx = src_idx +% 1_usize;
+            src_idx +%= 1_usize;
             if decoder.trailer_bytes >= MAX_TRAILER_BYTES {
                 return .Err(.InvalidChunkEncoding);
             }
-            decoder.trailer_bytes = decoder.trailer_bytes +% 1_u16;
+            decoder.trailer_bytes +%= 1_u16;
             if byte_val == b'\r' {
-                continue :fsm .TrailerLineLf;
+                continue ^fsm .TrailerLineLf;
             }
             if byte_val == b'\n' or not is_valid_field_value_byte(byte_val) {
                 return .Err(.InvalidChunkEncoding);
             }
-            continue :fsm .TrailerHeader;
+            continue ^fsm .TrailerHeader;
         },
         .TrailerLineLf => {
             if src_idx >= src.len() {
@@ -1921,12 +1907,12 @@ pub fn decode_chunked_step(
             if decoder.trailer_bytes >= MAX_TRAILER_BYTES {
                 return .Err(.InvalidChunkEncoding);
             }
-            decoder.trailer_bytes = decoder.trailer_bytes +% 1_u16;
+            decoder.trailer_bytes +%= 1_u16;
             if src[src_idx] != b'\n' {
                 return .Err(.InvalidChunkEncoding);
             }
-            src_idx = src_idx +% 1_usize;
-            continue :fsm .TrailerStart;
+            src_idx +%= 1_usize;
+            continue ^fsm .TrailerStart;
         },
         .TrailerEndLf => {
             if src_idx >= src.len() {
@@ -1936,8 +1922,8 @@ pub fn decode_chunked_step(
             if src[src_idx] != b'\n' {
                 return .Err(.InvalidChunkEncoding);
             }
-            src_idx = src_idx +% 1_usize;
-            continue :fsm .Done;
+            src_idx +%= 1_usize;
+            continue ^fsm .Done;
         },
         .Done => {
             decoder.phase = .Done;
@@ -1949,7 +1935,7 @@ pub fn decode_chunked_step(
 // ------------- URL Parser & Redirect Sanitization -------------
 /| Parses and validates an `http://` or `https://` URL with zero allocations (`STD-03` §2.5).
 @no_alloc @no_panic @no_block
-pub fn parse_url(url: str, /) -> ParsedUrl!HttpError {
+pub fn parse_url(url: str, /): ParsedUrl!HttpError {
     let raw_bytes: &[u8] = url.as_bytes();
     if raw_bytes.is_empty() {
         return .Err(.InvalidUrl);
@@ -1965,7 +1951,7 @@ pub fn parse_url(url: str, /) -> ParsedUrl!HttpError {
         if ch == b'#' and frag_idx == raw_bytes.len() {
             frag_idx = i;
         }
-        i = i +% 1_usize;
+        i +%= 1_usize;
     }
 
     let trimmed_bytes: &[u8] = subslice_bytes(raw_bytes, 0_usize, frag_idx);
@@ -1983,7 +1969,7 @@ pub fn parse_url(url: str, /) -> ParsedUrl!HttpError {
             delim_pos = scan_idx;
             break;
         }
-        scan_idx = scan_idx +% 1_usize;
+        scan_idx +%= 1_usize;
     }
     if delim_pos == trimmed_bytes.len() {
         var colon_only: usize = trimmed_bytes.len();
@@ -1993,7 +1979,7 @@ pub fn parse_url(url: str, /) -> ParsedUrl!HttpError {
                 colon_only = k;
                 break;
             }
-            k = k +% 1_usize;
+            k +%= 1_usize;
         }
         let prefix_only: &[u8] = subslice_bytes(trimmed_bytes, 0_usize, colon_only);
         if colon_only < trimmed_bytes.len() and is_valid_scheme_syntax(prefix_only) {
@@ -2038,7 +2024,7 @@ pub fn parse_url(url: str, /) -> ParsedUrl!HttpError {
         if ch == b'@' {
             return .Err(.InvalidUrl);
         }
-        idx = idx +% 1_usize;
+        idx +%= 1_usize;
     }
     if auth_end == 0_usize {
         return .Err(.InvalidUrl);
@@ -2060,7 +2046,7 @@ pub fn parse_url(url: str, /) -> ParsedUrl!HttpError {
                 close_bracket = b_idx;
                 break;
             }
-            b_idx = b_idx +% 1_usize;
+            b_idx +%= 1_usize;
         }
         if close_bracket >= auth_bytes.len() {
             return .Err(.InvalidUrl);
@@ -2089,7 +2075,7 @@ pub fn parse_url(url: str, /) -> ParsedUrl!HttpError {
                 }
                 colon_idx = c_idx;
             }
-            c_idx = c_idx +% 1_usize;
+            c_idx +%= 1_usize;
         }
         if colon_idx < auth_bytes.len() {
             host_slice = subslice_bytes(auth_bytes, 0_usize, colon_idx);
@@ -2115,7 +2101,7 @@ pub fn parse_url(url: str, /) -> ParsedUrl!HttpError {
                 q_pos = q_idx;
                 break;
             }
-            q_idx = q_idx +% 1_usize;
+            q_idx +%= 1_usize;
         }
         if q_pos > 0_usize {
             path_str = from_utf8(subslice_bytes(tail_bytes, 0_usize, q_pos))
@@ -2142,7 +2128,7 @@ pub fn parse_url(url: str, /) -> ParsedUrl!HttpError {
 
 /| Returns `true` when `lhs` and `rhs` share identical `(scheme, ascii_lower(host), port)` origin.
 @no_alloc @no_panic @no_block
-pub fn is_same_origin(lhs: &ParsedUrl, rhs: &ParsedUrl, /) -> bool =
+pub fn is_same_origin(lhs: &ParsedUrl, rhs: &ParsedUrl, /): bool =>
     lhs.scheme == rhs.scheme
         and lhs.port == rhs.port
         and lhs.is_ipv6 == rhs.is_ipv6
@@ -2150,20 +2136,20 @@ pub fn is_same_origin(lhs: &ParsedUrl, rhs: &ParsedUrl, /) -> bool =
 
 /| Returns `true` when `name` is an ambient credential header stripped across cross-origin redirects.
 @no_alloc @no_panic @no_block
-pub fn is_sensitive_redirect_header(name: str, /) -> bool {
+pub fn is_sensitive_redirect_header(name: str, /): bool {
     let raw: &[u8] = name.as_bytes();
     is_ascii_eq_ignore_case(raw, b"authorization")
         or is_ascii_eq_ignore_case(raw, b"cookie")
         or is_ascii_eq_ignore_case(raw, b"proxy-authorization")
 }
 
-/| Resolves a `3xx` `Location` header against `base` into `out_buf`, blocking `https -> http` downgrades.
+/| Resolves a `3xx` `Location` header against `base` into `out_buf`, blocking `https → http` downgrades.
 pub fn resolve_redirect_url(
     base: &ParsedUrl,
     location: str,
     out_buf: &mut String,
     /,
-) -> ParsedUrl!HttpError {
+): ParsedUrl!HttpError {
     let loc_bytes: &[u8] = location.as_bytes();
     if loc_bytes.is_empty() {
         return .Err(.InvalidUrl);
@@ -2248,11 +2234,11 @@ pub fn resolve_redirect_url(
 impl Response {
     /| Returns the 3-digit HTTP status code (`self.status`).
     @no_alloc @no_panic @no_block
-    pub fn status_code(&self) -> u16 = self.status;
+    pub fn status_code(&self): u16 => self.status;
 
     /| Looks up the first header matching `name` (ASCII case-insensitive) in `O(H)` with zero allocations.
     @no_alloc @no_panic @no_block
-    pub fn header(&self, name: str, /) -> str? {
+    pub fn header(&self, name: str, /): str? {
         let raw_slice: &[u8] = self.raw_head_buf.as_slice();
         let hdr_end = self.header_bytes_len as usize;
         if hdr_end > raw_slice.len() {
@@ -2272,13 +2258,13 @@ impl Response {
                 }
                 return .None;
             }
-            i = i +% 1_usize;
+            i +%= 1_usize;
         }
         .None
     }
 
     /| Reads the next decoded response body chunk into `dst`, returning `0` on clean protocol EOF.
-    pub async fn read_body_chunk(&mut self, dst: &mut [u8], /) -> usize!HttpError {
+    pub async fn read_body_chunk(&mut self, dst: &mut [u8], /): usize!HttpError {
         let dst_len: usize = dst.len();
         let dst_ptr: *mut u8 = dst.as_mut_ptr();
         if self.body_done or dst_len == 0_usize {
@@ -2434,7 +2420,7 @@ impl Response {
         arena: &mut Arena,
         max_bytes: usize,
         /,
-    ) -> &[u8]!HttpError {
+    ): &[u8]!HttpError {
         var resp: Response = own self;
         defer resp.close();
 
@@ -2573,7 +2559,7 @@ impl Response {
 impl ClientConfig {
     /| Returns the default `ClientConfig` (`5s` connect, `10s` TLS/header, `15s` body, `5` redirects, `8` pool).
     @no_alloc @no_panic @no_block
-    pub fn new() -> Self = Self { .. };
+    pub fn new(): Self => Self { .. };
 }
 
 impl Client {
@@ -2584,7 +2570,7 @@ impl Client {
         host: str,
         port: u16,
         /,
-    ) -> ActiveConn!HttpError {
+    ): ActiveConn!HttpError {
         let tcp_conn: TcpStream = TcpStream
             .connect_host(
                 host,
@@ -2621,7 +2607,7 @@ impl Client {
         wire_addr: usize,
         wire_len: usize,
         /,
-    ) -> Response!HttpError {
+    ): Response!HttpError {
         let wire_req: &[u8] = raw_subslice_const(wire_addr as *u8, wire_len, 0_usize, wire_len);
         let host_bytes: &[u8] = raw_subslice_const(host_addr as *u8, host_len, 0_usize, host_len);
         let dial_host_str: str = from_utf8(host_bytes) catch return .Err(.InvalidUrl);
@@ -2682,7 +2668,7 @@ impl Client {
             var interim_count: u8 = 0;
             var retry_on_fresh = false;
 
-            interim_loop: loop {
+            ^interim_loop loop {
                 let state_tag: u8 = match inspect_buffered_head(
                     &mut raw_buf,
                     method,
@@ -2692,10 +2678,10 @@ impl Client {
                     .Err(head_err) => return .Err(clone_http_err(head_err)),
                 };
                 if state_tag == 1_u8 {
-                    continue :interim_loop;
+                    continue ^interim_loop;
                 }
                 if state_tag == 2_u8 {
-                    break :interim_loop;
+                    break ^interim_loop;
                 }
 
                 var rem_budget: Duration = Duration.ZERO;
@@ -2725,7 +2711,7 @@ impl Client {
                         if got_n == 0_usize {
                             if from_pool and idempotent and not retried_stale and cur_len == 0_usize {
                                 retry_on_fresh = true;
-                                break :interim_loop;
+                                break ^interim_loop;
                             }
                             if cur_len == 0_usize {
                                 return .Err(.Io(IoError.from_kind(.UnexpectedEof, op: .Read)));
@@ -2741,7 +2727,7 @@ impl Client {
                             and cur_len == 0_usize
                             and read_err != .TimeoutElapsed {
                             retry_on_fresh = true;
-                            break :interim_loop;
+                            break ^interim_loop;
                         }
                         return .Err(clone_http_err(read_err));
                     },
@@ -2770,7 +2756,7 @@ impl Client {
     }
 
     /| Initializes a `Client` loading native OS root CA certificates via `CertBundle.load_system()`.
-    pub fn init(config: ClientConfig = ClientConfig { .. }, /) -> Self!IoError {
+    pub fn init(config: ClientConfig = ClientConfig { .. }, /): Self!IoError {
         let sys_roots: CertBundle = CertBundle.load_system()?;
         .Ok(
             Self {
@@ -2786,7 +2772,7 @@ impl Client {
         roots: own CertBundle,
         config: ClientConfig = ClientConfig { .. },
         /,
-    ) -> Self = Self {
+    ): Self => Self {
         roots: own roots,
         config,
         pool: OwnPtr.new(PoolSlots8.new()),
@@ -2801,7 +2787,7 @@ impl Client {
         *,
         extra_headers: &[(str, str)] = empty_extra_headers(),
         body: &[u8] = empty_body_bytes(),
-    ) -> Response!HttpError {
+    ): Response!HttpError {
         let initial_parsed_res: ParsedUrl!HttpError = parse_url(url);
         if initial_parsed_res is .Err(url_err) {
             return .Err(clone_http_err(url_err));
@@ -2952,7 +2938,7 @@ impl Client {
         /,
         *,
         extra_headers: &[(str, str)] = empty_extra_headers(),
-    ) -> Response!HttpError {
+    ): Response!HttpError {
         self.request(.Get, url, extra_headers: extra_headers, body: empty_body_bytes()).await
     }
 
@@ -2965,7 +2951,7 @@ impl Client {
         /,
         *,
         max_bytes: u64 = 268_435_456,
-    ) -> u64!HttpError {
+    ): u64!HttpError {
         let initial_resp: Response = self.get(url).await?;
         var resp_slot: Response? = .Some(own initial_resp);
         defer {
@@ -3037,7 +3023,7 @@ impl Client {
         /,
         *,
         max_bytes: u64 = 268_435_456,
-    ) -> u64!HttpError {
+    ): u64!HttpError {
         let initial_resp: Response = self.get(url).await?;
         var resp_slot: Response? = .Some(own initial_resp);
         defer {

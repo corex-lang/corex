@@ -27,80 +27,79 @@
   lead  spaces [129..130]
 #13 prim_type [130..133] nl=0 err=0 `i32`
 #14 rparen [133..134] nl=0 err=0 `)`
-  lead  spaces [134..135]
-#15 arrow [135..137] nl=0 err=0 `->`
-  lead  spaces [137..138]
-#16 prim_type [138..141] nl=0 err=0 `i32`
-#17 bang [141..142] nl=0 err=0 `!`
-#18 type_ident [142..149] nl=0 err=0 `IoError`
-  lead  spaces [149..150]
-#19 lbrace [150..151] nl=0 err=0 `{`
-  lead  newline_lf [151..152]
-  lead  spaces [152..156]
-#20 kw_for [156..159] nl=1 err=0 `for`
+#15 colon [134..135] nl=0 err=0 `:`
+  lead  spaces [135..136]
+#16 prim_type [136..139] nl=0 err=0 `i32`
+#17 bang [139..140] nl=0 err=0 `!`
+#18 type_ident [140..147] nl=0 err=0 `IoError`
+  lead  spaces [147..148]
+#19 lbrace [148..149] nl=0 err=0 `{`
+  lead  newline_lf [149..150]
+  lead  spaces [150..154]
+#20 kw_for [154..157] nl=1 err=0 `for`
+  lead  spaces [157..158]
+#21 ident [158..159] nl=0 err=0 `i`
   lead  spaces [159..160]
-#21 ident [160..161] nl=0 err=0 `i`
-  lead  spaces [161..162]
-#22 kw_in [162..164] nl=0 err=0 `in`
-  lead  spaces [164..165]
-#23 int_lit [165..166] nl=0 err=0 `0`
-#24 dotdot [166..168] nl=0 err=0 `..`
-#25 int_lit [168..170] nl=0 err=0 `10`
-  lead  spaces [170..171]
-#26 lbrace [171..172] nl=0 err=0 `{`
-  lead  newline_lf [172..173]
-  lead  spaces [173..181]
-#27 kw_let [181..184] nl=1 err=0 `let`
-  lead  spaces [184..185]
-#28 ident [185..192] nl=0 err=0 `raw_tag`
+#22 kw_in [160..162] nl=0 err=0 `in`
+  lead  spaces [162..163]
+#23 int_lit [163..164] nl=0 err=0 `0`
+#24 dotdot [164..166] nl=0 err=0 `..`
+#25 int_lit [166..168] nl=0 err=0 `10`
+  lead  spaces [168..169]
+#26 lbrace [169..170] nl=0 err=0 `{`
+  lead  newline_lf [170..171]
+  lead  spaces [171..179]
+#27 kw_let [179..182] nl=1 err=0 `let`
+  lead  spaces [182..183]
+#28 ident [183..190] nl=0 err=0 `raw_tag`
+  lead  spaces [190..191]
+#29 eq [191..192] nl=0 err=0 `=`
   lead  spaces [192..193]
-#29 eq [193..194] nl=0 err=0 `=`
-  lead  spaces [194..195]
-#30 kw_if [195..197] nl=0 err=0 `if`
+#30 kw_if [193..195] nl=0 err=0 `if`
+  lead  spaces [195..196]
+#31 ident [196..197] nl=0 err=0 `i`
   lead  spaces [197..198]
-#31 ident [198..199] nl=0 err=0 `i`
+#32 gt [198..199] nl=0 err=0 `>`
   lead  spaces [199..200]
-#32 gt [200..201] nl=0 err=0 `>`
+#33 int_lit [200..201] nl=0 err=0 `0`
   lead  spaces [201..202]
-#33 int_lit [202..203] nl=0 err=0 `0`
-  lead  spaces [203..204]
-#34 fat_arrow [204..206] nl=0 err=0 `=>`
-  lead  spaces [206..207]
-#35 string_lit [207..213] nl=0 err=0 `"{ok}"`
-  lead  spaces [213..214]
-#36 kw_else [214..218] nl=0 err=0 `else`
-  lead  spaces [218..219]
-#37 string_lit [219..225] nl=0 err=0 `"idle"`
-#38 semi [225..226] nl=0 err=0 `;`
-  lead  newline_lf [226..227]
-  lead  spaces [227..235]
-#39 kw_let [235..238] nl=1 err=0 `let`
-  lead  spaces [238..239]
-#40 ident [239..242] nl=0 err=0 `msg`
+#34 fat_arrow [202..204] nl=0 err=0 `=>`
+  lead  spaces [204..205]
+#35 string_lit [205..211] nl=0 err=0 `"{ok}"`
+  lead  spaces [211..212]
+#36 kw_else [212..216] nl=0 err=0 `else`
+  lead  spaces [216..217]
+#37 string_lit [217..223] nl=0 err=0 `"idle"`
+#38 semi [223..224] nl=0 err=0 `;`
+  lead  newline_lf [224..225]
+  lead  spaces [225..233]
+#39 kw_let [233..236] nl=1 err=0 `let`
+  lead  spaces [236..237]
+#40 ident [237..240] nl=0 err=0 `msg`
+  lead  spaces [240..241]
+#41 eq [241..242] nl=0 err=0 `=`
   lead  spaces [242..243]
-#41 eq [243..244] nl=0 err=0 `=`
-  lead  spaces [244..245]
-#42 fmt_string_lit [245..287] nl=0 err=0 `f"step={val.max(1)} {raw_tag} {r#"ok"#}\n"`
-#43 semi [287..288] nl=0 err=0 `;`
-  lead  newline_lf [288..289]
-  lead  spaces [289..293]
-#44 rbrace [293..294] nl=1 err=0 `}`
-  lead  newline_lf [294..295]
-  lead  spaces [295..299]
-#45 kw_return [299..305] nl=1 err=0 `return`
-  lead  spaces [305..306]
-#46 dot [306..307] nl=0 err=0 `.`
-#47 type_ident [307..309] nl=0 err=0 `Ok`
-#48 lparen [309..310] nl=0 err=0 `(`
-#49 ident [310..313] nl=0 err=0 `val`
-  lead  spaces [313..314]
-#50 plus_percent [314..316] nl=0 err=0 `+%`
-  lead  spaces [316..317]
-#51 int_lit [317..318] nl=0 err=0 `1`
-#52 rparen [318..319] nl=0 err=0 `)`
-#53 semi [319..320] nl=0 err=0 `;`
+#42 fmt_string_lit [243..285] nl=0 err=0 `f"step={val.max(1)} {raw_tag} {r#"ok"#}\n"`
+#43 semi [285..286] nl=0 err=0 `;`
+  lead  newline_lf [286..287]
+  lead  spaces [287..291]
+#44 rbrace [291..292] nl=1 err=0 `}`
+  lead  newline_lf [292..293]
+  lead  spaces [293..297]
+#45 kw_return [297..303] nl=1 err=0 `return`
+  lead  spaces [303..304]
+#46 dot [304..305] nl=0 err=0 `.`
+#47 type_ident [305..307] nl=0 err=0 `Ok`
+#48 lparen [307..308] nl=0 err=0 `(`
+#49 ident [308..311] nl=0 err=0 `val`
+  lead  spaces [311..312]
+#50 plus_percent [312..314] nl=0 err=0 `+%`
+  lead  spaces [314..315]
+#51 int_lit [315..316] nl=0 err=0 `1`
+#52 rparen [316..317] nl=0 err=0 `)`
+#53 semi [317..318] nl=0 err=0 `;`
+  lead  newline_lf [318..319]
+#54 rbrace [319..320] nl=1 err=0 `}`
   lead  newline_lf [320..321]
-#54 rbrace [321..322] nl=1 err=0 `}`
-  lead  newline_lf [322..323]
-#55 eof [323..323] nl=1 err=0 ``
+#55 eof [321..321] nl=1 err=0 ``
 lossless_roundtrip: true

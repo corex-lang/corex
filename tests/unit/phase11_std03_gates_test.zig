@@ -9,7 +9,7 @@
 //! - Gate 1B: `cx.sync`, `cx.async`, `SimReactor` `1h` virtual sleep (`< 50 ms` wall) + seeded
 //!   schedule replay + `csprng.fill` routing, and `Fix-08B` `64 B` `CompletionReaper` quarantine,
 //! - Gate 1C: `Ipv4Addr`/`Ipv6Addr`/`SocketAddr`, DNS `H-06`, 3-cert X.509v3 SAN/IP/expiry, `Span16`
-//!   HTTP/1.1 anti-smuggling, `fsm: match` chunked decoding, & cross-origin redirect sanitization,
+//!   HTTP/1.1 anti-smuggling, `^fsm match` chunked decoding, & cross-origin redirect sanitization,
 //! - Gate 2: Live loopback `UdpSocket`, `TcpListener`/`TcpStream` Happy Eyeballs, TLS 1.3 1-RTT
 //!   handshake, and `cx.http.Client` keep-alive + `fetch_blake3_verified` + `fetch_bao_verified`,
 //! - Gate 3: Negative `compile_fail` matrix (`E0304`, `E0306`/`E0309`, `E0317`, `E0322`, `E0324`,
@@ -28,17 +28,18 @@ const CompilerDb = corex.CompilerDb;
 const DiagnosticSink = corex.DiagnosticSink;
 const DiagnosticCode = corex.DiagnosticCode;
 const TargetSpec = corex.TargetSpec;
+const VfsSourceMap = corex.VfsSourceMap;
 const mir_sast = corex.mir_sast;
 
 // ---------------------------------------- TYPES ----------------------------------------
 
-/// Mounted `FileId` handles for `core/**/*.cx`, `stdlib/cx/*.cx`, and optional `__std03_probe`.
+/// Mounted `FileId` handles for `core/**/*.cx`, `stdlib/cx/**/*.cx`, and optional `std03_probe`.
 const MountedStdBundle = struct {
-    /// Fixed storage for up to `31` mounted standard-library `FileId`s.
-    storage: [CORE_MODULE_PATHS.len + CX_STDLIB_PATHS.len + 1]FileId = undefined,
-    /// Active count (`30` without probe, `31` with `__std03_probe`).
+    /// Fixed storage for up to `54` mounted standard-library `FileId`s.
+    storage: [STD_CORE_MODULES.len + 1]FileId = undefined,
+    /// Active count (`53` without probe, `54` with `std03_probe`).
     count: usize = 0,
-    /// Optional `FileId` of the mounted `cx.__std03_probe` submodule.
+    /// Optional `FileId` of the mounted `cx/std03_probe` submodule.
     probe_fid: FileId = .none,
 
     /// Returns the active slice of mounted `FileId`s for `extra_file_ids`.
@@ -49,46 +50,32 @@ const MountedStdBundle = struct {
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Canonical Stage-1 `core` source file paths in deterministic module order (`14` files).
-const CORE_MODULE_PATHS = [_][]const u8{
-    "core/root.cx",
-    "core/primitives.cx",
-    "core/mem.cx",
-    "core/atomic.cx",
-    "core/simd.cx",
-    "core/panic.cx",
-    "core/runtime.cx",
-    "core/sys/mod.cx",
-    "core/sys/linux.cx",
-    "core/sys/macos.cx",
-    "core/sys/windows.cx",
-    "core/sys/wasi.cx",
-    "core/ffi.cx",
-    "core/async.cx",
-};
+/// Canonical Stage-1 `core/` + `stdlib/cx/` module paths (`53` files: `0..14` `core/`, `14..53` `stdlib/cx/`).
+const STD_CORE_MODULES = corex.query_db.STD_CORE_CANONICAL_MODULES;
 
-/// Canonical mounted `stdlib/cx/` source file paths (`20` files).
-const CX_STDLIB_PATHS = [_][]const u8{
-    "stdlib/cx/mod.cx",
+/// Number of `core/` kernel files at the prefix of `STD_CORE_MODULES`.
+const CORE_MODULE_COUNT: usize = 14;
+
+/// Canonical `STD-03` (`stdlib/cx/`) module paths verified across the 5-target `--sast-strict` matrix.
+const STD03_LINT_PATHS = [_][]const u8{
     "stdlib/cx/async.cx",
-    "stdlib/cx/col.cx",
     "stdlib/cx/crypto.cx",
-    "stdlib/cx/env.cx",
-    "stdlib/cx/fs.cx",
+    "stdlib/cx/crypto/aes128_gcm.cx",
+    "stdlib/cx/crypto/blake3.cx",
+    "stdlib/cx/crypto/chacha20_poly1305.cx",
+    "stdlib/cx/crypto/csprng.cx",
+    "stdlib/cx/crypto/ed25519.cx",
+    "stdlib/cx/crypto/merkle.cx",
+    "stdlib/cx/crypto/p256.cx",
+    "stdlib/cx/crypto/sha256.cx",
+    "stdlib/cx/crypto/sha512.cx",
+    "stdlib/cx/crypto/tls_sig.cx",
+    "stdlib/cx/crypto/wyhash.cx",
+    "stdlib/cx/crypto/x25519.cx",
     "stdlib/cx/http.cx",
-    "stdlib/cx/io.cx",
-    "stdlib/cx/math.cx",
-    "stdlib/cx/mem.cx",
     "stdlib/cx/net.cx",
-    "stdlib/cx/path.cx",
-    "stdlib/cx/process.cx",
-    "stdlib/cx/str.cx",
     "stdlib/cx/sync.cx",
-    "stdlib/cx/time.cx",
-    "stdlib/cx/bench.cx",
-    "stdlib/cx/cli.cx",
-    "stdlib/cx/serde.cx",
-    "stdlib/cx/test.cx",
+    "stdlib/cx/sync/futex.cx",
 };
 
 /// Cross-compilation targets covering all 5 OS `@cfg` branches (`windows`, `linux`, `macos`, `wasi`, `freestanding`).
@@ -120,21 +107,34 @@ fn normalizeLfAlloc(allocator: std.mem.Allocator, raw_bytes: []const u8) ![]u8 {
     return out_buf.toOwnedSlice(allocator);
 }
 
-/// Mounts all 14 `core/**/*.cx` and 16 `stdlib/cx/*.cx` files (plus optional `cx.__std03_probe`) into `db`.
+/// Mounts all 53 canonical `core/` + `stdlib/cx/` files (plus optional `cx/std03_probe`) into `db` and `vfs_map`.
 fn mountStdCoreAndCxIntoDb(
     allocator: std.mem.Allocator,
     io: std.Io,
     db: *CompilerDb,
+    vfs_map: *VfsSourceMap,
     base_file_id: u32,
     probe_src_opt: ?[]const u8,
 ) !MountedStdBundle {
     var bundle: MountedStdBundle = .{};
-    for (CORE_MODULE_PATHS, 0..) |mod_path, i| {
+    const net_tests_divider = "\n// ---------------------------------------- TESTS ----------------------------------------\n";
+    const net_probe_shim =
+        "\n/| Exposes `decode_dns_wire_name` to `cx/std03_probe` for `H-06` verification.\n" ++
+        "pub(pkg) fn std03_decode_dns_wire_name(\n" ++
+        "    packet: &[u8],\n" ++
+        "    start_offset: usize,\n" ++
+        "    out_name: &mut [u8],\n" ++
+        "    /,\n" ++
+        "): (usize, usize)!IoError {\n" ++
+        "    decode_dns_wire_name(packet, start_offset, out_name)\n" ++
+        "}\n";
+
+    for (STD_CORE_MODULES, 0..) |mod_path, i| {
         const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
             io,
             mod_path,
             allocator,
-            .limited(2 * 1024 * 1024),
+            .limited(4 * 1024 * 1024),
         );
         defer allocator.free(raw_bytes);
         const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
@@ -143,67 +143,12 @@ fn mountStdCoreAndCxIntoDb(
         const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(i)));
         bundle.storage[i] = fid;
         try db.setFilePackageId(fid, .std_core);
+        if (i < CORE_MODULE_COUNT) {
+            try db.symbol_table.markCoreKernelFile(fid);
+        }
         try db.setFilePath(fid, mod_path);
-        _ = try db.setInput(fid, norm_bytes, .high);
-    }
 
-    const core_root_fid = bundle.storage[0];
-    try db.registerRootModule("core", core_root_fid);
-    try db.bindExternalModule(core_root_fid, "primitives", bundle.storage[1]);
-    try db.bindExternalModule(core_root_fid, "mem", bundle.storage[2]);
-    try db.bindExternalModule(core_root_fid, "atomic", bundle.storage[3]);
-    try db.bindExternalModule(core_root_fid, "simd", bundle.storage[4]);
-    try db.bindExternalModule(core_root_fid, "panic", bundle.storage[5]);
-    try db.bindExternalModule(core_root_fid, "runtime", bundle.storage[6]);
-    try db.bindExternalModule(core_root_fid, "sys", bundle.storage[7]);
-    try db.bindExternalModule(core_root_fid, "ffi", bundle.storage[12]);
-    try db.bindExternalModule(core_root_fid, "async", bundle.storage[13]);
-
-    const sys_mod_fid = bundle.storage[7];
-    try db.bindExternalModule(sys_mod_fid, "linux", bundle.storage[8]);
-    try db.bindExternalModule(sys_mod_fid, "macos", bundle.storage[9]);
-    try db.bindExternalModule(sys_mod_fid, "windows", bundle.storage[10]);
-    try db.bindExternalModule(sys_mod_fid, "wasi", bundle.storage[11]);
-    try db.markCoreKernelSubtree(core_root_fid);
-
-    const net_tests_divider = "\n// ---------------------------------------- TESTS ----------------------------------------\n";
-    const net_probe_shim =
-        "\n/| Exposes `decode_dns_wire_name` to `cx.__std03_probe` for `H-06` verification.\n" ++
-        "pub(pkg) fn __std03_decode_dns_wire_name(\n" ++
-        "    packet: &[u8],\n" ++
-        "    start_offset: usize,\n" ++
-        "    out_name: &mut [u8],\n" ++
-        "    /,\n" ++
-        ") -> (usize, usize)!IoError {\n" ++
-        "    decode_dns_wire_name(packet, start_offset, out_name)\n" ++
-        "}\n";
-
-    for (CX_STDLIB_PATHS, 0..) |cx_path, i| {
-        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
-            io,
-            cx_path,
-            allocator,
-            .limited(4 * 1024 * 1024),
-        );
-        defer allocator.free(raw_bytes);
-        const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
-        defer allocator.free(norm_bytes);
-
-        const slot_idx = CORE_MODULE_PATHS.len + i;
-        const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(slot_idx)));
-        bundle.storage[slot_idx] = fid;
-        try db.setFilePackageId(fid, .std_core);
-        try db.setFilePath(fid, cx_path);
-
-        if (i == 0 and probe_src_opt != null) {
-            const augmented_mod = try std.fmt.allocPrint(
-                allocator,
-                "{s}\npub mod __std03_probe;\n",
-                .{norm_bytes},
-            );
-            defer allocator.free(augmented_mod);
-            _ = try db.setInput(fid, augmented_mod, .high);
-        } else if (i == 10 and probe_src_opt != null) {
+        if (probe_src_opt != null and std.mem.eql(u8, mod_path, "stdlib/cx/net.cx")) {
             if (std.mem.indexOf(u8, norm_bytes, net_tests_divider)) |split_idx| {
                 const augmented_net = try std.fmt.allocPrint(
                     allocator,
@@ -220,42 +165,62 @@ fn mountStdCoreAndCxIntoDb(
         }
     }
 
-    const cx_base = CORE_MODULE_PATHS.len;
-    const cx_mod_fid = bundle.storage[cx_base];
-    try db.registerRootModule("cx", cx_mod_fid);
-    try db.registerCxStdlibPreludeRoot(cx_mod_fid);
-    try db.bindExternalModule(cx_mod_fid, "async", bundle.storage[cx_base + 1]);
-    try db.bindExternalModule(cx_mod_fid, "col", bundle.storage[cx_base + 2]);
-    try db.bindExternalModule(cx_mod_fid, "crypto", bundle.storage[cx_base + 3]);
-    try db.bindExternalModule(cx_mod_fid, "env", bundle.storage[cx_base + 4]);
-    try db.bindExternalModule(cx_mod_fid, "fs", bundle.storage[cx_base + 5]);
-    try db.bindExternalModule(cx_mod_fid, "http", bundle.storage[cx_base + 6]);
-    try db.bindExternalModule(cx_mod_fid, "io", bundle.storage[cx_base + 7]);
-    try db.bindExternalModule(cx_mod_fid, "math", bundle.storage[cx_base + 8]);
-    try db.bindExternalModule(cx_mod_fid, "mem", bundle.storage[cx_base + 9]);
-    try db.bindExternalModule(cx_mod_fid, "net", bundle.storage[cx_base + 10]);
-    try db.bindExternalModule(cx_mod_fid, "path", bundle.storage[cx_base + 11]);
-    try db.bindExternalModule(cx_mod_fid, "process", bundle.storage[cx_base + 12]);
-    try db.bindExternalModule(cx_mod_fid, "str", bundle.storage[cx_base + 13]);
-    try db.bindExternalModule(cx_mod_fid, "sync", bundle.storage[cx_base + 14]);
-    try db.bindExternalModule(cx_mod_fid, "time", bundle.storage[cx_base + 15]);
-    try db.bindExternalModule(cx_mod_fid, "bench", bundle.storage[cx_base + 16]);
-    try db.bindExternalModule(cx_mod_fid, "cli", bundle.storage[cx_base + 17]);
-    try db.bindExternalModule(cx_mod_fid, "serde", bundle.storage[cx_base + 18]);
-    try db.bindExternalModule(cx_mod_fid, "test", bundle.storage[cx_base + 19]);
+    const core_root_fid = bundle.storage[0];
+    const cx_root_fid = bundle.storage[CORE_MODULE_COUNT];
+    try db.registerRootModule("core", core_root_fid);
+    try db.registerRootModule("cx", cx_root_fid);
+    try db.registerCxStdlibPreludeRoot(cx_root_fid);
 
-    bundle.count = CORE_MODULE_PATHS.len + CX_STDLIB_PATHS.len;
+    bundle.count = STD_CORE_MODULES.len;
     if (probe_src_opt) |probe_src| {
         const probe_fid = FileId.fromInt(base_file_id + @as(u32, @intCast(bundle.count)));
         bundle.storage[bundle.count] = probe_fid;
         bundle.probe_fid = probe_fid;
         bundle.count += 1;
+        const probe_path = "stdlib/cx/std03_probe.cx";
         try db.setFilePackageId(probe_fid, .std_core);
-        try db.setFilePath(probe_fid, "stdlib/cx/__std03_probe.cx");
+        try db.setFilePath(probe_fid, probe_path);
         _ = try db.setInput(probe_fid, probe_src, .low);
-        try db.bindExternalModule(cx_mod_fid, "__std03_probe", probe_fid);
+    }
+
+    try db.discoverAndMountReachableUseGraph(bundle.asSlice(), .{
+        .io = null,
+        .vfs_map = vfs_map,
+        .default_durability = .high,
+    });
+    for (bundle.asSlice()) |mounted_fid| {
+        _ = try db.parseCst(mounted_fid);
+        _ = try db.resolveSignatures(mounted_fid);
     }
     return bundle;
+}
+
+/// Mounts or refreshes a virtual `.cx` source buffer at `rel_path` and resolves its `use` graph.
+fn mountUserSourceIntoDb(
+    io: std.Io,
+    db: *CompilerDb,
+    vfs_map: *VfsSourceMap,
+    fid: FileId,
+    rel_path: []const u8,
+    source_text: []const u8,
+) !void {
+    _ = io;
+    try db.setFilePath(fid, rel_path);
+    _ = try db.setInput(fid, source_text, .low);
+    try db.discoverAndMountReachableUseGraph(&.{fid}, .{
+        .io = null,
+        .vfs_map = vfs_map,
+    });
+}
+
+/// Looks up the mounted `FileId` for `target_path` inside `bundle`.
+fn findStdCoreFileIdByPath(bundle: *const MountedStdBundle, target_path: []const u8) !FileId {
+    for (STD_CORE_MODULES, 0..) |mod_path, i| {
+        if (std.mem.eql(u8, mod_path, target_path)) {
+            return bundle.storage[i];
+        }
+    }
+    return error.FileNotFound;
 }
 
 /// Collects all parse, signature, body, and 4-pass SAST diagnostics for `fid` into `out_sink`.
@@ -390,10 +355,12 @@ fn verifyFourTierDevAndRelease(
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
 
-    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, 1, probe_src_opt);
+    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 1, probe_src_opt);
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, app_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", app_src);
 
     var front_sink = DiagnosticSink.init(allocator);
     defer front_sink.deinit();
@@ -407,25 +374,27 @@ fn verifyFourTierDevAndRelease(
     try std.testing.expectEqual(@as(usize, 0), front_sink.diagnostics.items.len);
 
     // [1] `runFourTierDiffOracleOnDb`: `MirVm (--dev)`, `MirVm (--release)`, `-ofmt=c (--dev)`, `LLVM (--release)`:
-    var report = try runOracleDiagnosed(
-        allocator,
-        label,
-        &db,
-        app_fid,
-        .{
-            .io = io,
-            .extra_file_ids = std_bundle.asSlice(),
-            .comptime_step_limit = 2_000_000_000,
-            .comptime_mem_limit = 512 * 1024 * 1024,
-        },
-    );
-    defer report.deinit(allocator);
-    if (!report.is_all_matching) {
-        std.debug.print("{s}\n", .{report.rendered_diff_table});
+    {
+        var report = try runOracleDiagnosed(
+            allocator,
+            label,
+            &db,
+            app_fid,
+            .{
+                .io = io,
+                .extra_file_ids = std_bundle.asSlice(),
+                .comptime_step_limit = 2_000_000_000,
+                .comptime_mem_limit = 512 * 1024 * 1024,
+            },
+        );
+        defer report.deinit(allocator);
+        if (!report.is_all_matching) {
+            std.debug.print("{s}\n", .{report.rendered_diff_table});
+        }
+        try std.testing.expect(report.is_all_matching);
+        try std.testing.expect(!report.outcomes[0].has_trapped);
+        try std.testing.expectEqual(expected_rc, report.outcomes[0].return_scalar_i64);
     }
-    try std.testing.expect(report.is_all_matching);
-    try std.testing.expect(!report.outcomes[0].has_trapped);
-    try std.testing.expectEqual(expected_rc, report.outcomes[0].return_scalar_i64);
 
     // [2] Execute remaining two combinations natively: `-ofmt=c (--release)` and `LLVM (--dev)`:
     const tmp_dir = try createIsolatedTmpDir(allocator, io, label);
@@ -505,10 +474,12 @@ fn verifyNativeHostDevAndRelease(
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
 
-    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, 1, null);
+    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 1, null);
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, app_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", app_src);
 
     var front_sink = DiagnosticSink.init(allocator);
     defer front_sink.deinit();
@@ -620,8 +591,8 @@ test "test_phase11_std03_gate1a_blake3_bao_sha2_merkle_wyhash_and_tls13_kats" {
 
     const gate1a_part1_src = try std.fmt.allocPrint(
         allocator,
-        "use cx.col.{{Map, Vec, wyhash_bytes}};\n" ++
-            "use cx.crypto.{{\n" ++
+        "use cx/col.{{Map, Vec, wyhash_bytes}};\n" ++
+            "use cx/crypto.{{\n" ++
             "    CryptoError,\n" ++
             "    blake3,\n" ++
             "    merkle,\n" ++
@@ -629,8 +600,8 @@ test "test_phase11_std03_gate1a_blake3_bao_sha2_merkle_wyhash_and_tls13_kats" {
             "    sha512,\n" ++
             "    wyhash,\n" ++
             "}};\n" ++
-            "use cx.net.tls13_hkdf_expand_label;\n\n" ++
-            "fn hex_nibble(ch: u8) -> u8 {{\n" ++
+            "use cx/net.tls13_hkdf_expand_label;\n\n" ++
+            "fn hex_nibble(ch: u8): u8 {{\n" ++
             "    match ch {{\n" ++
             "        b'0'..=b'9' => ch -% b'0',\n" ++
             "        b'a'..=b'f' => (ch -% b'a') +% 10_u8,\n" ++
@@ -638,7 +609,7 @@ test "test_phase11_std03_gate1a_blake3_bao_sha2_merkle_wyhash_and_tls13_kats" {
             "        _ => 0_u8,\n" ++
             "    }}\n" ++
             "}}\n\n" ++
-            "fn decode_hex32(hex_text: str) -> [u8; 32] {{\n" ++
+            "fn decode_hex32(hex_text: str): [u8; 32] {{\n" ++
             "    let raw: &[u8] = hex_text.as_bytes();\n" ++
             "    var out: [u8; 32] = [0; 32];\n" ++
             "    var i: usize = 0;\n" ++
@@ -649,7 +620,7 @@ test "test_phase11_std03_gate1a_blake3_bao_sha2_merkle_wyhash_and_tls13_kats" {
             "    }}\n" ++
             "    out\n" ++
             "}}\n\n" ++
-            "fn decode_hex_into(hex_text: str, out: &mut [u8]) -> usize {{\n" ++
+            "fn decode_hex_into(hex_text: str, out: &mut [u8]): usize {{\n" ++
             "    let raw: &[u8] = hex_text.as_bytes();\n" ++
             "    let pairs: usize = raw.len() / 2_usize;\n" ++
             "    let count: usize = if pairs < out.len() => pairs else out.len();\n" ++
@@ -669,7 +640,7 @@ test "test_phase11_std03_gate1a_blake3_bao_sha2_merkle_wyhash_and_tls13_kats" {
             "    exp_hash: str,\n" ++
             "    exp_keyed: str,\n" ++
             "    exp_derive: str,\n" ++
-            ") -> bool {{\n" ++
+            "): bool {{\n" ++
             "    let slice: &[u8] = pat[0..len_val];\n" ++
             "    if blake3.hash(slice) != decode_hex32(exp_hash) {{ return false; }}\n" ++
             "    if blake3.keyed_hash(key32, slice) != decode_hex32(exp_keyed) {{ return false; }}\n" ++
@@ -684,7 +655,7 @@ test "test_phase11_std03_gate1a_blake3_bao_sha2_merkle_wyhash_and_tls13_kats" {
             "    }}\n" ++
             "    inc.finalize() == decode_hex32(exp_hash)\n" ++
             "}}\n\n" ++
-            "pub fn main() -> i32 {{\n" ++
+            "pub fn main(): i32 {{\n" ++
             "    var score = 0;\n\n" ++
             "    // [1] Official BLAKE3 KATs (`0, 1, 64, 65, 1024, 1025, 2049, 8192, 16384` `C-06` + XOF):\n" ++
             "    var pat = Vec[u8].with_capacity(16_384_usize);\n" ++
@@ -1006,7 +977,7 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "/# Phase 11.2b Gate 1A Cryptographic Signature, ECDH & AEAD KAT Probe\n" ++
         "/#\n" ++
         "/# Exercises `cx.crypto` public APIs and `pub(pkg)` `tls_sig` P-384 / RSA-2048 verifiers.\n\n" ++
-        "use cx.crypto.{\n" ++
+        "use cx/crypto.{\n" ++
         "    Ed25519SigningKey,\n" ++
         "    P256Secret,\n" ++
         "    X25519Secret,\n" ++
@@ -1015,12 +986,12 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "    ed25519,\n" ++
         "    p256,\n" ++
         "    sha256,\n" ++
-        "    tls_sig,\n" ++
         "    x25519,\n" ++
-        "};\n\n" ++
+        "};\n" ++
+        "use cx/crypto/tls_sig;\n\n" ++
         "// -------------------------------------- INTERNALS --------------------------------------\n\n" ++
         "/| Decodes one ASCII hex character into its 4-bit value.\n" ++
-        "fn hex_nib(ch: u8, /) -> u8 {\n" ++
+        "fn hex_nib(ch: u8, /): u8 {\n" ++
         "    match ch {\n" ++
         "        b'0'..=b'9' => ch -% b'0',\n" ++
         "        b'a'..=b'f' => (ch -% b'a') +% 10_u8,\n" ++
@@ -1029,7 +1000,7 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "    }\n" ++
         "}\n\n" ++
         "/| Decodes `hex_text` into `out`, returning the number of bytes written.\n" ++
-        "fn decode_hex_buf(hex_text: str, out: &mut [u8], /) -> usize {\n" ++
+        "fn decode_hex_buf(hex_text: str, out: &mut [u8], /): usize {\n" ++
         "    let raw: &[u8] = hex_text.as_bytes();\n" ++
         "    let pairs: usize = raw.len() / 2_usize;\n" ++
         "    let limit: usize = if pairs < out.len() => pairs else out.len();\n" ++
@@ -1042,7 +1013,7 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "    limit\n" ++
         "}\n\n" ++
         "/| Decodes a slice of hex string chunks sequentially into `out`.\n" ++
-        "fn decode_hex_chunks(chunks: &[str], out: &mut [u8], /) -> usize {\n" ++
+        "fn decode_hex_chunks(chunks: &[str], out: &mut [u8], /): usize {\n" ++
         "    var pos: usize = 0;\n" ++
         "    var idx: usize = 0;\n" ++
         "    while idx < chunks.len() and pos < out.len() {\n" ++
@@ -1052,13 +1023,13 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "    pos\n" ++
         "}\n\n" ++
         "/| Decodes a 32-byte hex string.\n" ++
-        "fn hex32(hex_text: str, /) -> [u8; 32] {\n" ++
+        "fn hex32(hex_text: str, /): [u8; 32] {\n" ++
         "    var out: [u8; 32] = [0; 32];\n" ++
         "    _ = decode_hex_buf(hex_text, &mut out);\n" ++
         "    out\n" ++
         "}\n\n" ++
         "/| Decodes a 64-byte Ed25519 signature from two 32-byte hex halves.\n" ++
-        "fn hex64(hi_hex: str, lo_hex: str, /) -> [u8; 64] {\n" ++
+        "fn hex64(hi_hex: str, lo_hex: str, /): [u8; 64] {\n" ++
         "    var out: [u8; 64] = [0; 64];\n" ++
         "    _ = decode_hex_buf(hi_hex, out[0..32]);\n" ++
         "    _ = decode_hex_buf(lo_hex, out[32..64]);\n" ++
@@ -1066,7 +1037,7 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "}\n\n" ++
         "/| Verifies RFC 8032 §7.1 Ed25519 Tests 1 and 2 (`@inline(never)` rewinds `MirVm` arena).\n" ++
         "@inline(never)\n" ++
-        "fn is_ed25519_rfc8032_1_2_ok() -> bool {\n" ++
+        "fn is_ed25519_rfc8032_1_2_ok(): bool {\n" ++
         "    let seed1: [u8; 32] = hex32(\"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60\");\n" ++
         "    let pk1: [u8; 32] = hex32(\"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\");\n" ++
         "    let sig1: [u8; 64] = hex64(\n" ++
@@ -1088,7 +1059,7 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "}\n\n" ++
         "/| Verifies RFC 8032 §7.1 Test 3 and Wycheproof valid `tcId: 3`.\n" ++
         "@inline(never)\n" ++
-        "fn is_ed25519_rfc8032_3_and_wy3_ok() -> bool {\n" ++
+        "fn is_ed25519_rfc8032_3_and_wy3_ok(): bool {\n" ++
         "    let seed3: [u8; 32] = hex32(\"c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7\");\n" ++
         "    let pk3: [u8; 32] = hex32(\"fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025\");\n" ++
         "    let sig3: [u8; 64] = hex64(\n" ++
@@ -1107,7 +1078,7 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "}\n\n" ++
         "/| Verifies Wycheproof Ed25519 rejections (`S >= L`, `y >= p`, `-0`, 8-torsion, `tcId: 48` & `49`).\n" ++
         "@inline(never)\n" ++
-        "fn is_ed25519_wycheproof_reject_ok() -> bool {\n" ++
+        "fn is_ed25519_wycheproof_reject_ok(): bool {\n" ++
         "    let pk1: [u8; 32] = hex32(\"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\");\n" ++
         "    let sig1: [u8; 64] = hex64(\n" ++
         "        \"e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\",\n" ++
@@ -1149,7 +1120,7 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "}\n\n" ++
         "/| Verifies RFC 7748 X25519 ECDH and Wycheproof low-order / all-zero shared secret rejection.\n" ++
         "@inline(never)\n" ++
-        "fn is_x25519_kats_ok() -> bool {\n" ++
+        "fn is_x25519_kats_ok(): bool {\n" ++
         "    let x_scalar: [u8; 32] = hex32(\"a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4\");\n" ++
         "    let x_peer: [u8; 32] = hex32(\"e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c\");\n" ++
         "    let x_exp: [u8; 32] = hex32(\"c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552\");\n" ++
@@ -1167,7 +1138,7 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "}\n\n" ++
         "/| Verifies RFC 6979 §A.2.5 P-256 ECDSA-DER and P-256 ECDH + off-curve rejection.\n" ++
         "@inline(never)\n" ++
-        "fn is_p256_kats_ok() -> bool {\n" ++
+        "fn is_p256_kats_ok(): bool {\n" ++
         "    var p256_pub: [u8; 65] = [0; 65];\n" ++
         "    _ = decode_hex_chunks(&[\n" ++
         "        \"0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29f\",\n" ++
@@ -1200,7 +1171,7 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "}\n\n" ++
         "/| Verifies RFC 6979 §A.2.6 P-384 ECDSA-DER.\n" ++
         "@inline(never)\n" ++
-        "fn is_p384_kats_ok() -> bool {\n" ++
+        "fn is_p384_kats_ok(): bool {\n" ++
         "    var p384_pub: [u8; 97] = [0; 97];\n" ++
         "    _ = decode_hex_chunks(&[\n" ++
         "        \"04ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c\",\n" ++
@@ -1220,7 +1191,7 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "}\n\n" ++
         "/| Verifies 2048-bit RSA-PSS (SHA-256/384) and CA-only RSA-PKCS#1v1.5 (SHA-256/384).\n" ++
         "@inline(never)\n" ++
-        "fn is_rsa2048_kats_ok() -> bool {\n" ++
+        "fn is_rsa2048_kats_ok(): bool {\n" ++
         "    var rsa_n: [u8; 256] = [0; 256];\n" ++
         "    _ = decode_hex_chunks(&[\n" ++
         "        \"be213fa293b04e88fbf371f3190df454f4a1e521c4b7203911f7e2584c0faac3\",\n" ++
@@ -1288,7 +1259,7 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "}\n\n" ++
         "/| Verifies RFC 8439 ChaCha20-Poly1305 and NIST SP 800-38D AES-128-GCM (+ tag tamper invariance).\n" ++
         "@inline(never)\n" ++
-        "fn is_aead_kats_ok() -> bool {\n" ++
+        "fn is_aead_kats_ok(): bool {\n" ++
         "    let cc_key: [u8; 32] = hex32(\"808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f\");\n" ++
         "    var cc_nonce: [u8; 12] = [0; 12];\n" ++
         "    _ = decode_hex_buf(\"070000004041424344454647\", &mut cc_nonce);\n" ++
@@ -1343,7 +1314,7 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "}\n\n" ++
         "// ------------------------------------- PUBLIC API --------------------------------------\n\n" ++
         "/| Runs all Gate 1A asymmetric, Wycheproof, RSA-2048, and AEAD KAT checks.\n" ++
-        "pub fn run_gate1a_asym_and_aead() -> i32 {\n" ++
+        "pub fn run_gate1a_asym_and_aead(): i32 {\n" ++
         "    var score = 0;\n" ++
         "    if is_ed25519_rfc8032_1_2_ok()\n" ++
         "        and is_ed25519_rfc8032_3_and_wy3_ok()\n" ++
@@ -1367,8 +1338,9 @@ test "test_phase11_std03_gate1a_ed25519_wycheproof_x25519_ecdsa_rsa_and_aead_kat
         "}\n";
 
     const gate1a_app_src =
-        "pub fn main() -> i32 {\n" ++
-        "    cx.__std03_probe.run_gate1a_asym_and_aead()\n" ++
+        "use cx/std03_probe;\n\n" ++
+        "pub fn main(): i32 {\n" ++
+        "    std03_probe.run_gate1a_asym_and_aead()\n" ++
         "}\n";
 
     try verifyFourTierDevAndRelease(
@@ -1388,8 +1360,8 @@ test "test_phase11_std03_gate1b_sync_async_sim_reactor_virtual_clock_and_reaper"
     const io = std.testing.io;
 
     const gate1b_src =
-        "use cx.atomic.AtomicU32;\n" ++
-        "use cx.async.{\n" ++
+        "use cx/atomic.AtomicU32;\n" ++
+        "use cx/async.{\n" ++
         "    CancelSource,\n" ++
         "    Channel,\n" ++
         "    CompletionReaper,\n" ++
@@ -1410,8 +1382,8 @@ test "test_phase11_std03_gate1b_sync_async_sim_reactor_virtual_clock_and_reaper"
         "    with_timeout,\n" ++
         "    yield_now,\n" ++
         "};\n" ++
-        "use cx.crypto.csprng;\n" ++
-        "use cx.sync.{\n" ++
+        "use cx/crypto.csprng;\n" ++
+        "use cx/sync.{\n" ++
         "    Condvar,\n" ++
         "    Mutex as SyncMutex,\n" ++
         "    Once,\n" ++
@@ -1420,17 +1392,17 @@ test "test_phase11_std03_gate1b_sync_async_sim_reactor_virtual_clock_and_reaper"
         "    hardware_concurrency,\n" ++
         "    spin_loop_hint,\n" ++
         "};\n" ++
-        "use cx.time.{Duration, Instant};\n\n" ++
+        "use cx/time.{Duration, Instant};\n\n" ++
         "struct ReplayOutcome {\n" ++
         "    schedule_digest: u64,\n" ++
         "    rng_bytes: [u8; 16],\n" ++
         "    virt_elapsed_ns: u64,\n" ++
         "}\n\n" ++
-        "fn run_seeded_sim_session(seed: u64) -> ReplayOutcome {\n" ++
+        "fn run_seeded_sim_session(seed: u64): ReplayOutcome {\n" ++
         "    var perm_sim = SimReactor.new(seed);\n" ++
         "    var order_ids: [u32; 6] = [10, 20, 30, 40, 50, 60];\n" ++
         "    perm_sim.permute_ready_order(&mut order_ids);\n" ++
-        "    let (grp_sum, out_rng, delta_ns) = with_sim_reactor(seed, || -> (u64, [u8; 16], u64) {\n" ++
+        "    let (grp_sum, out_rng, delta_ns) = with_sim_reactor(seed, ||: (u64, [u8; 16], u64) {\n" ++
         "        let virt_t0 = Instant.now();\n" ++
         "        var rng_buf: [u8; 16] = [0; 16];\n" ++
         "        csprng.fill(&mut rng_buf) catch {};\n" ++
@@ -1470,17 +1442,17 @@ test "test_phase11_std03_gate1b_sync_async_sim_reactor_virtual_clock_and_reaper"
         "        virt_elapsed_ns: delta_ns,\n" ++
         "    }\n" ++
         "}\n\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    var score = 0;\n\n" ++
         "    // [1] `cx.sync` primitives (`Mutex`, `RwLock`, `Condvar`, `Once`, `WaitGroup`) + `--sim` routing:\n" ++
         "    spin_loop_hint();\n" ++
-        "    let sync_ok: bool = with_sim_reactor(0x51A0_2026_u64, || -> bool {\n" ++
+        "    let sync_ok: bool = with_sim_reactor(0x51A0_2026_u64, ||: bool {\n" ++
         "        let mtx = SyncMutex.new();\n" ++
         "        if not mtx.try_lock() { return false; }\n" ++
         "        if mtx.try_lock() { return false; }\n" ++
         "        mtx.unlock();\n" ++
         "        var guard_acc: i32 = 10;\n" ++
-        "        let doubled: i32 = mtx.with_lock(|| -> i32 {\n" ++
+        "        let doubled: i32 = mtx.with_lock(||: i32 {\n" ++
         "            guard_acc += 11;\n" ++
         "            guard_acc * 2\n" ++
         "        });\n" ++
@@ -1490,11 +1462,11 @@ test "test_phase11_std03_gate1b_sync_async_sim_reactor_virtual_clock_and_reaper"
         "        if rw.try_write_lock() { return false; }\n" ++
         "        rw.read_unlock();\n" ++
         "        rw.read_unlock();\n" ++
-        "        let wr_val: i32 = rw.with_write(|| -> i32 {\n" ++
+        "        let wr_val: i32 = rw.with_write(||: i32 {\n" ++
         "            if rw.try_read_lock() { return -1; }\n" ++
         "            77\n" ++
         "        });\n" ++
-        "        let rd_val: i32 = rw.with_read(|| -> i32 { 33 });\n" ++
+        "        let rd_val: i32 = rw.with_read(||: i32 { 33 });\n" ++
         "        let cond = Condvar.new();\n" ++
         "        mtx.lock();\n" ++
         "        let timed_res: bool = cond.wait_timeout(&mtx, Duration.from_millis(250_u64));\n" ++
@@ -1543,7 +1515,7 @@ test "test_phase11_std03_gate1b_sync_async_sim_reactor_virtual_clock_and_reaper"
         "    }\n\n" ++
         "    // [2] `SimReactor` `1h` (`3,600 s`) virtual sleep in `< 50 ms` wall time + PRNG replay + `csprng`:\n" ++
         "    let host_wall_t0 = Instant.now();\n" ++
-        "    let virt_1h_ns: u64 = with_sim_reactor(0xCAFE_BEEF_1234_u64, || -> u64 {\n" ++
+        "    let virt_1h_ns: u64 = with_sim_reactor(0xCAFE_BEEF_1234_u64, ||: u64 {\n" ++
         "        let virt_start = Instant.now();\n" ++
         "        block_on(async_sleep(Duration.from_secs(3_600_u64)));\n" ++
         "        Instant.now().duration_since(virt_start).as_nanos()\n" ++
@@ -1588,7 +1560,7 @@ test "test_phase11_std03_gate1b_sync_async_sim_reactor_virtual_clock_and_reaper"
         "        score += 4;\n" ++
         "    }\n\n" ++
         "    // [4] Zero-heap intrusive `cx.async.{Channel, Mutex, Semaphore, Notify}` + rendezvous & cancel:\n" ++
-        "    let async_ok: bool = with_sim_reactor(0xABCD_EF01_u64, || -> bool {\n" ++
+        "    let async_ok: bool = with_sim_reactor(0xABCD_EF01_u64, ||: bool {\n" ++
         "        block_on(async {\n" ++
         "            let bounded_ch = Channel[i32].with_capacity(2_usize);\n" ++
         "            if bounded_ch.try_send(11) != .Ok(()) { return false; }\n" ++
@@ -1636,7 +1608,7 @@ test "test_phase11_std03_gate1b_sync_async_sim_reactor_virtual_clock_and_reaper"
         "                and fifo_ch.try_recv() == .Ok(202)\n" ++
         "                and fifo_ch.is_empty();\n\n" ++
         "            let amtx = AsyncMutex.new();\n" ++
-        "            let mtx_res: i32? = amtx.with_lock(|| -> i32 { 19 }).await;\n" ++
+        "            let mtx_res: i32? = amtx.with_lock(||: i32 { 19 }).await;\n" ++
         "            let sem = Semaphore.new(1_u32);\n" ++
         "            if not sem.acquire().await { return false; }\n" ++
         "            if sem.try_acquire() { return false; }\n" ++
@@ -1678,8 +1650,8 @@ test "test_phase11_std03_gate1c_net_addrs_dns_h06_and_http_span16_chunked" {
         "/# Phase 11.2b Gate 1C Network Addresses, DNS `H-06` & HTTP/1.1 Parser Probe\n" ++
         "/#\n" ++
         "/# Exercises `cx.net` address/DNS parsers, `cx.http` `Span16`/chunked/URL rules, and `.struct_pat` drop.\n\n" ++
-        "use cx.col.Vec;\n" ++
-        "use cx.http.{\n" ++
+        "use cx/col.Vec;\n" ++
+        "use cx/http.{\n" ++
         "    ChunkDecoder,\n" ++
         "    ParsedUrl,\n" ++
         "    ResponseHead,\n" ++
@@ -1690,14 +1662,14 @@ test "test_phase11_std03_gate1c_net_addrs_dns_h06_and_http_span16_chunked" {
         "    parse_url,\n" ++
         "    resolve_redirect_url,\n" ++
         "};\n" ++
-        "use cx.mem.Span16;\n" ++
-        "use cx.net.{\n" ++
+        "use cx/mem.Span16;\n" ++
+        "use cx/net.{\n" ++
         "    Ipv4Addr,\n" ++
         "    Ipv6Addr,\n" ++
         "    SocketAddr,\n" ++
-        "    __std03_decode_dns_wire_name,\n" ++
+        "    std03_decode_dns_wire_name,\n" ++
         "};\n" ++
-        "use cx.str.String;\n\n" ++
+        "use cx/str.String;\n\n" ++
         "// ---------------------------------------- TYPES ----------------------------------------\n\n" ++
         "/| Regression fixture verifying renamed `.struct_pat` field bindings (`field: _alias`) drop `Vec[u8]`.\n" ++
         "@linear\n" ++
@@ -1708,7 +1680,7 @@ test "test_phase11_std03_gate1c_net_addrs_dns_h06_and_http_span16_chunked" {
         "}\n\n" ++
         "// -------------------------------------- INTERNALS --------------------------------------\n\n" ++
         "/| Regression check for renamed `.struct_pat` field destructuring of `AutoDrop` `Vec[u8]` members.\n" ++
-        "fn unpack_linear_head_frame(frame: own LinearHeadFrame, /) -> u16 {\n" ++
+        "fn unpack_linear_head_frame(frame: own LinearHeadFrame, /): u16 {\n" ++
         "    let LinearHeadFrame {\n" ++
         "        code,\n" ++
         "        raw_buf: _unused_raw,\n" ++
@@ -1718,7 +1690,7 @@ test "test_phase11_std03_gate1c_net_addrs_dns_h06_and_http_span16_chunked" {
         "}\n\n" ++
         "// ------------------------------------- PUBLIC API --------------------------------------\n\n" ++
         "/| Runs all Gate 1C address, DNS `H-06`, HTTP/1.1 `Span16`, chunked, and URL checks.\n" ++
-        "pub fn run_gate1c_net_and_http() -> i32 {\n" ++
+        "pub fn run_gate1c_net_and_http(): i32 {\n" ++
         "    var score = 0;\n\n" ++
         "    // [1] `Ipv4Addr`, `Ipv6Addr`, `SocketAddr`, & DNS `H-06` pointer loop / forward-jump guard:\n" ++
         "    let v6_mapped = Ipv6Addr.parse(\"::ffff:192.0.2.1\") catch return 201;\n" ++
@@ -1737,7 +1709,7 @@ test "test_phase11_std03_gate1c_net_addrs_dns_h06_and_http_span16_chunked" {
         "    dns_valid[22] = 0xC0_u8;\n" ++
         "    dns_valid[23] = 12_u8;\n" ++
         "    var dns_name: [u8; 256] = [0; 256];\n" ++
-        "    let (next_off, dec_len) = __std03_decode_dns_wire_name(&dns_valid, 18_usize, &mut dns_name)\n" ++
+        "    let (next_off, dec_len) = std03_decode_dns_wire_name(&dns_valid, 18_usize, &mut dns_name)\n" ++
         "        catch return 203;\n" ++
         "    var dns_self_loop: [u8; 16] = [0; 16];\n" ++
         "    dns_self_loop[12] = 0xC0_u8;\n" ++
@@ -1763,8 +1735,8 @@ test "test_phase11_std03_gate1c_net_addrs_dns_h06_and_http_span16_chunked" {
         "        and SocketAddr.parse(\"127.0.0.1:65536\") == .Err(.PortOverflow)\n" ++
         "        and next_off == 24_usize and dec_len == 8_usize\n" ++
         "        and (&dns_name)[0..8] == \"api.core\".as_bytes()\n" ++
-        "        and (__std03_decode_dns_wire_name(&dns_self_loop, 12_usize, &mut dns_name) is .Err(_))\n" ++
-        "        and (__std03_decode_dns_wire_name(&dns_fwd, 12_usize, &mut dns_name) is .Err(_))\n" ++
+        "        and (std03_decode_dns_wire_name(&dns_self_loop, 12_usize, &mut dns_name) is .Err(_))\n" ++
+        "        and (std03_decode_dns_wire_name(&dns_fwd, 12_usize, &mut dns_name) is .Err(_))\n" ++
         "    {\n" ++
         "        score += 1;\n" ++
         "    }\n\n" ++
@@ -1861,7 +1833,7 @@ test "test_phase11_std03_gate1c_net_addrs_dns_h06_and_http_span16_chunked" {
         "    {\n" ++
         "        score += 4;\n" ++
         "    }\n\n" ++
-        "    // [4] `decode_chunked_step` (`fsm: match` 1-byte split + `> 16` hex digits) + URL & redirect guards:\n" ++
+        "    // [4] `decode_chunked_step` (`^fsm match` 1-byte split + `> 16` hex digits) + URL & redirect guards:\n" ++
         "    let wire_chunks: &[u8] = b\"4;ext=ok\\r\\nCore\\r\\n6\\r\\nX-HTTP\\r\\n0\\r\\nX-Tr: 1\\r\\n\\r\\n\";\n" ++
         "    var dec = ChunkDecoder.new();\n" ++
         "    var decoded_out: [u8; 32] = [0; 32];\n" ++
@@ -1907,8 +1879,9 @@ test "test_phase11_std03_gate1c_net_addrs_dns_h06_and_http_span16_chunked" {
         "}\n";
 
     const gate1c_net_http_app_src =
-        "pub fn main() -> i32 {\n" ++
-        "    cx.__std03_probe.run_gate1c_net_and_http()\n" ++
+        "use cx/std03_probe;\n\n" ++
+        "pub fn main(): i32 {\n" ++
+        "    std03_probe.run_gate1c_net_and_http()\n" ++
         "}\n";
 
     try verifyFourTierDevAndRelease(
@@ -1929,9 +1902,9 @@ test "test_phase11_std03_gate1c_x509_3cert_wildcard_ip_san_and_expiry" {
         "/# Phase 11.2b Gate 1C X.509v3 3-Certificate Chain, Wildcard/IP SAN & Expiry Probe\n" ++
         "/#\n" ++
         "/# Exercises `cx.net.verify_x509_chain` RFC 6125 wildcard, IP SAN vs `dNSName`, expiry, and DER rules.\n\n" ++
-        "use cx.col.Vec;\n" ++
-        "use cx.crypto.ed25519;\n" ++
-        "use cx.net.{CertBundle, verify_x509_chain};\n\n" ++
+        "use cx/col.Vec;\n" ++
+        "use cx/crypto.ed25519;\n" ++
+        "use cx/net.{CertBundle, verify_x509_chain};\n\n" ++
         "// -------------------------------------- INTERNALS --------------------------------------\n\n" ++
         "/| Appends DER length bytes (`< 65,536`) to `out`.\n" ++
         "fn push_der_len(out: &mut Vec[u8], len_val: usize, /) {\n" ++
@@ -1953,7 +1926,7 @@ test "test_phase11_std03_gate1c_x509_3cert_wildcard_ip_san_and_expiry" {
         "    out.extend_from_slice(content);\n" ++
         "}\n\n" ++
         "/| Encodes a single `CN=<text>` X.509 `Name` `SEQUENCE`.\n" ++
-        "fn build_x509_cn_name(cn_text: str, /) -> Vec[u8] {\n" ++
+        "fn build_x509_cn_name(cn_text: str, /): Vec[u8] {\n" ++
         "    var attr_seq = Vec[u8].new();\n" ++
         "    push_der_tlv(&mut attr_seq, 0x06_u8, &[0x55_u8, 0x04_u8, 0x03_u8]);\n" ++
         "    push_der_tlv(&mut attr_seq, 0x0C_u8, cn_text.as_bytes());\n" ++
@@ -1981,7 +1954,7 @@ test "test_phase11_std03_gate1c_x509_3cert_wildcard_ip_san_and_expiry" {
         "    san_val: &[u8],\n" ++
         "    sign_tbs: bool,\n" ++
         "    /,\n" ++
-        ") -> Vec[u8] {\n" ++
+        "): Vec[u8] {\n" ++
         "    let ed_alg: [u8; 7] = [0x30_u8, 0x05_u8, 0x06_u8, 0x03_u8, 0x2B_u8, 0x65_u8, 0x70_u8];\n\n" ++
         "    var tbs_body = Vec[u8].new();\n" ++
         "    if ver_num > 0_u8 {\n" ++
@@ -2060,7 +2033,7 @@ test "test_phase11_std03_gate1c_x509_3cert_wildcard_ip_san_and_expiry" {
         "}\n\n" ++
         "// ------------------------------------- PUBLIC API --------------------------------------\n\n" ++
         "/| Verifies 3-cert `Root -> Inter -> Wildcard Leaf` chain, RFC 6125 wildcard, IP SAN, and DER rules.\n" ++
-        "pub fn run_gate1c_x509() -> i32 {\n" ++
+        "pub fn run_gate1c_x509(): i32 {\n" ++
         "    let root_seed: [u8; 32] = [0x11_u8; 32];\n" ++
         "    let inter_seed: [u8; 32] = [0x22_u8; 32];\n" ++
         "    let leaf_seed: [u8; 32] = [0x33_u8; 32];\n" ++
@@ -2137,8 +2110,9 @@ test "test_phase11_std03_gate1c_x509_3cert_wildcard_ip_san_and_expiry" {
         "}\n";
 
     const gate1c_x509_app_src =
-        "pub fn main() -> i32 {\n" ++
-        "    cx.__std03_probe.run_gate1c_x509()\n" ++
+        "use cx/std03_probe;\n\n" ++
+        "pub fn main(): i32 {\n" ++
+        "    std03_probe.run_gate1c_x509()\n" ++
         "}\n";
 
     try verifyFourTierDevAndRelease(
@@ -2158,19 +2132,19 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
     const io = std.testing.io;
 
     const gate2_src =
-        "use cx.async.{Channel, block_on, task_group};\n" ++
-        "use cx.col.Vec;\n" ++
-        "use cx.crypto.{\n" ++
+        "use cx/async.{Channel, block_on, task_group};\n" ++
+        "use cx/col.Vec;\n" ++
+        "use cx/crypto.{\n" ++
         "    blake3,\n" ++
         "    chacha20_poly1305,\n" ++
         "    ed25519,\n" ++
         "    sha256,\n" ++
         "    x25519,\n" ++
         "};\n" ++
-        "use cx.http.{Client, HttpError, Response};\n" ++
-        "use cx.io.{IoError, SliceWriter, Writer};\n" ++
-        "use cx.mem.Arena;\n" ++
-        "use cx.net.{\n" ++
+        "use cx/http.{Client, HttpError, Response};\n" ++
+        "use cx/io.{IoError, SliceWriter, Writer};\n" ++
+        "use cx/mem.Arena;\n" ++
+        "use cx/net.{\n" ++
         "    CertBundle,\n" ++
         "    Ipv4Addr,\n" ++
         "    SocketAddr,\n" ++
@@ -2181,8 +2155,8 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    UdpSocket,\n" ++
         "    tls13_hkdf_expand_label,\n" ++
         "};\n" ++
-        "use cx.str.String;\n\n" ++
-        "fn make_filled_vec(len_val: usize, fill: u8) -> Vec[u8] {\n" ++
+        "use cx/str.String;\n\n" ++
+        "fn make_filled_vec(len_val: usize, fill: u8): Vec[u8] {\n" ++
         "    var out = Vec[u8].with_capacity(len_val);\n" ++
         "    var i: usize = 0;\n" ++
         "    while i < len_val { out.push(fill); i += 1_usize; }\n" ++
@@ -2205,7 +2179,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    push_der_len(out, content.len());\n" ++
         "    out.extend_from_slice(content);\n" ++
         "}\n\n" ++
-        "fn build_cn_seq(cn_text: str) -> Vec[u8] {\n" ++
+        "fn build_cn_seq(cn_text: str): Vec[u8] {\n" ++
         "    var attr_seq = Vec[u8].new();\n" ++
         "    push_der_tlv(&mut attr_seq, 0x06_u8, &[0x55_u8, 0x04_u8, 0x03_u8]);\n" ++
         "    push_der_tlv(&mut attr_seq, 0x0C_u8, cn_text.as_bytes());\n" ++
@@ -2225,7 +2199,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    iss_seed: &[u8; 32],\n" ++
         "    is_ca: bool,\n" ++
         "    dns_san: &[u8],\n" ++
-        ") -> Vec[u8] {\n" ++
+        "): Vec[u8] {\n" ++
         "    let ed_alg: [u8; 7] = [0x30_u8, 0x05_u8, 0x06_u8, 0x03_u8, 0x2B_u8, 0x65_u8, 0x70_u8];\n" ++
         "    let subj_pub: [u8; 32] = ed25519.public_key_from_seed(sub_seed);\n" ++
         "    var tbs_body = Vec[u8].new();\n" ++
@@ -2284,7 +2258,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    push_der_tlv(&mut full_der, 0x30_u8, cert_in.as_slice());\n" ++
         "    own full_der\n" ++
         "}\n\n" ++
-        "fn contains_subslice(hay: &[u8], needle: &[u8]) -> bool {\n" ++
+        "fn contains_subslice(hay: &[u8], needle: &[u8]): bool {\n" ++
         "    if needle.is_empty() or hay.len() < needle.len() { return false; }\n" ++
         "    let limit: usize = hay.len() -% needle.len();\n" ++
         "    var i: usize = 0;\n" ++
@@ -2294,7 +2268,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    }\n" ++
         "    false\n" ++
         "}\n\n" ++
-        "async fn read_http_req_wire(stream: &mut TcpStream) -> Vec[u8] {\n" ++
+        "async fn read_http_req_wire(stream: &mut TcpStream): Vec[u8] {\n" ++
         "    var accum = Vec[u8].with_capacity(512_usize);\n" ++
         "    var chunk: [u8; 256] = [0; 256];\n" ++
         "    while not contains_subslice(accum.as_slice(), b\"\\r\\n\\r\\n\") {\n" ++
@@ -2304,7 +2278,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    }\n" ++
         "    own accum\n" ++
         "}\n\n" ++
-        "fn tls13_nonce(iv: &[u8; 12], seq: u64) -> [u8; 12] {\n" ++
+        "fn tls13_nonce(iv: &[u8; 12], seq: u64): [u8; 12] {\n" ++
         "    var out: [u8; 12] = iv.*;\n" ++
         "    let seq_be: [u8; 8] = @to_be_bytes(seq);\n" ++
         "    var i: usize = 0;\n" ++
@@ -2314,7 +2288,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    }\n" ++
         "    out\n" ++
         "}\n\n" ++
-        "fn tls13_seal_chacha(key: &[u8; 32], iv: &[u8; 12], seq: u64, inner_ty: u8, pt: &[u8]) -> Vec[u8] {\n" ++
+        "fn tls13_seal_chacha(key: &[u8; 32], iv: &[u8; 12], seq: u64, inner_ty: u8, pt: &[u8]): Vec[u8] {\n" ++
         "    let body_len: usize = pt.len() +% 17_usize;\n" ++
         "    let hdr: [u8; 5] = [23_u8, 0x03_u8, 0x03_u8, ((body_len >> 8_usize) & 0xFF_usize) as u8, (body_len & 0xFF_usize) as u8];\n" ++
         "    var work = Vec[u8].with_capacity(pt.len() +% 1_usize);\n" ++
@@ -2334,7 +2308,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    seq: u64,\n" ++
         "    hdr: [u8; 5],\n" ++
         "    body: &mut [u8],\n" ++
-        ") -> (u8, usize)? {\n" ++
+        "): (u8, usize)? {\n" ++
         "    if body.len() < 17_usize { return .None; }\n" ++
         "    let ct_len: usize = body.len() -% 16_usize;\n" ++
         "    var tag: [u8; 16] = [0; 16];\n" ++
@@ -2350,7 +2324,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    bind_lo: SocketAddr,\n" ++
         "    leaf_der: &[u8],\n" ++
         "    leaf_seed: &[u8; 32],\n" ++
-        ") -> bool {\n" ++
+        "): bool {\n" ++
         "    var tls_lis = TcpListener.bind(bind_lo) catch {\n" ++
         "        port_ch.close();\n" ++
         "        return false;\n" ++
@@ -2541,7 +2515,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    srv_tcp.write_all(alert_rec.as_slice()).await catch return false;\n" ++
         "    true\n" ++
         "}\n\n" ++
-        "async fn is_http_pool_k1_ok(client: &mut Client, orig_port: u16) -> bool {\n" ++
+        "async fn is_http_pool_k1_ok(client: &mut Client, orig_port: u16): bool {\n" ++
         "    let url1: String = f\"http://127.0.0.1:{orig_port}/k1\";\n" ++
         "    let resp1_init: Response = match client.get(url1.as_str()).await {\n" ++
         "        .Ok(resp_val) => own resp_val,\n" ++
@@ -2567,7 +2541,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    }\n" ++
         "    n1 == 7_usize and buf7 == b\"pool-1!\".*\n" ++
         "}\n\n" ++
-        "async fn is_http_redir_ok(client: &mut Client, orig_port: u16) -> bool {\n" ++
+        "async fn is_http_redir_ok(client: &mut Client, orig_port: u16): bool {\n" ++
         "    var body_arena = Arena.new(slab_bytes: 4_096_usize);\n" ++
         "    defer body_arena.release();\n" ++
         "    let url_redir: String = f\"http://127.0.0.1:{orig_port}/redir\";\n" ++
@@ -2594,7 +2568,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    valid_pkg: &[u8],\n" ++
         "    expect_ok: bool,\n" ++
         "    expect_mismatch: bool,\n" ++
-        ") -> bool {\n" ++
+        "): bool {\n" ++
         "    var sink_vec = make_filled_vec(2_049_usize, 0xDD_u8);\n" ++
         "    var sw = SliceWriter.new(sink_vec.as_mut_slice());\n" ++
         "    var wr: Writer = sw.as_writer();\n" ++
@@ -2616,7 +2590,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    pkg_root: &[u8; 32],\n" ++
         "    valid_pkg: &[u8],\n" ++
         "    expect_ok: bool,\n" ++
-        ") -> bool {\n" ++
+        "): bool {\n" ++
         "    var sink_vec = make_filled_vec(2_049_usize, 0xEE_u8);\n" ++
         "    var sw = SliceWriter.new(sink_vec.as_mut_slice());\n" ++
         "    var wr: Writer = sw.as_writer();\n" ++
@@ -2631,7 +2605,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "            and sw.position() == 1_024_u64 and sink_vec.as_slice()[1_024] == 0xEE_u8\n" ++
         "    }\n" ++
         "}\n\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    let bind_any_lo: SocketAddr = .V4(SocketAddrV4.new(Ipv4Addr.LOCALHOST, 0_u16));\n" ++
         "    let ok_unit_res: unit!IoError = .Ok(());\n" ++
         "    if f\"{ok_unit_res:?}\".is_empty() { return 98; }\n" ++
@@ -2950,20 +2924,22 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
     db.setSastStrict(true);
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
 
-    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, 1, null);
+    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 1, null);
     const app_fid = FileId.fromInt(0);
 
     // [1] Zero-false-positive baseline across `@linear`, `@no_block`, `<= 16 KiB` frames, & `@secret`:
     const valid_baseline_src =
-        "use cx.async.{Channel, task_group, yield_now};\n" ++
-        "use cx.col.Vec;\n" ++
-        "use cx.crypto.Key32;\n" ++
-        "use cx.http.{Client, Response};\n" ++
-        "use cx.net.{CertBundle, TcpStream, TlsClientStream};\n" ++
-        "use cx.sync.Mutex;\n\n" ++
+        "use cx/async.{Channel, task_group, yield_now};\n" ++
+        "use cx/col.Vec;\n" ++
+        "use cx/crypto.Key32;\n" ++
+        "use cx/http.{Client, Response};\n" ++
+        "use cx/net.{CertBundle, TcpStream, TlsClientStream};\n" ++
+        "use cx/sync.Mutex;\n\n" ++
         "@no_block\n" ++
-        "pub fn is_clean_no_block(mtx: &Mutex, ch: &Channel[i32]) -> bool {\n" ++
+        "pub fn is_clean_no_block(mtx: &Mutex, ch: &Channel[i32]): bool {\n" ++
         "    if mtx.try_lock() {\n" ++
         "        mtx.unlock();\n" ++
         "    }\n" ++
@@ -2980,7 +2956,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         "    let cli = Client.with_roots(CertBundle.new());\n" ++
         "    cli.close();\n" ++
         "}\n\n" ++
-        "pub async fn clean_async_frame_and_nursery() -> i32 {\n" ++
+        "pub async fn clean_async_frame_and_nursery(): i32 {\n" ++
         "    let key = Key32.from_bytes([0xAB_u8; 32]);\n" ++
         "    var boxed = Vec[u8].with_capacity(32_768_usize);\n" ++
         "    boxed.push(key.as_bytes()[0]);\n" ++
@@ -2991,7 +2967,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         "    }).await\n" ++
         "}\n";
 
-    _ = try db.setInput(app_fid, valid_baseline_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", valid_baseline_src);
     {
         var base_sink = DiagnosticSink.init(allocator);
         defer base_sink.deinit();
@@ -3015,22 +2991,22 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         // `E0304`: dropping `@linear` `TcpStream`, `TlsClientStream`, `Response`, `TaskHandle`, + `?` early exit:
         .{
             .label = "e0304_leak_tcp_stream",
-            .source = "use cx.net.TcpStream;\npub fn leak_tcp(stream: own TcpStream) {}\n",
+            .source = "use cx/net.TcpStream;\npub fn leak_tcp(stream: own TcpStream) {}\n",
             .expected = .e0304_resource_or_memory_leak,
         },
         .{
             .label = "e0304_leak_tls_stream",
-            .source = "use cx.net.TlsClientStream;\npub fn leak_tls(tls: own TlsClientStream) {}\n",
+            .source = "use cx/net.TlsClientStream;\npub fn leak_tls(tls: own TlsClientStream) {}\n",
             .expected = .e0304_resource_or_memory_leak,
         },
         .{
             .label = "e0304_leak_http_response",
-            .source = "use cx.http.Response;\npub fn leak_resp(resp: own Response) {}\n",
+            .source = "use cx/http.Response;\npub fn leak_resp(resp: own Response) {}\n",
             .expected = .e0304_resource_or_memory_leak,
         },
         .{
             .label = "e0304_leak_task_handle",
-            .source = "use cx.async.task_group;\n" ++
+            .source = "use cx/async.task_group;\n" ++
                 "pub async fn leak_handle() {\n" ++
                 "    task_group(|grp| { let _unjoined = grp.spawn(own async { 1_i32 }); }).await;\n" ++
                 "}\n",
@@ -3039,9 +3015,9 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         },
         .{
             .label = "e0304_leak_tcp_across_try_early_return",
-            .source = "use cx.io.IoError;\nuse cx.net.TcpStream;\n" ++
-                "fn fallible_op() -> i32!IoError { .Err(IoError.from_kind(.Other, op: .Read)) }\n" ++
-                "pub fn leak_on_try(stream: own TcpStream) -> i32!IoError {\n" ++
+            .source = "use cx/io.IoError;\nuse cx/net.TcpStream;\n" ++
+                "fn fallible_op(): i32!IoError { .Err(IoError.from_kind(.Other, op: .Read)) }\n" ++
+                "pub fn leak_on_try(stream: own TcpStream): i32!IoError {\n" ++
                 "    let code: i32 = fallible_op()?;\n" ++
                 "    stream.close();\n" ++
                 "    .Ok(code)\n" ++
@@ -3052,8 +3028,8 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         // `E0309` / `E0306`: escaping `TaskHandle` / borrowed state across nursery scope:
         .{
             .label = "e0309_escape_task_handle_from_nursery",
-            .source = "use cx.async.task_group;\n" ++
-                "pub async fn escape_handle() -> i32 {\n" ++
+            .source = "use cx/async.task_group;\n" ++
+                "pub async fn escape_handle(): i32 {\n" ++
                 "    let escaped = task_group(|grp| {\n" ++
                 "        let h = grp.spawn(own async { 9_i32 });\n" ++
                 "        h\n" ++
@@ -3066,8 +3042,8 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         },
         .{
             .label = "e0309_concurrent_mut_borrow_in_nursery",
-            .source = "use cx.async.task_group;\n" ++
-                "pub async fn race_borrow() -> i32 {\n" ++
+            .source = "use cx/async.task_group;\n" ++
+                "pub async fn race_borrow(): i32 {\n" ++
                 "    var counter: i32 = 0;\n" ++
                 "    task_group(|grp| {\n" ++
                 "        let h = grp.spawn(async { counter += 1; });\n" ++
@@ -3083,8 +3059,8 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         // `E0317`: `> 16 KiB` (`[u8; 20_000]`) live across `.await` & unboxed recursive `async fn` `.await`:
         .{
             .label = "e0317_jumbo_20kib_frame_across_await",
-            .source = "use cx.async.yield_now;\n" ++
-                "pub async fn jumbo_frame() -> u8 {\n" ++
+            .source = "use cx/async.yield_now;\n" ++
+                "pub async fn jumbo_frame(): u8 {\n" ++
                 "    let jumbo: [u8; 20_000] = [3_u8; 20_000];\n" ++
                 "    yield_now().await;\n" ++
                 "    jumbo[0]\n" ++
@@ -3094,7 +3070,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         },
         .{
             .label = "e0317_unboxed_recursive_async_fn_cycle",
-            .source = "pub async fn rec_coro(depth: i32) -> i32 {\n" ++
+            .source = "pub async fn rec_coro(depth: i32): i32 {\n" ++
                 "    if depth <= 0 { return 0; }\n" ++
                 "    rec_coro(depth - 1).await\n" ++
                 "}\n",
@@ -3105,7 +3081,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         // `E0322`: `@no_block` function calling `cx.sync.Mutex.lock` or `cx.sync.futex.wait`:
         .{
             .label = "e0322_noblock_sync_mutex_lock",
-            .source = "use cx.sync.Mutex;\n" ++
+            .source = "use cx/sync.Mutex;\n" ++
                 "@no_block\n" ++
                 "pub fn bad_nb_lock(mtx: &Mutex) {\n" ++
                 "    mtx.lock();\n" ++
@@ -3115,7 +3091,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         },
         .{
             .label = "e0322_noblock_futex_wait",
-            .source = "use cx.atomic.AtomicU32;\nuse cx.sync.futex;\n" ++
+            .source = "use cx/atomic.AtomicU32;\nuse cx/sync/futex;\n" ++
                 "@no_block\n" ++
                 "pub fn bad_nb_futex(word: &AtomicU32) {\n" ++
                 "    futex.wait(word, 0_u32);\n" ++
@@ -3126,8 +3102,8 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         // `E0431` & `E0402`: `@secret` `Key32` / `Ed25519SigningKey` rejected in `f"{secret:?}"` and `T: Debug`:
         .{
             .label = "e0431_debug_format_secret_key32",
-            .source = "use cx.crypto.Key32;\nuse cx.str.String;\n" ++
-                "pub fn leak_key_fmt() -> String {\n" ++
+            .source = "use cx/crypto.Key32;\nuse cx/str.String;\n" ++
+                "pub fn leak_key_fmt(): String {\n" ++
                 "    let secret = Key32.from_bytes([0x42_u8; 32]);\n" ++
                 "    f\"{secret:?}\"\n" ++
                 "}\n",
@@ -3135,8 +3111,8 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         },
         .{
             .label = "e0431_debug_format_secret_ed25519_signing_key",
-            .source = "use cx.crypto.Ed25519SigningKey;\nuse cx.str.String;\n" ++
-                "pub fn leak_ed_fmt() -> String {\n" ++
+            .source = "use cx/crypto.Ed25519SigningKey;\nuse cx/str.String;\n" ++
+                "pub fn leak_ed_fmt(): String {\n" ++
                 "    let secret = Ed25519SigningKey.from_seed([0x24_u8; 32]);\n" ++
                 "    f\"{secret:?}\"\n" ++
                 "}\n",
@@ -3144,7 +3120,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         },
         .{
             .label = "e0402_debug_bound_secret_key32",
-            .source = "use cx.crypto.Key32;\n" ++
+            .source = "use cx/crypto.Key32;\n" ++
                 "fn require_debug[T: Debug](_val: &T) {}\n" ++
                 "pub fn leak_key_bound() {\n" ++
                 "    let secret = Key32.from_bytes([0x42_u8; 32]);\n" ++
@@ -3154,7 +3130,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         },
         .{
             .label = "e0402_debug_bound_secret_ed25519_signing_key",
-            .source = "use cx.crypto.Ed25519SigningKey;\n" ++
+            .source = "use cx/crypto.Ed25519SigningKey;\n" ++
                 "fn require_debug[T: Debug](_val: &T) {}\n" ++
                 "pub fn leak_ed_bound() {\n" ++
                 "    let secret = Ed25519SigningKey.from_seed([0x24_u8; 32]);\n" ++
@@ -3173,8 +3149,8 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         },
         .{
             .label = "e0403_unresolved_method_on_struct_bounded_type_param",
-            .source = "use cx.io.{IoError, Writer};\n" ++
-                "pub fn broken_writer_bound[W: Writer](sink: &mut W) -> unit!IoError {\n" ++
+            .source = "use cx/io.{IoError, Writer};\n" ++
+                "pub fn broken_writer_bound[W: Writer](sink: &mut W): unit!IoError {\n" ++
                 "    sink.write_all(b\"x\")\n" ++
                 "}\n",
             .expected = .e0403_unresolved_symbol,
@@ -3182,7 +3158,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
     };
 
     for (neg_cases) |case_item| {
-        _ = try db.setInput(app_fid, case_item.source, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", case_item.source);
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();
         if (case_item.needs_module_compile) {
@@ -3225,7 +3201,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
     const cap_cases = [_]CapCase{
         .{
             .label = "e0324_deny_net_tcp_listener_bind",
-            .source = "use cx.net.{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};\n" ++
+            .source = "use cx/net.{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};\n" ++
                 "pub fn unauthorized_bind() {\n" ++
                 "    let addr: SocketAddr = .V4(SocketAddrV4.new(Ipv4Addr.LOCALHOST, 0_u16));\n" ++
                 "    if TcpListener.bind(addr) is .Ok(lis) { lis.close(); }\n" ++
@@ -3234,8 +3210,8 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         },
         .{
             .label = "e0324_deny_entropy_csprng_fill",
-            .source = "use cx.crypto.csprng;\n" ++
-                "pub fn unauthorized_rng() -> bool {\n" ++
+            .source = "use cx/crypto.csprng;\n" ++
+                "pub fn unauthorized_rng(): bool {\n" ++
                 "    var out: [u8; 16] = [0; 16];\n" ++
                 "    csprng.fill(&mut out) == .Ok(())\n" ++
                 "}\n",
@@ -3246,10 +3222,15 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
     db.setPackageGraphMounted(true);
     const sandbox_pkg = PackageId.fromInt(2);
     const sandbox_fid = FileId.fromInt(900);
+    try db.setFilePath(sandbox_fid, "deps/sandbox/src/lib.cx");
     try db.registerPackageRootFile(sandbox_pkg, sandbox_fid);
 
     for (cap_cases) |cap_case| {
         _ = try db.setInput(sandbox_fid, cap_case.source, .low);
+        try db.discoverAndMountReachableUseGraph(&.{sandbox_fid}, .{
+            .io = io,
+            .vfs_map = &vfs_map,
+        });
         const allow_bits: u16 = 0x0FFF & ~cap_case.denied_cap_bit;
         try db.setPackageCapPolicy(sandbox_pkg, .{
             .package_name = "untrusted-third-party@0.1.0",
@@ -3282,12 +3263,12 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
     // [4] 5-Target (`x86_64-windows-msvc`, `x86_64-linux-gnu`, `aarch64-linux-gnu`,
     //     `aarch64-macos-none`, `wasm32-wasi`) zero-error / zero-warning `--sast-strict` matrix:
     const cross_app_src =
-        "use cx.async.{Channel, SimReactor};\n" ++
-        "use cx.crypto.{blake3, csprng, sha256, wyhash};\n" ++
-        "use cx.http.{ChunkDecoder, ResponseHead, decode_chunked_step, parse_response_head, parse_url};\n" ++
-        "use cx.net.{CertBundle, Ipv4Addr, SocketAddr, tls13_hkdf_expand_label};\n" ++
-        "use cx.sync.{Mutex, Once, RwLock, WaitGroup};\n\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "use cx/async.{Channel, SimReactor};\n" ++
+        "use cx/crypto.{blake3, csprng, sha256, wyhash};\n" ++
+        "use cx/http.{ChunkDecoder, ResponseHead, decode_chunked_step, parse_response_head, parse_url};\n" ++
+        "use cx/net.{CertBundle, Ipv4Addr, SocketAddr, tls13_hkdf_expand_label};\n" ++
+        "use cx/sync.{Mutex, Once, RwLock, WaitGroup};\n\n" ++
+        "pub fn main(): i32 {\n" ++
         "    let b3 = blake3.hash(b\"cross-target\");\n" ++
         "    let s2 = sha256.hash(&b3);\n" ++
         "    let fp = wyhash.hash128(&s2);\n" ++
@@ -3321,24 +3302,24 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         "    0\n" ++
         "}\n";
 
-    // Slot offsets inside `CX_STDLIB_PATHS` for the 5 new `STD-03` modules:
-    const std03_cx_indices = [_]usize{ 1, 3, 6, 10, 14 };
     for (FIVE_TARGET_MATRIX) |target_spec| {
         var target_db = try CompilerDb.init(allocator);
         defer target_db.deinit();
         target_db.setTargetSpec(target_spec);
         target_db.setSastStrict(true);
+        var target_vfs = VfsSourceMap.init(allocator, &target_db.interner);
+        defer target_vfs.deinit(io);
 
-        const target_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &target_db, 1, null);
+        const target_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &target_db, &target_vfs, 1, null);
         const target_app = FileId.fromInt(0);
-        _ = try target_db.setInput(target_app, cross_app_src, .low);
+        try mountUserSourceIntoDb(io, &target_db, &target_vfs, target_app, "src/main.cx", cross_app_src);
 
         var target_sink = DiagnosticSink.init(allocator);
         defer target_sink.deinit();
 
-        var std03_lint_fids: [std03_cx_indices.len]FileId = undefined;
-        for (std03_cx_indices, 0..) |cx_idx, out_i| {
-            std03_lint_fids[out_i] = target_bundle.storage[CORE_MODULE_PATHS.len + cx_idx];
+        var std03_lint_fids: [STD03_LINT_PATHS.len]FileId = undefined;
+        for (STD03_LINT_PATHS, 0..) |std03_path, out_i| {
+            std03_lint_fids[out_i] = try findStdCoreFileIdByPath(&target_bundle, std03_path);
         }
         try target_db.setExplicitLintTargetFiles(&std03_lint_fids);
         for (target_bundle.asSlice()) |fid| {
@@ -3347,10 +3328,10 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         for (target_bundle.asSlice()) |fid| {
             _ = try target_db.resolveSignatures(fid);
         }
-        for (std03_cx_indices, 0..) |cx_idx, out_i| {
+        for (STD03_LINT_PATHS, 0..) |std03_path, out_i| {
             const proj_sink = try target_db.projectFileDiagnostics(std03_lint_fids[out_i]);
             if (proj_sink.diagnostics.items.len > 0) {
-                dumpDiagnostics(CX_STDLIB_PATHS[cx_idx], proj_sink);
+                dumpDiagnostics(std03_path, proj_sink);
             }
             try std.testing.expectEqual(@as(usize, 0), proj_sink.diagnostics.items.len);
         }
@@ -3407,7 +3388,7 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "/# Verifies `128 B` `Simd[u64, 16]` lane parity (`@simd_xor`, `@simd_rotl`), `> 64 B` `LargeChunkErr`\n" ++
         "/# propagation in `TaskGroup.for_each_chunk_mut`, X.509v3 leaf `keyUsage.digitalSignature` +\n" ++
         "/# `AKI`/`SKI` binding, and `CWE-789` `Response.read_body_bounded` `Content-Length` pre-alloc cap.\n\n" ++
-        "use core.async.{\n" ++
+        "use core/async.{\n" ++
         "    IoSubmission,\n" ++
         "    Reactor,\n" ++
         "    ReactorCtx,\n" ++
@@ -3421,13 +3402,13 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "    SIM_OP_WRITE,\n" ++
         "    SIM_UNHANDLED_SENTINEL,\n" ++
         "};\n" ++
-        "use core.simd.Simd;\n" ++
-        "use cx.async.{block_on, task_group};\n" ++
-        "use cx.col.Vec;\n" ++
-        "use cx.crypto.ed25519;\n" ++
-        "use cx.http.{Client, HttpError, Response};\n" ++
-        "use cx.mem.{Arena, ArenaCheckpoint};\n" ++
-        "use cx.net.{CertBundle, verify_x509_chain};\n\n" ++
+        "use core/simd.Simd;\n" ++
+        "use cx/async.{block_on, task_group};\n" ++
+        "use cx/col.Vec;\n" ++
+        "use cx/crypto.ed25519;\n" ++
+        "use cx/http.{Client, HttpError, Response};\n" ++
+        "use cx/mem.{Arena, ArenaCheckpoint};\n" ++
+        "use cx/net.{CertBundle, verify_x509_chain};\n\n" ++
         "// ---------------------------------------- TYPES ----------------------------------------\n" ++
         "/| `80 B` (`> 64 B`) error payload testing `TaskGroup.for_each_chunk_mut` error slot lowering.\n" ++
         "@derive(Copy, Equatable, Debug)\n" ++
@@ -3439,13 +3420,13 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "@repr(C)\n" ++
         "struct MockHttpReactorVTable {\n" ++
         "    /| Monotonic nanosecond clock hook (`slot 0`).\n" ++
-        "    monotonic_ns: (extern \"C\" fn(*mut opaque) -> u64)?,\n" ++
+        "    monotonic_ns: (extern \"C\" fn(*mut opaque): u64)?,\n" ++
         "    /| Wall-clock Unix epoch nanosecond hook (`slot 1`).\n" ++
-        "    wall_epoch_ns: (extern \"C\" fn(*mut opaque) -> i64)?,\n" ++
+        "    wall_epoch_ns: (extern \"C\" fn(*mut opaque): i64)?,\n" ++
         "    /| Deterministic PRNG byte-fill hook (`slot 2`).\n" ++
-        "    fill_rng: (extern \"C\" fn(*mut opaque, *mut u8, usize) -> i32)?,\n" ++
+        "    fill_rng: (extern \"C\" fn(*mut opaque, *mut u8, usize): i32)?,\n" ++
         "    /| Simulated socket/stream submission hook (`slot 3`).\n" ++
-        "    submit_io: (extern \"C\" fn(*mut opaque, *IoSubmission) -> i64)?,\n" ++
+        "    submit_io: (extern \"C\" fn(*mut opaque, *IoSubmission): i64)?,\n" ++
         "    /| Unused `cancel_io` slot (`slot 4`).\n" ++
         "    cancel_io: usize,\n" ++
         "    /| Unused `poll_or_park` slot (`slot 5`).\n" ++
@@ -3471,7 +3452,7 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "}\n\n" ++
         "// -------------------------------------- INTERNALS --------------------------------------\n" ++
         "/| C-ABI `monotonic_ns` hook for `MockHttpWireState`.\n" ++
-        "extern \"C\" fn mock_http_mono_ns(ctx_raw: *mut opaque) -> u64 {\n" ++
+        "extern \"C\" fn mock_http_mono_ns(ctx_raw: *mut opaque): u64 {\n" ++
         "    let state_ptr = ctx_raw as *MockHttpWireState;\n" ++
         "    if state_ptr.is_null() {\n" ++
         "        return 1_000_000_000_u64;\n" ++
@@ -3481,7 +3462,7 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "    }\n" ++
         "}\n\n" ++
         "/| C-ABI `submit_io` hook serving scripted HTTP wire bytes followed by deterministic `0`-byte EOF.\n" ++
-        "extern \"C\" fn mock_http_submit_io(ctx_raw: *mut opaque, sub_ptr: *IoSubmission) -> i64 {\n" ++
+        "extern \"C\" fn mock_http_submit_io(ctx_raw: *mut opaque, sub_ptr: *IoSubmission): i64 {\n" ++
         "    let state_ptr = ctx_raw as *mut MockHttpWireState;\n" ++
         "    if state_ptr.is_null() {\n" ++
         "        return SIM_UNHANDLED_SENTINEL;\n" ++
@@ -3497,7 +3478,7 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "    };\n" ++
         "    match sub_val.kind {\n" ++
         "        SIM_OP_SLEEP_NS => {\n" ++
-        "            state_ref.mono_ns = state_ref.mono_ns +| sub_val.offset_or_ns;\n" ++
+        "            state_ref.mono_ns +|= sub_val.offset_or_ns;\n" ++
         "            0_i64\n" ++
         "        },\n" ++
         "        SIM_OP_NET_SOCKET | SIM_OP_CONNECT | SIM_OP_NET_SOCKOPT | SIM_OP_CLOSE => 0_i64,\n" ++
@@ -3522,14 +3503,14 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "                    step_n,\n" ++
         "                );\n" ++
         "            }\n" ++
-        "            state_ref.read_off = state_ref.read_off +% step_n;\n" ++
+        "            state_ref.read_off +%= step_n;\n" ++
         "            step_n as i64\n" ++
         "        },\n" ++
         "        _ => SIM_UNHANDLED_SENTINEL,\n" ++
         "    }\n" ++
         "}\n\n" ++
         "/| [1] Verifies `128 B` `Simd[u64, 16]` `@simd_xor`, `@simd_eq`, `@simd_rotl`, and `@simd_shr` across all 16 lanes.\n" ++
-        "fn is_simd_u64x16_parity_ok() -> bool {\n" ++
+        "fn is_simd_u64x16_parity_ok(): bool {\n" ++
         "    var vec_a: Simd[u64, 16] = [0_u64; 16];\n" ++
         "    var vec_b: Simd[u64, 16] = [0_u64; 16];\n" ++
         "    var i: usize = 0;\n" ++
@@ -3560,7 +3541,7 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "    rotated[8] != 0_u64 and rotated[15] != 0_u64\n" ++
         "}\n\n" ++
         "/| [2] Verifies `TaskGroup.for_each_chunk_mut` returning `.Err(LargeChunkErr)` (`80 B > 64 B`).\n" ++
-        "fn is_large_chunk_err_ok() -> bool {\n" ++
+        "fn is_large_chunk_err_ok(): bool {\n" ++
         "    if @size_of[LargeChunkErr]() != 80_usize {\n" ++
         "        return false;\n" ++
         "    }\n" ++
@@ -3569,11 +3550,11 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "            var data: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];\n" ++
         "            let data_slice: &mut [u64] = &mut data;\n" ++
         "            let res: unit!LargeChunkErr = task_group[unit!LargeChunkErr, LargeChunkErr](\n" ++
-        "                |grp| -> unit!LargeChunkErr {\n" ++
+        "                |grp|: unit!LargeChunkErr {\n" ++
         "                    grp.for_each_chunk_mut(\n" ++
         "                        data_slice,\n" ++
         "                        2_usize,\n" ++
-        "                        |chunk_idx: usize, sub: &mut [u64]| -> unit!LargeChunkErr {\n" ++
+        "                        |chunk_idx: usize, sub: &mut [u64]|: unit!LargeChunkErr {\n" ++
         "                            if chunk_idx == 2_usize {\n" ++
         "                                return .Err(\n" ++
         "                                    LargeChunkErr {\n" ++
@@ -3633,7 +3614,7 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "    out.extend_from_slice(content);\n" ++
         "}\n\n" ++
         "/| Encodes a single `CN=<text>` X.509 `Name` `SEQUENCE`.\n" ++
-        "fn build_x509_cn_name(cn_text: str, /) -> Vec[u8] {\n" ++
+        "fn build_x509_cn_name(cn_text: str, /): Vec[u8] {\n" ++
         "    var attr_seq = Vec[u8].new();\n" ++
         "    push_der_tlv(&mut attr_seq, 0x06_u8, &[0x55_u8, 0x04_u8, 0x03_u8]);\n" ++
         "    push_der_tlv(&mut attr_seq, 0x0C_u8, cn_text.as_bytes());\n" ++
@@ -3661,7 +3642,7 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "    aki_id: &[u8],\n" ++
         "    aki_critical: bool,\n" ++
         "    /,\n" ++
-        ") -> Vec[u8] {\n" ++
+        "): Vec[u8] {\n" ++
         "    let ed_alg: [u8; 7] = [0x30_u8, 0x05_u8, 0x06_u8, 0x03_u8, 0x2B_u8, 0x65_u8, 0x70_u8];\n" ++
         "    var tbs_body = Vec[u8].new();\n" ++
         "    tbs_body.extend_from_slice(&[0xA0_u8, 0x03_u8, 0x02_u8, 0x01_u8, 0x02_u8]);\n" ++
@@ -3753,7 +3734,7 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "    own full_cert\n" ++
         "}\n\n" ++
         "/| [3] Verifies leaf `keyUsage.digitalSignature` enforcement and `AKI` -> `SKI` binding / criticality.\n" ++
-        "fn is_x509_ku_and_aki_ski_ok() -> bool {\n" ++
+        "fn is_x509_ku_and_aki_ski_ok(): bool {\n" ++
         "    let root_seed_a: [u8; 32] = [0x41_u8; 32];\n" ++
         "    let root_seed_b: [u8; 32] = [0x42_u8; 32];\n" ++
         "    let inter_seed: [u8; 32] = [0x43_u8; 32];\n" ++
@@ -3833,7 +3814,7 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "        and verify_x509_chain(&chain_crit_aki, \"api.example.com\", &roots_both, now_ts) == .Err(.CertUntrustedRoot)\n" ++
         "}\n\n" ++
         "/| [4] Verifies `Response.read_body_bounded` caps upfront `Content-Length` pre-allocation (`CWE-789`).\n" ++
-        "fn is_http_cl_prealloc_cap_ok() -> bool {\n" ++
+        "fn is_http_cl_prealloc_cap_ok(): bool {\n" ++
         "    let spoof_wire: &[u8] = b\"HTTP/1.1 200 OK\\r\\nContent-Length: 50000000\\r\\n\\r\\n\";\n" ++
         "    var mock = MockHttpWireState {\n" ++
         "        vtable: MockHttpReactorVTable {\n" ++
@@ -3922,7 +3903,7 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "}\n\n" ++
         "// ------------------------------------- PUBLIC API --------------------------------------\n" ++
         "/| Runs all four `STD-03` security and parity regression checks, returning `15` (`1 | 2 | 4 | 8`).\n" ++
-        "pub fn run_std03_regressions() -> i32 {\n" ++
+        "pub fn run_std03_regressions(): i32 {\n" ++
         "    var mask: i32 = 0;\n" ++
         "    if is_simd_u64x16_parity_ok() {\n" ++
         "        mask |= 1;\n" ++
@@ -3940,8 +3921,9 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "}\n";
 
     const regression_app_src =
-        "pub fn main() -> i32 {\n" ++
-        "    cx.__std03_probe.run_std03_regressions()\n" ++
+        "use cx/std03_probe;\n\n" ++
+        "pub fn main(): i32 {\n" ++
+        "    std03_probe.run_std03_regressions()\n" ++
         "}\n";
 
     try verifyFourTierDevAndRelease(

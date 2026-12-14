@@ -1,0 +1,1094 @@
+/# Package-Internal TLS 1.3 and X.509v3 Signature Verifiers (`cx.crypto.tls_sig`)
+/#
+/# Implements package-private (`pub(pkg)`) NIST P-384 ECDSA, RSA-PSS (`SHA-256`/`SHA-384`),
+/# and CA-only deterministic RSA-PKCS#1 v1.5 verifiers backing `cx.net` TLS 1.3 (`STD-03` §2.1.3).
+
+use ../crypto.{
+    CryptoError,
+    add_carry_u64,
+    constant_time_eq,
+    mul_add2_u64,
+    sub_borrow_u64,
+};
+use ./p256.{inv_neg_u64, parse_ecdsa_der_pair};
+use ./sha256;
+use ./sha512;
+
+// ---------------------------------------- TYPES ----------------------------------------
+/| 384-bit unsigned integer stored as 6 little-endian `u64` limbs.
+type U384 = [u64; 6];
+
+/| Jacobian projective point `(X : Y : Z)` on `secp384r1` (`Z == 0` at infinity).
+@repr(C) @derive(Copy)
+struct JacPoint384 {
+    /| Montgomery-domain projective `X` coordinate.
+    x: U384,
+    /| Montgomery-domain projective `Y` coordinate.
+    y: U384,
+    /| Montgomery-domain projective `Z` coordinate (`0` at infinity).
+    z: U384,
+}
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| NIST P-384 field prime `p = 2^384 - 2^128 - 2^96 + 2^32 - 1`.
+const P384_MOD: U384 = [
+    0x0000_0000_FFFF_FFFF_u64,
+    0xFFFF_FFFF_0000_0000_u64,
+    0xFFFF_FFFF_FFFF_FFFE_u64,
+    0xFFFF_FFFF_FFFF_FFFF_u64,
+    0xFFFF_FFFF_FFFF_FFFF_u64,
+    0xFFFF_FFFF_FFFF_FFFF_u64,
+];
+
+/| NIST P-384 prime subgroup order `n`.
+const P384_ORDER: U384 = [
+    0xECEC_196A_CCC5_2973_u64,
+    0x581A_0DB2_48B0_A77A_u64,
+    0xC763_4D81_F437_2DDF_u64,
+    0xFFFF_FFFF_FFFF_FFFF_u64,
+    0xFFFF_FFFF_FFFF_FFFF_u64,
+    0xFFFF_FFFF_FFFF_FFFF_u64,
+];
+
+/| NIST P-384 curve parameter `b`.
+const P384_B: U384 = [
+    0x2A85_C8ED_D3EC_2AEF_u64,
+    0xC656_398D_8A2E_D19D_u64,
+    0x0314_088F_5013_875A_u64,
+    0x181D_9C6E_FE81_4112_u64,
+    0x988E_056B_E3F8_2D19_u64,
+    0xB331_2FA7_E23E_E7E4_u64,
+];
+
+/| NIST P-384 base-point affine `G_x`.
+const P384_GX: U384 = [
+    0x3A54_5E38_7276_0AB7_u64,
+    0x5502_F25D_BF55_296C_u64,
+    0x59F7_41E0_8254_2A38_u64,
+    0x6E1D_3B62_8BA7_9B98_u64,
+    0x8EB1_C71E_F320_AD74_u64,
+    0xAA87_CA22_BE8B_0537_u64,
+];
+
+/| NIST P-384 base-point affine `G_y`.
+const P384_GY: U384 = [
+    0x7A43_1D7C_90EA_0E5F_u64,
+    0x0A60_B1CE_1D7E_819D_u64,
+    0xE9DA_3113_B5F0_B8C0_u64,
+    0xF8F4_1DBD_289A_147C_u64,
+    0x5D9E_98BF_9292_DC29_u64,
+    0x3617_DE4A_9626_2C6F_u64,
+];
+
+/| Zero `U384` constant.
+const U384_ZERO: U384 = [0, 0, 0, 0, 0, 0];
+/| One `U384` constant.
+const U384_ONE: U384 = [1, 0, 0, 0, 0, 0];
+
+/| RFC 8017 §9.2 ASN.1 DER `DigestInfo` prefix for SHA-256 (`19` bytes).
+const PKCS1_SHA256_DER_PREFIX: [u8; 19] = [
+    0x30_u8, 0x31_u8, 0x30_u8, 0x0D_u8, 0x06_u8, 0x09_u8, 0x60_u8, 0x86_u8,
+    0x48_u8, 0x01_u8, 0x65_u8, 0x03_u8, 0x04_u8, 0x02_u8, 0x01_u8, 0x05_u8,
+    0x00_u8, 0x04_u8, 0x20_u8,
+];
+
+/| RFC 8017 §9.2 ASN.1 DER `DigestInfo` prefix for SHA-384 (`19` bytes).
+const PKCS1_SHA384_DER_PREFIX: [u8; 19] = [
+    0x30_u8, 0x41_u8, 0x30_u8, 0x0D_u8, 0x06_u8, 0x09_u8, 0x60_u8, 0x86_u8,
+    0x48_u8, 0x01_u8, 0x65_u8, 0x03_u8, 0x04_u8, 0x02_u8, 0x02_u8, 0x05_u8,
+    0x00_u8, 0x04_u8, 0x30_u8,
+];
+
+// -------------------------------------- INTERNALS --------------------------------------
+/| Decodes 48 big-endian bytes into 6 little-endian `u64` limbs.
+fn u384_from_be(raw: &[u8; 48], /): U384 {
+    var out: U384 = [0; 6];
+    var i: usize = 0;
+    while i < 6 {
+        let off: usize = (5 - i) * 8;
+        if off + 7 < 48 {
+            out[i] = @from_be_bytes[u64](
+                [
+                    raw[off],
+                    raw[off + 1],
+                    raw[off + 2],
+                    raw[off + 3],
+                    raw[off + 4],
+                    raw[off + 5],
+                    raw[off + 6],
+                    raw[off + 7],
+                ],
+            );
+        }
+        i += 1;
+    }
+    out
+}
+
+/| Encodes 6 little-endian `u64` limbs into 48 big-endian bytes.
+fn u384_to_be(val: &U384, /): [u8; 48] {
+    var out: [u8; 48] = [0; 48];
+    var i: usize = 0;
+    while i < 6 {
+        let word_be: [u8; 8] = @to_be_bytes(val[5 - i]);
+        let base: usize = i * 8;
+        var b_i: usize = 0;
+        while b_i < 8 {
+            if base + b_i < 48 {
+                out[base + b_i] = word_be[b_i];
+            }
+            b_i += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/| Branchless constant-time select between two `U384` values.
+fn u384_select(choice: u64, when_zero: &U384, when_one: &U384, /): U384 {
+    let mask: u64 = 0_u64 -% (choice & 1_u64);
+    [
+        when_zero[0] ^ ((when_zero[0] ^ when_one[0]) & mask),
+        when_zero[1] ^ ((when_zero[1] ^ when_one[1]) & mask),
+        when_zero[2] ^ ((when_zero[2] ^ when_one[2]) & mask),
+        when_zero[3] ^ ((when_zero[3] ^ when_one[3]) & mask),
+        when_zero[4] ^ ((when_zero[4] ^ when_one[4]) & mask),
+        when_zero[5] ^ ((when_zero[5] ^ when_one[5]) & mask),
+    ]
+}
+
+/| Returns `1` in constant time iff `val == 0`, else `0`.
+fn u384_is_zero_ct(val: &U384, /): u64 {
+    let folded: u64 = val[0] | val[1] | val[2] | val[3] | val[4] | val[5];
+    ((~(folded | (0_u64 -% folded))) >> 63_u64) & 1_u64
+}
+
+/| Returns `1` in constant time iff `lhs == rhs`, else `0`.
+fn u384_eq_ct(lhs: &U384, rhs: &U384, /): u64 {
+    let diff: U384 = [
+        lhs[0] ^ rhs[0],
+        lhs[1] ^ rhs[1],
+        lhs[2] ^ rhs[2],
+        lhs[3] ^ rhs[3],
+        lhs[4] ^ rhs[4],
+        lhs[5] ^ rhs[5],
+    ];
+    u384_is_zero_ct(&diff)
+}
+
+/| Returns `1` in constant time iff `lhs < rhs`, else `0`.
+fn u384_lt_ct(lhs: &U384, rhs: &U384, /): u64 {
+    var borrow: u64 = 0;
+    var i: usize = 0;
+    while i < 6 {
+        let (_, next_b) = sub_borrow_u64(lhs[i], rhs[i], borrow);
+        borrow = next_b;
+        i +%= 1;
+    }
+    borrow
+}
+
+/| Constant-time modular addition `(lhs + rhs) mod mod_m` (`U384`).
+fn u384_add_mod(lhs: &U384, rhs: &U384, mod_m: &U384, /): U384 {
+    var sum: U384 = [0; 6];
+    var carry: u64 = 0;
+    var i: usize = 0;
+    while i < 6 {
+        let (s_limb, next_c) = add_carry_u64(lhs[i], rhs[i], carry);
+        sum[i] = s_limb;
+        carry = next_c;
+        i +%= 1;
+    }
+    var diff: U384 = [0; 6];
+    var borrow: u64 = 0;
+    i = 0;
+    while i < 6 {
+        let (d_limb, next_b) = sub_borrow_u64(sum[i], mod_m[i], borrow);
+        diff[i] = d_limb;
+        borrow = next_b;
+        i +%= 1;
+    }
+    let need_sub: u64 = carry | (1_u64 -% borrow);
+    u384_select(need_sub, &sum, &diff)
+}
+
+/| Constant-time modular subtraction `(lhs - rhs) mod mod_m` (`U384`).
+fn u384_sub_mod(lhs: &U384, rhs: &U384, mod_m: &U384, /): U384 {
+    var diff: U384 = [0; 6];
+    var borrow: u64 = 0;
+    var i: usize = 0;
+    while i < 6 {
+        let (d_limb, next_b) = sub_borrow_u64(lhs[i], rhs[i], borrow);
+        diff[i] = d_limb;
+        borrow = next_b;
+        i +%= 1;
+    }
+    var corrected: U384 = [0; 6];
+    var carry: u64 = 0;
+    i = 0;
+    while i < 6 {
+        let (c_limb, next_c) = add_carry_u64(diff[i], mod_m[i], carry);
+        corrected[i] = c_limb;
+        carry = next_c;
+        i +%= 1;
+    }
+    u384_select(borrow, &diff, &corrected)
+}
+
+/| Constant-time CIOS Montgomery multiplication `lhs * rhs * R^(-1) mod mod_m` (`U384`).
+fn u384_mont_mul(lhs: &U384, rhs: &U384, mod_m: &U384, neg_inv: u64, /): U384 {
+    var acc: [u64; 8] = [0; 8];
+    var i: usize = 0;
+    while i < 6 {
+        var carry1: u64 = 0;
+        var j: usize = 0;
+        while j < 6 {
+            let (lo1, hi1) = mul_add2_u64(acc[j], lhs[i], rhs[j], carry1);
+            acc[j] = lo1;
+            carry1 = hi1;
+            j +%= 1;
+        }
+        let (top1_lo, top1_hi) = add_carry_u64(acc[6], carry1, 0_u64);
+        acc[6] = top1_lo;
+        acc[7] = top1_hi;
+
+        let quot: u64 = acc[0] *% neg_inv;
+        let (_, init_c2) = mul_add2_u64(acc[0], quot, mod_m[0], 0_u64);
+        var carry2: u64 = init_c2;
+        var k: usize = 1;
+        while k < 6 {
+            let (lo2, hi2) = mul_add2_u64(acc[k], quot, mod_m[k], carry2);
+            let dst_k: usize = k -% 1;
+            if dst_k < 8 {
+                acc[dst_k] = lo2;
+            }
+            carry2 = hi2;
+            k +%= 1;
+        }
+        let (top2_lo, top2_hi) = add_carry_u64(acc[6], carry2, 0_u64);
+        acc[5] = top2_lo;
+        acc[6] = acc[7] +% top2_hi;
+        acc[7] = 0_u64;
+        i +%= 1;
+    }
+
+    let res_lo: U384 = [acc[0], acc[1], acc[2], acc[3], acc[4], acc[5]];
+    var diff: U384 = [0; 6];
+    var borrow: u64 = 0;
+    var m_i: usize = 0;
+    while m_i < 6 {
+        let (d_limb, next_b) = sub_borrow_u64(res_lo[m_i], mod_m[m_i], borrow);
+        diff[m_i] = d_limb;
+        borrow = next_b;
+        m_i +%= 1;
+    }
+    let need_sub: u64 = (if acc[6] != 0_u64 => 1_u64 else 0_u64) | (1_u64 -% borrow);
+    u384_select(need_sub, &res_lo, &diff)
+}
+
+/| Computes `R^2 = 2^768 mod mod_m` (`U384`).
+fn u384_compute_r2(mod_m: &U384, /): U384 {
+    var cur: U384 = U384_ONE;
+    var step: usize = 0;
+    while step < 768 {
+        cur = u384_add_mod(&cur, &cur, mod_m);
+        step +%= 1;
+    }
+    cur
+}
+
+/| Constant-time Fermat inversion `val^(mod_m - 2)` in Montgomery domain (`U384`).
+fn u384_mont_inv(val_mont: &U384, mod_m: &U384, neg_inv: u64, r2: &U384, /): U384 {
+    let mont_one: U384 = u384_mont_mul(&U384_ONE, r2, mod_m, neg_inv);
+    var exp_m2: U384 = mod_m.*;
+    let (sub0, b0) = sub_borrow_u64(exp_m2[0], 2_u64, 0_u64);
+    exp_m2[0] = sub0;
+    exp_m2[1] -%= b0;
+
+    var acc: U384 = mont_one;
+    var bit_pos: usize = 384;
+    while bit_pos > 0 {
+        bit_pos -%= 1;
+        acc = u384_mont_mul(&acc, &acc, mod_m, neg_inv);
+        let prod: U384 = u384_mont_mul(&acc, val_mont, mod_m, neg_inv);
+        let limb_idx: usize = bit_pos >> 6;
+        let bit_shift = ((bit_pos & 63) as u64) & 63_u64;
+        let bit: u64 = if limb_idx < 6 => (exp_m2[limb_idx] >> bit_shift) & 1_u64 else 0_u64;
+        acc = u384_select(bit, &acc, &prod);
+    }
+    acc
+}
+
+/| Jacobian point at infinity `(1 : 1 : 0)` on `P-384`.
+fn jac384_infinity(mont_one: &U384, /): JacPoint384 {
+    JacPoint384 { x: mont_one.*, y: mont_one.*, z: U384_ZERO }
+}
+
+/| Branchless constant-time Jacobian point selector on `P-384`.
+fn jac384_select(choice: u64, when_zero: &JacPoint384, when_one: &JacPoint384, /): JacPoint384 {
+    JacPoint384 {
+        x: u384_select(choice, &when_zero.x, &when_one.x),
+        y: u384_select(choice, &when_zero.y, &when_one.y),
+        z: u384_select(choice, &when_zero.z, &when_one.z),
+    }
+}
+
+/| Jacobian point doubling (`dbl-2001-b`, `a = -3`) on `P-384`.
+fn jac384_double(pt: &JacPoint384, neg_inv: u64, /): JacPoint384 {
+    let delta: U384 = u384_mont_mul(&pt.z, &pt.z, &P384_MOD, neg_inv);
+    let gamma: U384 = u384_mont_mul(&pt.y, &pt.y, &P384_MOD, neg_inv);
+    let beta: U384 = u384_mont_mul(&pt.x, &gamma, &P384_MOD, neg_inv);
+    let prod_xd: U384 = u384_mont_mul(
+        &u384_sub_mod(&pt.x, &delta, &P384_MOD),
+        &u384_add_mod(&pt.x, &delta, &P384_MOD),
+        &P384_MOD,
+        neg_inv,
+    );
+    let two_xd: U384 = u384_add_mod(&prod_xd, &prod_xd, &P384_MOD);
+    let alpha: U384 = u384_add_mod(&two_xd, &prod_xd, &P384_MOD);
+
+    let two_beta: U384 = u384_add_mod(&beta, &beta, &P384_MOD);
+    let four_beta: U384 = u384_add_mod(&two_beta, &two_beta, &P384_MOD);
+    let eight_beta: U384 = u384_add_mod(&four_beta, &four_beta, &P384_MOD);
+    let x3: U384 = u384_sub_mod(
+        &u384_mont_mul(&alpha, &alpha, &P384_MOD, neg_inv),
+        &eight_beta,
+        &P384_MOD,
+    );
+
+    let y_plus_z: U384 = u384_add_mod(&pt.y, &pt.z, &P384_MOD);
+    let yz_sq: U384 = u384_mont_mul(&y_plus_z, &y_plus_z, &P384_MOD, neg_inv);
+    let z3: U384 = u384_sub_mod(&u384_sub_mod(&yz_sq, &gamma, &P384_MOD), &delta, &P384_MOD);
+
+    let gamma2: U384 = u384_mont_mul(&gamma, &gamma, &P384_MOD, neg_inv);
+    let two_g2: U384 = u384_add_mod(&gamma2, &gamma2, &P384_MOD);
+    let four_g2: U384 = u384_add_mod(&two_g2, &two_g2, &P384_MOD);
+    let eight_g2: U384 = u384_add_mod(&four_g2, &four_g2, &P384_MOD);
+    let y3_lhs: U384 = u384_mont_mul(
+        &alpha,
+        &u384_sub_mod(&four_beta, &x3, &P384_MOD),
+        &P384_MOD,
+        neg_inv,
+    );
+    let y3: U384 = u384_sub_mod(&y3_lhs, &eight_g2, &P384_MOD);
+    JacPoint384 { x: x3, y: y3, z: z3 }
+}
+
+/| Complete constant-time Jacobian point addition on `P-384`.
+fn jac384_add_ct(pt_p: &JacPoint384, pt_q: &JacPoint384, neg_inv: u64, mont_one: &U384, /): JacPoint384 {
+    let dbl_p: JacPoint384 = jac384_double(pt_p, neg_inv);
+    let z1z1: U384 = u384_mont_mul(&pt_p.z, &pt_p.z, &P384_MOD, neg_inv);
+    let z2z2: U384 = u384_mont_mul(&pt_q.z, &pt_q.z, &P384_MOD, neg_inv);
+    let u1: U384 = u384_mont_mul(&pt_p.x, &z2z2, &P384_MOD, neg_inv);
+    let u2: U384 = u384_mont_mul(&pt_q.x, &z1z1, &P384_MOD, neg_inv);
+    let s1: U384 = u384_mont_mul(
+        &pt_p.y,
+        &u384_mont_mul(&pt_q.z, &z2z2, &P384_MOD, neg_inv),
+        &P384_MOD,
+        neg_inv,
+    );
+    let s2: U384 = u384_mont_mul(
+        &pt_q.y,
+        &u384_mont_mul(&pt_p.z, &z1z1, &P384_MOD, neg_inv),
+        &P384_MOD,
+        neg_inv,
+    );
+
+    let val_h: U384 = u384_sub_mod(&u2, &u1, &P384_MOD);
+    let two_h: U384 = u384_add_mod(&val_h, &val_h, &P384_MOD);
+    let val_i: U384 = u384_mont_mul(&two_h, &two_h, &P384_MOD, neg_inv);
+    let val_j: U384 = u384_mont_mul(&val_h, &val_i, &P384_MOD, neg_inv);
+    let s_diff: U384 = u384_sub_mod(&s2, &s1, &P384_MOD);
+    let val_r: U384 = u384_add_mod(&s_diff, &s_diff, &P384_MOD);
+    let val_v: U384 = u384_mont_mul(&u1, &val_i, &P384_MOD, neg_inv);
+
+    let r2_sq: U384 = u384_mont_mul(&val_r, &val_r, &P384_MOD, neg_inv);
+    let two_v: U384 = u384_add_mod(&val_v, &val_v, &P384_MOD);
+    let x3: U384 = u384_sub_mod(&u384_sub_mod(&r2_sq, &val_j, &P384_MOD), &two_v, &P384_MOD);
+
+    let s1_j: U384 = u384_mont_mul(&s1, &val_j, &P384_MOD, neg_inv);
+    let two_s1_j: U384 = u384_add_mod(&s1_j, &s1_j, &P384_MOD);
+    let y3_lhs: U384 = u384_mont_mul(
+        &val_r,
+        &u384_sub_mod(&val_v, &x3, &P384_MOD),
+        &P384_MOD,
+        neg_inv,
+    );
+    let y3: U384 = u384_sub_mod(&y3_lhs, &two_s1_j, &P384_MOD);
+
+    let z_sum: U384 = u384_add_mod(&pt_p.z, &pt_q.z, &P384_MOD);
+    let z_sum_sq: U384 = u384_mont_mul(&z_sum, &z_sum, &P384_MOD, neg_inv);
+    let two_z1z2: U384 = u384_sub_mod(
+        &u384_sub_mod(&z_sum_sq, &z1z1, &P384_MOD),
+        &z2z2,
+        &P384_MOD,
+    );
+    let z3: U384 = u384_mont_mul(&two_z1z2, &val_h, &P384_MOD, neg_inv);
+    let gen_pt = JacPoint384 { x: x3, y: y3, z: z3 };
+
+    let inf_pt: JacPoint384 = jac384_infinity(mont_one);
+    let p_is_inf: u64 = u384_is_zero_ct(&pt_p.z);
+    let q_is_inf: u64 = u384_is_zero_ct(&pt_q.z);
+    let u_eq: u64 = u384_eq_ct(&u1, &u2);
+    let s_eq: u64 = u384_eq_ct(&s1, &s2);
+
+    var out: JacPoint384 = gen_pt;
+    out = jac384_select(u_eq & (1_u64 - s_eq), &out, &inf_pt);
+    out = jac384_select(u_eq & s_eq, &out, &dbl_p);
+    out = jac384_select(q_is_inf, &out, pt_p);
+    out = jac384_select(p_is_inf, &out, pt_q);
+    out
+}
+
+/| Constant-time 4-bit fixed-window Jacobian scalar multiplication on `P-384`.
+fn jac384_scalar_mul_ct(
+    scalar: &U384,
+    base_pt: &JacPoint384,
+    neg_inv: u64,
+    mont_one: &U384,
+    /,
+): JacPoint384 {
+    let inf_pt: JacPoint384 = jac384_infinity(mont_one);
+    var table: [JacPoint384; 16] = [inf_pt; 16];
+    table[1] = base_pt.*;
+    var t_i: usize = 2;
+    while t_i < 16 {
+        let prev_pt: JacPoint384 = table[t_i - 1];
+        table[t_i] = jac384_add_ct(&prev_pt, base_pt, neg_inv, mont_one);
+        t_i += 1;
+    }
+
+    var acc: JacPoint384 = inf_pt;
+    var nib_idx: usize = 96;
+    while nib_idx > 0 {
+        nib_idx -= 1;
+        acc = jac384_double(&acc, neg_inv);
+        acc = jac384_double(&acc, neg_inv);
+        acc = jac384_double(&acc, neg_inv);
+        acc = jac384_double(&acc, neg_inv);
+
+        let limb_idx: usize = nib_idx >> 4;
+        let bit_shift = (((nib_idx & 15) *% 4) as u64) & 63_u64;
+        let nibble: u64 = if limb_idx < 6 => (scalar[limb_idx] >> bit_shift) & 0xF_u64 else 0_u64;
+        var chosen: JacPoint384 = inf_pt;
+        var k: usize = 0;
+        while k < 16 {
+            let eq_bit: u64 = if nibble == (k as u64) => 1_u64 else 0_u64;
+            chosen = jac384_select(eq_bit, &chosen, &table[k]);
+            k +%= 1;
+        }
+        acc = jac384_add_ct(&acc, &chosen, neg_inv, mont_one);
+    }
+    acc
+}
+
+/| Unpacks a big-endian byte slice (`<= 512` bytes) into up to 64 little-endian `u64` limbs.
+fn rsa_limbs_from_be(raw_be: &[u8], /): [u64; 64] {
+    var limbs: [u64; 64] = [0; 64];
+    var b_i: usize = 0;
+    while b_i < raw_be.len() and b_i < 512 {
+        let rev_pos: usize = raw_be.len() -% 1 -% b_i;
+        let limb_i: usize = rev_pos >> 3;
+        let shift = (((rev_pos & 7) *% 8) as u64) & 63_u64;
+        if limb_i < 64 {
+            limbs[limb_i] |= (raw_be[b_i] as u64) << shift;
+        }
+        b_i +%= 1;
+    }
+    limbs
+}
+
+/| Serializes `limbs` into `out_be[0..mod_bytes]` in big-endian byte order.
+fn rsa_limbs_to_be(limbs: &[u64; 64], mod_bytes: usize, out_be: &mut [u8; 512], /) {
+    var b_i: usize = 0;
+    while b_i < mod_bytes and b_i < 512 {
+        let rev_pos: usize = mod_bytes -% 1 -% b_i;
+        let limb_i: usize = rev_pos >> 3;
+        let shift = (((rev_pos & 7) *% 8) as u64) & 63_u64;
+        if limb_i < 64 {
+            out_be[b_i] = ((limbs[limb_i] >> shift) & 0xFF_u64) as u8;
+        }
+        b_i +%= 1;
+    }
+}
+
+/| Returns `true` iff big-endian `sig` (`sig.len() == n_be.len()`) is strictly `< n_be`.
+fn be_slice_lt(sig: &[u8], n_be: &[u8], /): bool {
+    if sig.len() != n_be.len() {
+        return false;
+    }
+    var i: usize = 0;
+    while i < sig.len() and i < n_be.len() {
+        if sig[i] < n_be[i] {
+            return true;
+        }
+        if sig[i] > n_be[i] {
+            return false;
+        }
+        i +%= 1;
+    }
+    false
+}
+
+/| Modular doubling `(2 * val) mod mod_n` across `limb_cnt` (`<= 64`) 64-bit limbs.
+fn rsa_double_mod(val: &[u64; 64], mod_n: &[u64; 64], limb_cnt: usize, /): [u64; 64] {
+    var sum: [u64; 64] = [0; 64];
+    var carry: u64 = 0;
+    var i: usize = 0;
+    while i < limb_cnt and i < 64 {
+        let (s_limb, next_c) = add_carry_u64(val[i], val[i], carry);
+        sum[i] = s_limb;
+        carry = next_c;
+        i +%= 1;
+    }
+    var diff: [u64; 64] = [0; 64];
+    var borrow: u64 = 0;
+    i = 0;
+    while i < limb_cnt and i < 64 {
+        let (d_limb, next_b) = sub_borrow_u64(sum[i], mod_n[i], borrow);
+        diff[i] = d_limb;
+        borrow = next_b;
+        i +%= 1;
+    }
+    let sub_mask: u64 = 0_u64 -% (carry | (1_u64 -% borrow));
+    var out: [u64; 64] = [0; 64];
+    i = 0;
+    while i < limb_cnt and i < 64 {
+        out[i] = sum[i] ^ ((sum[i] ^ diff[i]) & sub_mask);
+        i +%= 1;
+    }
+    out
+}
+
+/| CIOS word-by-word Montgomery multiplication across `limb_cnt` (`<= 64`) 64-bit limbs.
+fn rsa_mont_mul(
+    lhs: &[u64; 64],
+    rhs: &[u64; 64],
+    mod_n: &[u64; 64],
+    limb_cnt: usize,
+    neg_inv: u64,
+    /,
+): [u64; 64] {
+    var acc: [u64; 66] = [0; 66];
+    var i: usize = 0;
+    while i < limb_cnt and i < 64 {
+        var carry1: u64 = 0;
+        var j: usize = 0;
+        while j < limb_cnt and j < 64 {
+            let (lo1, hi1) = mul_add2_u64(acc[j], lhs[i], rhs[j], carry1);
+            acc[j] = lo1;
+            carry1 = hi1;
+            j +%= 1;
+        }
+        let hi_slot: usize = limb_cnt +% 1;
+        if limb_cnt < 66 and hi_slot < 66 {
+            let (top1_lo, top1_hi) = add_carry_u64(acc[limb_cnt], carry1, 0_u64);
+            acc[limb_cnt] = top1_lo;
+            acc[hi_slot] = top1_hi;
+        }
+
+        let quot: u64 = acc[0] *% neg_inv;
+        let (_, init_c2) = mul_add2_u64(acc[0], quot, mod_n[0], 0_u64);
+        var carry2: u64 = init_c2;
+        var k: usize = 1;
+        while k < limb_cnt and k < 64 {
+            let (lo2, hi2) = mul_add2_u64(acc[k], quot, mod_n[k], carry2);
+            let dst_k: usize = k -% 1;
+            if dst_k < 66 {
+                acc[dst_k] = lo2;
+            }
+            carry2 = hi2;
+            k +%= 1;
+        }
+        if limb_cnt >= 1 and limb_cnt < 66 and hi_slot < 66 {
+            let prev_slot: usize = limb_cnt -% 1;
+            if prev_slot < 66 {
+                let (top2_lo, top2_hi) = add_carry_u64(acc[limb_cnt], carry2, 0_u64);
+                acc[prev_slot] = top2_lo;
+                acc[limb_cnt] = acc[hi_slot] +% top2_hi;
+                acc[hi_slot] = 0_u64;
+            }
+        }
+        i +%= 1;
+    }
+
+    var diff: [u64; 64] = [0; 64];
+    var borrow: u64 = 0;
+    var m_i: usize = 0;
+    while m_i < limb_cnt and m_i < 64 {
+        let (d_limb, next_b) = sub_borrow_u64(acc[m_i], mod_n[m_i], borrow);
+        diff[m_i] = d_limb;
+        borrow = next_b;
+        m_i +%= 1;
+    }
+    let hi_carry: u64 = if limb_cnt < 66 and acc[limb_cnt] != 0_u64 => 1_u64 else 0_u64;
+    let sub_mask: u64 = 0_u64 -% (hi_carry | (1_u64 -% borrow));
+    var out: [u64; 64] = [0; 64];
+    m_i = 0;
+    while m_i < limb_cnt and m_i < 64 {
+        out[m_i] = acc[m_i] ^ ((acc[m_i] ^ diff[m_i]) & sub_mask);
+        m_i +%= 1;
+    }
+    out
+}
+
+/| Validates RSA public parameters (`256 <= n <= 512`, `n[0] >= 0x80`, odd `n`, odd `e >= 3`, `sig < n`) & computes `s^e mod n`.
+fn rsa_public_op(
+    n_be: &[u8],
+    e_be: &[u8],
+    sig: &[u8],
+    out_em: &mut [u8; 512],
+    /,
+): usize!CryptoError {
+    let mod_len: usize = n_be.len();
+    if mod_len < 256 or mod_len > 512 or n_be[0] < 0x80_u8 {
+        return .Err(.InvalidPublicKey);
+    }
+    if (n_be[mod_len - 1] & 1_u8) == 0_u8 {
+        return .Err(.InvalidPublicKey);
+    }
+
+    var e_start: usize = 0;
+    while e_start < e_be.len() and e_be[e_start] == 0_u8 {
+        e_start +%= 1;
+    }
+    let e_rem: usize = e_be.len() -% e_start;
+    let e_last_idx: usize = if e_be.is_empty() => 0_usize else e_be.len() -% 1;
+    if e_rem == 0
+        or e_rem > mod_len
+        or e_last_idx >= e_be.len()
+        or (e_be[e_last_idx] & 1_u8) == 0_u8 {
+        return .Err(.InvalidPublicKey);
+    }
+    if e_rem == 1 and e_start < e_be.len() and e_be[e_start] < 3_u8 {
+        return .Err(.InvalidPublicKey);
+    }
+
+    if sig.len() != mod_len or not be_slice_lt(sig, n_be) {
+        return .Err(.InvalidSignature);
+    }
+
+    let limb_cnt: usize = (mod_len +% 7) >> 3;
+    let mod_limbs: [u64; 64] = rsa_limbs_from_be(n_be);
+    let sig_limbs: [u64; 64] = rsa_limbs_from_be(sig);
+    let neg_inv: u64 = inv_neg_u64(mod_limbs[0]);
+
+    var r2_limbs: [u64; 64] = [0; 64];
+    r2_limbs[0] = 1_u64;
+    let total_shifts: usize = limb_cnt *% 128;
+    var s_i: usize = 0;
+    while s_i < total_shifts {
+        r2_limbs = rsa_double_mod(&r2_limbs, &mod_limbs, limb_cnt);
+        s_i +%= 1;
+    }
+
+    var one_limbs: [u64; 64] = [0; 64];
+    one_limbs[0] = 1_u64;
+    let sig_m: [u64; 64] = rsa_mont_mul(&sig_limbs, &r2_limbs, &mod_limbs, limb_cnt, neg_inv);
+    var acc_m: [u64; 64] = rsa_mont_mul(&one_limbs, &r2_limbs, &mod_limbs, limb_cnt, neg_inv);
+
+    var has_started = false;
+    var byte_idx: usize = e_start;
+    while byte_idx < e_be.len() {
+        let exp_byte: u8 = e_be[byte_idx];
+        var bit_k: usize = 8;
+        while bit_k > 0 {
+            bit_k -%= 1;
+            let shift_b: u8 = (bit_k as u8) & 7_u8;
+            let bit_set: bool = ((exp_byte >> shift_b) & 1_u8) != 0_u8;
+            if not has_started {
+                if bit_set {
+                    acc_m = sig_m;
+                    has_started = true;
+                }
+            } else {
+                acc_m = rsa_mont_mul(&acc_m, &acc_m, &mod_limbs, limb_cnt, neg_inv);
+                if bit_set {
+                    acc_m = rsa_mont_mul(&acc_m, &sig_m, &mod_limbs, limb_cnt, neg_inv);
+                }
+            }
+        }
+        byte_idx +%= 1;
+    }
+
+    let res_limbs: [u64; 64] = rsa_mont_mul(&acc_m, &one_limbs, &mod_limbs, limb_cnt, neg_inv);
+    rsa_limbs_to_be(&res_limbs, mod_len, out_em);
+    .Ok(mod_len)
+}
+
+/| Generates MGF1-SHA256 mask XORed onto `db_buf[0..db_len]` in place.
+fn mgf1_xor_sha256(seed_h: &[u8; 32], db_buf: &mut [u8; 512], db_len: usize, /) {
+    var offset: usize = 0;
+    var counter: u32 = 0;
+    while offset < db_len {
+        var hasher = sha256.Hasher.new();
+        hasher.update(seed_h);
+        hasher.update(&@to_be_bytes(counter));
+        let mask_blk: [u8; 32] = hasher.finalize();
+        let rem: usize = db_len -% offset;
+        let take: usize = if rem > 32 => 32 else rem;
+        var i: usize = 0;
+        while i < take and i < 32 {
+            let dst_idx: usize = offset +% i;
+            if dst_idx < 512 {
+                db_buf[dst_idx] ^= mask_blk[i];
+            }
+            i +%= 1;
+        }
+        offset +%= take;
+        counter +%= 1_u32;
+    }
+}
+
+/| Generates MGF1-SHA384 mask XORed onto `db_buf[0..db_len]` in place.
+fn mgf1_xor_sha384(seed_h: &[u8; 48], db_buf: &mut [u8; 512], db_len: usize, /) {
+    var offset: usize = 0;
+    var counter: u32 = 0;
+    while offset < db_len {
+        var hasher = sha512.Hasher384.new();
+        hasher.update(seed_h);
+        hasher.update(&@to_be_bytes(counter));
+        let mask_blk: [u8; 48] = hasher.finalize();
+        let rem: usize = db_len -% offset;
+        let take: usize = if rem > 48 => 48 else rem;
+        var i: usize = 0;
+        while i < take and i < 48 {
+            let dst_idx: usize = offset +% i;
+            if dst_idx < 512 {
+                db_buf[dst_idx] ^= mask_blk[i];
+            }
+            i +%= 1;
+        }
+        offset +%= take;
+        counter +%= 1_u32;
+    }
+}
+
+// ------------------------------------- PUBLIC API --------------------------------------
+/| Strictly verifies an ASN.1 DER ECDSA-P384-SHA384 signature under 97-byte SEC1 `pub_sec1_97`.
+pub(pkg) fn verify_ecdsa_p384_sha384_der(
+    pub_sec1_97: &[u8],
+    msg: &[u8],
+    sig_der: &[u8],
+    /,
+): unit!CryptoError {
+    if pub_sec1_97.len() != 97 or pub_sec1_97[0] != 0x04_u8 {
+        return .Err(.InvalidPublicKey);
+    }
+    var x_raw: [u8; 48] = [0; 48];
+    var y_raw: [u8; 48] = [0; 48];
+    var i: usize = 0;
+    while i < 48 {
+        x_raw[i] = pub_sec1_97[1 + i];
+        y_raw[i] = pub_sec1_97[49 + i];
+        i += 1;
+    }
+    let x_val: U384 = u384_from_be(&x_raw);
+    let y_val: U384 = u384_from_be(&y_raw);
+    if u384_lt_ct(&x_val, &P384_MOD) == 0_u64 or u384_lt_ct(&y_val, &P384_MOD) == 0_u64 {
+        return .Err(.InvalidPublicKey);
+    }
+
+    let neg_inv_p: u64 = inv_neg_u64(P384_MOD[0]);
+    let r2_p: U384 = u384_compute_r2(&P384_MOD);
+    let mont_one_p: U384 = u384_mont_mul(&U384_ONE, &r2_p, &P384_MOD, neg_inv_p);
+
+    let x_m: U384 = u384_mont_mul(&x_val, &r2_p, &P384_MOD, neg_inv_p);
+    let y_m: U384 = u384_mont_mul(&y_val, &r2_p, &P384_MOD, neg_inv_p);
+    let b_m: U384 = u384_mont_mul(&P384_B, &r2_p, &P384_MOD, neg_inv_p);
+    let y2_m: U384 = u384_mont_mul(&y_m, &y_m, &P384_MOD, neg_inv_p);
+    let x2_m: U384 = u384_mont_mul(&x_m, &x_m, &P384_MOD, neg_inv_p);
+    let x3_m: U384 = u384_mont_mul(&x2_m, &x_m, &P384_MOD, neg_inv_p);
+    let three_x: U384 = u384_add_mod(&u384_add_mod(&x_m, &x_m, &P384_MOD), &x_m, &P384_MOD);
+    let rhs_m: U384 = u384_add_mod(&u384_sub_mod(&x3_m, &three_x, &P384_MOD), &b_m, &P384_MOD);
+    if u384_eq_ct(&y2_m, &rhs_m) == 0_u64 {
+        return .Err(.InvalidPublicKey);
+    }
+    let pub_q = JacPoint384 { x: x_m, y: y_m, z: mont_one_p };
+
+    var r_be: [u8; 48] = [0; 48];
+    var s_be: [u8; 48] = [0; 48];
+    parse_ecdsa_der_pair(sig_der, 48_usize, &mut r_be, &mut s_be)?;
+    let sig_r: U384 = u384_from_be(&r_be);
+    let sig_s: U384 = u384_from_be(&s_be);
+    if u384_is_zero_ct(&sig_r) == 1_u64 or u384_lt_ct(&sig_r, &P384_ORDER) == 0_u64 {
+        return .Err(.InvalidSignature);
+    }
+    if u384_is_zero_ct(&sig_s) == 1_u64 or u384_lt_ct(&sig_s, &P384_ORDER) == 0_u64 {
+        return .Err(.InvalidSignature);
+    }
+
+    let digest48: [u8; 48] = sha512.hash_384(msg);
+    var hash_e: U384 = u384_from_be(&digest48);
+    if u384_lt_ct(&hash_e, &P384_ORDER) == 0_u64 {
+        hash_e = u384_sub_mod(&hash_e, &P384_ORDER, &P384_ORDER);
+    }
+
+    let neg_inv_n: u64 = inv_neg_u64(P384_ORDER[0]);
+    let r2_n: U384 = u384_compute_r2(&P384_ORDER);
+    let s_m: U384 = u384_mont_mul(&sig_s, &r2_n, &P384_ORDER, neg_inv_n);
+    let w_m: U384 = u384_mont_inv(&s_m, &P384_ORDER, neg_inv_n, &r2_n);
+    let e_m: U384 = u384_mont_mul(&hash_e, &r2_n, &P384_ORDER, neg_inv_n);
+    let r_m: U384 = u384_mont_mul(&sig_r, &r2_n, &P384_ORDER, neg_inv_n);
+    let u1: U384 = u384_mont_mul(
+        &u384_mont_mul(&e_m, &w_m, &P384_ORDER, neg_inv_n),
+        &U384_ONE,
+        &P384_ORDER,
+        neg_inv_n,
+    );
+    let u2: U384 = u384_mont_mul(
+        &u384_mont_mul(&r_m, &w_m, &P384_ORDER, neg_inv_n),
+        &U384_ONE,
+        &P384_ORDER,
+        neg_inv_n,
+    );
+
+    let base_g = JacPoint384 {
+        x: u384_mont_mul(&P384_GX, &r2_p, &P384_MOD, neg_inv_p),
+        y: u384_mont_mul(&P384_GY, &r2_p, &P384_MOD, neg_inv_p),
+        z: mont_one_p,
+    };
+    let pt1: JacPoint384 = jac384_scalar_mul_ct(&u1, &base_g, neg_inv_p, &mont_one_p);
+    let pt2: JacPoint384 = jac384_scalar_mul_ct(&u2, &pub_q, neg_inv_p, &mont_one_p);
+    let pt_r: JacPoint384 = jac384_add_ct(&pt1, &pt2, neg_inv_p, &mont_one_p);
+    if u384_is_zero_ct(&pt_r.z) == 1_u64 {
+        return .Err(.InvalidSignature);
+    }
+
+    let z_inv: U384 = u384_mont_inv(&pt_r.z, &P384_MOD, neg_inv_p, &r2_p);
+    let z_inv2: U384 = u384_mont_mul(&z_inv, &z_inv, &P384_MOD, neg_inv_p);
+    var rx: U384 = u384_mont_mul(
+        &u384_mont_mul(&pt_r.x, &z_inv2, &P384_MOD, neg_inv_p),
+        &U384_ONE,
+        &P384_MOD,
+        neg_inv_p,
+    );
+    if u384_lt_ct(&rx, &P384_ORDER) == 0_u64 {
+        rx = u384_sub_mod(&rx, &P384_ORDER, &P384_ORDER);
+    }
+    let rx_be: [u8; 48] = u384_to_be(&rx);
+    if not constant_time_eq(&rx_be, &r_be) {
+        return .Err(.InvalidSignature);
+    }
+    .Ok(())
+}
+
+/| Verifies an RFC 8017 §9.1.2 RSA-PSS-SHA256 (`sLen == 32`) signature (`2048..4096` bit `n_be`).
+pub(pkg) fn verify_rsa_pss_sha256(
+    n_be: &[u8],
+    e_be: &[u8],
+    msg: &[u8],
+    sig: &[u8],
+    /,
+): unit!CryptoError {
+    var em_buf: [u8; 512] = [0; 512];
+    let em_len: usize = rsa_public_op(n_be, e_be, sig, &mut em_buf)?;
+    if em_len < 66 or em_len > 512 {
+        return .Err(.InvalidSignature);
+    }
+    if em_buf[em_len - 1] != 0xBC_u8 or (em_buf[0] & 0x80_u8) != 0_u8 {
+        return .Err(.InvalidSignature);
+    }
+
+    let db_len: usize = em_len - 33;
+    var h_field: [u8; 32] = [0; 32];
+    var h_i: usize = 0;
+    while h_i < 32 {
+        if db_len + h_i < 512 {
+            h_field[h_i] = em_buf[db_len + h_i];
+        }
+        h_i += 1;
+    }
+
+    mgf1_xor_sha256(&h_field, &mut em_buf, db_len);
+    em_buf[0] &= 0x7F_u8;
+
+    let zero_pad_len: usize = em_len - 66;
+    var pad_diff: u8 = 0;
+    var p_i: usize = 0;
+    while p_i < zero_pad_len and p_i < 512 {
+        pad_diff |= em_buf[p_i];
+        p_i += 1;
+    }
+    if zero_pad_len < 512 {
+        pad_diff |= em_buf[zero_pad_len] ^ 0x01_u8;
+    }
+    if pad_diff != 0_u8 {
+        return .Err(.InvalidSignature);
+    }
+
+    let m_hash: [u8; 32] = sha256.hash(msg);
+    let salt_off: usize = zero_pad_len + 1;
+    var hasher = sha256.Hasher.new();
+    hasher.update(&[0_u8; 8]);
+    hasher.update(&m_hash);
+    if salt_off + 32 <= 512 {
+        hasher.update(em_buf[salt_off..salt_off + 32]);
+    }
+    let h_prime: [u8; 32] = hasher.finalize();
+    if not constant_time_eq(&h_prime, &h_field) {
+        return .Err(.InvalidSignature);
+    }
+    .Ok(())
+}
+
+/| Verifies an RFC 8017 §9.1.2 RSA-PSS-SHA384 (`sLen == 48`) signature (`2048..4096` bit `n_be`).
+pub(pkg) fn verify_rsa_pss_sha384(
+    n_be: &[u8],
+    e_be: &[u8],
+    msg: &[u8],
+    sig: &[u8],
+    /,
+): unit!CryptoError {
+    var em_buf: [u8; 512] = [0; 512];
+    let em_len: usize = rsa_public_op(n_be, e_be, sig, &mut em_buf)?;
+    if em_len < 98 or em_len > 512 {
+        return .Err(.InvalidSignature);
+    }
+    if em_buf[em_len - 1] != 0xBC_u8 or (em_buf[0] & 0x80_u8) != 0_u8 {
+        return .Err(.InvalidSignature);
+    }
+
+    let db_len: usize = em_len - 49;
+    var h_field: [u8; 48] = [0; 48];
+    var h_i: usize = 0;
+    while h_i < 48 {
+        if db_len + h_i < 512 {
+            h_field[h_i] = em_buf[db_len + h_i];
+        }
+        h_i += 1;
+    }
+
+    mgf1_xor_sha384(&h_field, &mut em_buf, db_len);
+    em_buf[0] &= 0x7F_u8;
+
+    let zero_pad_len: usize = em_len - 98;
+    var pad_diff: u8 = 0;
+    var p_i: usize = 0;
+    while p_i < zero_pad_len and p_i < 512 {
+        pad_diff |= em_buf[p_i];
+        p_i += 1;
+    }
+    if zero_pad_len < 512 {
+        pad_diff |= em_buf[zero_pad_len] ^ 0x01_u8;
+    }
+    if pad_diff != 0_u8 {
+        return .Err(.InvalidSignature);
+    }
+
+    let m_hash: [u8; 48] = sha512.hash_384(msg);
+    let salt_off: usize = zero_pad_len + 1;
+    var hasher = sha512.Hasher384.new();
+    hasher.update(&[0_u8; 8]);
+    hasher.update(&m_hash);
+    if salt_off + 48 <= 512 {
+        hasher.update(em_buf[salt_off..salt_off + 48]);
+    }
+    let h_prime: [u8; 48] = hasher.finalize();
+    if not constant_time_eq(&h_prime, &h_field) {
+        return .Err(.InvalidSignature);
+    }
+    .Ok(())
+}
+
+/| Verifies CA-only RSA-PKCS#1 v1.5-SHA256 via full deterministic `EM` `constant_time_eq` (`0` Bleichenbacher parsing).
+pub(pkg) fn verify_rsa_pkcs1_v15_sha256_ca_only(
+    n_be: &[u8],
+    e_be: &[u8],
+    msg: &[u8],
+    sig: &[u8],
+    /,
+): unit!CryptoError {
+    var actual_em: [u8; 512] = [0; 512];
+    let mod_len: usize = rsa_public_op(n_be, e_be, sig, &mut actual_em)?;
+    if mod_len < 62 or mod_len > 512 {
+        return .Err(.InvalidSignature);
+    }
+
+    let digest: [u8; 32] = sha256.hash(msg);
+    let ps_len: usize = mod_len - 54;
+    var expected_em: [u8; 512] = [0; 512];
+    expected_em[0] = 0x00_u8;
+    expected_em[1] = 0x01_u8;
+    var p_i: usize = 0;
+    while p_i < ps_len {
+        if 2 + p_i < 512 {
+            expected_em[2 + p_i] = 0xFF_u8;
+        }
+        p_i += 1;
+    }
+    let sep_idx: usize = 2 + ps_len;
+    if sep_idx < 512 {
+        expected_em[sep_idx] = 0x00_u8;
+    }
+    var d_i: usize = 0;
+    while d_i < 19 {
+        if sep_idx + 1 + d_i < 512 {
+            expected_em[sep_idx + 1 + d_i] = PKCS1_SHA256_DER_PREFIX[d_i];
+        }
+        d_i += 1;
+    }
+    var h_i: usize = 0;
+    while h_i < 32 {
+        if sep_idx + 20 + h_i < 512 {
+            expected_em[sep_idx + 20 + h_i] = digest[h_i];
+        }
+        h_i += 1;
+    }
+
+    if not constant_time_eq(actual_em[0..mod_len], expected_em[0..mod_len]) {
+        return .Err(.InvalidSignature);
+    }
+    .Ok(())
+}
+
+/| Verifies CA-only RSA-PKCS#1 v1.5-SHA384 via full deterministic `EM` `constant_time_eq` (`0` Bleichenbacher parsing).
+pub(pkg) fn verify_rsa_pkcs1_v15_sha384_ca_only(
+    n_be: &[u8],
+    e_be: &[u8],
+    msg: &[u8],
+    sig: &[u8],
+    /,
+): unit!CryptoError {
+    var actual_em: [u8; 512] = [0; 512];
+    let mod_len: usize = rsa_public_op(n_be, e_be, sig, &mut actual_em)?;
+    if mod_len < 78 or mod_len > 512 {
+        return .Err(.InvalidSignature);
+    }
+
+    let digest: [u8; 48] = sha512.hash_384(msg);
+    let ps_len: usize = mod_len - 70;
+    var expected_em: [u8; 512] = [0; 512];
+    expected_em[0] = 0x00_u8;
+    expected_em[1] = 0x01_u8;
+    var p_i: usize = 0;
+    while p_i < ps_len {
+        if 2 + p_i < 512 {
+            expected_em[2 + p_i] = 0xFF_u8;
+        }
+        p_i += 1;
+    }
+    let sep_idx: usize = 2 + ps_len;
+    if sep_idx < 512 {
+        expected_em[sep_idx] = 0x00_u8;
+    }
+    var d_i: usize = 0;
+    while d_i < 19 {
+        if sep_idx + 1 + d_i < 512 {
+            expected_em[sep_idx + 1 + d_i] = PKCS1_SHA384_DER_PREFIX[d_i];
+        }
+        d_i += 1;
+    }
+    var h_i: usize = 0;
+    while h_i < 48 {
+        if sep_idx + 20 + h_i < 512 {
+            expected_em[sep_idx + 20 + h_i] = digest[h_i];
+        }
+        h_i += 1;
+    }
+
+    if not constant_time_eq(actual_em[0..mod_len], expected_em[0..mod_len]) {
+        return .Err(.InvalidSignature);
+    }
+    .Ok(())
+}

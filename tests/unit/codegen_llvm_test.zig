@@ -10,7 +10,7 @@
 //!   `zst_err`, and `PackedOk`).
 //! - MVS `noalias` parameter attributes + function-entry hoisted `@llvm.experimental.noalias.scope.decl`
 //!   (`DR-09` §4.1 – never inside loop blocks!).
-//! - Pentagon `!range` + `!noundef`, `@llvm.assume` `"nonnull"`/`"align"`, `#soa` + `@must_vectorize`
+//! - Pentagon `!range` + `!noundef`, `@llvm.assume` `"nonnull"`/`"align"`, `@soa` + `@must_vectorize`
 //!   `!llvm.access.group` & `!llvm.loop`, `<4 x i32>` SIMD intrinsics, `--dev` GOT, cross-target
 //!   object compilation (`x86_64-linux`, `aarch64-macos`, `wasm32-wasi`), native host execution
 //!   parity against Tier A & `MirVm`, and `--fuzz` `SanitizerCoverage` edge-hit verification.
@@ -165,23 +165,23 @@ test "test_codegen_llvm_determinism_swifterror_mvs_hoist_pentagon_and_7_targets"
         \\    pub px: f32,
         \\    pub py: f32,
         \\}
-        \\pub fn fallible_tag56(code: i32) -> i64!i32 {
+        \\pub fn fallible_tag56(code: i32): i64!i32 {
         \\    if code <= 0 {
         \\        return .Err(0);
         \\    }
         \\    return .Ok((code as i64) * 10);
         \\}
-        \\pub fn fallible_zst(flag: bool) -> i32!unit {
+        \\pub fn fallible_zst(flag: bool): i32!unit {
         \\    if not flag {
         \\        return .Err(());
         \\    }
         \\    return .Ok(77);
         \\}
         \\pub fn mvs_soa_kernel(
-        \\    dst_pts: &mut #soa [Particle; 8],
+        \\    dst_pts: &mut @soa [Particle; 8],
         \\    aux_sum: &mut i32,
         \\    scale_vec: [i32; 4]
-        \\) -> i32 {
+        \\): i32 {
         \\    var idx: usize = 0;
         \\    @must_vectorize
         \\    @vectorize_width(4)
@@ -194,7 +194,7 @@ test "test_codegen_llvm_determinism_swifterror_mvs_hoist_pentagon_and_7_targets"
         \\    aux_sum.* = aux_sum.* + red;
         \\    return aux_sum.*;
         \\}
-        \\pub fn multi_arm_switch(tag_v: i32) -> i32 {
+        \\pub fn multi_arm_switch(tag_v: i32): i32 {
         \\    var bonus: i32 = 1;
         \\    match tag_v {
         \\        1 => { bonus = 10; },
@@ -283,7 +283,7 @@ test "test_codegen_llvm_determinism_swifterror_mvs_hoist_pentagon_and_7_targets"
             countSubstrings(kernel_ir[bb1_pos..], "@llvm.experimental.noalias.scope.decl"),
         );
 
-        // [4] `#soa` + `@must_vectorize` + `@vectorize_width(4)` + `<4 x i32>` SIMD intrinsics:
+        // [4] `@soa` + `@must_vectorize` + `@vectorize_width(4)` + `<4 x i32>` SIMD intrinsics:
         try std.testing.expect(std.mem.indexOf(u8, kernel_ir, "!llvm.access.group !") != null);
         try std.testing.expect(std.mem.indexOf(u8, kernel_ir, "!llvm.loop !") != null);
         try std.testing.expect(
@@ -300,7 +300,7 @@ test "test_codegen_llvm_determinism_swifterror_mvs_hoist_pentagon_and_7_targets"
 
     // [5] Verify Pentagon `!range` + `!noundef`, full-domain `!range` suppression, and `@llvm.assume`:
     const pentagon_src =
-        \\pub fn load_bounded(ptr_ref: &i32) -> i32 {
+        \\pub fn load_bounded(ptr_ref: &i32): i32 {
         \\    let copied_ptr: &i32 = ptr_ref;
         \\    let loaded_v = copied_ptr.*;
         \\    return loaded_v + 1;
@@ -384,13 +384,13 @@ test "test_codegen_llvm_determinism_swifterror_mvs_hoist_pentagon_and_7_targets"
 
 test "test_codegen_llvm_cross_target_object_verifier_linux_macos_wasm" {
     const cross_src =
-        \\pub fn checked_err(val: i32) -> i32!i32 {
+        \\pub fn checked_err(val: i32): i32!i32 {
         \\    if val == 0 {
         \\        return .Err(0);
         \\    }
         \\    return .Ok(val * 2);
         \\}
-        \\pub fn run_cross(x_in: i32) -> i32 {
+        \\pub fn run_cross(x_in: i32): i32 {
         \\    let res = checked_err(x_in);
         \\    return match res {
         \\        .Ok(val_ok) => val_ok,
@@ -460,23 +460,23 @@ test "test_codegen_llvm_native_release_execution_and_fuzz_sancov_edge_hits" {
         \\        @drop_trace(self.tag);
         \\    }
         \\}
-        \\pub fn step_tag56(code: i32) -> i32!i32 {
+        \\pub fn step_tag56(code: i32): i32!i32 {
         \\    if code == 0 {
         \\        return .Err(0);
         \\    }
         \\    return .Ok(code * 4);
         \\}
-        \\pub fn step_zst(ok_flag: bool) -> i32!unit {
+        \\pub fn step_zst(ok_flag: bool): i32!unit {
         \\    if not ok_flag {
         \\        return .Err(());
         \\    }
         \\    return .Ok(9);
         \\}
-        \\pub fn chain_swifterror(val: i32) -> i32!i32 {
+        \\pub fn chain_swifterror(val: i32): i32!i32 {
         \\    let first = step_tag56(val)?;
         \\    return .Ok(first + 3);
         \\}
-        \\pub fn swap_loop(iters: i32) -> i32 {
+        \\pub fn swap_loop(iters: i32): i32 {
         \\    var a_val: i32 = 2;
         \\    var b_val: i32 = 3;
         \\    var idx: i32 = 0;
@@ -491,7 +491,7 @@ test "test_codegen_llvm_native_release_execution_and_fuzz_sancov_edge_hits" {
         \\pub fn add_to_slot(target_slot: &mut i32, amount: i32) {
         \\    target_slot.* = target_slot.* + amount;
         \\}
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    // [1] `zero_pad: true` `0x00` verification:
         \\    let z_item = ZeroPadItem { marker: 5, wide: 777 };
         \\    let raw_b: &[u8] = z_item.as_bytes();
@@ -537,8 +537,8 @@ test "test_codegen_llvm_native_release_execution_and_fuzz_sancov_edge_hits" {
         \\        .Ok(z_ok) => { total = total + z_ok; },
         \\        .Err(_) => @trap(),
         \\    }
-        \\    // [4] `#soa` + `@must_vectorize` + MVS `&mut` + `<4 x i32>` SIMD + atomics:
-        \\    var soa_buf: #soa [Particle; 4] = @default_init[#soa [Particle; 4]]();
+        \\    // [4] `@soa` + `@must_vectorize` + MVS `&mut` + `<4 x i32>` SIMD + atomics:
+        \\    var soa_buf: @soa [Particle; 4] = @default_init[@soa [Particle; 4]]();
         \\    soa_buf[0].vx = 1;
         \\    soa_buf[0].vy = 2;
         \\    soa_buf[1].vx = 3;
@@ -667,7 +667,7 @@ test "test_codegen_llvm_native_release_execution_and_fuzz_sancov_edge_hits" {
 
     // Compile and execute Tier B `--fuzz` (`SanitizerCoverage` + Windows COFF `.SCOV$*` shim):
     const fuzz_src =
-        \\pub fn classify_byte(input_b: u8) -> i32 {
+        \\pub fn classify_byte(input_b: u8): i32 {
         \\    if input_b == 65 {
         \\        return 10;
         \\    } else if input_b > 100 {
@@ -675,7 +675,7 @@ test "test_codegen_llvm_native_release_execution_and_fuzz_sancov_edge_hits" {
         \\    }
         \\    return 3;
         \\}
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let opt_a: str? = .Some("");
         \\    let opt_b: str? = .None;
         \\    let opt_c: str? = .Some("");
@@ -743,17 +743,17 @@ test "test_regression_codegen_llvm_wasi_import_module_extern_dedup_and_quoted_id
         \\}
         \\@extern("C")
         \\@link(name: "fd_write")
-        \\pub fn wasi_fd_write_a(fd: i32, iovs: *u8, iovs_len: usize, nwritten: *usize) -> u16;
+        \\pub fn wasi_fd_write_a(fd: i32, iovs: *u8, iovs_len: usize, nwritten: *usize): u16;
         \\@extern("C")
         \\@link(name: "fd_write")
-        \\pub fn wasi_fd_write_b(fd: i32, iovs: *u8, iovs_len: usize, nwritten: *usize) -> u16;
+        \\pub fn wasi_fd_write_b(fd: i32, iovs: *u8, iovs_len: usize, nwritten: *usize): u16;
         \\@extern("C")
         \\@link(name: "proc_exit")
-        \\pub fn wasi_proc_exit_a(code: i32) -> never;
+        \\pub fn wasi_proc_exit_a(code: i32): never;
         \\@extern("C")
         \\@link(name: "custom$sym-name")
-        \\pub fn ext_dollar_hyphen(val: i32) -> i32;
-        \\pub fn invoke_wasi_and_quoted(x_in: i32) -> i32 {
+        \\pub fn ext_dollar_hyphen(val: i32): i32;
+        \\pub fn invoke_wasi_and_quoted(x_in: i32): i32 {
         \\    if x_in == -999 {
         \\        unsafe { wasi_proc_exit_a(1); }
         \\    }
@@ -815,13 +815,13 @@ test "test_regression_codegen_llvm_wasi_import_module_extern_dedup_and_quoted_id
 
 test "test_regression_codegen_llvm_tls_80b_40b_context_and_wasm32_rng_seed_rv2_crit05_high04" {
     const ctx_wasm_src =
-        \\pub fn read_ctx_snapshot_seed() -> u64 {
+        \\pub fn read_ctx_snapshot_seed(): u64 {
         \\    let snap_ctx = context;
         \\    let fp = context.cancel_token.flag_ptr;
         \\    let tok_v: u64 = if fp.is_null() => 0_u64 else unsafe { fp.* };
         \\    return snap_ctx.rng_seed + tok_v;
         \\}
-        \\pub fn run_scoped_ctx() -> u64 {
+        \\pub fn run_scoped_ctx(): u64 {
         \\    let scoped_flag: u64 = 42;
         \\    let scoped_tok = CancelToken { flag_ptr: &raw scoped_flag };
         \\    return with context.cancel_token = scoped_tok {
@@ -908,15 +908,15 @@ test "test_dr24_codegen_llvm_transparent_packed_cap_inline_fmt_and_inline_if" {
         \\    pub tail: u16,
         \\}
         \\@export
-        \\pub extern "C" fn dr24_bounce_transparent(in_h: F64Handle) -> F64Handle {
+        \\pub extern "C" fn dr24_bounce_transparent(in_h: F64Handle): F64Handle {
         \\    return in_h;
         \\}
         \\@inline(always)
-        \\pub fn force_word(hdr: &PackedCap16) -> u32 {
+        \\pub fn force_word(hdr: &PackedCap16): u32 {
         \\    return hdr.word;
         \\}
         \\@inline(never)
-        \\pub fn eval_dr24_llvm(seed: i32, opt_bonus: i32?) -> i32 {
+        \\pub fn eval_dr24_llvm(seed: i32, opt_bonus: i32?): i32 {
         \\    let hdr = PackedCap16 { head: 4, word: 0x0102_0304, tail: 8 };
         \\    let pad_bytes: &[u8] = hdr.as_bytes();
         \\    let lit_s: str = "{literal}";

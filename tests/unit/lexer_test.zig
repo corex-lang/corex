@@ -1,9 +1,9 @@
 //! Unit Tests for High-Speed Deterministic Lexer & Trivia Scanner (`tests/unit/lexer_test.zig`)
 //!
-//! Verifies all 121 `TokenKind` variants (`0..120`), all 50 language keywords and 20 primitive types,
+//! Verifies all 123 `TokenKind` variants (`0..122`), all 49 language keywords and 20 primitive types,
 //! all 9 `TriviaKind` classifications across `LF` and `CRLF`, disjoint identifier casing (`W0201`),
 //! numeric literals and suffixes (`E0103`), plain/format/multiline/byte strings and escapes (`W0101`,
-//! `W0119`, `E0101`, `E0102`, `E0113`–`E0118`), resource caps (`E0104`), and CST reconstruction.
+//! `W0119`, `E0101`, `E0102`, `E0113`–`E0118`, `E0257`), resource caps (`E0104`), and CST reconstruction.
 //!
 //! Enforces 100% line and branch coverage of `stage0/src/lexer.zig` with zero memory leaks.
 
@@ -30,13 +30,12 @@ const TransactionalPatcher = corex.TransactionalPatcher;
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Exhaustive table mapping sample `.cx` lexemes to all 120 non-EOF `TokenKind` variants (`0..119`).
+/// Exhaustive table mapping sample `.cx` lexemes to all 122 non-EOF `TokenKind` variants (`0..121`).
 const EXHAUSTIVE_TOKEN_CASES = [_]struct {
     lexeme: []const u8,
     expected: TokenKind,
 }{
     .{ .lexeme = "pub", .expected = .kw_pub },
-    .{ .lexeme = "mod", .expected = .kw_mod },
     .{ .lexeme = "use", .expected = .kw_use },
     .{ .lexeme = "as", .expected = .kw_as },
     .{ .lexeme = "fn", .expected = .kw_fn },
@@ -109,11 +108,8 @@ const EXHAUSTIVE_TOKEN_CASES = [_]struct {
     .{ .lexeme = "..", .expected = .dotdot },
     .{ .lexeme = "..=", .expected = .dotdoteq },
     .{ .lexeme = "...", .expected = .dotdotdot },
-    .{ .lexeme = "->", .expected = .arrow },
     .{ .lexeme = "=>", .expected = .fat_arrow },
-    .{ .lexeme = "|>", .expected = .pipe_gt },
     .{ .lexeme = "@", .expected = .at },
-    .{ .lexeme = "#soa", .expected = .hash_soa },
     .{ .lexeme = "?", .expected = .question },
     .{ .lexeme = "_", .expected = .underscore },
     .{ .lexeme = ":=", .expected = .colon_eq },
@@ -154,10 +150,16 @@ const EXHAUSTIVE_TOKEN_CASES = [_]struct {
     .{ .lexeme = "^=", .expected = .caret_eq },
     .{ .lexeme = "<<=", .expected = .shl_eq },
     .{ .lexeme = ">>=", .expected = .shr_eq },
+    .{ .lexeme = "+%=", .expected = .plus_percent_eq },
+    .{ .lexeme = "-%=", .expected = .minus_percent_eq },
+    .{ .lexeme = "*%=", .expected = .star_percent_eq },
+    .{ .lexeme = "+|=", .expected = .plus_pipe_eq },
+    .{ .lexeme = "-|=", .expected = .minus_pipe_eq },
+    .{ .lexeme = "*|=", .expected = .star_pipe_eq },
     .{ .lexeme = "`", .expected = .invalid_token },
 };
 
-/// Authoritative list of all 20 primitive type keywords that map to `TokenKind.prim_type` (`50`).
+/// Authoritative list of all 20 primitive type keywords that map to `TokenKind.prim_type` (`49`).
 const ALL_20_PRIMITIVE_TYPES = [_][]const u8{
     "i8",   "i16",    "i32",  "i64",  "i128", "isize",
     "u8",   "u16",    "u32",  "u64",  "u128", "usize",
@@ -179,12 +181,12 @@ fn expectLosslessRoundTrip(source: []const u8, token_buffer: *const TokenBuffer)
 
 // ------------------------------------- PUBLIC API --------------------------------------
 
-// ----------------- All 121 TokenKind Variants -----------------
+// ----------------- All 123 TokenKind Variants -----------------
 
-test "test_lexer_all_121_token_kinds_and_20_prim_types_exhaustive" {
-    var seen_variants: [121]bool = @splat(false);
+test "test_lexer_all_123_token_kinds_and_20_prim_types_exhaustive" {
+    var seen_variants: [123]bool = @splat(false);
 
-    // [1] Verify each of the 120 non-EOF token kinds (`0..119`) and final `.eof` (`120`):
+    // [1] Verify each of the 122 non-EOF token kinds (`0..121`) and final `.eof` (`122`):
     for (EXHAUSTIVE_TOKEN_CASES, 0..) |test_case, i| {
         var token_buf = TokenBuffer.init(std.testing.allocator);
         defer token_buf.deinit();
@@ -567,7 +569,7 @@ test "test_lexer_raw_strings_char_literals_and_directives" {
     // [1] Valid raw strings (`r"…"`, `r#"…"#`, `"<newline> … "` multiline) and multi-byte UTF-8 character literals:
     const valid_raw_and_chars =
         "r\"raw \\n {no_interp}\" r#\"inner \" quote\"# r##\"\r\n    multi #\"# line\r\n    str\r\n    \"## " ++
-        "'a' 'é' '─' '𐍈' '\\n' '\\'' '\\x41' '\\u{03B1}' #soa";
+        "'a' 'é' '─' '𐍈' '\\n' '\\'' '\\x41' '\\u{03B1}' @soa";
     var valid_buf = TokenBuffer.init(std.testing.allocator);
     defer valid_buf.deinit();
     var valid_sink = DiagnosticSink.init(std.testing.allocator);
@@ -946,7 +948,7 @@ test "test_lexer_dr24_comments_e0118_fmt_strings_w0119_raw_fhash_and_tab_exempti
         "//// Four-slash banner comment\n" ++
         "/| Outer item docstring.\n" ++
         "pub const RAW_WIN: str = r\"a\tb\";\n" ++
-        "pub fn win_path(name: str) -> str = f#\"C:\\\\dir\\\\\"{name}\"\\n\"#;\n";
+        "pub fn win_path(name: str): str => f#\"C:\\\\dir\\\\\"{name}\"\\n\"#;\n";
 
     var ok_buf = TokenBuffer.init(std.testing.allocator);
     defer ok_buf.deinit();
@@ -976,8 +978,8 @@ test "test_lexer_dr24_comments_e0118_fmt_strings_w0119_raw_fhash_and_tab_exempti
 
     // [2] Retired `/* … */`, `/** … */`, `/*! … */`, `///(?![/|#])`, and `//!` emit `E0118` with `SuggestedFix`:
     const retired_comment_cases = [_][]const u8{
-        "/* Block comment */\npub fn ping() -> u32 = 1;\n",
-        "/** Single-line outer block doc */\npub fn ping() -> u32 = 1;\n",
+        "/* Block comment */\npub fn ping(): u32 => 1;\n",
+        "/** Single-line outer block doc */\npub fn ping(): u32 => 1;\n",
         "/*! Inner block module doc */\npub const SEED: u32 = 7;\n",
         "/// Retired three-slash doc\npub const LIMIT: u32 = 16;\n",
         "//! Retired bang module doc\npub const LIMIT: u32 = 16;\n",

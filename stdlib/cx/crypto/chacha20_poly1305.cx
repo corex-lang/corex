@@ -1,0 +1,380 @@
+/# Constant-Time RFC 8439 ChaCha20-Poly1305 Authenticated Encryption (`cx.crypto.chacha20_poly1305`)
+/#
+/# Implements RFC 8439 ChaCha20 stream encryption, Poly1305 one-time authentication, and combined
+/# AEAD `seal_in_place` / `open_in_place` verifying tags prior to decrypting (`STD-03` §2.1.4).
+
+use ../crypto.{CryptoError, constant_time_eq, zeroize};
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| RFC 8439 `"expand 32-byte k"` state header words.
+const CHACHA_CONSTS: [u32; 4] = [
+    0x6170_7865_u32,
+    0x3320_646E_u32,
+    0x7962_2D32_u32,
+    0x6B20_6574_u32,
+];
+
+/| Maximum RFC 8439 §2.8 payload byte length (`(2^32 - 1) * 64 = 274,877,906,880 B`).
+const MAX_PAYLOAD_BYTES: u64 = 274_877_906_880_u64;
+
+// -------------------------------------- INTERNALS --------------------------------------
+/| Rotates 32-bit unsigned `word` left by `bits`.
+fn rotl32(word: u32, bits: u32, /): u32 {
+    (word << (bits & 31_u32)) | (word >> ((32_u32 -% bits) & 31_u32))
+}
+
+/| Executes a single ChaCha20 Quarter-Round on `state[idx_a, idx_b, idx_c, idx_d]`.
+fn quarter_round(
+    state: &mut [u32; 16],
+    idx_a: usize,
+    idx_b: usize,
+    idx_c: usize,
+    idx_d: usize,
+    /,
+) {
+    if idx_a >= 16 or idx_b >= 16 or idx_c >= 16 or idx_d >= 16 {
+        return;
+    }
+    state[idx_a] +%= state[idx_b];
+    state[idx_d] = rotl32(state[idx_d] ^ state[idx_a], 16_u32);
+    state[idx_c] +%= state[idx_d];
+    state[idx_b] = rotl32(state[idx_b] ^ state[idx_c], 12_u32);
+    state[idx_a] +%= state[idx_b];
+    state[idx_d] = rotl32(state[idx_d] ^ state[idx_a], 8_u32);
+    state[idx_c] +%= state[idx_d];
+    state[idx_b] = rotl32(state[idx_b] ^ state[idx_c], 7_u32);
+}
+
+/| Computes one 64-byte ChaCha20 keystream block at 32-bit `counter`.
+fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12], /): [u8; 64] {
+    var init_state: [u32; 16] = [0; 16];
+    init_state[0] = CHACHA_CONSTS[0];
+    init_state[1] = CHACHA_CONSTS[1];
+    init_state[2] = CHACHA_CONSTS[2];
+    init_state[3] = CHACHA_CONSTS[3];
+    var k_i: usize = 0;
+    while k_i < 8 {
+        let b0: usize = k_i *% 4;
+        let b1: usize = b0 +% 1;
+        let b2: usize = b0 +% 2;
+        let b3: usize = b0 +% 3;
+        let dst_w: usize = 4 +% k_i;
+        if b0 < 32 and b1 < 32 and b2 < 32 and b3 < 32 and dst_w < 16 {
+            init_state[dst_w] = @from_le_bytes[u32]([key[b0], key[b1], key[b2], key[b3]]);
+        }
+        k_i +%= 1;
+    }
+    init_state[12] = counter;
+    init_state[13] = @from_le_bytes[u32]([nonce[0], nonce[1], nonce[2], nonce[3]]);
+    init_state[14] = @from_le_bytes[u32]([nonce[4], nonce[5], nonce[6], nonce[7]]);
+    init_state[15] = @from_le_bytes[u32]([nonce[8], nonce[9], nonce[10], nonce[11]]);
+
+    var work: [u32; 16] = init_state;
+    var r_i: usize = 0;
+    while r_i < 10 {
+        quarter_round(&mut work, 0, 4, 8, 12);
+        quarter_round(&mut work, 1, 5, 9, 13);
+        quarter_round(&mut work, 2, 6, 10, 14);
+        quarter_round(&mut work, 3, 7, 11, 15);
+        quarter_round(&mut work, 0, 5, 10, 15);
+        quarter_round(&mut work, 1, 6, 11, 12);
+        quarter_round(&mut work, 2, 7, 8, 13);
+        quarter_round(&mut work, 3, 4, 9, 14);
+        r_i +%= 1;
+    }
+
+    var out: [u8; 64] = [0; 64];
+    var w_i: usize = 0;
+    while w_i < 16 {
+        let sum_le: [u8; 4] = @to_le_bytes(work[w_i] +% init_state[w_i]);
+        let b0: usize = w_i *% 4;
+        let b1: usize = b0 +% 1;
+        let b2: usize = b0 +% 2;
+        let b3: usize = b0 +% 3;
+        if b0 < 64 and b1 < 64 and b2 < 64 and b3 < 64 {
+            out[b0] = sum_le[0];
+            out[b1] = sum_le[1];
+            out[b2] = sum_le[2];
+            out[b3] = sum_le[3];
+        }
+        w_i +%= 1;
+    }
+    out
+}
+
+/| XORs `buf` in place with ChaCha20 keystream starting at `counter = 1`.
+fn xor_keystream(key: &[u8; 32], nonce: &[u8; 12], buf: &mut [u8], /) {
+    var offset: usize = 0;
+    var counter: u32 = 1;
+    while offset < buf.len() {
+        var ks_block: [u8; 64] = chacha20_block(key, counter, nonce);
+        let rem: usize = buf.len() -% offset;
+        let take: usize = if rem > 64 => 64 else rem;
+        var i: usize = 0;
+        while i < take and i < 64 {
+            let dst_idx: usize = offset +% i;
+            if dst_idx < buf.len() {
+                buf[dst_idx] ^= ks_block[i];
+            }
+            i +%= 1;
+        }
+        zeroize(&mut ks_block);
+        offset +%= take;
+        if counter == u32.MAX {
+            break;
+        }
+        counter +%= 1_u32;
+    }
+}
+
+/| Absorbs one 16-byte block (with `hibit = 1 << 24` on limb 4) into 5x26-bit Poly1305 state `acc`.
+fn poly1305_block(acc: &mut [u64; 5], r_limbs: &[u64; 5], s_5r: &[u64; 4], block: &[u8; 16], /) {
+    let t0: u32 = @from_le_bytes[u32]([block[0], block[1], block[2], block[3]]);
+    let t1: u32 = @from_le_bytes[u32]([block[4], block[5], block[6], block[7]]);
+    let t2: u32 = @from_le_bytes[u32]([block[8], block[9], block[10], block[11]]);
+    let t3: u32 = @from_le_bytes[u32]([block[12], block[13], block[14], block[15]]);
+
+    acc[0] +%= (t0 & 0x03FF_FFFF_u32) as u64;
+    acc[1] +%= (((t0 >> 26_u32) | (t1 << 6_u32)) & 0x03FF_FFFF_u32) as u64;
+    acc[2] +%= (((t1 >> 20_u32) | (t2 << 12_u32)) & 0x03FF_FFFF_u32) as u64;
+    acc[3] +%= (((t2 >> 14_u32) | (t3 << 18_u32)) & 0x03FF_FFFF_u32) as u64;
+    acc[4] = acc[4] +% ((t3 >> 8_u32) as u64) +% (1_u64 << 24_u64);
+
+    let d0: u64 = (acc[0] *% r_limbs[0])
+        +% (acc[1] *% s_5r[3])
+        +% (acc[2] *% s_5r[2])
+        +% (acc[3] *% s_5r[1])
+        +% (acc[4] *% s_5r[0]);
+    var d1: u64 = (acc[0] *% r_limbs[1])
+        +% (acc[1] *% r_limbs[0])
+        +% (acc[2] *% s_5r[3])
+        +% (acc[3] *% s_5r[2])
+        +% (acc[4] *% s_5r[1]);
+    var d2: u64 = (acc[0] *% r_limbs[2])
+        +% (acc[1] *% r_limbs[1])
+        +% (acc[2] *% r_limbs[0])
+        +% (acc[3] *% s_5r[3])
+        +% (acc[4] *% s_5r[2]);
+    var d3: u64 = (acc[0] *% r_limbs[3])
+        +% (acc[1] *% r_limbs[2])
+        +% (acc[2] *% r_limbs[1])
+        +% (acc[3] *% r_limbs[0])
+        +% (acc[4] *% s_5r[3]);
+    var d4: u64 = (acc[0] *% r_limbs[4])
+        +% (acc[1] *% r_limbs[3])
+        +% (acc[2] *% r_limbs[2])
+        +% (acc[3] *% r_limbs[1])
+        +% (acc[4] *% r_limbs[0]);
+
+    let mask26: u64 = 0x03FF_FFFF;
+    var c_val: u64 = d0 >> 26_u64;
+    acc[0] = d0 & mask26;
+    d1 +%= c_val;
+    c_val = d1 >> 26_u64;
+    acc[1] = d1 & mask26;
+    d2 +%= c_val;
+    c_val = d2 >> 26_u64;
+    acc[2] = d2 & mask26;
+    d3 +%= c_val;
+    c_val = d3 >> 26_u64;
+    acc[3] = d3 & mask26;
+    d4 +%= c_val;
+    c_val = d4 >> 26_u64;
+    acc[4] = d4 & mask26;
+    acc[0] +%= c_val *% 5_u64;
+    c_val = acc[0] >> 26_u64;
+    acc[0] &= mask26;
+    acc[1] +%= c_val;
+}
+
+/| Absorbs arbitrary-length `slice` padded to 16-byte blocks into Poly1305 `acc`.
+fn poly1305_padded_slice(
+    acc: &mut [u64; 5],
+    r_limbs: &[u64; 5],
+    s_5r: &[u64; 4],
+    slice: &[u8],
+    /,
+) {
+    var offset: usize = 0;
+    while offset <= slice.len() and slice.len() -% offset >= 16 {
+        var blk: [u8; 16] = [0; 16];
+        var i: usize = 0;
+        while i < 16 {
+            let src_idx: usize = offset +% i;
+            if src_idx < slice.len() {
+                blk[i] = slice[src_idx];
+            }
+            i +%= 1;
+        }
+        poly1305_block(acc, r_limbs, s_5r, &blk);
+        offset +%= 16;
+    }
+    let rem: usize = if slice.len() >= offset => slice.len() -% offset else 0_usize;
+    if rem > 0 {
+        var tail: [u8; 16] = [0; 16];
+        var j: usize = 0;
+        while j < rem and j < 16 {
+            let src_idx: usize = offset +% j;
+            if src_idx < slice.len() {
+                tail[j] = slice[src_idx];
+            }
+            j +%= 1;
+        }
+        poly1305_block(acc, r_limbs, s_5r, &tail);
+    }
+}
+
+/| Computes the 16-byte RFC 8439 §2.8 AEAD Poly1305 tag over `(aad, ciphertext)`.
+fn compute_aead_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8], /): [u8; 16] {
+    var otk_block: [u8; 64] = chacha20_block(key, 0_u32, nonce);
+    let t0: u32 = @from_le_bytes[u32]([otk_block[0], otk_block[1], otk_block[2], otk_block[3]]);
+    let t1: u32 = @from_le_bytes[u32]([otk_block[4], otk_block[5], otk_block[6], otk_block[7]]);
+    let t2: u32 = @from_le_bytes[u32]([otk_block[8], otk_block[9], otk_block[10], otk_block[11]]);
+    let t3: u32 = @from_le_bytes[u32](
+        [otk_block[12], otk_block[13], otk_block[14], otk_block[15]],
+    );
+
+    let r0 = (t0 & 0x03FF_FFFF_u32) as u64;
+    let r1 = (((t0 >> 26_u32) | (t1 << 6_u32)) & 0x03FF_FF03_u32) as u64;
+    let r2 = (((t1 >> 20_u32) | (t2 << 12_u32)) & 0x03FF_C0FF_u32) as u64;
+    let r3 = (((t2 >> 14_u32) | (t3 << 18_u32)) & 0x03F0_3FFF_u32) as u64;
+    let r4 = ((t3 >> 8_u32) & 0x000F_FFFF_u32) as u64;
+    let r_limbs: [u64; 5] = [r0, r1, r2, r3, r4];
+    let s_5r: [u64; 4] = [r1 *% 5_u64, r2 *% 5_u64, r3 *% 5_u64, r4 *% 5_u64];
+
+    var acc: [u64; 5] = [0; 5];
+    poly1305_padded_slice(&mut acc, &r_limbs, &s_5r, aad);
+    poly1305_padded_slice(&mut acc, &r_limbs, &s_5r, ciphertext);
+
+    var lens_blk: [u8; 16] = [0; 16];
+    let aad_le: [u8; 8] = @to_le_bytes(aad.len() as u64);
+    let ct_le: [u8; 8] = @to_le_bytes(ciphertext.len() as u64);
+    var l_i: usize = 0;
+    while l_i < 8 {
+        lens_blk[l_i] = aad_le[l_i];
+        let hi_dst: usize = 8 +% l_i;
+        if hi_dst < 16 {
+            lens_blk[hi_dst] = ct_le[l_i];
+        }
+        l_i +%= 1;
+    }
+    poly1305_block(&mut acc, &r_limbs, &s_5r, &lens_blk);
+
+    let mask26: u64 = 0x03FF_FFFF;
+    var c_val: u64 = acc[1] >> 26_u64;
+    acc[1] &= mask26;
+    acc[2] +%= c_val;
+    c_val = acc[2] >> 26_u64;
+    acc[2] &= mask26;
+    acc[3] +%= c_val;
+    c_val = acc[3] >> 26_u64;
+    acc[3] &= mask26;
+    acc[4] +%= c_val;
+    c_val = acc[4] >> 26_u64;
+    acc[4] &= mask26;
+    acc[0] +%= c_val *% 5_u64;
+    c_val = acc[0] >> 26_u64;
+    acc[0] &= mask26;
+    acc[1] +%= c_val;
+
+    var g0: u64 = acc[0] +% 5_u64;
+    c_val = g0 >> 26_u64;
+    g0 &= mask26;
+    var g1: u64 = acc[1] +% c_val;
+    c_val = g1 >> 26_u64;
+    g1 &= mask26;
+    var g2: u64 = acc[2] +% c_val;
+    c_val = g2 >> 26_u64;
+    g2 &= mask26;
+    var g3: u64 = acc[3] +% c_val;
+    c_val = g3 >> 26_u64;
+    g3 &= mask26;
+    let g4: u64 = (acc[4] +% c_val) -% (1_u64 << 26_u64);
+
+    let keep_acc_mask: u64 = (g4 >> 63_u64) -% 1_u64;
+    let h0: u64 = (acc[0] & (~keep_acc_mask)) | (g0 & keep_acc_mask);
+    let h1: u64 = (acc[1] & (~keep_acc_mask)) | (g1 & keep_acc_mask);
+    let h2: u64 = (acc[2] & (~keep_acc_mask)) | (g2 & keep_acc_mask);
+    let h3: u64 = (acc[3] & (~keep_acc_mask)) | (g3 & keep_acc_mask);
+    let h4: u64 = (acc[4] & (~keep_acc_mask)) | (g4 & keep_acc_mask);
+
+    let w0: u64 = (h0 | (h1 << 26_u64)) & 0xFFFF_FFFF_u64;
+    let w1: u64 = ((h1 >> 6_u64) | (h2 << 20_u64)) & 0xFFFF_FFFF_u64;
+    let w2: u64 = ((h2 >> 12_u64) | (h3 << 14_u64)) & 0xFFFF_FFFF_u64;
+    let w3: u64 = ((h3 >> 18_u64) | (h4 << 8_u64)) & 0xFFFF_FFFF_u64;
+
+    let pad0 = @from_le_bytes[u32](
+        [otk_block[16], otk_block[17], otk_block[18], otk_block[19]],
+    ) as u64;
+    let pad1 = @from_le_bytes[u32](
+        [otk_block[20], otk_block[21], otk_block[22], otk_block[23]],
+    ) as u64;
+    let pad2 = @from_le_bytes[u32](
+        [otk_block[24], otk_block[25], otk_block[26], otk_block[27]],
+    ) as u64;
+    let pad3 = @from_le_bytes[u32](
+        [otk_block[28], otk_block[29], otk_block[30], otk_block[31]],
+    ) as u64;
+    zeroize(&mut otk_block);
+
+    let f0: u64 = w0 +% pad0;
+    let f1: u64 = w1 +% pad1 +% (f0 >> 32_u64);
+    let f2: u64 = w2 +% pad2 +% (f1 >> 32_u64);
+    let f3: u64 = w3 +% pad3 +% (f2 >> 32_u64);
+
+    let b0: [u8; 4] = @to_le_bytes(f0 as u32);
+    let b1: [u8; 4] = @to_le_bytes(f1 as u32);
+    let b2: [u8; 4] = @to_le_bytes(f2 as u32);
+    let b3: [u8; 4] = @to_le_bytes(f3 as u32);
+    [
+        b0[0],
+        b0[1],
+        b0[2],
+        b0[3],
+        b1[0],
+        b1[1],
+        b1[2],
+        b1[3],
+        b2[0],
+        b2[1],
+        b2[2],
+        b2[3],
+        b3[0],
+        b3[1],
+        b3[2],
+        b3[3],
+    ]
+}
+
+// ------------------------------------- PUBLIC API --------------------------------------
+/| Encrypts `buf` in place under `(key, nonce, aad)` and returns the 16-byte Poly1305 tag.
+@no_alloc @no_panic @no_block
+pub fn seal_in_place(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], /): [u8; 16] {
+    debug_assert(
+        (buf.len() as u64) <= MAX_PAYLOAD_BYTES,
+        "chacha20_poly1305.seal_in_place payload exceeds RFC 8439 counter limit",
+    );
+    xor_keystream(key, nonce, buf);
+    compute_aead_tag(key, nonce, aad, buf)
+}
+
+/| Verifies `tag` in constant time BEFORE decrypting `buf` in place (never mutates `buf` on error).
+@no_alloc @no_panic @no_block
+pub fn open_in_place(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    buf: &mut [u8],
+    tag: &[u8; 16],
+    /,
+): unit!CryptoError {
+    if (buf.len() as u64) > MAX_PAYLOAD_BYTES {
+        return .Err(.OutputTooLong);
+    }
+    let expected_tag: [u8; 16] = compute_aead_tag(key, nonce, aad, buf);
+    if not constant_time_eq(&expected_tag, tag) {
+        return .Err(.AuthenticationFailed);
+    }
+    xor_keystream(key, nonce, buf);
+    .Ok(())
+}

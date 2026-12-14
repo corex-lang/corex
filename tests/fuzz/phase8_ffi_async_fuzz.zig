@@ -200,21 +200,21 @@ fn buildRandomAsyncCxProgram(allocator: std.mem.Allocator, rng: std.Random) ![]u
     return std.fmt.allocPrint(
         allocator,
         "/# Generated Phase 8 Async Coroutine & Nursery Differential Fuzz Program\n\n" ++
-            "fn make_tok(flag_ref: &u64) -> CancelToken {{\n" ++
+            "fn make_tok(flag_ref: &u64): CancelToken {{\n" ++
             "    CancelToken {{ flag_ptr: &raw (flag_ref.*) }}\n" ++
             "}}\n\n" ++
-            "fn read_tok_val(tok: CancelToken) -> i32 {{\n" ++
+            "fn read_tok_val(tok: CancelToken): i32 {{\n" ++
             "    let fp = tok.flag_ptr;\n" ++
             "    if fp.is_null() {{ return 0; }}\n" ++
             "    unsafe {{ fp.* as i32 }}\n" ++
             "}}\n\n" ++
-            "pub async fn pinned_accum(slot: &mut i32, first_add: i32, second_add: i32) -> i32 {{\n" ++
-            "    slot.* = slot.* +% first_add;\n" ++
+            "pub async fn pinned_accum(slot: &mut i32, first_add: i32, second_add: i32): i32 {{\n" ++
+            "    slot.* +%= first_add;\n" ++
             "    cx.async.yield_now().await;\n" ++
-            "    slot.* = slot.* +% second_add;\n" ++
+            "    slot.* +%= second_add;\n" ++
             "    slot.*\n" ++
             "}}\n\n" ++
-            "pub async fn run_async_fuzz_kernel() -> i32 {{\n" ++
+            "pub async fn run_async_fuzz_kernel(): i32 {{\n" ++
             "    var local_state: i32 = {d};\n" ++
             "    let after_pin: i32 = pinned_accum(&mut local_state, {d}, {d}).await;\n" ++
             "    let nursery_sum: i32 = cx.async.task_group(|grp| {{\n" ++
@@ -248,7 +248,7 @@ fn buildRandomAsyncCxProgram(allocator: std.mem.Allocator, rng: std.Random) ![]u
             "    }}).await;\n" ++
             "    return (local_state +% after_pin +% nursery_sum) & 127;\n" ++
             "}}\n\n" ++
-            "pub fn main() -> i32 {{\n" ++
+            "pub fn main(): i32 {{\n" ++
             "    return cx.async.block_on(own run_async_fuzz_kernel());\n" ++
             "}}\n",
         .{

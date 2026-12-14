@@ -18,10 +18,10 @@
   ╰───────
 
 ✗ error[E0237]: inline `if cond => expr` requires an `else expr` branch (`ADR-24D`); use `if cond { … }` for statements without `else`
-  ╭─▸ src/parser/errors.cx:6:32
+  ╭─▸ src/parser/errors.cx:6:31
   │
-6 │ fn bad_if(flag: bool) -> i32 = if flag => 1;
-  │                                ^^^^^^^^^^^^ missing `else <expr>` branch after `=>`
+6 │ fn bad_if(flag: bool): i32 => if flag => 1;
+  │                               ^^^^^^^^^^^^ missing `else <expr>` branch after `=>`
   │
   ╰───────
 

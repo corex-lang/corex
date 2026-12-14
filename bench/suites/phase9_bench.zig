@@ -121,14 +121,14 @@ fn preparePhase9BenchState(allocator: std.mem.Allocator, io: std.Io) !PreparedPh
     var cache = try pkg_cache.PkgCache.init(allocator, corex_home, 4096, 64 * 1024 * 1024);
     errdefer cache.deinit();
 
-    // [1] Publish shared `.cxtree` (`src/root.cx`) in `corex_home` and write 500 sparse-index NDJSON files:
-    const stub_src = "pub fn exported_fn() -> i32 = 42;\n";
+    // [1] Publish shared `.cxtree` (`src/lib.cx`) in `corex_home` and write 500 sparse-index NDJSON files:
+    const stub_src = "pub fn exported_fn(): i32 => 42;\n";
     var stub_b3: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(stub_src, &stub_b3, .{});
     try cache.publishBlob(io, stub_src, stub_b3, null, Span.init(.none, 0, 0));
 
     const shared_entries = [_]pkg_cache.CxTreeInputEntry{
-        .{ .rel_path = "src/root.cx", .file_mode = 0x01, .file_size = stub_src.len, .file_blake3 = stub_b3 },
+        .{ .rel_path = "src/lib.cx", .file_mode = 0x01, .file_size = stub_src.len, .file_blake3 = stub_b3 },
     };
     const shared_tree = try pkg_cache.buildCxTreeBytes(
         allocator,
@@ -263,7 +263,7 @@ fn preparePhase9BenchState(allocator: std.mem.Allocator, io: std.Io) !PreparedPh
         const pkg_entries = [_]pkg_cache.CxTreeInputEntry{
             .{ .rel_path = "corex.toml", .file_mode = 0x01, .file_size = 48, .file_blake3 = stub_b3 },
             .{ .rel_path = "src/helpers.cx", .file_mode = 0x01, .file_size = 128, .file_blake3 = stub_b3 },
-            .{ .rel_path = "src/root.cx", .file_mode = 0x01, .file_size = 256, .file_blake3 = stub_b3 },
+            .{ .rel_path = "src/lib.cx", .file_mode = 0x01, .file_size = 256, .file_blake3 = stub_b3 },
             .{ .rel_path = "src/types.cx", .file_mode = 0x01, .file_size = 96, .file_blake3 = stub_b3 },
         };
         const built = try pkg_cache.buildCxTreeBytes(

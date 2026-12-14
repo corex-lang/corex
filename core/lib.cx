@@ -1,0 +1,18 @@
+/# CoreX Stage-1 Minimal Core Library Root (`core`)
+/#
+/# Exposes foundational freestanding primitives, alignment and MVS slot helpers, lock-free atomics,
+/# portable explicit SIMD vectors, deterministic trap/panic handlers, hot-reload runtime seams,
+/# platform syscall descriptors, C ABI FFI types, and structured async primitives (via `cx.*`).
+/#
+/# All modules inside `core` are strictly typed, heap-allocation-free (`@no_alloc` compatible),
+/# and verified across `MirVm`, Tier A (`-ofmt=c`), and Tier B (`LLVM`).
+
+pub use ./async;
+pub use ./atomic;
+pub use ./ffi;
+pub use ./mem;
+pub use ./panic;
+pub use ./primitives;
+pub use ./runtime;
+pub use ./simd;
+pub use ./sys;

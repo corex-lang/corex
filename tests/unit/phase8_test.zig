@@ -292,7 +292,7 @@ test "test_phase8_eleven_target_cross_compile_headers_archives_coff_def_and_sub_
         "/# Portable Cross-Target Arithmetic Kernel\n" ++
         "@export\n" ++
         "@link(name: \"cx_cross_dot2\")\n" ++
-        "pub fn cross_dot2(lhs_a: i32, lhs_b: i32, rhs_a: i32, rhs_b: i32) -> i32 {\n" ++
+        "pub fn cross_dot2(lhs_a: i32, lhs_b: i32, rhs_a: i32, rhs_b: i32): i32 {\n" ++
         "    return (lhs_a *% rhs_a) +% (lhs_b *% rhs_b);\n" ++
         "}\n";
 
@@ -363,7 +363,7 @@ test "test_phase8_eleven_target_cross_compile_headers_archives_coff_def_and_sub_
     const wasm_src =
         "/# Freestanding WebAssembly Exported Kernel\n" ++
         "@wasm_export(\"cx_wasm_mix\")\n" ++
-        "pub fn cx_wasm_mix(seed_a: u32, seed_b: u32) -> u32 {\n" ++
+        "pub fn cx_wasm_mix(seed_a: u32, seed_b: u32): u32 {\n" ++
         "    return ((seed_a ^ (seed_b << 5)) *% 0x9E37_79B9_u32) +% seed_b;\n" ++
         "}\n";
 
@@ -479,11 +479,11 @@ test "test_phase8_translate_c_c_import_bitfields_and_live_native_c_ffi_roundtrip
     const cx_consumer =
         "const c_api = @c_import(\"proto_bridge.h\");\n" ++
         "pub extern \"C\" {\n" ++
-        "    fn standalone_c_ping(code: i32) -> i32;\n" ++
+        "    fn standalone_c_ping(code: i32): i32;\n" ++
         "    static mut STANDALONE_COUNTER: i32;\n" ++
         "}\n" ++
-        "pub fn inspect_packet_size() -> usize = @size_of[c_api.CBitPacket]();\n" ++
-        "pub fn forward_long(val: cx.ffi.c_long, ch: cx.ffi.c_char) -> cx.ffi.c_long {\n" ++
+        "pub fn inspect_packet_size(): usize => @size_of[c_api.CBitPacket]();\n" ++
+        "pub fn forward_long(val: cx.ffi.c_long, ch: cx.ffi.c_char): cx.ffi.c_long {\n" ++
         "    return unsafe { c_api.c_scale_long(val, ch) };\n" ++
         "}\n";
 
@@ -643,7 +643,7 @@ test "test_phase8_translate_c_c_import_bitfields_and_live_native_c_ffi_roundtrip
         "    pub ptr: *u8,\n" ++
         "}\n\n" ++
         "impl CStr {\n" ++
-        "    pub fn count_bytes(&self) -> usize {\n" ++
+        "    pub fn count_bytes(&self): usize {\n" ++
         "        var len_acc: usize = 0;\n" ++
         "        var cur_ptr: *u8 = self.ptr;\n" ++
         "        unsafe {\n" ++
@@ -657,15 +657,15 @@ test "test_phase8_translate_c_c_import_bitfields_and_live_native_c_ffi_roundtrip
         "}\n\n" ++
         "@export\n" ++
         "@link(name: \"cx_exported_scale_cb\")\n" ++
-        "pub fn exported_scale_cb(raw_val: i32, factor: i32) -> i32 {\n" ++
+        "pub fn exported_scale_cb(raw_val: i32, factor: i32): i32 {\n" ++
         "    return raw_val *% factor;\n" ++
         "}\n\n" ++
         "extern \"C\" {\n" ++
-        "    fn c_transform_pair(input_pair: CPointPair, bias: i32) -> CPointPair;\n" ++
-        "    fn c_variadic_digest(count: i32, ...) -> i32;\n" ++
-        "    fn c_echo_greeting(@null_terminated incoming: *u8) -> *u8;\n" ++
+        "    fn c_transform_pair(input_pair: CPointPair, bias: i32): CPointPair;\n" ++
+        "    fn c_variadic_digest(count: i32, ...): i32;\n" ++
+        "    fn c_echo_greeting(@null_terminated incoming: *u8): *u8;\n" ++
         "}\n\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    let start_pair = CPointPair { x_coord: 5, y_coord: 4 };\n" ++
         "    let out_pair: CPointPair = unsafe { c_transform_pair(start_pair, 3) };\n" ++
         "    let small_delta: i8 = -2;\n" ++
@@ -785,7 +785,7 @@ test "test_phase8_raw_pointer_indexing_provenance_four_tier_parity" {
         "    pub base: i32,\n" ++
         "    pub delta: i32,\n" ++
         "}\n\n" ++
-        "pub fn mutate_and_sum_raw(mut_elems: *mut i32, pairs: *StridePair) -> i32 {\n" ++
+        "pub fn mutate_and_sum_raw(mut_elems: *mut i32, pairs: *StridePair): i32 {\n" ++
         "    unsafe {\n" ++
         "        mut_elems[1] = mut_elems[0] + pairs[1].base;\n" ++
         "        mut_elems[3] += pairs[0].delta;\n" ++
@@ -793,7 +793,7 @@ test "test_phase8_raw_pointer_indexing_provenance_four_tier_parity" {
         "        return tail_ptr[0] + tail_ptr[1] + tail_ptr[2] + pairs[1].delta;\n" ++
         "    }\n" ++
         "}\n\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    var slots: [i32; 4] = [4, 0, 7, 10];\n" ++
         "    let pair_table: [StridePair; 2] = [\n" ++
         "        StridePair { base: 1, delta: 5 },\n" ++
@@ -818,14 +818,14 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
     // [1] Multi-suspend `async fn`, `async { … }`, `FramePinned` `&mut`, `spawn` + `spawn_local`,
     //     shared `&[i32; 4]` concurrent reads, FIFO interleaving, `handle.cancel().await`, & `group.cancel_all()`:
     const nursery_and_cancel_src =
-        "pub async fn bump_across_suspend(slot: &mut i32, delta_a: i32, delta_b: i32) -> i32 {\n" ++
+        "pub async fn bump_across_suspend(slot: &mut i32, delta_a: i32, delta_b: i32): i32 {\n" ++
         "    slot.* += delta_a;\n" ++
         "    cx.async.yield_now().await;\n" ++
         "    slot.* += delta_b;\n" ++
         "    cx.async.yield_now().await;\n" ++
         "    return slot.*;\n" ++
         "}\n\n" ++
-        "pub async fn orchestrate_nursery() -> i32 {\n" ++
+        "pub async fn orchestrate_nursery(): i32 {\n" ++
         "    var pinned_local: i32 = 5;\n" ++
         "    let pinned_res: i32 = bump_across_suspend(&mut pinned_local, 7, 8).await;\n" ++
         "    let inline_block_val: i32 = (async {\n" ++
@@ -874,7 +874,7 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
         "    }).await;\n" ++
         "    return pinned_local + pinned_res + inline_block_val + fanout_sum + cancel_bonus - 24;\n" ++
         "}\n\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    return cx.async.block_on(own orchestrate_nursery());\n" ++
         "}\n";
 
@@ -890,15 +890,15 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
 
     // [2] Fallible `T!E` sibling cancellation LIFO `defer` + scoped `with context.cancel_token` / `context.logger`:
     const fallible_and_ctx_src =
-        "fn make_tok(flag_ref: &u64) -> CancelToken {\n" ++
+        "fn make_tok(flag_ref: &u64): CancelToken {\n" ++
         "    CancelToken { flag_ptr: &raw (flag_ref.*) }\n" ++
         "}\n" ++
-        "fn read_tok_val(tok: CancelToken) -> i32 {\n" ++
+        "fn read_tok_val(tok: CancelToken): i32 {\n" ++
         "    let fp = tok.flag_ptr;\n" ++
         "    if fp.is_null() { return 0; }\n" ++
         "    unsafe { fp.* as i32 }\n" ++
         "}\n" ++
-        "pub async fn fallible_stage(is_err: bool) -> i32!i32 {\n" ++
+        "pub async fn fallible_stage(is_err: bool): i32!i32 {\n" ++
         "    if is_err {\n" ++
         "        return .Err(5);\n" ++
         "    }\n" ++
@@ -909,7 +909,7 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
         "    @drop_trace(399);\n" ++
         "    .Ok(50)\n" ++
         "}\n\n" ++
-        "pub async fn main() -> i32 {\n" ++
+        "pub async fn main(): i32 {\n" ++
         "    let ctx_sum: i32 = cx.async.task_group(|grp| {\n" ++
         "        let task_left = grp.spawn(own async {\n" ++
         "            let flag_a = 10_u64;\n" ++
@@ -964,44 +964,44 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
         "pub struct AlignedBlock64 {\n" ++
         "    pub lanes: [u64; 8],\n" ++
         "}\n\n" ++
-        "pub fn sum_aligned_edges(block_ref: &AlignedBlock64) -> i32 {\n" ++
+        "pub fn sum_aligned_edges(block_ref: &AlignedBlock64): i32 {\n" ++
         "    return (block_ref.lanes[0] + block_ref.lanes[7]) as i32;\n" ++
         "}\n\n" ++
-        "pub async fn probe_aligned_across_yield(seed: u64) -> i32 {\n" ++
+        "pub async fn probe_aligned_across_yield(seed: u64): i32 {\n" ++
         "    let blk = AlignedBlock64 { lanes: [seed; 8] };\n" ++
         "    let blk_ref: &AlignedBlock64 = &blk;\n" ++
         "    cx.async.yield_now().await;\n" ++
         "    return sum_aligned_edges(blk_ref);\n" ++
         "}\n\n" ++
-        "pub async fn format_across_yield(num: u32, tag_str: str) -> i32 {\n" ++
+        "pub async fn format_across_yield(num: u32, tag_str: str): i32 {\n" ++
         "    let fmt_msg: FmtArgs = f\"v={num:04x}:{tag_str}\";\n" ++
         "    cx.async.yield_now().await;\n" ++
         "    let rendered: str = f\"{fmt_msg}\";\n" ++
         "    let _wrote: isize = @sys_write(1, rendered);\n" ++
         "    return rendered.len() as i32;\n" ++
         "}\n\n" ++
-        "pub fn sync_passthrough[T](val: T) -> T {\n" ++
+        "pub fn sync_passthrough[T](val: T): T {\n" ++
         "    return val;\n" ++
         "}\n\n" ++
-        "pub async fn generic_async_size[T](item: T) -> i32 {\n" ++
+        "pub async fn generic_async_size[T](item: T): i32 {\n" ++
         "    let echoed = sync_passthrough(item);\n" ++
         "    _ = echoed;\n" ++
         "    cx.async.yield_now().await;\n" ++
         "    return @size_of[T]() as i32;\n" ++
         "}\n\n" ++
-        "pub async fn unrelated_same_ret(pair: (i64, i64), is_neg: bool) -> i32 {\n" ++
+        "pub async fn unrelated_same_ret(pair: (i64, i64), is_neg: bool): i32 {\n" ++
         "    cx.async.yield_now().await;\n" ++
         "    let pair_sum: i32 = (pair.0 + pair.1) as i32;\n" ++
         "    return if is_neg { -pair_sum } else { pair_sum };\n" ++
         "}\n\n" ++
-        "pub async fn target_indirect_add(delta: i32) -> i32 {\n" ++
+        "pub async fn target_indirect_add(delta: i32): i32 {\n" ++
         "    cx.async.yield_now().await;\n" ++
         "    return delta + 5;\n" ++
         "}\n\n" ++
-        "pub fn invoke_indirect_sync(fp: async fn(i32) -> i32, arg_val: i32) -> i32 {\n" ++
+        "pub fn invoke_indirect_sync(fp: async fn(i32): i32, arg_val: i32): i32 {\n" ++
         "    return cx.async.block_on(own fp(arg_val));\n" ++
         "}\n\n" ++
-        "pub async fn run_aligned_async_suite() -> i32 {\n" ++
+        "pub async fn run_aligned_async_suite(): i32 {\n" ++
         "    let aligned_sum: i32 = probe_aligned_across_yield(4_u64).await;\n" ++
         "    let fmt_len: i32 = format_across_yield(0x2a_u32, \"ok\").await;\n" ++
         "    let gen_a: i32 = generic_async_size(7_u16).await;\n" ++
@@ -1010,7 +1010,7 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
         "    let _keep_live: i32 = unrelated_same_ret((1_i64, 2_i64), false).await;\n" ++
         "    return aligned_sum + fmt_len + gen_a + gen_b + gen_c;\n" ++
         "}\n\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    let suite_val: i32 = cx.async.block_on(own run_aligned_async_suite());\n" ++
         "    let indirect_val: i32 = invoke_indirect_sync(target_indirect_add, 8);\n" ++
         "    return suite_val + indirect_val;\n" ++
@@ -1048,19 +1048,19 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
         try hasCompiledDiagnosticCode(
             allocator,
             "const missing_hdr = @c_import(\"nonexistent_phase8_header_xyz.h\");\n" ++
-                "pub fn use_missing() -> i32 = 0;\n",
+                "pub fn use_missing(): i32 => 0;\n",
             DiagnosticCode.e0009_c_header_translation_failed,
         ),
     );
 
     // [2] `DiagnosticCode.e0308_unterminated_cstr_ffi`; `str.as_ptr()`, `"hello"[0..3].as_ptr()`, and `b"abc".as_ptr()`:
     const e0308_cases = [_][]const u8{
-        "@trusted\nextern \"C\" fn c_puts(@null_terminated msg: *u8) -> i32;\n" ++
-            "pub fn bad_str(input_s: str) -> i32 { return c_puts(input_s.as_ptr()); }\n",
-        "@trusted\nextern \"C\" fn c_puts(@null_terminated msg: *u8) -> i32;\n" ++
-            "pub fn bad_sub() -> i32 { let sub: str = \"hello\"[0..3]; return c_puts(sub.as_ptr()); }\n",
-        "@trusted\nextern \"C\" fn c_puts(@null_terminated msg: *u8) -> i32;\n" ++
-            "pub fn bad_bytes() -> i32 { return c_puts(b\"abc\".as_ptr()); }\n",
+        "@trusted\nextern \"C\" fn c_puts(@null_terminated msg: *u8): i32;\n" ++
+            "pub fn bad_str(input_s: str): i32 { return c_puts(input_s.as_ptr()); }\n",
+        "@trusted\nextern \"C\" fn c_puts(@null_terminated msg: *u8): i32;\n" ++
+            "pub fn bad_sub(): i32 { let sub: str = \"hello\"[0..3]; return c_puts(sub.as_ptr()); }\n",
+        "@trusted\nextern \"C\" fn c_puts(@null_terminated msg: *u8): i32;\n" ++
+            "pub fn bad_bytes(): i32 { return c_puts(b\"abc\".as_ptr()); }\n",
     };
     for (e0308_cases) |src_case| {
         try std.testing.expect(
@@ -1071,7 +1071,7 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
     // [3] `DiagnosticCode.e0309_concurrent_exclusivity_or_escape`; dual `&mut`, parent write before join,
     //     `@thread_local`, `*mut u8`, `@not_send` in `group.spawn`, and `TaskHandle` escaping `task_group`:
     const e0309_cases = [_][]const u8{
-        "pub async fn dual_mut_capture() -> i32 {\n" ++
+        "pub async fn dual_mut_capture(): i32 {\n" ++
             "    var shared_val: i32 = 0;\n" ++
             "    return cx.async.task_group(|grp| {\n" ++
             "        let h_one = grp.spawn(async { shared_val += 1; });\n" ++
@@ -1081,7 +1081,7 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
             "        shared_val\n" ++
             "    }).await;\n" ++
             "}\n",
-        "pub async fn parent_mut_while_unjoined() -> i32 {\n" ++
+        "pub async fn parent_mut_while_unjoined(): i32 {\n" ++
             "    var acc_val: i32 = 1;\n" ++
             "    return cx.async.task_group(|grp| {\n" ++
             "        let child_h = grp.spawn(async { acc_val += 5; });\n" ++
@@ -1091,27 +1091,27 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
             "    }).await;\n" ++
             "}\n",
         "@thread_local\nextern \"C\" static mut TLS_COUNTER: i32;\n" ++
-            "pub async fn bad_tls_spawn() -> i32 {\n" ++
+            "pub async fn bad_tls_spawn(): i32 {\n" ++
             "    return cx.async.task_group(|grp| {\n" ++
             "        let child_h = grp.spawn(own async { unsafe { TLS_COUNTER } });\n" ++
             "        child_h.join().await\n" ++
             "    }).await;\n" ++
             "}\n",
-        "pub async fn bad_raw_ptr_spawn(raw_buf: *mut u8) -> usize {\n" ++
+        "pub async fn bad_raw_ptr_spawn(raw_buf: *mut u8): usize {\n" ++
             "    return cx.async.task_group(|grp| {\n" ++
             "        let child_h = grp.spawn(own async { raw_buf as usize });\n" ++
             "        child_h.join().await\n" ++
             "    }).await;\n" ++
             "}\n",
         "@not_send\npub struct ThreadAffine { pub code: i32 }\n" ++
-            "pub async fn bad_not_send_spawn() -> i32 {\n" ++
+            "pub async fn bad_not_send_spawn(): i32 {\n" ++
             "    let affine_tok = ThreadAffine { code: 9 };\n" ++
             "    return cx.async.task_group(|grp| {\n" ++
             "        let child_h = grp.spawn(own async { affine_tok.code });\n" ++
             "        child_h.join().await\n" ++
             "    }).await;\n" ++
             "}\n",
-        "pub async fn bad_handle_escape() -> i32 {\n" ++
+        "pub async fn bad_handle_escape(): i32 {\n" ++
             "    let leaked_h = cx.async.task_group(|grp| {\n" ++
             "        let child_h = grp.spawn(own async { 7 });\n" ++
             "        child_h\n" ++
@@ -1132,7 +1132,7 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
     // [4] `DiagnosticCode.e0310_mismatched_ffi_deallocator`; freeing `@free_with(c_free_a)` with `c_free_b`:
     const e0310_src =
         "@trusted\nextern \"C\" {\n" ++
-        "    @owned_by_caller\n    @free_with(c_free_a)\n    pub fn c_alloc_a(sz: usize) -> *mut u8;\n" ++
+        "    @owned_by_caller\n    @free_with(c_free_a)\n    pub fn c_alloc_a(sz: usize): *mut u8;\n" ++
         "    pub fn c_free_a(@consumes ptr: *mut u8);\n" ++
         "    pub fn c_free_b(@consumes ptr: *mut u8);\n" ++
         "}\n" ++
@@ -1147,9 +1147,9 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
     // [5] `DiagnosticCode.e0311_unchecked_nullable_ffi_ptr` + positive null-check `@owned_by_caller` discharge:
     const e0311_src =
         "@trusted\nextern \"C\" {\n" ++
-        "    @may_be_null\n    pub fn c_try_grab() -> *mut i32;\n" ++
+        "    @may_be_null\n    pub fn c_try_grab(): *mut i32;\n" ++
         "}\n" ++
-        "pub fn bad_unchecked_deref() -> i32 {\n" ++
+        "pub fn bad_unchecked_deref(): i32 {\n" ++
         "    let maybe_ptr = c_try_grab();\n" ++
         "    return unsafe { maybe_ptr.* };\n" ++
         "}\n";
@@ -1160,7 +1160,7 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
     const positive_null_discharge_src =
         "@trusted\nextern \"C\" {\n" ++
         "    @owned_by_caller\n    @free_with(c_release_buf)\n    @may_be_null\n" ++
-        "    pub fn c_alloc_nullable(sz: usize) -> *mut u8;\n" ++
+        "    pub fn c_alloc_nullable(sz: usize): *mut u8;\n" ++
         "    pub fn c_release_buf(@consumes @may_be_null ptr: *mut u8);\n" ++
         "}\n" ++
         "pub fn valid_null_check_discharge() {\n" ++
@@ -1174,8 +1174,8 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
 
     // [6] `DiagnosticCode.e0312_unproven_ffi_slice_len` + positive Pentagon-proven `if n <= buf.len()`:
     const e0312_src =
-        "@trusted\nextern \"C\" fn c_read(@slice_len(req_len) dst: *u8, req_len: usize) -> i32;\n" ++
-        "pub fn bad_unproven_len(buf: &[u8], n: usize) -> i32 {\n" ++
+        "@trusted\nextern \"C\" fn c_read(@slice_len(req_len) dst: *u8, req_len: usize): i32;\n" ++
+        "pub fn bad_unproven_len(buf: &[u8], n: usize): i32 {\n" ++
         "    return c_read(buf.as_ptr(), n);\n" ++
         "}\n";
     try std.testing.expect(
@@ -1183,8 +1183,8 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
     );
 
     const positive_pentagon_ffi_src =
-        "@trusted\nextern \"C\" fn c_read(@slice_len(req_len) dst: *u8, req_len: usize) -> i32;\n" ++
-        "pub fn proven_bounded_read(buf: &[u8], n: usize) -> i32 {\n" ++
+        "@trusted\nextern \"C\" fn c_read(@slice_len(req_len) dst: *u8, req_len: usize): i32;\n" ++
+        "pub fn proven_bounded_read(buf: &[u8], n: usize): i32 {\n" ++
         "    if n <= buf.len() {\n" ++
         "        return c_read(buf.as_ptr(), n);\n" ++
         "    }\n" ++
@@ -1194,7 +1194,7 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
 
     // [7] `DiagnosticCode.e0317_async_inline_frame_exceeded`; `> 16 KiB` frame across `.await` and mutual recursion:
     const e0317_huge_frame_src =
-        "pub async fn huge_frame_coro() -> u8 {\n" ++
+        "pub async fn huge_frame_coro(): u8 {\n" ++
         "    let jumbo_buf: [u8; 20000] = [1_u8; 20000];\n" ++
         "    cx.async.yield_now().await;\n" ++
         "    return jumbo_buf[0];\n" ++
@@ -1208,11 +1208,11 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
     );
 
     const e0317_mutual_rec_src =
-        "pub async fn mutual_ping(depth: i32) -> i32 {\n" ++
+        "pub async fn mutual_ping(depth: i32): i32 {\n" ++
         "    if depth <= 0 { return 0; }\n" ++
         "    return mutual_pong(depth - 1).await;\n" ++
         "}\n" ++
-        "pub async fn mutual_pong(depth: i32) -> i32 {\n" ++
+        "pub async fn mutual_pong(depth: i32): i32 {\n" ++
         "    return mutual_ping(depth - 1).await;\n" ++
         "}\n";
     try std.testing.expect(
@@ -1225,8 +1225,8 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
 
     // [8] `DiagnosticCode.e0438_await_outside_async_context`; sync `fn` and nested sync closure inside `async fn`:
     const e0438_sync_fn_src =
-        "pub async fn step_one() -> i32 = 1;\n" ++
-        "pub fn bad_sync_await() -> i32 {\n" ++
+        "pub async fn step_one(): i32 => 1;\n" ++
+        "pub fn bad_sync_await(): i32 {\n" ++
         "    return step_one().await;\n" ++
         "}\n";
     try std.testing.expect(
@@ -1238,9 +1238,9 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
     );
 
     const e0438_nested_closure_src =
-        "pub async fn step_two() -> i32 = 2;\n" ++
-        "pub async fn outer_async() -> i32 {\n" ++
-        "    let sync_cb = |offset: i32| -> i32 { return step_two().await + offset; };\n" ++
+        "pub async fn step_two(): i32 => 2;\n" ++
+        "pub async fn outer_async(): i32 {\n" ++
+        "    let sync_cb = |offset: i32|: i32 { return step_two().await + offset; };\n" ++
         "    return sync_cb(1);\n" ++
         "}\n";
     try std.testing.expect(
@@ -1254,7 +1254,7 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
     // [9] Additional Phase 8 safety gates; `E0413` (unawaited `Future`), `E0304` (unjoined `TaskHandle` and
     //     `@linear` live across `.await` without `defer`), and `E0322` (`block_on` inside `@no_block`):
     const e0413_unawaited_fut_src =
-        "pub async fn compute_async() -> i32 = 9;\n" ++
+        "pub async fn compute_async(): i32 => 9;\n" ++
         "pub async fn discard_future() {\n" ++
         "    compute_async();\n" ++
         "}\n";
@@ -1267,7 +1267,7 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
     );
 
     const e0304_unjoined_handle_src =
-        "pub async fn drop_task_handle_unjoined() -> i32 {\n" ++
+        "pub async fn drop_task_handle_unjoined(): i32 {\n" ++
         "    return cx.async.task_group(|grp| {\n" ++
         "        let unjoined_h = grp.spawn(own async { 5 });\n" ++
         "        0\n" ++
@@ -1283,8 +1283,8 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
 
     const e0304_linear_across_await_src =
         "@linear\npub struct LinearPermit { pub token_id: u64 }\n" ++
-        "pub fn consume_permit(permit: own LinearPermit) -> u64 = permit.token_id;\n" ++
-        "pub async fn linear_across_suspend_without_defer() -> u64 {\n" ++
+        "pub fn consume_permit(permit: own LinearPermit): u64 => permit.token_id;\n" ++
+        "pub async fn linear_across_suspend_without_defer(): u64 {\n" ++
         "    let permit = LinearPermit { token_id: 77 };\n" ++
         "    cx.async.yield_now().await;\n" ++
         "    return consume_permit(own permit);\n" ++
@@ -1298,9 +1298,9 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
     );
 
     const e0322_block_on_in_no_block_src =
-        "pub async fn tiny_fut() -> i32 = 3;\n" ++
+        "pub async fn tiny_fut(): i32 => 3;\n" ++
         "@no_block\n" ++
-        "pub fn forbidden_block_on() -> i32 {\n" ++
+        "pub fn forbidden_block_on(): i32 {\n" ++
         "    return cx.async.block_on(own tiny_fut());\n" ++
         "}\n";
     try std.testing.expect(
@@ -1313,7 +1313,7 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
 
     // [10] Raw-pointer element indexing gates; `E0324` outside `unsafe` and `E0425` on `*opaque` / `*mut opaque`:
     const e0324_raw_ptr_index_outside_unsafe_src =
-        "pub fn bad_raw_index(ptr: *i32, idx: usize) -> i32 {\n" ++
+        "pub fn bad_raw_index(ptr: *i32, idx: usize): i32 {\n" ++
         "    return ptr[idx];\n" ++
         "}\n";
     try std.testing.expect(
@@ -1325,7 +1325,7 @@ test "test_phase8_compile_fail_all_eight_diagnostics_and_positive_discharge_proo
     );
 
     const e0425_opaque_ptr_index_cases = [_][]const u8{
-        "pub fn bad_opaque_index(ptr: *opaque) -> u8 {\n" ++
+        "pub fn bad_opaque_index(ptr: *opaque): u8 {\n" ++
             "    return unsafe { ptr[0] };\n" ++
             "}\n",
         "pub fn bad_mut_opaque_index(ptr: *mut opaque) {\n" ++
@@ -1420,7 +1420,7 @@ test "test_phase8_sim_seam_reaper_quarantine_barrier_and_mir_async_liveness_slot
 
     // [2] End-to-end `.cx` -> `MIR` -> `mir_async.prepareAndAnalyzeAsyncModule` sequential buffer coloring:
     const sequential_await_src =
-        "pub async fn sequential_buffers(seed_byte: u8) -> u8 {\n" ++
+        "pub async fn sequential_buffers(seed_byte: u8): u8 {\n" ++
         "    let stage_one: [u8; 512] = [seed_byte; 512];\n" ++
         "    cx.async.yield_now().await;\n" ++
         "    let stage_one_tail: u8 = stage_one[511];\n" ++
@@ -1534,10 +1534,10 @@ test "test_phase8_soundness_abi_c1_through_h6_and_nursery_handle_regressions" {
         "pub struct NestedFloatPair { pub first: FloatBox, pub second: f64 }\n" ++
         "@trusted\n" ++
         "extern \"C\" {\n" ++
-        "    fn cx_test_c_strlen(@null_terminated str_ptr: *u8) -> usize;\n" ++
-        "    fn cx_test_nested_float_abi(pair_in: NestedFloatPair) -> i32;\n" ++
+        "    fn cx_test_c_strlen(@null_terminated str_ptr: *u8): usize;\n" ++
+        "    fn cx_test_nested_float_abi(pair_in: NestedFloatPair): i32;\n" ++
         "}\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    let empty_len: i32 = cx_test_c_strlen(\"\".as_ptr()) as i32;\n" ++
         "    let hello_len: i32 = cx_test_c_strlen(\"hello\".as_ptr()) as i32;\n" ++
         "    let pair_score: i32 = cx_test_nested_float_abi(NestedFloatPair {\n" ++
@@ -1588,7 +1588,7 @@ test "test_phase8_soundness_abi_c1_through_h6_and_nursery_handle_regressions" {
 
     // [2] Structured `TaskHandle` across `.await` (`left.join().await + right.join().await` and `?` sibling cancel):
     const nursery_handles_src =
-        "pub async fn step_result(val: i32, is_failing: bool) -> i32!i32 {\n" ++
+        "pub async fn step_result(val: i32, is_failing: bool): i32!i32 {\n" ++
         "    if not is_failing {\n" ++
         "        defer { @drop_trace(901); }\n" ++
         "        cx.async.yield_now().await;\n" ++
@@ -1596,14 +1596,14 @@ test "test_phase8_soundness_abi_c1_through_h6_and_nursery_handle_regressions" {
         "    }\n" ++
         "    return .Err(val);\n" ++
         "}\n\n" ++
-        "pub async fn try_pair_join() -> i32!i32 {\n" ++
-        "    return cx.async.task_group(|grp| -> i32!i32 {\n" ++
+        "pub async fn try_pair_join(): i32!i32 {\n" ++
+        "    return cx.async.task_group(|grp|: i32!i32 {\n" ++
         "        let h_fail = grp.spawn_local(own step_result(12, true));\n" ++
         "        let h_slow = grp.spawn_local(own step_result(99, false));\n" ++
         "        .Ok(h_fail.join().await? + h_slow.join().await?)\n" ++
         "    }).await;\n" ++
         "}\n\n" ++
-        "pub async fn sum_pair_join() -> i32 {\n" ++
+        "pub async fn sum_pair_join(): i32 {\n" ++
         "    return cx.async.task_group(|grp| {\n" ++
         "        let left_h = grp.spawn_local(own async {\n" ++
         "            cx.async.yield_now().await;\n" ++
@@ -1613,7 +1613,7 @@ test "test_phase8_soundness_abi_c1_through_h6_and_nursery_handle_regressions" {
         "        left_h.join().await + right_h.join().await\n" ++
         "    }).await;\n" ++
         "}\n\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    let ok_sum: i32 = cx.async.block_on(own sum_pair_join());\n" ++
         "    let err_part: i32 = cx.async.block_on(own try_pair_join()) catch |err_code| err_code;\n" ++
         "    return ok_sum + err_part;\n" ++
@@ -1625,12 +1625,12 @@ test "test_phase8_soundness_abi_c1_through_h6_and_nursery_handle_regressions" {
 
     // [3] Freestanding `wasm32-unknown-freestanding` + `async` (`H2`) compiles cleanly in both Tier A and Tier B:
     const wasm_async_src =
-        "pub async fn wasm_step(seed: u32) -> u32 {\n" ++
+        "pub async fn wasm_step(seed: u32): u32 {\n" ++
         "    cx.async.yield_now().await;\n" ++
         "    return seed +% 7_u32;\n" ++
         "}\n" ++
         "@wasm_export(\"cx_wasm_async_run\")\n" ++
-        "pub fn cx_wasm_async_run(seed: u32) -> u32 {\n" ++
+        "pub fn cx_wasm_async_run(seed: u32): u32 {\n" ++
         "    return cx.async.block_on(own wasm_step(seed));\n" ++
         "}\n";
     var wasm_async_db = try CompilerDb.init(allocator);
@@ -1661,8 +1661,8 @@ test "test_phase8_soundness_abi_c1_through_h6_and_nursery_handle_regressions" {
     // [4] Positive `E0311` dereference after `!= 0` check + Negative `C6` (`&mut` clobber -> `E0308`),
     //     `C7` (oversized C bitfield -> `E0009`), and `H6` (`.def` `=` vs `==` symbol directory):
     const positive_e0311_deref_src =
-        "@trusted\nextern \"C\" {\n    @may_be_null\n    pub fn c_try_slot() -> *mut i32;\n}\n" ++
-        "pub fn safe_checked_deref() -> i32 {\n" ++
+        "@trusted\nextern \"C\" {\n    @may_be_null\n    pub fn c_try_slot(): *mut i32;\n}\n" ++
+        "pub fn safe_checked_deref(): i32 {\n" ++
         "    let maybe_ptr = c_try_slot();\n" ++
         "    if maybe_ptr != (0 as *mut i32) {\n" ++
         "        return unsafe { maybe_ptr.* };\n" ++
@@ -1672,9 +1672,9 @@ test "test_phase8_soundness_abi_c1_through_h6_and_nursery_handle_regressions" {
     try expectZeroCompileDiagnostics(allocator, positive_e0311_deref_src);
 
     const clobbered_nul_src =
-        "@trusted\nextern \"C\" fn c_puts(@null_terminated msg: *u8) -> i32;\n" ++
+        "@trusted\nextern \"C\" fn c_puts(@null_terminated msg: *u8): i32;\n" ++
         "fn overwrite_nul(buf: &mut [u8; 4]) { buf[3] = 65; }\n" ++
-        "pub fn bad_clobbered_cstr() -> i32 {\n" ++
+        "pub fn bad_clobbered_cstr(): i32 {\n" ++
         "    var buf: [u8; 4] = [65, 66, 67, 0];\n" ++
         "    overwrite_nul(&mut buf);\n" ++
         "    return c_puts(buf.as_ptr());\n" ++

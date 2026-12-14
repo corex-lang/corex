@@ -1,0 +1,426 @@
+/# Constant-Time Table-Free AES-128-GCM Authenticated Encryption (`cx.crypto.aes128_gcm`)
+/#
+/# Implements NIST SP 800-38D AES-128-GCM authenticated encryption and decryption with zero
+/# S-box table lookups and authenticated-before-plaintext `open_in_place` verification (`STD-03` §2.1.4).
+
+use ../crypto.{CryptoError, constant_time_eq, zeroize};
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| AES-128 key-expansion round constants `Rcon[0..10]`.
+const RCON: [u8; 10] = [
+    0x01_u8, 0x02_u8, 0x04_u8, 0x08_u8, 0x10_u8, 0x20_u8, 0x40_u8, 0x80_u8,
+    0x1B_u8, 0x36_u8,
+];
+
+/| Maximum NIST SP 800-38D §5.2.1.1 payload byte length (`(2^32 - 2) * 16 = 68,719,476,704 B`).
+const MAX_PAYLOAD_BYTES: u64 = 68_719_476_704_u64;
+
+/| Maximum NIST SP 800-38D §5.2.1.1 AAD byte length (`(2^64 - 1) / 8` bytes before bit-length overflow).
+const MAX_AAD_BYTES: u64 = u64.MAX >> 3_u64;
+
+// -------------------------------------- INTERNALS --------------------------------------
+/| Rotates an 8-bit byte left by `bits`.
+fn rotl8(val: u8, bits: u8, /): u8 {
+    (val << (bits & 7_u8)) | (val >> ((8_u8 -% bits) & 7_u8))
+}
+
+/| Constant-time multiplication in `GF(2^8)` modulo `x^8 + x^4 + x^3 + x + 1` (`0x11B`).
+fn gf256_mul(lhs: u8, rhs: u8, /): u8 {
+    var prod: u8 = 0;
+    var cur_a: u8 = lhs;
+    var cur_b: u8 = rhs;
+    var bit_i: usize = 0;
+    while bit_i < 8 {
+        let mask: u8 = 0_u8 -% (cur_b & 1_u8);
+        prod ^= cur_a & mask;
+        let hi_mask: u8 = 0_u8 -% ((cur_a >> 7_u8) & 1_u8);
+        cur_a = (cur_a << 1_u8) ^ (0x1B_u8 & hi_mask);
+        cur_b >>= 1_u8;
+        bit_i +%= 1;
+    }
+    prod
+}
+
+/| Constant-time table-free AES `SubBytes` via Fermat inversion `x^254` + affine `GF(2)` map (`H-03`).
+fn aes_sbox_ct(byte_in: u8, /): u8 {
+    let x2: u8 = gf256_mul(byte_in, byte_in);
+    let x3: u8 = gf256_mul(x2, byte_in);
+    let x6: u8 = gf256_mul(x3, x3);
+    let x7: u8 = gf256_mul(x6, byte_in);
+    let x14: u8 = gf256_mul(x7, x7);
+    let x15: u8 = gf256_mul(x14, byte_in);
+    let x30: u8 = gf256_mul(x15, x15);
+    let x60: u8 = gf256_mul(x30, x30);
+    let x120: u8 = gf256_mul(x60, x60);
+    let x127: u8 = gf256_mul(x120, x7);
+    let inv: u8 = gf256_mul(x127, x127);
+    inv ^ rotl8(inv, 1_u8) ^ rotl8(inv, 2_u8) ^ rotl8(inv, 3_u8) ^ rotl8(inv, 4_u8) ^ 0x63_u8
+}
+
+/| Expands a 16-byte AES-128 key into 11 round keys (`176` bytes) without table lookups.
+fn expand_key_128(key: &[u8; 16], /): [u8; 176] {
+    var round_keys: [u8; 176] = [0; 176];
+    var i: usize = 0;
+    while i < 16 {
+        round_keys[i] = key[i];
+        i +%= 1;
+    }
+
+    var word_idx: usize = 4;
+    while word_idx < 44 {
+        let p0: usize = (word_idx -% 1) *% 4;
+        let p1: usize = p0 +% 1;
+        let p2: usize = p0 +% 2;
+        let p3: usize = p0 +% 3;
+        let b0: usize = (word_idx -% 4) *% 4;
+        let b1: usize = b0 +% 1;
+        let b2: usize = b0 +% 2;
+        let b3: usize = b0 +% 3;
+        let d0: usize = word_idx *% 4;
+        let d1: usize = d0 +% 1;
+        let d2: usize = d0 +% 2;
+        let d3: usize = d0 +% 3;
+        if p0 < 176
+            and p1 < 176
+            and p2 < 176
+            and p3 < 176
+            and b0 < 176
+            and b1 < 176
+            and b2 < 176
+            and b3 < 176
+            and d0 < 176
+            and d1 < 176
+            and d2 < 176
+            and d3 < 176 {
+            var tmp0: u8 = round_keys[p0];
+            var tmp1: u8 = round_keys[p1];
+            var tmp2: u8 = round_keys[p2];
+            var tmp3: u8 = round_keys[p3];
+
+            if (word_idx & 3) == 0 {
+                let rcon_idx: usize = (word_idx >> 2) -% 1;
+                let rcon_b: u8 = if rcon_idx < 10 => RCON[rcon_idx] else 0_u8;
+                let rot0: u8 = aes_sbox_ct(tmp1) ^ rcon_b;
+                let rot1: u8 = aes_sbox_ct(tmp2);
+                let rot2: u8 = aes_sbox_ct(tmp3);
+                let rot3: u8 = aes_sbox_ct(tmp0);
+                tmp0 = rot0;
+                tmp1 = rot1;
+                tmp2 = rot2;
+                tmp3 = rot3;
+            }
+            round_keys[d0] = round_keys[b0] ^ tmp0;
+            round_keys[d1] = round_keys[b1] ^ tmp1;
+            round_keys[d2] = round_keys[b2] ^ tmp2;
+            round_keys[d3] = round_keys[b3] ^ tmp3;
+        }
+        word_idx +%= 1;
+    }
+    round_keys
+}
+
+/| Encrypts a single 16-byte block under expanded AES-128 `round_keys` in constant time.
+fn aes128_encrypt_block(round_keys: &[u8; 176], input_blk: &[u8; 16], /): [u8; 16] {
+    var state: [u8; 16] = input_blk.*;
+    var k_i: usize = 0;
+    while k_i < 16 {
+        state[k_i] ^= round_keys[k_i];
+        k_i +%= 1;
+    }
+
+    var round_idx: usize = 1;
+    while round_idx <= 10 {
+        var s_i: usize = 0;
+        while s_i < 16 {
+            state[s_i] = aes_sbox_ct(state[s_i]);
+            s_i +%= 1;
+        }
+
+        let row1_t: u8 = state[1];
+        state[1] = state[5];
+        state[5] = state[9];
+        state[9] = state[13];
+        state[13] = row1_t;
+
+        let row2_t0: u8 = state[2];
+        let row2_t1: u8 = state[6];
+        state[2] = state[10];
+        state[6] = state[14];
+        state[10] = row2_t0;
+        state[14] = row2_t1;
+
+        let row3_t: u8 = state[15];
+        state[15] = state[11];
+        state[11] = state[7];
+        state[7] = state[3];
+        state[3] = row3_t;
+
+        if round_idx < 10 {
+            var col: usize = 0;
+            while col < 4 {
+                let b0: usize = col *% 4;
+                let b1: usize = b0 +% 1;
+                let b2: usize = b0 +% 2;
+                let b3: usize = b0 +% 3;
+                if b0 < 16 and b1 < 16 and b2 < 16 and b3 < 16 {
+                    let s0: u8 = state[b0];
+                    let s1: u8 = state[b1];
+                    let s2: u8 = state[b2];
+                    let s3: u8 = state[b3];
+                    let xor_all: u8 = s0 ^ s1 ^ s2 ^ s3;
+                    state[b0] = s0 ^ xor_all ^ gf256_mul(s0 ^ s1, 2_u8);
+                    state[b1] = s1 ^ xor_all ^ gf256_mul(s1 ^ s2, 2_u8);
+                    state[b2] = s2 ^ xor_all ^ gf256_mul(s2 ^ s3, 2_u8);
+                    state[b3] = s3 ^ xor_all ^ gf256_mul(s3 ^ s0, 2_u8);
+                }
+                col +%= 1;
+            }
+        }
+
+        let rk_off: usize = round_idx *% 16;
+        var a_i: usize = 0;
+        while a_i < 16 {
+            let rk_idx: usize = rk_off +% a_i;
+            if rk_idx < 176 {
+                state[a_i] ^= round_keys[rk_idx];
+            }
+            a_i +%= 1;
+        }
+        round_idx +%= 1;
+    }
+    state
+}
+
+/| Increments ONLY the low 32-bit big-endian counter `cb[12..16]` per NIST SP 800-38D `inc32` (`H-03`).
+fn gcm_inc32(cb: &mut [u8; 16], /) {
+    let ctr_be: u32 = @from_be_bytes[u32]([cb[12], cb[13], cb[14], cb[15]]);
+    let next_bytes: [u8; 4] = @to_be_bytes(ctr_be +% 1_u32);
+    cb[12] = next_bytes[0];
+    cb[13] = next_bytes[1];
+    cb[14] = next_bytes[2];
+    cb[15] = next_bytes[3];
+}
+
+/| Constant-time `GF(2^128)` multiplication per NIST SP 800-38D Algorithm 1 (`2 x u64` carryless, zero `u128`).
+fn ghash_mul_ct(block_x: &[u8; 16], subkey_h: &[u8; 16], /): [u8; 16] {
+    let x_hi: u64 = @from_be_bytes[u64](
+        [
+            block_x[0],
+            block_x[1],
+            block_x[2],
+            block_x[3],
+            block_x[4],
+            block_x[5],
+            block_x[6],
+            block_x[7],
+        ],
+    );
+    let x_lo: u64 = @from_be_bytes[u64](
+        [
+            block_x[8],
+            block_x[9],
+            block_x[10],
+            block_x[11],
+            block_x[12],
+            block_x[13],
+            block_x[14],
+            block_x[15],
+        ],
+    );
+    var v_hi: u64 = @from_be_bytes[u64](
+        [
+            subkey_h[0],
+            subkey_h[1],
+            subkey_h[2],
+            subkey_h[3],
+            subkey_h[4],
+            subkey_h[5],
+            subkey_h[6],
+            subkey_h[7],
+        ],
+    );
+    var v_lo: u64 = @from_be_bytes[u64](
+        [
+            subkey_h[8],
+            subkey_h[9],
+            subkey_h[10],
+            subkey_h[11],
+            subkey_h[12],
+            subkey_h[13],
+            subkey_h[14],
+            subkey_h[15],
+        ],
+    );
+    var z_hi: u64 = 0;
+    var z_lo: u64 = 0;
+    let poly_r_hi: u64 = 0xE100_0000_0000_0000;
+
+    var bit_idx: usize = 0;
+    while bit_idx < 128 {
+        let word: u64 = if bit_idx < 64 => x_hi else x_lo;
+        let shift = ((63 -% (bit_idx & 63)) as u64) & 63_u64;
+        let bit_mask: u64 = 0_u64 -% ((word >> shift) & 1_u64);
+        z_hi ^= v_hi & bit_mask;
+        z_lo ^= v_lo & bit_mask;
+        let lsb_mask: u64 = 0_u64 -% (v_lo & 1_u64);
+        v_lo = (v_lo >> 1_u64) | (v_hi << 63_u64);
+        v_hi = (v_hi >> 1_u64) ^ (poly_r_hi & lsb_mask);
+        bit_idx +%= 1;
+    }
+
+    let hi_be: [u8; 8] = @to_be_bytes(z_hi);
+    let lo_be: [u8; 8] = @to_be_bytes(z_lo);
+    [
+        hi_be[0],
+        hi_be[1],
+        hi_be[2],
+        hi_be[3],
+        hi_be[4],
+        hi_be[5],
+        hi_be[6],
+        hi_be[7],
+        lo_be[0],
+        lo_be[1],
+        lo_be[2],
+        lo_be[3],
+        lo_be[4],
+        lo_be[5],
+        lo_be[6],
+        lo_be[7],
+    ]
+}
+
+/| Absorbs arbitrary-length `slice` padded to 16-byte blocks into GHASH accumulator `acc`.
+fn ghash_update_padded(acc: &mut [u8; 16], subkey_h: &[u8; 16], slice: &[u8], /) {
+    var offset: usize = 0;
+    while offset < slice.len() {
+        let rem: usize = slice.len() -% offset;
+        let take: usize = if rem > 16 => 16 else rem;
+        var i: usize = 0;
+        while i < take and i < 16 {
+            let src_idx: usize = offset +% i;
+            if src_idx < slice.len() {
+                acc[i] ^= slice[src_idx];
+            }
+            i +%= 1;
+        }
+        acc.* = ghash_mul_ct(acc, subkey_h);
+        offset +%= take;
+    }
+}
+
+/| Computes the 16-byte AES-128-GCM tag over `(aad, ciphertext)` given `round_keys` and `j0`.
+fn compute_gcm_tag(
+    round_keys: &[u8; 176],
+    j0: &[u8; 16],
+    aad: &[u8],
+    ciphertext: &[u8],
+    /,
+): [u8; 16] {
+    let zero_blk: [u8; 16] = [0; 16];
+    var subkey_h: [u8; 16] = aes128_encrypt_block(round_keys, &zero_blk);
+    var ghash_acc: [u8; 16] = [0; 16];
+    ghash_update_padded(&mut ghash_acc, &subkey_h, aad);
+    ghash_update_padded(&mut ghash_acc, &subkey_h, ciphertext);
+
+    let aad_bits_be: [u8; 8] = @to_be_bytes((aad.len() as u64) << 3_u64);
+    let ct_bits_be: [u8; 8] = @to_be_bytes((ciphertext.len() as u64) << 3_u64);
+    var b_i: usize = 0;
+    while b_i < 8 {
+        ghash_acc[b_i] ^= aad_bits_be[b_i];
+        let hi_dst: usize = 8 +% b_i;
+        if hi_dst < 16 {
+            ghash_acc[hi_dst] ^= ct_bits_be[b_i];
+        }
+        b_i +%= 1;
+    }
+    ghash_acc = ghash_mul_ct(&ghash_acc, &subkey_h);
+    zeroize(&mut subkey_h);
+
+    var tag_mask: [u8; 16] = aes128_encrypt_block(round_keys, j0);
+    var out_tag: [u8; 16] = [0; 16];
+    var t_i: usize = 0;
+    while t_i < 16 {
+        out_tag[t_i] = ghash_acc[t_i] ^ tag_mask[t_i];
+        t_i +%= 1;
+    }
+    zeroize(&mut tag_mask);
+    out_tag
+}
+
+/| XORs `buf` in place with AES-128-GCTR keystream starting at `inc32(j0)`.
+fn gctr_xor(round_keys: &[u8; 176], j0: &[u8; 16], buf: &mut [u8], /) {
+    var cb: [u8; 16] = j0.*;
+    var offset: usize = 0;
+    while offset < buf.len() and (offset as u64) < MAX_PAYLOAD_BYTES {
+        gcm_inc32(&mut cb);
+        var ks_blk: [u8; 16] = aes128_encrypt_block(round_keys, &cb);
+        let rem: usize = buf.len() -% offset;
+        let take: usize = if rem > 16 => 16 else rem;
+        var i: usize = 0;
+        while i < take and i < 16 {
+            let dst_idx: usize = offset +% i;
+            if dst_idx < buf.len() {
+                buf[dst_idx] ^= ks_blk[i];
+            }
+            i +%= 1;
+        }
+        zeroize(&mut ks_blk);
+        offset +%= take;
+    }
+}
+
+// ------------------------------------- PUBLIC API --------------------------------------
+/| Encrypts `buf` in place under 16-byte `key` and 12-byte `nonce`, returning the 16-byte GCM tag.
+@no_alloc @no_panic @no_block
+pub fn seal_in_place(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], /): [u8; 16] {
+    debug_assert(
+        (buf.len() as u64) <= MAX_PAYLOAD_BYTES and (aad.len() as u64) <= MAX_AAD_BYTES,
+        "aes128_gcm.seal_in_place exceeds NIST SP 800-38D length bounds",
+    );
+    var round_keys: [u8; 176] = expand_key_128(key);
+    var j0: [u8; 16] = [0; 16];
+    var i: usize = 0;
+    while i < 12 {
+        j0[i] = nonce[i];
+        i +%= 1;
+    }
+    j0[15] = 1_u8;
+
+    gctr_xor(&round_keys, &j0, buf);
+    let tag: [u8; 16] = compute_gcm_tag(&round_keys, &j0, aad, buf);
+    zeroize(&mut round_keys);
+    tag
+}
+
+/| Verifies `tag` in constant time BEFORE decrypting `buf` in place (never mutates `buf` on error).
+@no_alloc @no_panic @no_block
+pub fn open_in_place(
+    key: &[u8; 16],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    buf: &mut [u8],
+    tag: &[u8; 16],
+    /,
+): unit!CryptoError {
+    if (buf.len() as u64) > MAX_PAYLOAD_BYTES or (aad.len() as u64) > MAX_AAD_BYTES {
+        return .Err(.OutputTooLong);
+    }
+    var round_keys: [u8; 176] = expand_key_128(key);
+    var j0: [u8; 16] = [0; 16];
+    var i: usize = 0;
+    while i < 12 {
+        j0[i] = nonce[i];
+        i +%= 1;
+    }
+    j0[15] = 1_u8;
+
+    let expected_tag: [u8; 16] = compute_gcm_tag(&round_keys, &j0, aad, buf);
+    if not constant_time_eq(&expected_tag, tag) {
+        zeroize(&mut round_keys);
+        return .Err(.AuthenticationFailed);
+    }
+    gctr_xor(&round_keys, &j0, buf);
+    zeroize(&mut round_keys);
+    .Ok(())
+}

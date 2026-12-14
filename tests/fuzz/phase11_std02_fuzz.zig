@@ -24,13 +24,13 @@ const TargetSpec = corex.TargetSpec;
 
 // ---------------------------------------- TYPES ----------------------------------------
 
-/// Mounted `FileId` handles for `core/**/*.cx`, `stdlib/cx/*.cx`, and `cx.__std02_fuzz_probe`.
+/// Mounted `FileId` handles for `STD_CORE_CANONICAL_MODULES` (`53`) and `stdlib/cx/std02_fuzz_probe.cx`.
 const FuzzStdBundle = struct {
-    /// Fixed storage for `31` mounted `FileId`s (`14` `core` + `16` `cx` + `1` probe).
-    storage: [CORE_MODULE_PATHS.len + CX_STDLIB_PATHS.len + 1]FileId = undefined,
-    /// Active `FileId` count (`31`).
+    /// Fixed storage for `54` mounted `FileId`s (`53` `.std_core` + `1` probe).
+    storage: [corex.query_db.STD_CORE_CANONICAL_MODULES.len + 1]FileId = undefined,
+    /// Active `FileId` count (`54`).
     count: usize = 0,
-    /// `FileId` of `stdlib/cx/__std02_fuzz_probe.cx`.
+    /// `FileId` of `stdlib/cx/std02_fuzz_probe.cx`.
     probe_fid: FileId = .none,
 
     /// Returns the active slice of mounted `FileId`s for `extra_file_ids`.
@@ -39,175 +39,60 @@ const FuzzStdBundle = struct {
     }
 };
 
-// --------------------------------------- CONSTS ----------------------------------------
-
-/// Canonical Stage-1 `core` source file paths (`14` files).
-const CORE_MODULE_PATHS = [_][]const u8{
-    "core/root.cx",
-    "core/primitives.cx",
-    "core/mem.cx",
-    "core/atomic.cx",
-    "core/simd.cx",
-    "core/panic.cx",
-    "core/runtime.cx",
-    "core/sys/mod.cx",
-    "core/sys/linux.cx",
-    "core/sys/macos.cx",
-    "core/sys/windows.cx",
-    "core/sys/wasi.cx",
-    "core/ffi.cx",
-    "core/async.cx",
-};
-
-/// Canonical mounted `stdlib/cx/` source file paths (`20` files).
-const CX_STDLIB_PATHS = [_][]const u8{
-    "stdlib/cx/mod.cx",
-    "stdlib/cx/async.cx",
-    "stdlib/cx/col.cx",
-    "stdlib/cx/crypto.cx",
-    "stdlib/cx/env.cx",
-    "stdlib/cx/fs.cx",
-    "stdlib/cx/http.cx",
-    "stdlib/cx/io.cx",
-    "stdlib/cx/math.cx",
-    "stdlib/cx/mem.cx",
-    "stdlib/cx/net.cx",
-    "stdlib/cx/path.cx",
-    "stdlib/cx/process.cx",
-    "stdlib/cx/str.cx",
-    "stdlib/cx/sync.cx",
-    "stdlib/cx/time.cx",
-    "stdlib/cx/bench.cx",
-    "stdlib/cx/cli.cx",
-    "stdlib/cx/serde.cx",
-    "stdlib/cx/test.cx",
-};
-
 // -------------------------------------- INTERNALS --------------------------------------
 
 // --------------- CompilerDb Mounting & Helpers ----------------
 
-/// Normalizes CRLF line endings in `raw_bytes` to LF.
-fn normalizeLfAlloc(allocator: std.mem.Allocator, raw_bytes: []const u8) ![]u8 {
-    var out_buf = try std.ArrayList(u8).initCapacity(allocator, raw_bytes.len);
-    errdefer out_buf.deinit(allocator);
-    for (raw_bytes) |byte_val| {
-        if (byte_val != '\r') {
-            out_buf.appendAssumeCapacity(byte_val);
-        }
-    }
-    return out_buf.toOwnedSlice(allocator);
-}
-
-/// Mounts `core`, `stdlib/cx`, and `probe_src` (`cx.__std02_fuzz_probe`) into `db`.
+/// Mounts `STD_CORE_CANONICAL_MODULES` and `probe_src` (`stdlib/cx/std02_fuzz_probe.cx`) into `db`.
 fn mountStdAndFuzzProbeIntoDb(
-    allocator: std.mem.Allocator,
     io: std.Io,
     db: *CompilerDb,
-    base_file_id: u32,
+    vfs_map: *corex.VfsSourceMap,
     probe_src: []const u8,
 ) !FuzzStdBundle {
     var bundle: FuzzStdBundle = .{};
-    for (CORE_MODULE_PATHS, 0..) |mod_path, i| {
-        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
-            io,
-            mod_path,
-            allocator,
-            .limited(2 * 1024 * 1024),
-        );
-        defer allocator.free(raw_bytes);
-        const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
-        defer allocator.free(norm_bytes);
-
-        const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(i)));
-        bundle.storage[i] = fid;
+    const canonical_modules = corex.query_db.STD_CORE_CANONICAL_MODULES;
+    for (canonical_modules, 0..) |mod_path, idx| {
+        const fid = try vfs_map.resolveOrCreatePath(io, mod_path, .std_core);
+        _ = vfs_map.getLineIndex(fid) catch {};
+        const raw_bytes = vfs_map.getFileSource(fid) orelse return error.MissingStdCoreSource;
+        bundle.storage[idx] = fid;
         try db.setFilePackageId(fid, .std_core);
-        try db.setFilePath(fid, mod_path);
-        _ = try db.setInput(fid, norm_bytes, .high);
-    }
-
-    const core_root_fid = bundle.storage[0];
-    try db.registerRootModule("core", core_root_fid);
-    try db.bindExternalModule(core_root_fid, "primitives", bundle.storage[1]);
-    try db.bindExternalModule(core_root_fid, "mem", bundle.storage[2]);
-    try db.bindExternalModule(core_root_fid, "atomic", bundle.storage[3]);
-    try db.bindExternalModule(core_root_fid, "simd", bundle.storage[4]);
-    try db.bindExternalModule(core_root_fid, "panic", bundle.storage[5]);
-    try db.bindExternalModule(core_root_fid, "runtime", bundle.storage[6]);
-    try db.bindExternalModule(core_root_fid, "sys", bundle.storage[7]);
-    try db.bindExternalModule(core_root_fid, "ffi", bundle.storage[12]);
-    try db.bindExternalModule(core_root_fid, "async", bundle.storage[13]);
-
-    const sys_mod_fid = bundle.storage[7];
-    try db.bindExternalModule(sys_mod_fid, "linux", bundle.storage[8]);
-    try db.bindExternalModule(sys_mod_fid, "macos", bundle.storage[9]);
-    try db.bindExternalModule(sys_mod_fid, "windows", bundle.storage[10]);
-    try db.bindExternalModule(sys_mod_fid, "wasi", bundle.storage[11]);
-    try db.markCoreKernelSubtree(core_root_fid);
-
-    for (CX_STDLIB_PATHS, 0..) |cx_path, i| {
-        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
-            io,
-            cx_path,
-            allocator,
-            .limited(4 * 1024 * 1024),
-        );
-        defer allocator.free(raw_bytes);
-        const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
-        defer allocator.free(norm_bytes);
-
-        const slot_idx = CORE_MODULE_PATHS.len + i;
-        const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(slot_idx)));
-        bundle.storage[slot_idx] = fid;
-        try db.setFilePackageId(fid, .std_core);
-        try db.setFilePath(fid, cx_path);
-
-        if (i == 0) {
-            const augmented_mod = try std.fmt.allocPrint(
-                allocator,
-                "{s}\npub mod __std02_fuzz_probe;\n",
-                .{norm_bytes},
-            );
-            defer allocator.free(augmented_mod);
-            _ = try db.setInput(fid, augmented_mod, .high);
-        } else {
-            _ = try db.setInput(fid, norm_bytes, .high);
+        if (std.mem.startsWith(u8, mod_path, "core/")) {
+            try db.symbol_table.markCoreKernelFile(fid);
         }
+        try db.setFilePath(fid, mod_path);
+        _ = try db.setInput(fid, raw_bytes, .high);
     }
 
-    const cx_base = CORE_MODULE_PATHS.len;
-    const cx_mod_fid = bundle.storage[cx_base];
-    try db.registerRootModule("cx", cx_mod_fid);
-    try db.registerCxStdlibPreludeRoot(cx_mod_fid);
-    try db.bindExternalModule(cx_mod_fid, "async", bundle.storage[cx_base + 1]);
-    try db.bindExternalModule(cx_mod_fid, "col", bundle.storage[cx_base + 2]);
-    try db.bindExternalModule(cx_mod_fid, "crypto", bundle.storage[cx_base + 3]);
-    try db.bindExternalModule(cx_mod_fid, "env", bundle.storage[cx_base + 4]);
-    try db.bindExternalModule(cx_mod_fid, "fs", bundle.storage[cx_base + 5]);
-    try db.bindExternalModule(cx_mod_fid, "http", bundle.storage[cx_base + 6]);
-    try db.bindExternalModule(cx_mod_fid, "io", bundle.storage[cx_base + 7]);
-    try db.bindExternalModule(cx_mod_fid, "math", bundle.storage[cx_base + 8]);
-    try db.bindExternalModule(cx_mod_fid, "mem", bundle.storage[cx_base + 9]);
-    try db.bindExternalModule(cx_mod_fid, "net", bundle.storage[cx_base + 10]);
-    try db.bindExternalModule(cx_mod_fid, "path", bundle.storage[cx_base + 11]);
-    try db.bindExternalModule(cx_mod_fid, "process", bundle.storage[cx_base + 12]);
-    try db.bindExternalModule(cx_mod_fid, "str", bundle.storage[cx_base + 13]);
-    try db.bindExternalModule(cx_mod_fid, "sync", bundle.storage[cx_base + 14]);
-    try db.bindExternalModule(cx_mod_fid, "time", bundle.storage[cx_base + 15]);
-    try db.bindExternalModule(cx_mod_fid, "bench", bundle.storage[cx_base + 16]);
-    try db.bindExternalModule(cx_mod_fid, "cli", bundle.storage[cx_base + 17]);
-    try db.bindExternalModule(cx_mod_fid, "serde", bundle.storage[cx_base + 18]);
-    try db.bindExternalModule(cx_mod_fid, "test", bundle.storage[cx_base + 19]);
+    try db.registerRootModule("core", bundle.storage[0]);
+    try db.registerRootModule("cx", bundle.storage[14]);
+    try db.registerCxStdlibPreludeRoot(bundle.storage[14]);
+    try db.discoverAndMountReachableUseGraph(bundle.storage[0..canonical_modules.len], .{
+        .io = io,
+        .vfs_map = vfs_map,
+        .default_durability = .high,
+    });
 
-    const probe_idx = CORE_MODULE_PATHS.len + CX_STDLIB_PATHS.len;
-    const probe_fid = FileId.fromInt(base_file_id + @as(u32, @intCast(probe_idx)));
+    const probe_idx = canonical_modules.len;
+    const probe_fid = try vfs_map.setOverlay("stdlib/cx/std02_fuzz_probe.cx", probe_src, .std_core);
     bundle.storage[probe_idx] = probe_fid;
     bundle.probe_fid = probe_fid;
     bundle.count = probe_idx + 1;
     try db.setFilePackageId(probe_fid, .std_core);
-    try db.setFilePath(probe_fid, "stdlib/cx/__std02_fuzz_probe.cx");
+    try db.setFilePath(probe_fid, "stdlib/cx/std02_fuzz_probe.cx");
     _ = try db.setInput(probe_fid, probe_src, .low);
-    try db.bindExternalModule(cx_mod_fid, "__std02_fuzz_probe", probe_fid);
+    try db.discoverAndMountReachableUseGraph(&.{probe_fid}, .{
+        .io = io,
+        .vfs_map = vfs_map,
+        .default_durability = .low,
+    });
+    for (bundle.asSlice()) |std_fid| {
+        _ = try db.parseCst(std_fid);
+    }
+    for (bundle.asSlice()) |std_fid| {
+        _ = try db.resolveSignatures(std_fid);
+    }
     return bundle;
 }
 
@@ -222,14 +107,17 @@ fn runFuzzProbeFourTier(
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
-    const bundle = try mountStdAndFuzzProbeIntoDb(allocator, io, &db, 10, probe_src);
+    var vfs_map = corex.VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+    const bundle = try mountStdAndFuzzProbeIntoDb(io, &db, &vfs_map, probe_src);
 
-    const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(
-        app_fid,
-        "pub fn main() -> i32 {\n    cx.__std02_fuzz_probe.run_fuzz()\n}\n",
-        .low,
-    );
+    const app_src = "use cx/std02_fuzz_probe.run_fuzz;\n\npub fn main(): i32 => run_fuzz();\n";
+    const app_fid = try vfs_map.setOverlay("src/main.cx", app_src, .root);
+    try db.setPackageSourceRoot(.root, "src");
+    try db.setFilePackageId(app_fid, .root);
+    try db.setFilePath(app_fid, "src/main.cx");
+    _ = try db.setInput(app_fid, app_src, .low);
+    try db.discoverAndMountReachableUseGraph(&.{app_fid}, .{ .io = io, .vfs_map = &vfs_map });
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -270,6 +158,7 @@ fn runFuzzProbeFourTier(
         app_fid,
         .{
             .io = io,
+            .vfs_source_map = &vfs_map,
             .extra_file_ids = bundle.asSlice(),
             .comptime_step_limit = 50_000_000,
             .diagnostic_sink = &vm_sink,
@@ -293,8 +182,8 @@ fn runFuzzProbeFourTier(
 
 test "test_std02_fuzz_path_components_reversal_and_normalize_idempotency" {
     const fuzz_path_src =
-        "use cx.col.Vec;\n" ++
-        "use cx.path.{\n" ++
+        "use ./col.Vec;\n" ++
+        "use ./path.{\n" ++
         "    Component,\n" ++
         "    ComponentsIter,\n" ++
         "    Path,\n" ++
@@ -303,14 +192,14 @@ test "test_std02_fuzz_path_components_reversal_and_normalize_idempotency" {
         "    components_with_flavor,\n" ++
         "    normalize_lexical_with_flavor,\n" ++
         "};\n\n" ++
-        "fn next_rng(state: &mut u64, /) -> u64 {\n" ++
-        "    state.* = state.* +% 0x9E37_79B9_7F4A_7C15_u64;\n" ++
+        "fn next_rng(state: &mut u64, /): u64 {\n" ++
+        "    state.* +%= 0x9E37_79B9_7F4A_7C15_u64;\n" ++
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
         "    z_val ^ (z_val >> 31_u64)\n" ++
         "}\n\n" ++
-        "fn verify_flavor_invariants(raw: &[u8], flavor: PathFlavor, /) -> bool {\n" ++
+        "fn verify_flavor_invariants(raw: &[u8], flavor: PathFlavor, /): bool {\n" ++
         "    let path_view = Path.from_bytes(raw);\n" ++
         "    var fwd = Vec[Component].new();\n" ++
         "    var it_fwd: ComponentsIter = components_with_flavor(path_view, flavor);\n" ++
@@ -337,7 +226,7 @@ test "test_std02_fuzz_path_components_reversal_and_normalize_idempotency" {
         "    let norm2: PathBuf = normalize_lexical_with_flavor(norm1.as_path(), flavor);\n" ++
         "    norm1.as_bytes() == norm2.as_bytes()\n" ++
         "}\n\n" ++
-        "pub fn run_fuzz() -> i32 {\n" ++
+        "pub fn run_fuzz(): i32 {\n" ++
         "    var rng = 0x1102_57D0_2FA7_0001_u64;\n" ++
         "    let prefixes = [\n" ++
         "        \"\",\n" ++
@@ -408,7 +297,7 @@ test "test_std02_fuzz_path_components_reversal_and_normalize_idempotency" {
 
 test "test_std02_fuzz_wtf8_wtf16_surrogate_roundtrip_and_cesu8_rejection" {
     const fuzz_wtf8_src =
-        "use cx.path.{\n" ++
+        "use ./path.{\n" ++
         "    PathBuf,\n" ++
         "    Wtf8Error,\n" ++
         "    decode_wtf16_to_path_buf,\n" ++
@@ -416,14 +305,14 @@ test "test_std02_fuzz_wtf8_wtf16_surrogate_roundtrip_and_cesu8_rejection" {
         "    encode_wtf8_to_wtf16,\n" ++
         "    wtf8_len_for_wtf16,\n" ++
         "};\n\n" ++
-        "fn next_rng(state: &mut u64, /) -> u64 {\n" ++
-        "    state.* = state.* +% 0x9E37_79B9_7F4A_7C15_u64;\n" ++
+        "fn next_rng(state: &mut u64, /): u64 {\n" ++
+        "    state.* +%= 0x9E37_79B9_7F4A_7C15_u64;\n" ++
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
         "    z_val ^ (z_val >> 31_u64)\n" ++
         "}\n\n" ++
-        "pub fn run_fuzz() -> i32 {\n" ++
+        "pub fn run_fuzz(): i32 {\n" ++
         "    var rng = 0x1102_57D0_2FA7_0002_u64;\n" ++
         "    var u16_in = [0_u16; 24];\n" ++
         "    var wtf8_buf = [0_u8; 96];\n" ++
@@ -524,8 +413,8 @@ test "test_std02_fuzz_wtf8_wtf16_surrogate_roundtrip_and_cesu8_rejection" {
 
 test "test_std02_fuzz_io_bufreader_short_reads_eintr_and_bufwriter_vectored" {
     const fuzz_io_src =
-        "use cx.col.Vec;\n" ++
-        "use cx.io.{\n" ++
+        "use ./col.Vec;\n" ++
+        "use ./io.{\n" ++
         "    BufReader,\n" ++
         "    BufWriter,\n" ++
         "    IoError,\n" ++
@@ -536,8 +425,8 @@ test "test_std02_fuzz_io_bufreader_short_reads_eintr_and_bufwriter_vectored" {
         "    Writer,\n" ++
         "    WriterVTable,\n" ++
         "};\n\n" ++
-        "fn next_rng(state: &mut u64, /) -> u64 {\n" ++
-        "    state.* = state.* +% 0x9E37_79B9_7F4A_7C15_u64;\n" ++
+        "fn next_rng(state: &mut u64, /): u64 {\n" ++
+        "    state.* +%= 0x9E37_79B9_7F4A_7C15_u64;\n" ++
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
@@ -549,7 +438,7 @@ test "test_std02_fuzz_io_bufreader_short_reads_eintr_and_bufwriter_vectored" {
         "    pos: usize,\n" ++
         "    rng: u64,\n" ++
         "}\n\n" ++
-        "fn chaos_read_out(ctx: *mut opaque, out: &mut OutBuf) -> usize!IoError {\n" ++
+        "fn chaos_read_out(ctx: *mut opaque, out: &mut OutBuf): usize!IoError {\n" ++
         "    let st_ptr = ctx as *mut ChaosReadState;\n" ++
         "    if st_ptr.is_null() {\n" ++
         "        return .Ok(0_usize);\n" ++
@@ -578,7 +467,7 @@ test "test_std02_fuzz_io_bufreader_short_reads_eintr_and_bufwriter_vectored" {
         "    out_vec: Vec[u8],\n" ++
         "    rng: u64,\n" ++
         "}\n\n" ++
-        "fn chaos_write(ctx: *mut opaque, data: &[u8]) -> usize!IoError {\n" ++
+        "fn chaos_write(ctx: *mut opaque, data: &[u8]): usize!IoError {\n" ++
         "    let st_ptr = ctx as *mut ChaosWriteState;\n" ++
         "    if st_ptr.is_null() {\n" ++
         "        return .Ok(0_usize);\n" ++
@@ -596,7 +485,7 @@ test "test_std02_fuzz_io_bufreader_short_reads_eintr_and_bufwriter_vectored" {
         "    st.out_vec.extend_from_slice(data[0..step]);\n" ++
         "    .Ok(step)\n" ++
         "}\n\n" ++
-        "pub fn run_fuzz() -> i32 {\n" ++
+        "pub fn run_fuzz(): i32 {\n" ++
         "    var rng = 0x1102_57D0_2FA7_0003_u64;\n" ++
         "    let chaos_read_vt = ReaderVTable {\n" ++
         "        read_out: chaos_read_out,\n" ++
@@ -726,12 +615,12 @@ test "test_std02_fuzz_io_bufreader_short_reads_eintr_and_bufwriter_vectored" {
 
 test "test_std02_fuzz_env_win32_cmdline_msvcrt_quoting_roundtrip" {
     const fuzz_cmdline_src =
-        "use cx.col.Vec;\n" ++
-        "use cx.env.parse_win32_cmdline_in;\n" ++
-        "use cx.mem.Arena;\n" ++
-        "use cx.path.{Path, PathBuf, decode_wtf16_to_path_buf};\n\n" ++
-        "fn next_rng(state: &mut u64, /) -> u64 {\n" ++
-        "    state.* = state.* +% 0x9E37_79B9_7F4A_7C15_u64;\n" ++
+        "use ./col.Vec;\n" ++
+        "use ./env.parse_win32_cmdline_in;\n" ++
+        "use ./mem.Arena;\n" ++
+        "use ./path.{Path, PathBuf, decode_wtf16_to_path_buf};\n\n" ++
+        "fn next_rng(state: &mut u64, /): u64 {\n" ++
+        "    state.* +%= 0x9E37_79B9_7F4A_7C15_u64;\n" ++
         "    var z_val: u64 = state.*;\n" ++
         "    z_val = (z_val ^ (z_val >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
         "    z_val = (z_val ^ (z_val >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
@@ -785,7 +674,7 @@ test "test_std02_fuzz_env_win32_cmdline_msvcrt_quoting_roundtrip" {
         "    }\n" ++
         "    dst_cmd.push(0x0022_u16);\n" ++
         "}\n\n" ++
-        "pub fn run_fuzz() -> i32 {\n" ++
+        "pub fn run_fuzz(): i32 {\n" ++
         "    var rng = 0x1102_57D0_2FA7_0004_u64;\n" ++
         "    var arena = Arena.new(slab_bytes: 16_384_usize);\n" ++
         "    var cmd_u16 = Vec[u16].with_capacity(256_usize);\n" ++

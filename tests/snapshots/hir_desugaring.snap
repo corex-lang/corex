@@ -41,10 +41,9 @@ hir_module : unit
         hir_construct : Result[i32, AppError]
   hir_fn_decl : <type> @showcase_hir
     hir_block : never
-      hir_match : unit
-        hir_var_ref : i32? _l14 (opt_in)
-        hir_const_val : unit = ()
-        hir_block : never
+      hir_local_decl : unit _l16
+        hir_orelse : i32
+          hir_var_ref : i32? _l14 (opt_in)
           hir_return : never
             hir_const_val : i32 = 0
       hir_local_decl : unit _l20
@@ -62,13 +61,13 @@ hir_module : unit
               hir_var_ref : IoError _l19 (io_err)
             hir_const_val : i32 = -1
       hir_local_decl : unit _l21
-        hir_construct : #soa [SampleRow; 2]
+        hir_construct : @soa [SampleRow; 2]
       hir_assign : unit
         hir_block : i32
           hir_local_decl : unit _l22
             hir_const_val : usize = 0
           hir_soa_field_ptr : i32 [meta=0]
-            hir_var_ref : #soa [SampleRow; 2] _l21 (rows)
+            hir_var_ref : @soa [SampleRow; 2] _l21 (rows)
             hir_var_ref : usize _l22
         hir_var_ref : i32 _l20 (recovered)
       hir_block : unit
@@ -80,7 +79,7 @@ hir_module : unit
               hir_local_decl : unit _l24
                 hir_const_val : usize = 1
               hir_soa_field_ptr : i32 [meta=0]
-                hir_var_ref : #soa [SampleRow; 2] _l21 (rows)
+                hir_var_ref : @soa [SampleRow; 2] _l21 (rows)
                 hir_var_ref : usize _l24
         hir_assign : unit
           hir_unary_op : i32
@@ -150,13 +149,13 @@ hir_module : unit
                   hir_local_decl : unit _l35
                     hir_const_val : usize = 0
                   hir_soa_field_ptr : i32 [meta=0]
-                    hir_var_ref : #soa [SampleRow; 2] _l21 (rows)
+                    hir_var_ref : @soa [SampleRow; 2] _l21 (rows)
                     hir_var_ref : usize _l35
                 hir_block : i32
                   hir_local_decl : unit _l36
                     hir_const_val : usize = 1
                   hir_soa_field_ptr : i32 [meta=0]
-                    hir_var_ref : #soa [SampleRow; 2] _l21 (rows)
+                    hir_var_ref : @soa [SampleRow; 2] _l21 (rows)
                     hir_var_ref : usize _l36
               hir_cast : i32
                 hir_bitfield_read : u16

@@ -88,7 +88,7 @@ const LEXICAL_SEED_FRAGMENTS = [_][]const u8{
     "'𐍈'",
     "''",
     "'ab'",
-    "#soa ",
+    "@soa ",
     "#bad ",
     "subscript ",
     "yield ",
@@ -131,7 +131,7 @@ const LEXICAL_SEED_FRAGMENTS = [_][]const u8{
     "[..$-1] ",
     "tup.0.1.2 ",
     "0..0.5 ",
-    "+% -% *% +| -| *| |> -> => ... := $ ~ <<= >>= ",
+    "+% -% *% +| -| *| +%= -%= *%= +|= -|= *|= => ... := $ ~ ^lbl <<= >>= ",
     "\xEF\xBB\xBF",
     "\r\x0B\x0C",
     "\xFF\xFE\xC3\x28$`",
@@ -205,7 +205,7 @@ fn runFastFuzzWorkerShard(
     var ring_buf: [256]u8 = undefined;
     const seed_pattern =
         "/# mod\n/| doc\nfn calc(x: i32) { let text = f\"a{x=} {{b}}\\n\"; " ++
-        "0x1F_u64 +% if x > 0 => 1 else 0 b'x' b\"w\" r#\"q\"# f#\"z{x}\"# #soa }\r\n\xFF";
+        "0x1F_u64 +%= if x > 0 => 1 else 0 b'x' b\"w\" r#\"q\"# f#\"z{x}\"# @soa }\r\n\xFF";
     for (&ring_buf, 0..) |*byte_ptr, i| {
         byte_ptr.* = seed_pattern[(i + @as(usize, @intCast(initial_seed & 0x3F))) % seed_pattern.len];
     }
@@ -369,9 +369,9 @@ test "test_fuzz_lexer_10k_rich_mutated_programs_with_diagnostics_and_reconstruct
 }
 
 test "test_fuzz_lexer_dr24_comments_fmt_strings_and_multiline_dedent" {
-    // [1] Enforce `DR-24` `TokenKind` (`121` variants, `fmt_string_lit = 60`) and `TriviaKind` (`9` variants):
-    try std.testing.expectEqual(@as(usize, 121), std.enums.values(TokenKind).len);
-    try std.testing.expectEqual(@as(u8, 60), @backingInt(TokenKind.fmt_string_lit));
+    // [1] Enforce `Phase 11.4a` `TokenKind` (`123` variants, `fmt_string_lit = 59`) and `TriviaKind` (`9` variants):
+    try std.testing.expectEqual(@as(usize, 123), std.enums.values(TokenKind).len);
+    try std.testing.expectEqual(@as(u8, 59), @backingInt(TokenKind.fmt_string_lit));
     try std.testing.expectEqual(@as(usize, 9), std.enums.values(syntax.TriviaKind).len);
 
     var token_buf = TokenBuffer.init(std.testing.allocator);
@@ -396,7 +396,7 @@ test "test_fuzz_lexer_dr24_comments_fmt_strings_and_multiline_dedent" {
         "\n" ++
         "/| Formats plain and interpolated strings across all dedented multiline prefixes.\n" ++
         "@link(name: \"cx_format_probe\", section: \".text\")\n" ++
-        "pub fn format_probe(port: u16, healthy: bool) -> str {\n" ++
+        "pub fn format_probe(port: u16, healthy: bool): str {\n" ++
         "    let plain_sql = \"SELECT id FROM nodes WHERE meta != '{}'\";\n" ++
         "    let fmt_line = f\"port={port:04} status={if healthy => \"UP\" else \"DOWN\":>6}\";\n" ++
         "    let fmt_guarded = f#\"{\"port\": {port}, \"state\": \"{if healthy => \"OK\" else \"WARN\"}\"}\"#;\n" ++

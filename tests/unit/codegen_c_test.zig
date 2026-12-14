@@ -7,7 +7,7 @@
 //!   `@repr(align: .CacheLine)` (`aligned(64)` vs `aligned(128)` on `aarch64-macos`).
 //! - Exact sum-type representations (`transparent_ok`, `niche_single` at `niche.byte_offset`,
 //!   `explicit_tag`), non-null dangling pointers on empty slices/strings (`[CRITICAL-04]`),
-//!   `#soa [S; C]` & `#soa [S]` SIMD-aligned column offsets (`[CRITICAL-03]`), cycle-safe `_phi_<k>`
+//!   `@soa [S; C]` & `@soa [S]` SIMD-aligned column offsets (`[CRITICAL-03]`), cycle-safe `_phi_<k>`
 //!   parallel block-argument moves (`[CRITICAL-05]`), `MirConst.raw_blob` chunked arrays (`D-03`),
 //!   and `--dev` GOT indirection (`_cx_dev_got` + `.cx_dev_meta`).
 //! - Cross-target `.o` object compilation via `zig cc` (`x86_64-linux`, `aarch64-macos`,
@@ -226,7 +226,7 @@ test "test_codegen_c_determinism_layouts_dev_got_and_7_targets" {
         \\    pub mode: u8 | 3,
         \\    pub rest: u16 | 12,
         \\}
-        \\pub fn compute_blob_and_soa(particles: #soa [Particle; 4]) -> i32 {
+        \\pub fn compute_blob_and_soa(particles: @soa [Particle; 4]): i32 {
         \\    let raw_magic = @embed_bytes("assets/header.bin");
         \\    let hdr = PaddedHeader { tag: raw_magic[0], count: 99, flags: 7 };
         \\    let pkt = WirePacket { magic: 3, seq: 100 };
@@ -294,7 +294,7 @@ test "test_codegen_c_determinism_layouts_dev_got_and_7_targets" {
 
 test "test_codegen_c_cross_target_object_compilation_linux_macos_wasm" {
     const cross_src =
-        \\pub fn fib_swap(steps: i32) -> i32 {
+        \\pub fn fib_swap(steps: i32): i32 {
         \\    var prev: i32 = 0;
         \\    var curr: i32 = 1;
         \\    var idx: i32 = 0;
@@ -368,17 +368,17 @@ test "test_codegen_c_native_executable_execution_and_oracle_trace_parity" {
         \\        @drop_trace(self.tag);
         \\    }
         \\}
-        \\pub fn try_step(code: i32) -> i32!i32 {
+        \\pub fn try_step(code: i32): i32!i32 {
         \\    if code == 0 {
         \\        return .Err(0);
         \\    }
         \\    return .Ok(code * 3);
         \\}
-        \\pub fn propagate_sum(flag: i32) -> i32!i32 {
+        \\pub fn propagate_sum(flag: i32): i32!i32 {
         \\    let v1 = try_step(flag)?;
         \\    return .Ok(v1 + 4);
         \\}
-        \\pub fn cyclic_fib(limit: i32) -> i32 {
+        \\pub fn cyclic_fib(limit: i32): i32 {
         \\    var left_v: i32 = 1;
         \\    var right_v: i32 = 2;
         \\    var step_i: i32 = 0;
@@ -393,7 +393,7 @@ test "test_codegen_c_native_executable_execution_and_oracle_trace_parity" {
         \\pub fn bump_inout(slot: &mut i32, delta: i32) {
         \\    slot.* = slot.* + delta;
         \\}
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    // [1] `zero_pad: true` padding bytes must be strictly `0x00`:
         \\    let zp = ZeroPadProbe { head: 7, tail: 99 };
         \\    let zp_bytes: &[u8] = zp.as_bytes();
@@ -430,8 +430,8 @@ test "test_codegen_c_native_executable_execution_and_oracle_trace_parity" {
         \\        .Ok(ov) => { res_acc = res_acc + ov; },
         \\        .Err(_) => @trap(),
         \\    }
-        \\    // [4] `#soa` array column writes & reads + `&mut` mutation:
-        \\    var pts: #soa [Vec2Col; 4] = @default_init[#soa [Vec2Col; 4]]();
+        \\    // [4] `@soa` array column writes & reads + `&mut` mutation:
+        \\    var pts: @soa [Vec2Col; 4] = @default_init[@soa [Vec2Col; 4]]();
         \\    pts[0].px = 1;
         \\    pts[0].py = 10;
         \\    pts[1].px = 2;
@@ -523,10 +523,10 @@ test "test_codegen_c_native_executable_execution_and_oracle_trace_parity" {
 
     // Also verify runtime arithmetic overflow trap records `TRAP:1\n` and exits cleanly with `101`:
     const trap_src =
-        \\pub fn add_checked(lhs_v: i32, rhs_v: i32) -> i32 {
+        \\pub fn add_checked(lhs_v: i32, rhs_v: i32): i32 {
         \\    return lhs_v + rhs_v;
         \\}
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    return add_checked(2000000000, 1000000000);
         \\}
     ;
@@ -588,14 +588,14 @@ test "test_regression_codegen_c_extern_write_exit_dedup_and_trigraph_escape" {
         \\}
         \\@extern("C")
         \\@link(name: "write")
-        \\pub fn posix_write_a(fd: i32, buf: *u8, count: usize) -> isize;
+        \\pub fn posix_write_a(fd: i32, buf: *u8, count: usize): isize;
         \\@extern("C")
         \\@link(name: "write")
-        \\pub fn posix_write_b(fd: i32, buf: *u8, count: usize) -> isize;
+        \\pub fn posix_write_b(fd: i32, buf: *u8, count: usize): isize;
         \\@extern("C")
         \\@link(name: "_exit")
-        \\pub fn posix_exit_now(status: i32) -> never;
-        \\pub fn probe_entry(val: i32) -> i32 {
+        \\pub fn posix_exit_now(status: i32): never;
+        \\pub fn probe_entry(val: i32): i32 {
         \\    if val == -999 {
         \\        unsafe { posix_exit_now(1); }
         \\    }
@@ -674,11 +674,11 @@ test "test_regression_codegen_c_extern_write_exit_dedup_and_trigraph_escape" {
 
 test "test_phase76_codegen_c_opaque_ptr_variadic_caller_loc_and_fmt_spec" {
     const dr22_c_src =
-        \\extern "C" fn cx_ext_variadic(ctx: *mut opaque, ro: *opaque, tag: *u8, ...) -> i32;
-        \\pub fn probe_loc_line(loc: SourceLoc = @caller_location()) -> u32 {
+        \\extern "C" fn cx_ext_variadic(ctx: *mut opaque, ro: *opaque, tag: *u8, ...): i32;
+        \\pub fn probe_loc_line(loc: SourceLoc = @caller_location()): u32 {
         \\    return loc.line;
         \\}
-        \\pub fn invoke_variadic_and_fmt(ctx: *mut opaque, ro: *opaque) -> i32 {
+        \\pub fn invoke_variadic_and_fmt(ctx: *mut opaque, ro: *opaque): i32 {
         \\    let bytes_ref: &[u8; 3] = b"XY\x00";
         \\    let hex_txt: str = f"{0x2a_u32:04x}";
         \\    let loc_line = probe_loc_line() as i32;
@@ -721,11 +721,11 @@ test "test_dr24_codegen_c_transparent_packed_cap_inline_fmt_and_inline_if" {
         \\    pub flags: u16,
         \\}
         \\@inline(always)
-        \\pub fn fast_scale(val: i32) -> i32 {
+        \\pub fn fast_scale(val: i32): i32 {
         \\    return val * 3;
         \\}
         \\@inline(never)
-        \\pub fn eval_dr24_c(seed: i32, opt_bonus: i32?, wrapped: F64Wrapper) -> i32 {
+        \\pub fn eval_dr24_c(seed: i32, opt_bonus: i32?, wrapped: F64Wrapper): i32 {
         \\    let hdr = WireHdr16 { tag: 7, seq: 0x1122_3344, flags: 9 };
         \\    let raw_bytes: &[u8] = hdr.as_bytes();
         \\    let lit_braces: str = "{plain}";
@@ -792,17 +792,17 @@ test "test_dr24_codegen_c_win64_transparent_c_abi_unwrapping_with_phantom_zst" {
         \\    pub val: f64,
         \\}
         \\
-        \\extern "C" fn host_cos_rad(angle: Radians) -> Radians;
+        \\extern "C" fn host_cos_rad(angle: Radians): Radians;
         \\
         \\@export
-        \\pub fn scale_radians(angle: Radians, factor: f64) -> Radians {
+        \\pub fn scale_radians(angle: Radians, factor: f64): Radians {
         \\    return Radians { _marker: Phantom[f64] {}, val: angle.val * factor };
         \\}
         \\
         \\pub fn invoke_transparent_ffi(
-        \\    cb: extern "C" fn(Radians) -> Radians,
+        \\    cb: extern "C" fn(Radians): Radians,
         \\    input_rad: Radians,
-        \\) -> f64 {
+        \\): f64 {
         \\    let ext_out = unsafe { host_cos_rad(input_rad) };
         \\    let cb_out = unsafe { cb(ext_out) };
         \\    let exp_out = scale_radians(cb_out, 2.0);

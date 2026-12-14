@@ -3,7 +3,7 @@
 //! Verifies 4-tier differential parity (`MirVm --dev`, `MirVm --release`, Tier A `-ofmt=c`, and
 //! Tier B `LLVM -O2` per `DR-20` `D-07A`) across native/C structs, `zero_pad: true`, `bit_field`, niche
 //! `Option`/`Result` (`str?` `.Some("")` vs `.None`, `cx_result_cc` `?` + `Err(0)`), `defer` /
-//! `errdefer` / `AutoDrop` `@drop_trace`, `#soa` + `@must_vectorize`, `@local` closures, atomics,
+//! `errdefer` / `AutoDrop` `@drop_trace`, `@soa` + `@must_vectorize`, `@local` closures, atomics,
 //! SIMD (`[i32; 4]` & `[f32; 4]` in-order horizontal reduction), `@sys_write`, `@sys_exit`, and
 //! deliberate runtime traps (`@panic`, checked integer overflow).
 //!
@@ -44,14 +44,14 @@ const LAYOUT_NICHE_RESULT_SRC =
     "    pub reserved_bits: u8 | 6,\n" ++
     "}\n" ++
     "\n" ++
-    "pub fn classify_text_opt(maybe_label: str?) -> i32 {\n" ++
+    "pub fn classify_text_opt(maybe_label: str?): i32 {\n" ++
     "    return match maybe_label {\n" ++
     "        .Some(label_str) => (label_str.len() as i32) + 10,\n" ++
     "        .None => -1,\n" ++
     "    };\n" ++
     "}\n" ++
     "\n" ++
-    "pub fn fallible_step(input_code: i32) -> i32!i32 {\n" ++
+    "pub fn fallible_step(input_code: i32): i32!i32 {\n" ++
     "    if input_code == 0 {\n" ++
     "        return .Err(0);\n" ++
     "    }\n" ++
@@ -61,13 +61,13 @@ const LAYOUT_NICHE_RESULT_SRC =
     "    return .Ok(input_code * 3);\n" ++
     "}\n" ++
     "\n" ++
-    "pub fn propagate_chain(seed_code: i32) -> i32!i32 {\n" ++
+    "pub fn propagate_chain(seed_code: i32): i32!i32 {\n" ++
     "    let first_ok: i32 = fallible_step(seed_code)?;\n" ++
     "    let second_ok: i32 = fallible_step(first_ok - 3)?;\n" ++
     "    return .Ok(first_ok + second_ok);\n" ++
     "}\n" ++
     "\n" ++
-    "pub fn main() -> i32 {\n" ++
+    "pub fn main(): i32 {\n" ++
     "    let nat = ReorderedNative { tag_byte: 5, wide_val: 100, mid_val: 20 };\n" ++
     "    let wire = WireHeader { opcode: 3, length: 12 };\n" ++
     "    var flags = PacketFlags { version: 6, is_urgent: true, channel: 9, reserved_bits: 0 };\n" ++
@@ -110,12 +110,12 @@ const DROP_DEFER_ERRDEFER_SRC =
     "    }\n" ++
     "}\n" ++
     "\n" ++
-    "pub fn consume_token(token_val: own ScopeToken) -> i64 {\n" ++
+    "pub fn consume_token(token_val: own ScopeToken): i64 {\n" ++
     "    @drop_trace(token_val.id + 1000);\n" ++
     "    return token_val.id;\n" ++
     "}\n" ++
     "\n" ++
-    "pub fn run_transaction(should_fail: bool, should_move: bool) -> i32!i32 {\n" ++
+    "pub fn run_transaction(should_fail: bool, should_move: bool): i32!i32 {\n" ++
     "    let first_tok = ScopeToken { id: 10 };\n" ++
     "    defer { @drop_trace(90); }\n" ++
     "    errdefer { @drop_trace(77); }\n" ++
@@ -130,7 +130,7 @@ const DROP_DEFER_ERRDEFER_SRC =
     "    return .Ok(acc + 3);\n" ++
     "}\n" ++
     "\n" ++
-    "pub fn main() -> i32 {\n" ++
+    "pub fn main(): i32 {\n" ++
     "    let ok_score: i32 = match run_transaction(false, true) {\n" ++
     "        .Ok(val) => val,\n" ++
     "        .Err(err_code) => err_code,\n" ++
@@ -142,9 +142,9 @@ const DROP_DEFER_ERRDEFER_SRC =
     "    return ok_score + err_score;\n" ++
     "}\n";
 
-/// Showcase `.cx` source exercising `#soa`, `@must_vectorize`, `inout` MVS, and `@local` closures.
+/// Showcase `.cx` source exercising `@soa`, `@must_vectorize`, `inout` MVS, and `@local` closures.
 const SOA_VECTORIZE_CLOSURE_SRC =
-    "/# 4-Tier `#soa` Column Array, `@must_vectorize`, `inout` MVS, and Closure Oracle Case\n" ++
+    "/# 4-Tier `@soa` Column Array, `@must_vectorize`, `inout` MVS, and Closure Oracle Case\n" ++
     "pub struct Particle {\n" ++
     "    pub pos_x: i32,\n" ++
     "    pub vel_x: i32,\n" ++
@@ -155,16 +155,16 @@ const SOA_VECTORIZE_CLOSURE_SRC =
     "    current.* = current.* + delta;\n" ++
     "}\n" ++
     "\n" ++
-    "pub fn scale_lane(val: i32) -> i32 {\n" ++
+    "pub fn scale_lane(val: i32): i32 {\n" ++
     "    return val * 2;\n" ++
     "}\n" ++
     "\n" ++
-    "pub fn apply_fn_ptr(seed: i32, mapper: fn(i32) -> i32) -> i32 {\n" ++
+    "pub fn apply_fn_ptr(seed: i32, mapper: fn(i32): i32): i32 {\n" ++
     "    return mapper(seed);\n" ++
     "}\n" ++
     "\n" ++
-    "pub fn main() -> i32 {\n" ++
-    "    var swarm: #soa [Particle; 4] = @default_init[#soa [Particle; 4]]();\n" ++
+    "pub fn main(): i32 {\n" ++
+    "    var swarm: @soa [Particle; 4] = @default_init[@soa [Particle; 4]]();\n" ++
     "    swarm[0].pos_x = 1;\n" ++
     "    swarm[1].vel_x = 5;\n" ++
     "    swarm[2].mass = 9;\n" ++
@@ -182,7 +182,7 @@ const SOA_VECTORIZE_CLOSURE_SRC =
     "    step_value(&mut total_pos, lanes_a[0] + lanes_a[3]);\n" ++
     "    let bias: i32 = 5;\n" ++
     "    let bias_ref: &i32 = &bias;\n" ++
-    "    @local let read_biased = || -> i32 { bias_ref.* + 8 };\n" ++
+    "    @local let read_biased = ||: i32 { bias_ref.* + 8 };\n" ++
     "    let closure_sum: i32 = read_biased() + apply_fn_ptr(6, scale_lane) + bias_ref.*;\n" ++
     "    return total_pos + closure_sum;\n" ++
     "}\n";
@@ -190,7 +190,7 @@ const SOA_VECTORIZE_CLOSURE_SRC =
 /// Showcase `.cx` source exercising `@atomic_*`, `@simd_*` (`i32` & `f32`), and `@sys_write`.
 const ATOMICS_SIMD_STREAMS_SRC =
     "/# 4-Tier Atomics, Integer/Float SIMD, and `@sys_write` Streams Oracle Case\n" ++
-    "pub fn main() -> i32 {\n" ++
+    "pub fn main(): i32 {\n" ++
     "    var cell: u32 = 12;\n" ++
     "    @atomic_store(&mut cell, 20, 5);\n" ++
     "    let prev_add: u32 = @atomic_rmw_add(&mut cell, 7, 5);\n" ++
@@ -246,7 +246,7 @@ test "test_diff_oracle_four_tier_layouts_niche_sum_types_bitfields_and_result_cc
     defer report.deinit(std.testing.allocator);
 
     try std.testing.expect(!report.outcomes[0].has_trapped);
-    // (5 + 100 + 20) + (3 + 12) + (6 + 11 + 4) + 10 + 12 + (-1) + 15 + 8 = 205
+    // `(5 + 100 + 20) + (3 + 12) + (6 + 11 + 4) + 10 + 12 + (-1) + 15 + 8 = 205`:
     try std.testing.expectEqual(@as(i64, 205), report.outcomes[0].return_scalar_i64);
 }
 
@@ -259,10 +259,10 @@ test "test_diff_oracle_four_tier_defer_errdefer_and_autodrop_lifo_trace" {
     defer report.deinit(std.testing.allocator);
 
     try std.testing.expect(!report.outcomes[0].has_trapped);
-    // ok_score = (10 + 20) + 3 = 33; err_score = 5 -> 38
+    // `ok_score = (10 + 20) + 3 = 33`; `err_score = 5` -> `38`:
     try std.testing.expectEqual(@as(i64, 38), report.outcomes[0].return_scalar_i64);
-    // Call 1 (ok, moved second_tok): consume(1020, drop 20), defer(90), drop first_tok(10)
-    // Call 2 (err, kept second_tok): drop second_tok(20), errdefer(77), defer(90), drop first_tok(10)
+    // Call 1 (`ok`, moved `second_tok`): `consume(1020, drop 20)`, `defer(90)`, drop `first_tok(10)`;
+    // Call 2 (`err`, kept `second_tok`): drop `second_tok(20)`, `errdefer(77)`, `defer(90)`, drop `first_tok(10)`:
     try std.testing.expectEqualSlices(
         i64,
         &[_]i64{ 1020, 20, 90, 10, 20, 77, 90, 10 },
@@ -279,7 +279,7 @@ test "test_diff_oracle_four_tier_soa_must_vectorize_and_local_closures" {
     defer report.deinit(std.testing.allocator);
 
     try std.testing.expect(!report.outcomes[0].has_trapped);
-    // total_pos = (1 + 5 + 9 + 10) + (4 + 16) = 45; closure_sum = (13 + 12 + 5) = 30 -> 75
+    // `total_pos = (1 + 5 + 9 + 10) + (4 + 16) = 45`; `closure_sum = (13 + 12 + 5) = 30` -> `75`:
     try std.testing.expectEqual(@as(i64, 75), report.outcomes[0].return_scalar_i64);
 }
 
@@ -294,7 +294,7 @@ test "test_diff_oracle_four_tier_atomics_simd_and_sys_write_streams" {
     try std.testing.expect(!report.outcomes[0].has_trapped);
     try std.testing.expectEqualStrings("alpha-out\n", report.outcomes[0].stdout_bytes);
     try std.testing.expectEqualStrings("beta-err\n", report.outcomes[0].stderr_bytes);
-    // 20 + 27 + 25 + 30 + 44 + ((5+6+7+8)*3 = 78) + 14 + 10 + 9 + 3 = 260
+    // `20 + 27 + 25 + 30 + 44 + ((5+6+7+8)*3 = 78) + 14 + 10 + 9 + 3 = 260`:
     try std.testing.expectEqual(@as(i64, 260), report.outcomes[0].return_scalar_i64);
 }
 
@@ -305,7 +305,7 @@ test "test_diff_oracle_four_tier_sys_exit_and_deliberate_runtime_trap_parity" {
     // [1] `@sys_exit(37)` exit-code + pre-exit stream/drop-trace parity:
     const sys_exit_src =
         "/# `@sys_exit` 4-Tier Parity\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    @drop_trace(55);\n" ++
         "    _ = @sys_write(1, \"bye-37\\n\");\n" ++
         "    @sys_exit(37);\n" ++
@@ -320,7 +320,7 @@ test "test_diff_oracle_four_tier_sys_exit_and_deliberate_runtime_trap_parity" {
     // [2] Deliberate `@panic("oracle_boom")` trap parity:
     const panic_src =
         "/# `@panic` 4-Tier Trap Parity\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    @drop_trace(404);\n" ++
         "    @panic(\"oracle_boom\");\n" ++
         "}\n";
@@ -335,11 +335,11 @@ test "test_diff_oracle_four_tier_sys_exit_and_deliberate_runtime_trap_parity" {
     const overflow_src =
         "/# Checked Overflow 4-Tier Trap Parity\n" ++
         "@inline(never)\n" ++
-        "pub fn hidden_delta() -> i32 {\n" ++
+        "pub fn hidden_delta(): i32 {\n" ++
         "    return 1;\n" ++
         "}\n" ++
         "\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    let max_val: i32 = 2_147_483_647;\n" ++
         "    return max_val + hidden_delta();\n" ++
         "}\n";
@@ -384,14 +384,14 @@ test "test_cli_end_to_end_build_emit_c_emit_llvm_fuzz_run_test_diff_backends_and
 
     const cli_app_source =
         "/# Phase 7 CLI End-to-End Integration Program\n" ++
-        "pub fn compute_tag(step: i32) -> i32 {\n" ++
+        "pub fn compute_tag(step: i32): i32 {\n" ++
         "    if step > 2 {\n" ++
         "        return step * 4;\n" ++
         "    }\n" ++
         "    return step + 1;\n" ++
         "}\n" ++
         "\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    _ = @sys_write(1, \"cli-run-ok\\n\");\n" ++
         "    return compute_tag(5) - 20;\n" ++
         "}\n";
@@ -571,7 +571,7 @@ test "test_regression_refined_niche_option_packed_align_and_aggregate_insert" {
         \\    pub tail: u32,
         \\}
         \\
-        \\pub fn classify_small_opt(maybe_small: SmallPos?) -> i32 {
+        \\pub fn classify_small_opt(maybe_small: SmallPos?): i32 {
         \\    return match maybe_small {
         \\        .Some(val_s) => {
         \\            let widened: u32 = val_s;
@@ -581,7 +581,7 @@ test "test_regression_refined_niche_option_packed_align_and_aggregate_insert" {
         \\    };
         \\}
         \\
-        \\pub fn classify_mid_opt(maybe_mid: MidPos?) -> i32 {
+        \\pub fn classify_mid_opt(maybe_mid: MidPos?): i32 {
         \\    return match maybe_mid {
         \\        .Some(val_m) => {
         \\            let widened: u32 = val_m;
@@ -591,7 +591,7 @@ test "test_regression_refined_niche_option_packed_align_and_aggregate_insert" {
         \\    };
         \\}
         \\
-        \\pub fn replace_packed_payload(base_frame: UnalignedFrame, next_payload: u64) -> UnalignedFrame {
+        \\pub fn replace_packed_payload(base_frame: UnalignedFrame, next_payload: u64): UnalignedFrame {
         \\    var updated: UnalignedFrame = base_frame;
         \\    updated.payload = next_payload;
         \\    return updated;
@@ -601,7 +601,7 @@ test "test_regression_refined_niche_option_packed_align_and_aggregate_insert" {
         \\    frame_ref.*.payload = frame_ref.*.payload + delta;
         \\}
         \\
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let s_one: SmallPos = 1;
         \\    let s_ten: SmallPos = 10;
         \\    let m_five: MidPos = 5;
@@ -627,13 +627,13 @@ test "test_regression_refined_niche_option_packed_align_and_aggregate_insert" {
     var report = try expectFourTierParity(std.testing.allocator, std.testing.io, src);
     defer report.deinit(std.testing.allocator);
     try std.testing.expect(!report.outcomes[0].has_trapped);
-    // niche_sum = 1 + 10 - 3 + 5 + 10 - 7 = 16; eq_bonus = 4; frame = 3 + 215 + 9 = 227 -> 247.
+    // `niche_sum = 1 + 10 - 3 + 5 + 10 - 7 = 16`; `eq_bonus = 4`; `frame = 3 + 215 + 9 = 227` -> `247`:
     try std.testing.expectEqual(@as(i64, 247), report.outcomes[0].return_scalar_i64);
 }
 
 test "test_regression_must_vectorize_scalar_reduction_and_shared_mvs_aliasing" {
     const src =
-        \\pub fn sum_slice_vectorized(lanes: &[i32]) -> i32 {
+        \\pub fn sum_slice_vectorized(lanes: &[i32]): i32 {
         \\    var acc: i32 = 0;
         \\    var idx: usize = 0;
         \\    @must_vectorize
@@ -648,7 +648,7 @@ test "test_regression_must_vectorize_scalar_reduction_and_shared_mvs_aliasing" {
         \\    dst_acc.* = dst_acc.* + lhs_ref.* + rhs_ref.*;
         \\}
         \\
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let data_arr: [i32; 8] = [2, 4, 6, 8, 1, 3, 5, 7];
         \\    var total: i32 = sum_slice_vectorized(&data_arr);
         \\    let shared_cell: i32 = 11;
@@ -660,7 +660,7 @@ test "test_regression_must_vectorize_scalar_reduction_and_shared_mvs_aliasing" {
     var report = try expectFourTierParity(std.testing.allocator, std.testing.io, src);
     defer report.deinit(std.testing.allocator);
     try std.testing.expect(!report.outcomes[0].has_trapped);
-    // sum = 36; + 11 + 11 = 58.
+    // `sum = 36`; `+ 11 + 11 = 58`:
     try std.testing.expectEqual(@as(i64, 58), report.outcomes[0].return_scalar_i64);
 }
 
@@ -673,21 +673,21 @@ test "test_regression_slice_array_coercion_const_str_ref_derive_debug_and_compos
         \\
         \\pub const BANNER_TEXT: str = "corex-rodata";
         \\
-        \\pub fn read_borrowed_slice(bytes_ref: &[u8]) -> i32 {
+        \\pub fn read_borrowed_slice(bytes_ref: &[u8]): i32 {
         \\    return (bytes_ref.len() as i32) + (bytes_ref[0] as i32) + (bytes_ref[3] as i32);
         \\}
         \\
-        \\pub fn read_borrowed_str(text_ref: &str) -> i32 {
+        \\pub fn read_borrowed_str(text_ref: &str): i32 {
         \\    return text_ref.*.len() as i32;
         \\}
         \\
-        \\pub fn inspect_badge_debug_len(val: i32) -> i32 {
+        \\pub fn inspect_badge_debug_len(val: i32): i32 {
         \\    let badge = StatusBadge { code: val };
         \\    let dbg_str: str = badge.debug();
         \\    return if dbg_str.len() > 0 { 5 } else { 0 };
         \\}
         \\
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let raw_quad: [u8; 4] = [10, 20, 30, 40];
         \\    let coerced_score: i32 = read_borrowed_slice(&raw_quad);
         \\    let banner_len: i32 = read_borrowed_str(&BANNER_TEXT) + read_borrowed_str(&"ok");
@@ -703,7 +703,7 @@ test "test_regression_slice_array_coercion_const_str_ref_derive_debug_and_compos
     var report = try expectFourTierParity(std.testing.allocator, std.testing.io, src);
     defer report.deinit(std.testing.allocator);
     try std.testing.expect(!report.outcomes[0].has_trapped);
-    // coerced_score = 4 + 10 + 40 = 54; banner_len = 12 + 2 = 14; dbg_ok = 5; eq_score = 17 -> 90.
+    // `coerced_score = 4 + 10 + 40 = 54`; `banner_len = 12 + 2 = 14`; `dbg_ok = 5`; `eq_score = 17` -> `90`:
     try std.testing.expectEqual(@as(i64, 90), report.outcomes[0].return_scalar_i64);
 }
 
@@ -727,7 +727,7 @@ test "test_regression_128bit_float_casts_bitfields_c_union_and_closure_pass_mode
         \\    pub third: i64,
         \\}
         \\
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let wide_neg: i128 = -8_000_000_000;
         \\    let as_f64: f64 = wide_neg as f64;
         \\    let back_i128: i128 = as_f64 as i128;
@@ -744,7 +744,7 @@ test "test_regression_128bit_float_casts_bitfields_c_union_and_closure_pass_mode
         \\
         \\    let scale_bias: i64 = 4;
         \\    let bias_ref: &i64 = &scale_bias;
-        \\    @local let sum_big = |triple_in: BigTriple| -> i64 {
+        \\    @local let sum_big = |triple_in: BigTriple|: i64 {
         \\        triple_in.first + triple_in.second + triple_in.third + bias_ref.*
         \\    };
         \\    let closure_val: i32 = sum_big(BigTriple { first: 5, second: 6, third: 7 }) as i32;
@@ -764,7 +764,7 @@ test "test_phase75_four_tier_parity_se01_to_se08_and_unreachable_dollar_traps" {
     const io = std.testing.io;
 
     // [1] Full 4-tier parity across `SE-01`–`SE-08` (`ConditionScope` pre-`else` `@drop_trace`, `orelse`,
-    // `$` indexing/slicing, nested `$` scopes, `at_pat` + `slice_pat`, named args + `|>`, `with context`):
+    // `$` indexing/slicing, nested `$` scopes, `bind_sub_pat` + `slice_pat`, named args, `with context`):
     const phase75_showcase_src =
         \\pub struct DropItem {
         \\    pub marker: i64,
@@ -775,37 +775,37 @@ test "test_phase75_four_tier_parity_se01_to_se08_and_unreachable_dollar_traps" {
         \\    }
         \\}
         \\
-        \\pub fn maybe_drop_item(is_some: bool, marker: i64) -> DropItem? {
+        \\pub fn maybe_drop_item(is_some: bool, marker: i64): DropItem? {
         \\    if is_some {
         \\        return .Some(DropItem { marker: marker });
         \\    }
         \\    return .None;
         \\}
         \\
-        \\pub fn scale_and_offset(val_in: i32, factor: i32 = 2, delta: i32 = 3) -> i32 {
+        \\pub fn scale_and_offset(val_in: i32, factor: i32 = 2, delta: i32 = 3): i32 {
         \\    return val_in * factor + delta;
         \\}
         \\
-        \\pub fn read_cancel_bonus() -> i32 {
+        \\pub fn read_cancel_bonus(): i32 {
         \\    let fp = context.cancel_token.flag_ptr;
         \\    if fp.is_null() { return 0; }
         \\    return unsafe { fp.* as i32 };
         \\}
         \\
-        \\pub fn match_slice_and_at(items: &[i32], opt_num: i32?) -> i32 {
+        \\pub fn match_slice_and_at(items: &[i32], opt_num: i32?): i32 {
         \\    let slice_part: i32 = match items {
         \\        [] => 0,
         \\        [single_v] => single_v,
         \\        [first_v, ..mid_sub, last_v] => first_v + (mid_sub.len() as i32) * 10 + last_v,
         \\    };
         \\    let at_part: i32 = match opt_num {
-        \\        whole_opt @ .Some(inner_v) => if whole_opt is .Some(dup_v) { inner_v + dup_v } else { 0 },
+        \\        whole_opt := .Some(inner_v) => if whole_opt is .Some(dup_v) { inner_v + dup_v } else { 0 },
         \\        .None => 0,
         \\    };
         \\    return slice_part + at_part;
         \\}
         \\
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let cond_score: i32 = if maybe_drop_item(true, 11) is .Some(item_a) and
         \\        (item_b := DropItem { marker: 22 }).marker > 50
         \\    {
@@ -836,7 +836,7 @@ test "test_phase75_four_tier_parity_se01_to_se08_and_unreachable_dollar_traps" {
         \\    let slice_score: i32 = nested_view[$ - 1] + incl_view[$ - 1] + (mid_str.len() as i32);
         \\
         \\    let pat_score: i32 = match_slice_and_at(nested_view, .Some(4));
-        \\    let pipe_score: i32 = 5 |> scale_and_offset(delta: 4, factor: 3);
+        \\    let pipe_score: i32 = scale_and_offset(5, delta: 4, factor: 3);
         \\
         \\    let outer_flag: u64 = 15;
         \\    let inner_flag: u64 = 20;
@@ -865,13 +865,13 @@ test "test_phase75_four_tier_parity_se01_to_se08_and_unreachable_dollar_traps" {
 
     // [2] Deliberate runtime `unreachable` (`MirTrapReason.unreachable_reached`) traps uniformly (`exit 101`):
     const unreach_trap_src =
-        \\pub fn pick_branch(code: i32) -> i32 {
+        \\pub fn pick_branch(code: i32): i32 {
         \\    if code == 0 {
         \\        return 10;
         \\    }
         \\    unreachable;
         \\}
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    return pick_branch(1);
         \\}
     ;
@@ -882,10 +882,10 @@ test "test_phase75_four_tier_parity_se01_to_se08_and_unreachable_dollar_traps" {
 
     // [3] Runtime `$ - back_step` underflow traps even in `--release` across all 4 tiers (`SE-04`, `exit 101`):
     const dollar_trap_src =
-        \\pub fn pick_from_end(items: &[i32], back_step: usize) -> i32 {
+        \\pub fn pick_from_end(items: &[i32], back_step: usize): i32 {
         \\    return items[$ - back_step];
         \\}
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let nums: [i32; 3] = [10, 20, 30];
         \\    return pick_from_end(&nums, 5);
         \\}
@@ -906,7 +906,7 @@ test "test_regression_four_tier_linear_complement_partial_variant_and_cond_drops
         \\    pub id: i32,
         \\}
         \\
-        \\pub fn consume_linear(tok: own LinearToken) -> i32 {
+        \\pub fn consume_linear(tok: own LinearToken): i32 {
         \\    let LinearToken { id } = tok;
         \\    return id;
         \\}
@@ -938,7 +938,7 @@ test "test_regression_four_tier_linear_complement_partial_variant_and_cond_drops
         \\    Empty,
         \\}
         \\
-        \\pub fn handle_outcome_code() -> i32 {
+        \\pub fn handle_outcome_code(): i32 {
         \\    let out_val: Outcome = .Code(3735928559);
         \\    if out_val is .Ok(lin_tok) {
         \\        return consume_linear(own lin_tok);
@@ -946,7 +946,7 @@ test "test_regression_four_tier_linear_complement_partial_variant_and_cond_drops
         \\    return 10;
         \\}
         \\
-        \\pub fn handle_outcome_msg() -> i32 {
+        \\pub fn handle_outcome_msg(): i32 {
         \\    let out_val: Outcome = .Msg(DropGuard { tag: 77 });
         \\    if out_val is .Ok(lin_tok) {
         \\        return consume_linear(own lin_tok);
@@ -954,7 +954,7 @@ test "test_regression_four_tier_linear_complement_partial_variant_and_cond_drops
         \\    return 20;
         \\}
         \\
-        \\pub fn handle_open_path_err() -> i32 {
+        \\pub fn handle_open_path_err(): i32 {
         \\    let open_val: OpenRes = .PathErr(DropGuard { tag: 88 });
         \\    if open_val is .Ok(lin_tok) {
         \\        return consume_linear(own lin_tok);
@@ -962,7 +962,7 @@ test "test_regression_four_tier_linear_complement_partial_variant_and_cond_drops
         \\    return 30;
         \\}
         \\
-        \\pub fn handle_partial_pair() -> i32 {
+        \\pub fn handle_partial_pair(): i32 {
         \\    let pair_val: GuardPair = .Both(DropGuard { tag: 11 }, DropGuard { tag: 22 });
         \\    if pair_val is .Both(first_guard, _) {
         \\        @drop_trace(100);
@@ -971,14 +971,14 @@ test "test_regression_four_tier_linear_complement_partial_variant_and_cond_drops
         \\    return 0;
         \\}
         \\
-        \\pub fn make_opt_guard(is_some: bool, tag: i64) -> DropGuard? {
+        \\pub fn make_opt_guard(is_some: bool, tag: i64): DropGuard? {
         \\    if is_some {
         \\        return .Some(DropGuard { tag: tag });
         \\    }
         \\    return .None;
         \\}
         \\
-        \\pub fn handle_cond_else_drop() -> i32 {
+        \\pub fn handle_cond_else_drop(): i32 {
         \\    if not (make_opt_guard(true, 5) is not .None) {
         \\        @drop_trace(300);
         \\        return 1;
@@ -988,7 +988,7 @@ test "test_regression_four_tier_linear_complement_partial_variant_and_cond_drops
         \\    }
         \\}
         \\
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let code_part: i32 = handle_outcome_code();
         \\    let msg_part: i32 = handle_outcome_msg();
         \\    let open_part: i32 = handle_open_path_err();
@@ -1038,18 +1038,18 @@ test "test_regression_four_tier_context_arena_closure_drop_and_dependent_default
         \\
         \\pub const MAX_RETRIES: i32 = 4;
         \\
-        \\pub fn make_window(lo: i32, mid: i32 = lo + 5, hi: i32 = mid * 2) -> i32 {
+        \\pub fn make_window(lo: i32, mid: i32 = lo + 5, hi: i32 = mid * 2): i32 {
         \\    return hi - lo;
         \\}
         \\
-        \\pub fn match_const_pat(retries: i32) -> i32 {
+        \\pub fn match_const_pat(retries: i32): i32 {
         \\    if retries is MAX_RETRIES {
         \\        return 7;
         \\    }
         \\    return 0;
         \\}
         \\
-        \\pub fn run_arena_context() -> i32 {
+        \\pub fn run_arena_context(): i32 {
         \\    let initial_alloc = context.allocator;
         \\    _ = initial_alloc._handle;
         \\    var local_arena = Arena { bump_tag: 99 };
@@ -1060,8 +1060,8 @@ test "test_regression_four_tier_context_arena_closure_drop_and_dependent_default
         \\    }
         \\}
         \\
-        \\pub fn run_closure_and_drop_in_with() -> i32 {
-        \\    let read_cancel = @local |bonus: i32| -> i32 {
+        \\pub fn run_closure_and_drop_in_with(): i32 {
+        \\    let read_cancel = @local |bonus: i32|: i32 {
         \\        let fp = context.cancel_token.flag_ptr;
         \\        let cur: i32 = if fp.is_null() => 0 else unsafe { fp.* as i32 };
         \\        return cur + bonus;
@@ -1079,7 +1079,7 @@ test "test_regression_four_tier_context_arena_closure_drop_and_dependent_default
         \\    return inner_res + read_cancel(0) + (snap_ctx.rng_seed as i32);
         \\}
         \\
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let win_pos: i32 = make_window(3);
         \\    let win_named: i32 = make_window(mid: 10, lo: 4);
         \\    let pat_part: i32 = match_const_pat(4);
@@ -1106,7 +1106,7 @@ test "test_regression_four_tier_primitive_float_ne_and_alias_endian_helpers" {
         \\pub type Word = u32;
         \\pub type NetPort = distinct u16;
         \\
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let ne_word: u32 = 0x1234_5678;
         \\    let ne_round: u32 = u32.from_ne_bytes(ne_word.to_ne_bytes());
         \\    let ne_ok: i32 = if ne_round == ne_word { 11 } else { 0 };
@@ -1174,7 +1174,7 @@ test "test_phase76_four_tier_parity_dr22_strings_fmt_update_swap_subscript_loc_b
         \\    pub slots: [i32; 4],
         \\}
         \\impl Ring4 {
-        \\    pub subscript(idx: usize) -> i32 {
+        \\    pub subscript(idx: usize): i32 {
         \\        let {
         \\            yield self.slots[idx % 4];
         \\        }
@@ -1194,7 +1194,7 @@ test "test_phase76_four_tier_parity_dr22_strings_fmt_update_swap_subscript_loc_b
         \\    bld.count = bld.count + 1;
         \\}
         \\
-        \\pub fn build_rows(seed: i32, body: @builder |&mut RowBuilder|) -> i32 {
+        \\pub fn build_rows(seed: i32, body: @builder |&mut RowBuilder|): i32 {
         \\    var bld = RowBuilder { total: seed, count: 0 };
         \\    body(&mut bld);
         \\    return bld.total + bld.count * 10;
@@ -1204,7 +1204,7 @@ test "test_phase76_four_tier_parity_dr22_strings_fmt_update_swap_subscript_loc_b
         \\    (left.*, right.*) = (right.*, left.*);
         \\}
         \\
-        \\pub fn caller_probe(loc: SourceLoc = @caller_location()) -> i32 {
+        \\pub fn caller_probe(loc: SourceLoc = @caller_location()): i32 {
         \\    return (if loc.line > 50 { 9 } else { 0 }) + (loc.fn_name.len() as i32);
         \\}
         \\
@@ -1214,24 +1214,24 @@ test "test_phase76_four_tier_parity_dr22_strings_fmt_update_swap_subscript_loc_b
         \\    Emit(i32),
         \\}
         \\
-        \\pub fn run_fsm(steps: i32) -> i32 {
+        \\pub fn run_fsm(steps: i32): i32 {
         \\    var acc: i32 = 0;
-        \\    return fsm: match LexState.Start {
+        \\    return ^fsm match LexState.Start {
         \\        .Start => {
-        \\            continue :fsm LexState.Scan(steps);
+        \\            continue ^fsm LexState.Scan(steps);
         \\        },
         \\        .Scan(rem) => {
         \\            if rem > 0 {
         \\                acc = acc + rem;
-        \\                continue :fsm LexState.Scan(rem - 1);
+        \\                continue ^fsm LexState.Scan(rem - 1);
         \\            }
-        \\            continue :fsm LexState.Emit(acc);
+        \\            continue ^fsm LexState.Emit(acc);
         \\        },
         \\        .Emit(final_sum) => final_sum + 3,
         \\    };
         \\}
         \\
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let tag_num: i32 = 7;
         \\    let banner: str = f"
         \\        hdr={tag_num}
@@ -1333,21 +1333,21 @@ test "test_phase76_four_tier_parity_dr22_strings_fmt_update_swap_subscript_loc_b
         \\pub type Pair[A, B = A] = (A, B);
         \\
         \\@overload
-        \\pub fn zone_pick(val: i32, /) -> i32 {
+        \\pub fn zone_pick(val: i32, /): i32 {
         \\    return val + 2;
         \\}
         \\
         \\@overload
-        \\pub fn zone_pick(*, val: i32) -> i32 {
+        \\pub fn zone_pick(*, val: i32): i32 {
         \\    return val + 10;
         \\}
         \\
-        \\pub fn make_triple(calls: &mut i32) -> CopyTriple {
+        \\pub fn make_triple(calls: &mut i32): CopyTriple {
         \\    calls.* += 1;
         \\    return CopyTriple { width: 1, height: 7, scale: 3 };
         \\}
         \\
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    var mac = MacAddr { oui: 0x010203_u32, nibble: 0x0a_u8, nic: 0xbcdef_u32 };
         \\    mac.nibble = 0x05_u8;
         \\    let inv_mac = ~mac;
@@ -1422,17 +1422,17 @@ test "test_dr24_four_tier_parity_repr_inline_fmt_strings_and_inline_if" {
         \\}
         \\
         \\@inline(always)
-        \\pub fn fast_add(lhs_val: i32, rhs_val: i32) -> i32 {
+        \\pub fn fast_add(lhs_val: i32, rhs_val: i32): i32 {
         \\    return lhs_val + rhs_val;
         \\}
         \\
         \\@inline(never)
-        \\pub fn eval_inline_if(seed: i32, maybe_wrap: RefWrap?) -> i32 {
+        \\pub fn eval_inline_if(seed: i32, maybe_wrap: RefWrap?): i32 {
         \\    let _guard = TraceGuard { id: 401 };
         \\    return if (scaled := seed * 3) > 6 and maybe_wrap is .Some(wrap_val) => fast_add(scaled, wrap_val.inner_ref.*) else -1;
         \\}
         \\
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let target_num: i32 = 11;
         \\    let some_wrap: RefWrap? = .Some(RefWrap { inner_ref: &target_num, unit_tag: () });
         \\    let none_wrap: RefWrap? = .None;

@@ -6326,13 +6326,13 @@ fn lookupCalleeSummary(
     sym_to_slot: *const std.AutoHashMapUnmanaged(u32, u32),
     config: SastConfig,
 ) !?FnRegionSummary {
-    if (!def_id.isNone()) {
-        if (key_to_slot.get(def_id.asInt())) |slot| {
+    if (!sym_idx.isNone()) {
+        if (sym_to_slot.get(sym_idx.asInt())) |slot| {
             return summaries[slot];
         }
     }
-    if (!sym_idx.isNone()) {
-        if (sym_to_slot.get(sym_idx.asInt())) |slot| {
+    if (!def_id.isNone()) {
+        if (key_to_slot.get(def_id.asInt())) |slot| {
             return summaries[slot];
         }
     }
@@ -7074,6 +7074,10 @@ fn computeBodyProvenanceAndNllHorizonExt(
                                     (is_base_slice and (inst.op == .soa_column_slice or
                                         (projs.len > 0 and (projs[0].kind == .index or projs[0].kind == .soa_elem))));
 
+                                const base_loc_decl = body.locals.items[place_rec.base];
+                                const is_by_val_arg_slot = base_loc_decl.flags().is_arg and
+                                    (base_loc_decl.mode() == .let_mode or base_loc_decl.mode() == .sink_mode) and
+                                    !isArenaType(pool, sym_table, base_loc_decl.type_id);
                                 const is_user_raw_addr = inst.op == .place_addr and inst.operands.rhs >= 2;
                                 if (is_user_raw_addr) {
                                     // `ADR-22F`: `&raw` / `&raw mut` skip MVS `LoanId` minting while preserving stack/param provenance:
@@ -7088,10 +7092,15 @@ fn computeBodyProvenanceAndNllHorizonExt(
                                         next_p.raw_ptr_state = base_prov.raw_ptr_state;
                                         next_p.raw_ptr_local = base_prov.raw_ptr_local;
                                     } else {
-                                        const base_depth = local_decl_depth[place_rec.base];
+                                        const base_depth: u16 = if (is_by_val_arg_slot)
+                                            DEPTH_FN_FRAME
+                                        else
+                                            local_decl_depth[place_rec.base];
                                         next_p.max_depth = @max(next_p.max_depth, base_depth);
                                         next_p.min_target_depth = @min(next_p.min_target_depth, base_depth);
-                                        next_p.param_mask |= local_prov[place_rec.base].param_mask;
+                                        if (!is_by_val_arg_slot) {
+                                            next_p.param_mask |= local_prov[place_rec.base].param_mask;
+                                        }
                                         if (base_depth >= DEPTH_FN_FRAME) {
                                             next_p.origin_local = base_lid;
                                         }
@@ -7105,7 +7114,10 @@ fn computeBodyProvenanceAndNllHorizonExt(
                                         arena_alloc,
                                     );
                                 } else {
-                                    const base_depth = local_decl_depth[place_rec.base];
+                                    const base_depth: u16 = if (is_by_val_arg_slot)
+                                        DEPTH_FN_FRAME
+                                    else
+                                        local_decl_depth[place_rec.base];
                                     next_p.max_depth = @max(next_p.max_depth, base_depth);
                                     const unwrapped = pool.unwrapUnderlyingType(inst.type_id);
                                     const is_raw_ptr_addr = !unwrapped.isError() and
@@ -7113,7 +7125,7 @@ fn computeBodyProvenanceAndNllHorizonExt(
                                     if ((inst.op == .place_addr and inst.operands.rhs == 1) or is_raw_ptr_addr) {
                                         next_p.min_target_depth = @min(next_p.min_target_depth, base_depth);
                                     }
-                                    if (local_prov[place_rec.base].param_mask != 0) {
+                                    if (!is_by_val_arg_slot and local_prov[place_rec.base].param_mask != 0) {
                                         next_p.param_mask |= local_prov[place_rec.base].param_mask;
                                     }
                                     if ((inst.op != .place_addr or inst.operands.rhs == 0) and
@@ -7409,15 +7421,23 @@ fn computeBodyProvenanceAndNllHorizonExt(
                         } else if (word < body.places.items.len) {
                             const pl_rec = body.places.items[word];
                             if (pl_rec.base < local_count) {
+                                const place_projs = body.getPlaceProjections(PlaceId.fromInt(word));
+                                const has_deref = place_projs.len > 0 and place_projs[0].kind == .deref;
+                                const base_loc_decl = body.locals.items[pl_rec.base];
+                                const is_by_val_arg_slot = !has_deref and base_loc_decl.flags().is_arg and
+                                    (base_loc_decl.mode() == .let_mode or base_loc_decl.mode() == .sink_mode) and
+                                    !isArenaType(pool, sym_table, base_loc_decl.type_id);
+                                const eff_place_depth: u16 = if (is_by_val_arg_slot)
+                                    DEPTH_FN_FRAME
+                                else
+                                    local_decl_depth[pl_rec.base];
                                 arg_p = local_prov[pl_rec.base];
-                                arg_p.max_depth = @max(arg_p.max_depth, local_decl_depth[pl_rec.base]);
+                                if (is_by_val_arg_slot) arg_p.param_mask = 0;
+                                arg_p.max_depth = @max(arg_p.max_depth, eff_place_depth);
                                 if (mode == .inout_mode or mode == .set_mode) {
-                                    arg_p.min_target_depth = @min(
-                                        arg_p.min_target_depth,
-                                        local_decl_depth[pl_rec.base],
-                                    );
+                                    arg_p.min_target_depth = @min(arg_p.min_target_depth, eff_place_depth);
                                 }
-                                if (local_decl_depth[pl_rec.base] >= DEPTH_FN_FRAME) {
+                                if (eff_place_depth >= DEPTH_FN_FRAME) {
                                     arg_p.origin_local = LocalId.fromInt(pl_rec.base);
                                 }
                                 const scratch_m = detectContextScratchAccess(
@@ -11115,7 +11135,14 @@ fn computeFfiEscapeArgDepth(
             const projs = body.getPlaceProjections(PlaceId.fromInt(inst.operands.lhs));
             if (projs.len == 0 or projs[0].kind != .deref) {
                 if (pl_rec.base < horizon.local_decl_depth.len) {
-                    max_d = @max(max_d, horizon.local_decl_depth[pl_rec.base]);
+                    const base_loc_decl = body.locals.items[pl_rec.base];
+                    const is_by_val_arg_slot = base_loc_decl.flags().is_arg and
+                        (base_loc_decl.mode() == .let_mode or base_loc_decl.mode() == .sink_mode);
+                    const eff_depth: u16 = if (is_by_val_arg_slot)
+                        @max(DEPTH_FN_FRAME, horizon.local_decl_depth[pl_rec.base])
+                    else
+                        horizon.local_decl_depth[pl_rec.base];
+                    max_d = @max(max_d, eff_depth);
                 }
             }
         }
@@ -20540,11 +20567,11 @@ fn collectAwaitedCalleeTargets(
                         {
                             const cs = body.calls.items[src_term.cond_or_val];
                             var helper_slot_opt: ?u32 = null;
-                            if (!cs.direct_def_id.isNone()) {
-                                helper_slot_opt = key_to_slot.get(cs.direct_def_id.asInt());
-                            }
-                            if (helper_slot_opt == null and !cs.direct_symbol.isNone()) {
+                            if (!cs.direct_symbol.isNone()) {
                                 helper_slot_opt = sym_to_slot.get(cs.direct_symbol.asInt());
+                            }
+                            if (helper_slot_opt == null and !cs.direct_def_id.isNone()) {
+                                helper_slot_opt = key_to_slot.get(cs.direct_def_id.asInt());
                             }
                             if (helper_slot_opt == null) {
                                 if (extractPassedCallableTarget(body, pool, cs.callee_val.asInt())) |passed_ct| {
@@ -21554,9 +21581,11 @@ fn findNonSendProducerCaptureReason(
                                 }
                             }
                             var helper_slot_opt: ?u32 = null;
-                            if (!cs.direct_def_id.isNone()) helper_slot_opt = key_to_slot.get(cs.direct_def_id.asInt());
-                            if (helper_slot_opt == null and !cs.direct_symbol.isNone()) {
+                            if (!cs.direct_symbol.isNone()) {
                                 helper_slot_opt = sym_to_slot.get(cs.direct_symbol.asInt());
+                            }
+                            if (helper_slot_opt == null and !cs.direct_def_id.isNone()) {
+                                helper_slot_opt = key_to_slot.get(cs.direct_def_id.asInt());
                             }
                             if (helper_slot_opt) |helper_slot| {
                                 if (helper_slot < bodies.len and !bodies[helper_slot].is_async) {
@@ -22609,7 +22638,7 @@ fn collectSymbolAndCstAmbientCaps(
         const subtree_end = @min(cur_idx + @max(@as(usize, node.subtree_size), 1), total_cst);
         if (node.kind == .fn_item or node.kind == .struct_item or node.kind == .enum_item or
             node.kind == .union_item or node.kind == .impl_item or node.kind == .trait_item or
-            node.kind == .mod_item or node.kind == .test_item or node.kind == .bench_item or
+            node.kind == .file_cfg_directive or node.kind == .test_item or node.kind == .bench_item or
             node.kind == .use_item or node.kind == .const_item or node.kind == .extern_block_item or
             node.kind == .extern_static_item or node.kind == .subscript_item)
         {
@@ -22998,11 +23027,11 @@ fn runPass3SummaryContractsAndSandbox(
         var cb_mask: u16 = 0;
         for (body.calls.items) |cs| {
             var resolved_slot: ?u32 = null;
-            if (!cs.direct_def_id.isNone()) {
-                resolved_slot = key_to_slot.get(cs.direct_def_id.asInt());
-            }
-            if (resolved_slot == null and !cs.direct_symbol.isNone()) {
+            if (!cs.direct_symbol.isNone()) {
                 resolved_slot = sym_to_slot.get(cs.direct_symbol.asInt());
+            }
+            if (resolved_slot == null and !cs.direct_def_id.isNone()) {
+                resolved_slot = key_to_slot.get(cs.direct_def_id.asInt());
             }
 
             if (resolved_slot) |c_slot| {
@@ -26499,7 +26528,7 @@ test "test_phase6_sast_use_after_move_linear_leak_nll_and_pentagon_bce" {
     {
         const ok_src =
             \\@no_panic
-            \\pub fn safe_read(data: &[i64], idx: usize) -> i64 {
+            \\pub fn safe_read(data: &[i64], idx: usize): i64 {
             \\    if idx < data.len() {
             \\        return data[idx];
             \\    }
@@ -26523,7 +26552,7 @@ test "test_phase6_sast_use_after_move_linear_leak_nll_and_pentagon_bce" {
     // [2] Static OOB (`E0307`) on fixed array `[i64; 3]`:
     {
         const oob_src =
-            \\pub fn bad_oob() -> i64 {
+            \\pub fn bad_oob(): i64 {
             \\    let arr: [i64; 3] = [10, 20, 30];
             \\    return arr[3];
             \\}
@@ -26551,7 +26580,7 @@ test "test_phase6_sast_use_after_move_linear_leak_nll_and_pentagon_bce" {
             \\    pub id: i64,
             \\}
             \\
-            \\pub fn leak_tx() -> i64 {
+            \\pub fn leak_tx(): i64 {
             \\    let tx = TxHandle { id: 7 };
             \\    return 42;
             \\}
@@ -26585,7 +26614,7 @@ test "test_phase6_sast_defer_linear_set_param_double_free_and_drop_if_live" {
             \\pub fn close_guard(guard: own TxGuard) {
             \\    let TxGuard { code: _code } = guard;
             \\}
-            \\pub fn run_tx(flag: bool) -> i64 {
+            \\pub fn run_tx(flag: bool): i64 {
             \\    let guard = TxGuard { code: 11 };
             \\    defer { close_guard(own guard); }
             \\    if flag {
@@ -26698,7 +26727,7 @@ test "test_phase6_sast_defer_linear_set_param_double_free_and_drop_if_live" {
             \\    pub len: usize,
             \\}
             \\pub fn consume_vec(buf: own Vec[i64]) {}
-            \\pub fn branch_drop(cond: bool) -> i64 {
+            \\pub fn branch_drop(cond: bool): i64 {
             \\    let buf = Vec { len: 8 };
             \\    if cond {
             \\        consume_vec(own buf);
@@ -26736,13 +26765,13 @@ test "test_phase6_sast_transitive_nll_stack_escape_narrow_and_contracts" {
     // [1] Sequential zero-`<'a>` view borrow closes after last SSA use (`0` errors), while interleaved emits `E0305`:
     {
         const seq_ok_src =
-            \\pub fn head_slice(items: &[i64]) -> &[i64] {
+            \\pub fn head_slice(items: &[i64]): &[i64] {
             \\    return items;
             \\}
             \\pub fn mutate_arr(arr: &mut [i64; 4]) {
             \\    arr.*[0] = 99;
             \\}
-            \\pub fn sequential_ok() -> usize {
+            \\pub fn sequential_ok(): usize {
             \\    var arr: [i64; 4] = [1, 2, 3, 4];
             \\    let view = head_slice(&arr);
             \\    let count = view.len();
@@ -26761,13 +26790,13 @@ test "test_phase6_sast_transitive_nll_stack_escape_narrow_and_contracts" {
         try std.testing.expect(!seq_bundle.diagnostics.hasErrors());
 
         const conflict_src =
-            \\pub fn head_slice(items: &[i64]) -> &[i64] {
+            \\pub fn head_slice(items: &[i64]): &[i64] {
             \\    return items;
             \\}
             \\pub fn mutate_arr(arr: &mut [i64; 4]) {
             \\    arr.*[0] = 99;
             \\}
-            \\pub fn interleaved_conflict() -> usize {
+            \\pub fn interleaved_conflict(): usize {
             \\    var arr: [i64; 4] = [1, 2, 3, 4];
             \\    let view = head_slice(&arr);
             \\    mutate_arr(&mut arr);
@@ -26792,7 +26821,7 @@ test "test_phase6_sast_transitive_nll_stack_escape_narrow_and_contracts" {
     // [2] Returning reference to stack local emits `E0306`:
     {
         const escape_src =
-            \\pub fn bad_return_ref() -> &i64 {
+            \\pub fn bad_return_ref(): &i64 {
             \\    let local_num: i64 = 77;
             \\    return &local_num;
             \\}
@@ -26816,7 +26845,7 @@ test "test_phase6_sast_transitive_nll_stack_escape_narrow_and_contracts" {
     {
         const pent_ok_src =
             \\@no_panic
-            \\pub fn mod_and_narrow(data: &[u8], raw_idx: usize, bounded_val: i32) -> u8 {
+            \\pub fn mod_and_narrow(data: &[u8], raw_idx: usize, bounded_val: i32): u8 {
             \\    if data.len() > 0 and bounded_val >= 0 and bounded_val <= 200 {
             \\        let elem = data[raw_idx % data.len()];
             \\        let narrowed: u8 = bounded_val.narrow[u8]();
@@ -26838,7 +26867,7 @@ test "test_phase6_sast_transitive_nll_stack_escape_narrow_and_contracts" {
         try std.testing.expectEqual(@as(u32, 1), pent_bundle.sast_result.eliminated_narrow_checks);
 
         const bad_narrow_src =
-            \\pub fn always_bad_narrow() -> u8 {
+            \\pub fn always_bad_narrow(): u8 {
             \\    let too_big: i32 = 512;
             \\    return too_big.narrow[u8]();
             \\}
@@ -26861,10 +26890,10 @@ test "test_phase6_sast_transitive_nll_stack_escape_narrow_and_contracts" {
     // [4] `@max_stack(32)` recursion (`E0316`), `@no_block` + witness BFS (`E0322`), & `PackageCapPolicy` (`E0324`/`W0330`):
     {
         const cap_src =
-            \\extern "C" fn host_ffi_op() -> i32;
+            \\extern "C" fn host_ffi_op(): i32;
             \\
             \\@max_stack(32)
-            \\pub fn rec_climb(depth: i32) -> i32 {
+            \\pub fn rec_climb(depth: i32): i32 {
             \\    if depth <= 0 {
             \\        return 0;
             \\    }
@@ -26872,11 +26901,11 @@ test "test_phase6_sast_transitive_nll_stack_escape_narrow_and_contracts" {
             \\}
             \\
             \\@no_block
-            \\pub fn non_blocking_entry() -> i32 {
+            \\pub fn non_blocking_entry(): i32 {
             \\    return unsafe { host_ffi_op() };
             \\}
             \\
-            \\fn dead_private_ffi() -> i32 {
+            \\fn dead_private_ffi(): i32 {
             \\    return unsafe { host_ffi_op() };
             \\}
         ;
@@ -26910,11 +26939,11 @@ test "test_phase6_sast_transitive_nll_stack_escape_narrow_and_contracts" {
 
         // Also verify `W0330` when ONLY dead private FFI exists in a third-party dependency:
         const dead_only_src =
-            \\extern "C" fn raw_c_sym() -> i32;
-            \\pub fn pure_public_api(val: i32) -> i32 {
+            \\extern "C" fn raw_c_sym(): i32;
+            \\pub fn pure_public_api(val: i32): i32 {
             \\    return val + 1;
             \\}
-            \\fn unreachable_ffi_helper() -> i32 {
+            \\fn unreachable_ffi_helper(): i32 {
             \\    return unsafe { raw_c_sym() };
             \\}
         ;
@@ -26948,7 +26977,7 @@ test "test_phase76_dr22_raw_ptr_fmt_args_out_param_and_parallel_assign" {
     {
         const raw_ok_src =
             \\@no_alloc
-            \\pub fn take_raw_uninit() -> *mut [u8; 16] {
+            \\pub fn take_raw_uninit(): *mut [u8; 16] {
             \\    var buf: [u8; 16];
             \\    let p1 = &raw mut buf;
             \\    let _p2 = &raw buf;
@@ -27001,14 +27030,14 @@ test "test_phase76_dr22_raw_ptr_fmt_args_out_param_and_parallel_assign" {
             \\pub struct Vec[T] {
             \\    pub len: usize,
             \\}
-            \\pub fn try_make_vec(dest: &out Vec[i64], ok: bool) -> usize!i32 {
+            \\pub fn try_make_vec(dest: &out Vec[i64], ok: bool): usize!i32 {
             \\    if not ok {
             \\        return .Err(-1);
             \\    }
             \\    dest.* = Vec { len: 9 };
             \\    return .Ok(9);
             \\}
-            \\pub fn caller_try_out(ok: bool) -> usize!i32 {
+            \\pub fn caller_try_out(ok: bool): usize!i32 {
             \\    var slot: own Vec[i64];
             \\    let n = try_make_vec(&out slot, ok)?;
             \\    return .Ok(n + slot.len);
@@ -27050,7 +27079,7 @@ test "test_phase76_dr22_raw_ptr_fmt_args_out_param_and_parallel_assign" {
         try std.testing.expectEqual(@as(u32, 0), swap_bundle.sast_result.emitted_drops);
 
         const overlap_bad_src =
-            \\pub fn overlap_assign() -> i64 {
+            \\pub fn overlap_assign(): i64 {
             \\    var x: i64 = 0;
             \\    (x, x) = (1, 2);
             \\    return x;
@@ -27079,7 +27108,7 @@ test "test_phase76_stage4_sast_out_optional_none_unbranched_fallible_drop_and_mu
     // [1] Verify `T?` returning `.None` does not exempt `&out` initialization (`E0422`):
     {
         const opt_out_bad_src =
-            \\pub fn maybe_fill_out(dest: &out i64, should_fill: bool) -> i64? {
+            \\pub fn maybe_fill_out(dest: &out i64, should_fill: bool): i64? {
             \\    if not should_fill {
             \\        return .None;
             \\    }
@@ -27113,14 +27142,14 @@ test "test_phase76_stage4_sast_out_optional_none_unbranched_fallible_drop_and_mu
             \\        @drop_trace(self.tag);
             \\    }
             \\}
-            \\pub fn fallible_open(dest: &out TrackedHandle, is_ok: bool) -> i32!i32 {
+            \\pub fn fallible_open(dest: &out TrackedHandle, is_ok: bool): i32!i32 {
             \\    if not is_ok {
             \\        return .Err(-1);
             \\    }
             \\    dest.* = TrackedHandle { tag: 77 };
             \\    return .Ok(1);
             \\}
-            \\pub fn run_unbranched_open(is_ok: bool) -> i32!i32 {
+            \\pub fn run_unbranched_open(is_ok: bool): i32!i32 {
             \\    var handle: own TrackedHandle;
             \\    let open_res: i32!i32 = fallible_open(&out handle, is_ok);
             \\    return open_res;
@@ -27169,7 +27198,7 @@ test "test_phase76_stage4_sast_out_optional_none_unbranched_fallible_drop_and_mu
     // [3] Verify `(mut_ref.*, target) = (v1, v2)` emits `E0305` on overlap and allows disjoint field loans:
     {
         const mut_ref_overlap_src =
-            \\pub fn alias_mut_ref_local() -> i64 {
+            \\pub fn alias_mut_ref_local(): i64 {
             \\    var target: i64 = 1;
             \\    let ref_slot = &mut target;
             \\    (ref_slot.*, target) = (10_i64, 20_i64);
@@ -27195,7 +27224,7 @@ test "test_phase76_stage4_sast_out_optional_none_unbranched_fallible_drop_and_mu
             \\    pub left: i64,
             \\    pub right: i64,
             \\}
-            \\pub fn alias_mut_ref_field() -> i64 {
+            \\pub fn alias_mut_ref_field(): i64 {
             \\    var pair = Pair { left: 1, right: 2 };
             \\    let ref_pair = &mut pair;
             \\    (ref_pair.*.left, pair.left) = (10_i64, 20_i64);
@@ -27221,7 +27250,7 @@ test "test_phase76_stage4_sast_out_optional_none_unbranched_fallible_drop_and_mu
             \\    pub left: i64,
             \\    pub right: i64,
             \\}
-            \\pub fn disjoint_mut_ref_fields() -> i64 {
+            \\pub fn disjoint_mut_ref_fields(): i64 {
             \\    var pair = Pair { left: 1, right: 2 };
             \\    let ref_left = &mut pair.left;
             \\    (ref_left.*, pair.right) = (10_i64, 20_i64);
@@ -27252,7 +27281,7 @@ test "test_phase8_mir_sast_ffi_effects_cstr_e0308_dealloc_e0310_nullable_e0311_s
         \\    ptr: *u8,
         \\}
         \\impl CStr {
-        \\    pub fn as_ptr(&self) -> *u8 {
+        \\    pub fn as_ptr(&self): *u8 {
         \\        return self.ptr;
         \\    }
         \\}
@@ -27270,17 +27299,17 @@ test "test_phase8_mir_sast_ffi_effects_cstr_e0308_dealloc_e0310_nullable_e0311_s
         \\    @owned_by_caller
         \\    @free_with(c_free_buf)
         \\    @may_be_null
-        \\    pub fn c_alloc_buf(size: usize) -> *mut u8;
+        \\    pub fn c_alloc_buf(size: usize): *mut u8;
         \\    pub fn c_free_buf(@consumes @may_be_null ptr: *mut u8);
-        \\    pub fn c_puts(@null_terminated msg: *u8) -> i32;
-        \\    pub fn c_read(@slice_len(count) dst: *u8, count: usize) -> i32;
-        \\    pub fn c_write_bytes(@byte_len(byte_len) src: *u32, byte_len: usize) -> i32;
+        \\    pub fn c_puts(@null_terminated msg: *u8): i32;
+        \\    pub fn c_read(@slice_len(count) dst: *u8, count: usize): i32;
+        \\    pub fn c_write_bytes(@byte_len(byte_len) src: *u32, byte_len: usize): i32;
         \\    pub fn c_fill_out(@out_param slot: *mut i32);
-        \\    pub fn c_variadic_log(fmt: *u8, ...) -> i32;
+        \\    pub fn c_variadic_log(fmt: *u8, ...): i32;
         \\    pub static LIB_REVISION: i32;
         \\}
         \\
-        \\pub fn safe_ffi_pipeline(cstr: &CStr, buf: &[u8], req_len: usize) -> i32 {
+        \\pub fn safe_ffi_pipeline(cstr: &CStr, buf: &[u8], req_len: usize): i32 {
         \\    let rev: i32 = LIB_REVISION;
         \\    let ptr = c_alloc_buf(64);
         \\    if ptr == (0 as *mut u8) {
@@ -27346,8 +27375,8 @@ test "test_phase8_mir_sast_ffi_effects_cstr_e0308_dealloc_e0310_nullable_e0311_s
     {
         const e0308_src =
             \\@trusted
-            \\extern "C" fn c_puts(@null_terminated msg: *u8) -> i32;
-            \\pub fn bad_cstr(text: str) -> i32 {
+            \\extern "C" fn c_puts(@null_terminated msg: *u8): i32;
+            \\pub fn bad_cstr(text: str): i32 {
             \\    let sub: str = "hello"[0..3];
             \\    return c_puts(text.as_ptr()) + c_puts(sub.as_ptr());
             \\}
@@ -27369,7 +27398,7 @@ test "test_phase8_mir_sast_ffi_effects_cstr_e0308_dealloc_e0310_nullable_e0311_s
             \\    @owned_by_caller
             \\    @free_with(good_free)
             \\    @may_be_null
-            \\    pub fn custom_alloc(n: usize) -> *mut u8;
+            \\    pub fn custom_alloc(n: usize): *mut u8;
             \\    pub fn good_free(@consumes @may_be_null ptr_a: *mut u8);
             \\    pub fn wrong_free(@consumes @may_be_null ptr_a: *mut u8);
             \\    pub fn require_non_null(@non_null ptr_a: *mut u8);
@@ -27458,7 +27487,7 @@ test "test_mir_sast_nursery_exclusivity_cross_thread_send_ffi_aliasing_and_opaqu
     // [1] Non-`own` `async` block `&mut` race, conditional/unawaited join (`E0309`), & valid sequential join:
     {
         const dual_async_mut_src =
-            \\pub async fn dual_mut_async_blocks() -> i32 {
+            \\pub async fn dual_mut_async_blocks(): i32 {
             \\    var count: i32 = 0;
             \\    _ = cx.async.task_group(|grp| {
             \\        let handle_1 = grp.spawn(async { count += 1; });
@@ -27479,7 +27508,7 @@ test "test_mir_sast_nursery_exclusivity_cross_thread_send_ffi_aliasing_and_opaqu
         try std.testing.expect(has_dual_e0309);
 
         const cond_join_src =
-            \\pub async fn conditional_join_race(is_joining: bool) -> i32 {
+            \\pub async fn conditional_join_race(is_joining: bool): i32 {
             \\    var count: i32 = 0;
             \\    _ = cx.async.task_group(|grp| {
             \\        let handle = grp.spawn(async { count += 1; });
@@ -27501,7 +27530,7 @@ test "test_mir_sast_nursery_exclusivity_cross_thread_send_ffi_aliasing_and_opaqu
         try std.testing.expect(has_cond_e0309);
 
         const unawaited_join_src =
-            \\pub async fn unawaited_join_race() -> i32 {
+            \\pub async fn unawaited_join_race(): i32 {
             \\    var count: i32 = 0;
             \\    _ = cx.async.task_group(|grp| {
             \\        let handle = grp.spawn(async { count += 1; });
@@ -27522,7 +27551,7 @@ test "test_mir_sast_nursery_exclusivity_cross_thread_send_ffi_aliasing_and_opaqu
         try std.testing.expect(has_unawait_e0309);
 
         const seq_join_ok_src =
-            \\pub async fn sequential_awaited_join_ok() -> i32 {
+            \\pub async fn sequential_awaited_join_ok(): i32 {
             \\    var count: i32 = 0;
             \\    _ = cx.async.task_group(|grp| {
             \\        let handle_1 = grp.spawn(async { count += 1; });
@@ -27547,10 +27576,10 @@ test "test_mir_sast_nursery_exclusivity_cross_thread_send_ffi_aliasing_and_opaqu
             \\pub struct LocalToken {
             \\    pub val: i32,
             \\}
-            \\async fn use_local_token(tok: own LocalToken) -> i32 {
+            \\async fn use_local_token(tok: own LocalToken): i32 {
             \\    return tok.val;
             \\}
-            \\pub async fn smuggle_prebound_future() -> i32 {
+            \\pub async fn smuggle_prebound_future(): i32 {
             \\    let fut = use_local_token(own LocalToken { val: 7 });
             \\    return cx.async.task_group(|grp| {
             \\        let handle = grp.spawn(own fut);
@@ -27571,13 +27600,13 @@ test "test_mir_sast_nursery_exclusivity_cross_thread_send_ffi_aliasing_and_opaqu
             \\extern "C" {
             \\    pub static mut TLS_SLOT: i32;
             \\}
-            \\fn read_tls_indirect() -> i32 {
+            \\fn read_tls_indirect(): i32 {
             \\    return unsafe { TLS_SLOT };
             \\}
-            \\async fn tls_worker() -> i32 {
+            \\async fn tls_worker(): i32 {
             \\    return read_tls_indirect();
             \\}
-            \\pub async fn spawn_transitive_tls() -> i32 {
+            \\pub async fn spawn_transitive_tls(): i32 {
             \\    let fut = tls_worker();
             \\    return cx.async.task_group(|grp| {
             \\        let handle = grp.spawn(own fut);
@@ -27594,7 +27623,7 @@ test "test_mir_sast_nursery_exclusivity_cross_thread_send_ffi_aliasing_and_opaqu
         try std.testing.expect(has_tls_e0309);
 
         const opaque_spawn_src =
-            \\pub async fn spawn_opaque_future(fut: own Future[i32]) -> i32 {
+            \\pub async fn spawn_opaque_future(fut: own Future[i32]): i32 {
             \\    return cx.async.task_group(|grp| {
             \\        let handle = grp.spawn(own fut);
             \\        handle.join().await
@@ -27617,9 +27646,9 @@ test "test_mir_sast_nursery_exclusivity_cross_thread_send_ffi_aliasing_and_opaqu
             \\extern "C" {
             \\    @owned_by_caller
             \\    @free_with(good_free_i32)
-            \\    pub fn alloc_i32() -> *mut i32;
+            \\    pub fn alloc_i32(): *mut i32;
             \\    @may_be_null
-            \\    pub fn maybe_null_i32() -> *mut i32;
+            \\    pub fn maybe_null_i32(): *mut i32;
             \\    pub fn good_free_i32(@consumes @may_be_null ptr: *mut i32);
             \\    pub fn use_non_null_i32(@non_null ptr: *mut i32);
             \\    pub fn c_puts_bytes(@null_terminated text: *u8);
@@ -27681,13 +27710,13 @@ test "test_mir_sast_nursery_exclusivity_cross_thread_send_ffi_aliasing_and_opaqu
     // [4] Thin sync `Future` wrapper resolves cleanly, while opaque `Future` enforces `E0317`/`E0320`/`E0321`/`E0322`/`E0324`:
     {
         const sync_wrapper_ok_src =
-            \\async fn leaf_step() -> i32 {
+            \\async fn leaf_step(): i32 {
             \\    return 42;
             \\}
-            \\fn make_leaf_future() -> Future[i32] {
+            \\fn make_leaf_future(): Future[i32] {
             \\    return leaf_step();
             \\}
-            \\pub async fn call_sync_wrapper() -> i32 {
+            \\pub async fn call_sync_wrapper(): i32 {
             \\    return make_leaf_future().await;
             \\}
         ;
@@ -27699,7 +27728,7 @@ test "test_mir_sast_nursery_exclusivity_cross_thread_send_ffi_aliasing_and_opaqu
             \\@no_alloc
             \\@no_panic
             \\@no_block
-            \\pub async fn await_erased_future(fut: own Future[i32]) -> i32 {
+            \\pub async fn await_erased_future(fut: own Future[i32]): i32 {
             \\    return fut.await;
             \\}
         ;
@@ -27744,16 +27773,16 @@ test "test_phase8_hardening_nursery_task_handle_raw_provenance_linear_future_spo
     // [1] `TaskHandle[T]` nursery cleanup across `.await` & `?` unwind (`0` errors) vs unjoined / user `@linear` (`E0304`):
     {
         const nursery_join_ok_src =
-            \\async fn compute_part(seed: i32) -> i32!i32 {
+            \\async fn compute_part(seed: i32): i32!i32 {
             \\    return .Ok(seed + 1);
             \\}
-            \\pub async fn parallel_fanout_and_try_join() -> i32!i32 {
+            \\pub async fn parallel_fanout_and_try_join(): i32!i32 {
             \\    let sum_pair = cx.async.task_group(|grp| {
             \\        let left = grp.spawn(own async { 10 });
             \\        let right = grp.spawn(own async { 20 });
             \\        left.join().await + right.join().await
             \\    }).await;
-            \\    let try_sum = cx.async.task_group(|grp| -> i32!i32 {
+            \\    let try_sum = cx.async.task_group(|grp|: i32!i32 {
             \\        let pri_handle = grp.spawn(own compute_part(1));
             \\        let sec_handle = grp.spawn(own compute_part(2));
             \\        let first_val = pri_handle.join().await?;
@@ -27774,7 +27803,7 @@ test "test_phase8_hardening_nursery_task_handle_raw_provenance_linear_future_spo
         try std.testing.expect(!ok_nursery.diagnostics.hasErrors());
 
         const unjoined_handle_src =
-            \\pub async fn drop_task_handle_on_normal_exit() -> i32 {
+            \\pub async fn drop_task_handle_on_normal_exit(): i32 {
             \\    return cx.async.task_group(|grp| {
             \\        let _unjoined = grp.spawn(own async { 1 });
             \\        0
@@ -27800,11 +27829,11 @@ test "test_phase8_hardening_nursery_task_handle_raw_provenance_linear_future_spo
             \\pub struct LinearPermit {
             \\    pub id: i32,
             \\}
-            \\pub fn release_permit(permit: own LinearPermit) -> i32 {
+            \\pub fn release_permit(permit: own LinearPermit): i32 {
             \\    let LinearPermit { id: out_id } = permit;
             \\    return out_id;
             \\}
-            \\pub async fn hold_user_linear_across_nursery_await() -> i32 {
+            \\pub async fn hold_user_linear_across_nursery_await(): i32 {
             \\    return cx.async.task_group(|grp| {
             \\        let permit = LinearPermit { id: 9 };
             \\        let child = grp.spawn(async { 1 });
@@ -27837,10 +27866,10 @@ test "test_phase8_hardening_nursery_task_handle_raw_provenance_linear_future_spo
             \\    pub ptr: *u8,
             \\}
             \\impl CStr {
-            \\    pub fn from_bytes_with_nul(bytes: &[u8]) -> CStr {
+            \\    pub fn from_bytes_with_nul(bytes: &[u8]): CStr {
             \\        return CStr { ptr: &raw bytes[0] };
             \\    }
-            \\    pub fn as_ptr(&self) -> *u8 {
+            \\    pub fn as_ptr(&self): *u8 {
             \\        return self.ptr;
             \\    }
             \\}
@@ -27848,11 +27877,11 @@ test "test_phase8_hardening_nursery_task_handle_raw_provenance_linear_future_spo
             \\extern "C" {
             \\    pub fn stash_cstr_ptr(@escapes text: *u8);
             \\}
-            \\pub fn return_dangling_cstr() -> CStr {
+            \\pub fn return_dangling_cstr(): CStr {
             \\    let local_bytes: [u8; 4] = [65, 66, 67, 0];
             \\    return CStr.from_bytes_with_nul(&local_bytes);
             \\}
-            \\pub fn mutate_backing_while_cstr_live() -> *u8 {
+            \\pub fn mutate_backing_while_cstr_live(): *u8 {
             \\    var buf: [u8; 4] = [65, 66, 67, 0];
             \\    let cstr = CStr.from_bytes_with_nul(&buf);
             \\    buf[0] = 90;
@@ -27889,11 +27918,11 @@ test "test_phase8_hardening_nursery_task_handle_raw_provenance_linear_future_spo
             \\pub struct LinearTicket {
             \\    pub code: i32,
             \\}
-            \\pub fn redeem_ticket(ticket: own LinearTicket) -> i32 {
+            \\pub fn redeem_ticket(ticket: own LinearTicket): i32 {
             \\    let LinearTicket { code: val } = ticket;
             \\    return val;
             \\}
-            \\async fn consume_async(ticket: own LinearTicket) -> i32 {
+            \\async fn consume_async(ticket: own LinearTicket): i32 {
             \\    return redeem_ticket(own ticket);
             \\}
             \\pub fn drop_unawaited_linear_future() {
@@ -27919,14 +27948,14 @@ test "test_phase8_hardening_nursery_task_handle_raw_provenance_linear_future_spo
             \\pub struct LinearTicket {
             \\    pub code: i32,
             \\}
-            \\pub fn redeem_ticket(ticket: own LinearTicket) -> i32 {
+            \\pub fn redeem_ticket(ticket: own LinearTicket): i32 {
             \\    let LinearTicket { code: val } = ticket;
             \\    return val;
             \\}
-            \\async fn consume_async(ticket: own LinearTicket) -> i32 {
+            \\async fn consume_async(ticket: own LinearTicket): i32 {
             \\    return redeem_ticket(own ticket);
             \\}
-            \\pub async fn spawn_pre_poll_linear_future() -> i32 {
+            \\pub async fn spawn_pre_poll_linear_future(): i32 {
             \\    return cx.async.task_group(|grp| {
             \\        let handle = grp.spawn(own consume_async(own LinearTicket { code: 2 }));
             \\        handle.join().await
@@ -27952,14 +27981,14 @@ test "test_phase8_hardening_nursery_task_handle_raw_provenance_linear_future_spo
             \\pub struct LinearTicket {
             \\    pub code: i32,
             \\}
-            \\pub fn redeem_ticket(ticket: own LinearTicket) -> i32 {
+            \\pub fn redeem_ticket(ticket: own LinearTicket): i32 {
             \\    let LinearTicket { code: val } = ticket;
             \\    return val;
             \\}
-            \\async fn consume_async(ticket: own LinearTicket) -> i32 {
+            \\async fn consume_async(ticket: own LinearTicket): i32 {
             \\    return redeem_ticket(own ticket);
             \\}
-            \\pub async fn await_linear_future_directly() -> i32 {
+            \\pub async fn await_linear_future_directly(): i32 {
             \\    return consume_async(own LinearTicket { code: 3 }).await;
             \\}
         ;
@@ -27981,21 +28010,21 @@ test "test_phase8_hardening_nursery_task_handle_raw_provenance_linear_future_spo
             \\    pub ptr: *u8,
             \\}
             \\impl CStr {
-            \\    pub fn as_ptr(&self) -> *u8 {
+            \\    pub fn as_ptr(&self): *u8 {
             \\        return self.ptr;
             \\    }
             \\}
             \\@trusted
             \\extern "C" {
-            \\    pub fn c_puts_checked(@null_terminated msg: *u8) -> i32;
+            \\    pub fn c_puts_checked(@null_terminated msg: *u8): i32;
             \\}
             \\pub fn overwrite_nul(buf: &mut [u8; 4]) {
             \\    buf.*[3] = 88;
             \\}
-            \\pub fn spoofed_cstr_call(fake: &CStr) -> i32 {
+            \\pub fn spoofed_cstr_call(fake: &CStr): i32 {
             \\    return c_puts_checked(fake.as_ptr());
             \\}
-            \\pub fn clobbered_array_call() -> i32 {
+            \\pub fn clobbered_array_call(): i32 {
             \\    var buf: [u8; 4] = [65, 66, 67, 0];
             \\    overwrite_nul(&mut buf);
             \\    return c_puts_checked(buf.as_ptr());
@@ -28019,11 +28048,11 @@ test "test_phase8_hardening_nursery_task_handle_raw_provenance_linear_future_spo
             \\pub struct AtomicSpoof {
             \\    pub raw: *mut i32,
             \\}
-            \\async fn take_spoof(val: AtomicSpoof) -> i32 {
+            \\async fn take_spoof(val: AtomicSpoof): i32 {
             \\    _ = val.raw;
             \\    return 0;
             \\}
-            \\pub async fn spawn_spoofed_atomic(spoof: AtomicSpoof) -> i32 {
+            \\pub async fn spawn_spoofed_atomic(spoof: AtomicSpoof): i32 {
             \\    return cx.async.task_group(|grp| {
             \\        let handle = grp.spawn(own take_spoof(spoof));
             \\        handle.join().await
@@ -28049,7 +28078,7 @@ test "test_phase8_hardening_nursery_task_handle_raw_provenance_linear_future_spo
     {
         const h4_no_alloc_spawn_src =
             \\@no_alloc
-            \\pub async fn forbidden_spawn_in_no_alloc() -> i32 {
+            \\pub async fn forbidden_spawn_in_no_alloc(): i32 {
             \\    return cx.async.task_group(|grp| {
             \\        let handle = grp.spawn(own async { 1 });
             \\        handle.join().await
@@ -28075,26 +28104,26 @@ test "test_phase8_hardening_nursery_task_handle_raw_provenance_linear_future_spo
             \\extern "C" {
             \\    pub static mut TLS_COUNTER: i32;
             \\}
-            \\async fn async_step() -> i32 {
+            \\async fn async_step(): i32 {
             \\    return 1;
             \\}
-            \\pub async fn hold_tls_ref_across_await() -> i32 {
+            \\pub async fn hold_tls_ref_across_await(): i32 {
             \\    let tls_ref: &i32 = unsafe { &TLS_COUNTER };
             \\    let delta = async_step().await;
             \\    return tls_ref.* + delta;
             \\}
-            \\pub async fn hold_tls_raw_ptr_across_await() -> i32 {
+            \\pub async fn hold_tls_raw_ptr_across_await(): i32 {
             \\    let tls_ptr: *mut i32 = unsafe { &raw mut TLS_COUNTER };
             \\    let delta = async_step().await;
             \\    return unsafe { tls_ptr.* } + delta;
             \\}
-            \\async fn leaf_tls_async() -> i32 {
+            \\async fn leaf_tls_async(): i32 {
             \\    return unsafe { TLS_COUNTER };
             \\}
-            \\async fn outer_tls_async() -> i32 {
+            \\async fn outer_tls_async(): i32 {
             \\    return leaf_tls_async().await;
             \\}
-            \\pub async fn spawn_nested_async_tls() -> i32 {
+            \\pub async fn spawn_nested_async_tls(): i32 {
             \\    return cx.async.task_group(|grp| {
             \\        let handle = grp.spawn(own outer_tls_async());
             \\        handle.join().await
@@ -28120,10 +28149,10 @@ test "test_phase8_hardening_nursery_task_handle_raw_provenance_linear_future_spo
             \\extern "C" {
             \\    pub static mut TLS_COUNTER: i32;
             \\}
-            \\async fn async_step() -> i32 {
+            \\async fn async_step(): i32 {
             \\    return 1;
             \\}
-            \\pub async fn copy_tls_scalar_before_await() -> i32 {
+            \\pub async fn copy_tls_scalar_before_await(): i32 {
             \\    let snapshot: i32 = unsafe { TLS_COUNTER };
             \\    let delta = async_step().await;
             \\    return snapshot + delta;
@@ -28201,25 +28230,25 @@ test "test_dr24_mir_sast_w0333_redundant_private_contracts_and_packed_proven_ali
         \\@no_alloc
         \\@no_panic
         \\@no_block
-        \\fn redundant_private_helper(val: i32) -> i32 {
+        \\fn redundant_private_helper(val: i32): i32 {
         \\    return val +% 1;
         \\}
         \\
         \\@allow(W0333)
         \\@no_alloc
-        \\fn suppressed_private_helper(val: i32) -> i32 {
+        \\fn suppressed_private_helper(val: i32): i32 {
         \\    return val +% 2;
         \\}
         \\
         \\@no_alloc
-        \\fn reified_private_cb(val: i32) -> i32 {
+        \\fn reified_private_cb(val: i32): i32 {
         \\    return val +% 3;
         \\}
         \\
         \\@no_alloc
-        \\pub fn public_contract_api(hdr: &AlignedPackedHdr, val: i32) -> i32 {
+        \\pub fn public_contract_api(hdr: &AlignedPackedHdr, val: i32): i32 {
         \\    let aligned_ref: &u64 = &hdr.first_word;
-        \\    let cb: @no_alloc fn(i32) -> i32 = reified_private_cb;
+        \\    let cb: @no_alloc fn(i32): i32 = reified_private_cb;
         \\    return (aligned_ref.* as i32) +% redundant_private_helper(val) +% suppressed_private_helper(val) +% cb(val);
         \\}
     ;
@@ -28254,4 +28283,50 @@ test "test_dr24_mir_sast_w0333_redundant_private_contracts_and_packed_proven_ali
         }
     }
     try std.testing.expect(has_seen_aligned_first_word);
+}
+
+test "test_phase11_4a_sast_stack_arg_subslice_and_catch_borrow_e0306" {
+    const allocator = std.testing.allocator;
+
+    const ok_carrier_src =
+        \\pub fn ok_carrier_subslice(items: &[u8]): &[u8] => match items {
+        \\    [_, ..&mid, _] => mid,
+        \\    _ => items,
+        \\};
+    ;
+    var ok_bundle = try lowerAndVerifySourceMirSast(
+        allocator,
+        FileId.fromInt(130),
+        ok_carrier_src,
+        TargetLayout.NATIVE_64,
+        .{},
+    );
+    defer ok_bundle.deinit();
+    try std.testing.expect(!ok_bundle.diagnostics.hasErrors());
+
+    const bad_stack_arg_src =
+        \\pub struct TinyErr {
+        \\    pub code: i32,
+        \\}
+        \\pub fn bad_stack_arr_subslice(arr: [u8; 4]): &[u8] => match arr {
+        \\    [_, ..&mid, _] => mid,
+        \\};
+        \\pub fn bad_stack_catch_ref(res: i32!TinyErr, fallback: &TinyErr): &TinyErr {
+        \\    _ = res catch |&err_ref| return err_ref;
+        \\    return fallback;
+        \\}
+    ;
+    var bad_bundle = try lowerAndVerifySourceMirSast(
+        allocator,
+        FileId.fromInt(131),
+        bad_stack_arg_src,
+        TargetLayout.NATIVE_64,
+        .{},
+    );
+    defer bad_bundle.deinit();
+    var count_e0306: usize = 0;
+    for (bad_bundle.diagnostics.diagnostics.items) |diag_item| {
+        if (diag_item.code == .e0306_region_escape_violation) count_e0306 += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), count_e0306);
 }

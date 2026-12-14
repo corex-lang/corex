@@ -165,16 +165,16 @@ const SYNTHETIC_PHASE6_PREAMBLE =
     "    }\n" ++
     "}\n" ++
     "\n" ++
-    "pub fn consume_guard(guard: own TrackedGuard) -> i64 {\n" ++
+    "pub fn consume_guard(guard: own TrackedGuard): i64 {\n" ++
     "    return guard.id;\n" ++
     "}\n" ++
     "\n" ++
-    "pub fn borrow_slice_view(items: &[i64]) -> &[i64] {\n" ++
+    "pub fn borrow_slice_view(items: &[i64]): &[i64] {\n" ++
     "    return items;\n" ++
     "}\n" ++
     "\n" ++
     "@no_alloc @no_block\n" ++
-    "pub fn mask_lane(val: i64, mask_seed: i64) -> i64 {\n" ++
+    "pub fn mask_lane(val: i64, mask_seed: i64): i64 {\n" ++
     "    return (val ^ mask_seed) & 1023;\n" ++
     "}\n\n";
 
@@ -182,7 +182,7 @@ const SYNTHETIC_PHASE6_PREAMBLE =
 const SYNTHETIC_PHASE6_WORKER =
     "/| Exercises NLL borrows, `drop_in_place` + `drop_if_live`, contracts, and Pentagon slice BCE.\n" ++
     "@no_alloc @no_block @max_stack(2048)\n" ++
-    "pub fn eval_phase6_work000(seed_val: i64, probe_idx: usize, take_move: bool) -> i64 {\n" ++
+    "pub fn eval_phase6_work000(seed_val: i64, probe_idx: usize, take_move: bool): i64 {\n" ++
     "    let outer_guard = TrackedGuard { id: 100 };\n" ++
     "    let branch_guard = TrackedGuard { id: 200 };\n" ++
     "    let local_lanes: [i64; 4] = [seed_val & 63, 11, 23, 37];\n" ++
@@ -247,7 +247,7 @@ fn buildPentagon4kKernelSource(allocator: std.mem.Allocator) ![]u8 {
     try src_buf.appendSlice(
         allocator,
         "@no_alloc @no_block\n" ++
-            "pub fn heavy_pentagon_kernel(data: &[i64], raw_idx: usize) -> i64 {\n" ++
+            "pub fn heavy_pentagon_kernel(data: &[i64], raw_idx: usize): i64 {\n" ++
             "    let fixed_lut: [i64; 8] = [3, 5, 7, 11, 13, 17, 19, 23];\n" ++
             "    var acc: i64 = fixed_lut[raw_idx & 7];\n" ++
             "    if data.len() > 0 {\n",
@@ -283,7 +283,7 @@ fn buildCallChain128Source(allocator: std.mem.Allocator, leaf_body: []const u8) 
     var src_buf: std.ArrayList(u8) = .empty;
     errdefer src_buf.deinit(allocator);
 
-    try src_buf.appendSlice(allocator, "pub fn chain_fn_000(val: i64) -> i64 {\n");
+    try src_buf.appendSlice(allocator, "pub fn chain_fn_000(val: i64): i64 {\n");
     try src_buf.appendSlice(allocator, leaf_body);
     try src_buf.appendSlice(allocator, "}\n\n");
 
@@ -292,7 +292,7 @@ fn buildCallChain128Source(allocator: std.mem.Allocator, leaf_body: []const u8) 
         var fn_buf: [192]u8 = undefined;
         const fn_text = try std.fmt.bufPrint(
             &fn_buf,
-            "pub fn chain_fn_{d:0>3}(val: i64) -> i64 {{\n" ++
+            "pub fn chain_fn_{d:0>3}(val: i64): i64 {{\n" ++
                 "    return chain_fn_{d:0>3}(val ^ {d});\n" ++
                 "}}\n\n",
             .{ i, i - 1, i },

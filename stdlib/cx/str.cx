@@ -9,9 +9,9 @@
 /# consults only `WCWIDTH_*` plus scalar emoji state so `wasm-ld --gc-sections` strips `GCB_*` and
 /# `GRAPHEME_DFA` completely unless `.graphemes()` or `grapheme_class` is called (`< 8.7 KiB` Profile C).
 
-use cx.col.Vec;
-use cx.math.{carrying_add_u64, widening_mul_u64};
-use cx.mem.{AllocError, AllocatorHandle, Arena, Layout};
+use ./col.Vec;
+use ./math.{carrying_add_u64, widening_mul_u64};
+use ./mem.{AllocError, AllocatorHandle, Arena, Layout};
 
 // ---------------------------------------- TYPES ----------------------------------------
 // ---------------- 24-Byte SSO String & CowStr -----------------
@@ -80,7 +80,6 @@ type ActivePtrOps = PtrWidthOps64;
 type ActivePtrOps = PtrWidthOps32;
 
 /| Clone-on-write UTF-8 string holding either a borrowed `str` view or an owned 24-byte `String`.
-@expect(unused-pkg-visibility, reason: "reserved for cx.io and cx.serde in Phase 11.2–11.3")
 @repr(C, align: 8)
 pub(pkg) enum CowStr {
     /| Zero-allocation borrowed UTF-8 slice.
@@ -1129,14 +1128,14 @@ const MAX_DEC_DIGITS: usize = 800;
 // -------------------------------------- INTERNALS --------------------------------------
 // --------------- Pointer, UTF-8 & ASCII Helpers ---------------
 /| Returns non-null sentinel byte pointer `1` for zero-capacity `HeapRepr` instances.
-fn dangling_u8_ptr() -> *mut u8 {
+fn dangling_u8_ptr(): *mut u8 {
     1_usize as *mut u8
 }
 
 @cfg(target.ptr_width == 64)
 impl PtrWidthOps64 {
     /| Packs `(ptr, alloc, len, flagged_cap)` into the 24-byte 64-bit `HeapRepr64` overlay.
-    fn pack_heap(self, ptr: *mut u8, alloc: AllocatorHandle, len: u32, flagged_cap: u32, /) -> HeapRepr {
+    fn pack_heap(self, ptr: *mut u8, alloc: AllocatorHandle, len: u32, flagged_cap: u32, /): HeapRepr {
         _ = self;
         HeapRepr64 {
             ptr,
@@ -1150,7 +1149,7 @@ impl PtrWidthOps64 {
 @cfg(target.ptr_width == 32)
 impl PtrWidthOps32 {
     /| Packs `(ptr, alloc, len, flagged_cap)` into the 24-byte `wasm32` `HeapRepr32` overlay (`_pad0 = 0, _pad1 = 0`).
-    fn pack_heap(self, ptr: *mut u8, alloc: AllocatorHandle, len: u32, flagged_cap: u32, /) -> HeapRepr {
+    fn pack_heap(self, ptr: *mut u8, alloc: AllocatorHandle, len: u32, flagged_cap: u32, /): HeapRepr {
         _ = self;
         HeapRepr32 {
             ptr,
@@ -1165,7 +1164,7 @@ impl PtrWidthOps32 {
 
 /| Projects non-null `ptr` as `&String` with dominating non-null proof (`0` `E0303`).
 @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-fn string_ptr_ref(ptr: *String, /) -> &String {
+fn string_ptr_ref(ptr: *String, /): &String {
     if not ptr.is_null() {
         return unsafe {
             &ptr.*
@@ -1176,7 +1175,7 @@ fn string_ptr_ref(ptr: *String, /) -> &String {
 
 /| Reinterprets a validated Unicode scalar `codepoint` (`<= 0x10FFFF`, non-surrogate) as `char`.
 @std_cap_boundary(clears: [unsafe_op, may_panic]) @inline @no_alloc @no_panic
-fn u32_to_char_unchecked(codepoint: u32, /) -> char {
+fn u32_to_char_unchecked(codepoint: u32, /): char {
     unsafe {
         @ptr_read(&raw codepoint as *char)
     }
@@ -1184,7 +1183,7 @@ fn u32_to_char_unchecked(codepoint: u32, /) -> char {
 
 /| Reads an unaligned 64-bit word from `ptr` safely across all targets.
 @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-fn read_u64_unaligned(ptr: *u8, /) -> u64 {
+fn read_u64_unaligned(ptr: *u8, /): u64 {
     var raw: [u8; 8] = [0_u8; 8];
     unsafe {
         @memcpy(&raw mut raw[0] as *mut opaque, ptr as *opaque, 8);
@@ -1193,13 +1192,13 @@ fn read_u64_unaligned(ptr: *u8, /) -> u64 {
 }
 
 /| Returns `true` if `byte` is NOT a UTF-8 continuation byte (`0b10xx_xxxx`).
-fn is_utf8_char_boundary_byte(byte: u8, /) -> bool {
+fn is_utf8_char_boundary_byte(byte: u8, /): bool {
     (byte & 0xC0_u8) != 0x80_u8
 }
 
 /| Decodes the leading Unicode scalar `(char, byte_width)` from valid non-empty UTF-8 `bytes`.
 @std_cap_boundary(clears: [unsafe_op, may_panic]) @inline @no_alloc @no_panic
-fn decode_utf8_first(bytes: &[u8], /) -> (char, usize) {
+fn decode_utf8_first(bytes: &[u8], /): (char, usize) {
     let b0 = bytes[0] as u32;
     if b0 < 0x80_u32 {
         return (u32_to_char_unchecked(b0), 1);
@@ -1228,7 +1227,7 @@ fn decode_utf8_first(bytes: &[u8], /) -> (char, usize) {
 
 /| Decodes the final Unicode scalar `(char, byte_width)` from valid non-empty UTF-8 `bytes`.
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-fn decode_utf8_last(bytes: &[u8], /) -> (char, usize) {
+fn decode_utf8_last(bytes: &[u8], /): (char, usize) {
     let total: usize = bytes.len();
     var start: usize = total -% 1;
     if bytes[start] < 0x80_u8 {
@@ -1236,14 +1235,14 @@ fn decode_utf8_last(bytes: &[u8], /) -> (char, usize) {
         return (ch_ascii, 1);
     }
     while start > 0 and not is_utf8_char_boundary_byte(bytes[start]) {
-        start = start -% 1;
+        start -%= 1;
     }
     let (ch, width) = decode_utf8_first(bytes[start..total]);
     (ch, width)
 }
 
 /| Encodes `ch` into `out[0..4]`, returning its UTF-8 byte length (`1..=4`).
-fn encode_utf8_char(ch: char, out: &mut [u8; 4], /) -> usize {
+fn encode_utf8_char(ch: char, out: &mut [u8; 4], /): usize {
     let cp = ch as u32;
     if cp < 0x80_u32 {
         out[0] = cp as u8;
@@ -1268,7 +1267,7 @@ fn encode_utf8_char(ch: char, out: &mut [u8; 4], /) -> usize {
 }
 
 /| Returns `true` if `ch` has Unicode `White_Space=Yes` (`0` `.rodata` bytes).
-fn is_unicode_whitespace(ch: char, /) -> bool {
+fn is_unicode_whitespace(ch: char, /): bool {
     let cp = ch as u32;
     if cp <= 0x20_u32 {
         return cp == 0x20_u32 or (cp >= 0x09_u32 and cp <= 0x0D_u32);
@@ -1284,7 +1283,7 @@ fn is_unicode_whitespace(ch: char, /) -> bool {
 
 /| Returns `true` if `set_text` contains `target` (fast-pathing ASCII sets without decoding UTF-8).
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-fn is_char_in_trim_set(set_text: str, target: char, /) -> bool {
+fn is_char_in_trim_set(set_text: str, target: char, /): bool {
     let set_bytes: &[u8] = set_text.as_bytes();
     let cp = target as u32;
     if cp < 0x80_u32 {
@@ -1294,7 +1293,7 @@ fn is_char_in_trim_set(set_text: str, target: char, /) -> bool {
             if set_bytes[i] == needle_b {
                 return true;
             }
-            i = i +% 1;
+            i +%= 1;
         }
         return false;
     }
@@ -1312,7 +1311,7 @@ fn is_char_in_trim_set(set_text: str, target: char, /) -> bool {
 // --------------- SIMD & Scalar Substring Search ---------------
 /| Returns `true` if `haystack[pos .. pos + needle.len()] == needle`.
 @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-fn is_bytes_equal_at(hay_ptr: *u8, pos: usize, needle_ptr: *u8, needle_len: usize, /) -> bool {
+fn is_bytes_equal_at(hay_ptr: *u8, pos: usize, needle_ptr: *u8, needle_len: usize, /): bool {
     var i: usize = 0;
     while i < needle_len {
         if unsafe {
@@ -1323,7 +1322,7 @@ fn is_bytes_equal_at(hay_ptr: *u8, pos: usize, needle_ptr: *u8, needle_len: usiz
             } {
             return false;
         }
-        i = i +% 1;
+        i +%= 1;
     }
     true
 }
@@ -1332,7 +1331,7 @@ fn is_bytes_equal_at(hay_ptr: *u8, pos: usize, needle_ptr: *u8, needle_len: usiz
 impl SimdStrOps {
     /| 16-byte SIMD first+last byte substring search on `x86_64` and `aarch64`.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    fn find_bytes(self, haystack: &[u8], needle: &[u8], /) -> usize? {
+    fn find_bytes(self, haystack: &[u8], needle: &[u8], /): usize? {
         _ = self;
         let n_len: usize = needle.len();
         let h_len: usize = haystack.len();
@@ -1377,7 +1376,7 @@ impl SimdStrOps {
                 }
                 mask &= mask -% 1_u16;
             }
-            pos = pos +% 16;
+            pos +%= 16;
         }
 
         let limit: usize = h_len -% n_len;
@@ -1403,7 +1402,7 @@ impl SimdStrOps {
                 ) {
                 return .Some(pos);
             }
-            pos = pos +% 1;
+            pos +%= 1;
         }
         .None
     }
@@ -1413,7 +1412,7 @@ impl SimdStrOps {
 impl SwarStrOps {
     /| Portable first+last byte substring search on `wasm32` and non-128-bit targets (`0 B` `.rodata`).
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    fn find_bytes(self, haystack: &[u8], needle: &[u8], /) -> usize? {
+    fn find_bytes(self, haystack: &[u8], needle: &[u8], /): usize? {
         _ = self;
         let n_len: usize = needle.len();
         let h_len: usize = haystack.len();
@@ -1452,7 +1451,7 @@ impl SwarStrOps {
                 ) {
                 return .Some(pos);
             }
-            pos = pos +% 1;
+            pos +%= 1;
         }
         .None
     }
@@ -1461,7 +1460,7 @@ impl SwarStrOps {
 // -------------- Keiser-Lemire SIMD + SWAR UTF-8 ---------------
 /| Validates UTF-8 from `start_idx` and returns `.None` if valid, or exact maximal-prefix `Utf8Error`.
 @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-fn validate_utf8_detailed_from(bytes: &[u8], var pos: usize, /) -> Utf8Error? {
+fn validate_utf8_detailed_from(bytes: &[u8], var pos: usize, /): Utf8Error? {
     let len: usize = bytes.len();
     let ptr: *u8 = bytes.as_ptr();
     while pos +% 8 <= len {
@@ -1474,7 +1473,7 @@ fn validate_utf8_detailed_from(bytes: &[u8], var pos: usize, /) -> Utf8Error? {
                 & ASCII_HIGH_MASK_U64
         )
             == 0_u64 {
-            pos = pos +% 8;
+            pos +%= 8;
         } else {
             break;
         }
@@ -1485,7 +1484,7 @@ fn validate_utf8_detailed_from(bytes: &[u8], var pos: usize, /) -> Utf8Error? {
             ptr.add(pos).read()
         };
         if b0 < 0x80_u8 {
-            pos = pos +% 1;
+            pos +%= 1;
             while pos +% 8 <= len
                 and (
                     read_u64_unaligned(
@@ -1496,7 +1495,7 @@ fn validate_utf8_detailed_from(bytes: &[u8], var pos: usize, /) -> Utf8Error? {
                         & ASCII_HIGH_MASK_U64
                 )
                     == 0_u64 {
-                pos = pos +% 8;
+                pos +%= 8;
             }
             continue;
         }
@@ -1513,7 +1512,7 @@ fn validate_utf8_detailed_from(bytes: &[u8], var pos: usize, /) -> Utf8Error? {
                 != 0x80_u8 {
                 return .Some(Utf8Error { valid_up_to: pos, error_len: .Some(1_u8) });
             }
-            pos = pos +% 2;
+            pos +%= 2;
         } else if b0 >= 0xE0_u8 and b0 <= 0xEF_u8 {
             if pos +% 1 >= len {
                 return .Some(Utf8Error { valid_up_to: pos, error_len: .None });
@@ -1539,7 +1538,7 @@ fn validate_utf8_detailed_from(bytes: &[u8], var pos: usize, /) -> Utf8Error? {
                 != 0x80_u8 {
                 return .Some(Utf8Error { valid_up_to: pos, error_len: .Some(2_u8) });
             }
-            pos = pos +% 3;
+            pos +%= 3;
         } else if b0 >= 0xF0_u8 and b0 <= 0xF4_u8 {
             if pos +% 1 >= len {
                 return .Some(Utf8Error { valid_up_to: pos, error_len: .None });
@@ -1577,7 +1576,7 @@ fn validate_utf8_detailed_from(bytes: &[u8], var pos: usize, /) -> Utf8Error? {
                 != 0x80_u8 {
                 return .Some(Utf8Error { valid_up_to: pos, error_len: .Some(3_u8) });
             }
-            pos = pos +% 4;
+            pos +%= 4;
         } else {
             return .Some(Utf8Error { valid_up_to: pos, error_len: .Some(1_u8) });
         }
@@ -1587,7 +1586,7 @@ fn validate_utf8_detailed_from(bytes: &[u8], var pos: usize, /) -> Utf8Error? {
 
 /| Returns `true` if `curr` ends with an incomplete multi-byte lead at lanes `13..=15`.
 @cfg(target.arch == "x86_64" or target.arch == "aarch64")
-fn has_incomplete_utf8_tail(curr: &[u8; 16], /) -> bool {
+fn has_incomplete_utf8_tail(curr: &[u8; 16], /): bool {
     curr[15] >= 0xC0_u8 or curr[14] >= 0xE0_u8 or curr[13] >= 0xF0_u8
 }
 
@@ -1595,7 +1594,7 @@ fn has_incomplete_utf8_tail(curr: &[u8; 16], /) -> bool {
 impl SimdStrOps {
     /| Keiser–Lemire 16-byte SIMD UTF-8 fast validator (`48 B` `.rodata`) on `x86_64` and `aarch64`.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    fn is_valid_utf8_fast(self, bytes: &[u8], /) -> bool {
+    fn is_valid_utf8_fast(self, bytes: &[u8], /): bool {
         _ = self;
         let len: usize = bytes.len();
         if len < 32 {
@@ -1615,7 +1614,7 @@ impl SimdStrOps {
                 ptr.add(off).read()
             }
                 < 0x80_u8 {
-                off = off +% 1;
+                off +%= 1;
             } else {
                 break;
             }
@@ -1634,7 +1633,7 @@ impl SimdStrOps {
                 if prev_incomplete {
                     return false;
                 }
-                off = off +% 16;
+                off +%= 16;
                 continue;
             }
             let pb1: [u8; 16] = unsafe {
@@ -1658,7 +1657,7 @@ impl SimdStrOps {
 
             err_acc = @simd_or(err_acc, @simd_xor(special, must23));
             prev_incomplete = has_incomplete_utf8_tail(&curr);
-            off = off +% 16;
+            off +%= 16;
         }
 
         if @simd_bitmask(@simd_eq(err_acc, zero_vec)) != 0xFFFF_u16 {
@@ -1688,7 +1687,7 @@ impl SimdStrOps {
 @cfg(not (target.arch == "x86_64" or target.arch == "aarch64"))
 impl SwarStrOps {
     /| Portable 8-byte SWAR + scalar UTF-8 validator on `wasm32` (`0 B` `.rodata`).
-    fn is_valid_utf8_fast(self, bytes: &[u8], /) -> bool {
+    fn is_valid_utf8_fast(self, bytes: &[u8], /): bool {
         _ = self;
         validate_utf8_detailed_from(bytes, 0) is .None
     }
@@ -1697,7 +1696,7 @@ impl SwarStrOps {
 // ---------------------- UAX #29 DFA Step ----------------------
 /| Advances UAX #29 DFA `state` across `ch`, returning `(break_before_ch, next_state)`.
 @expect(unused-pkg-visibility, reason: "reserved for cx.io and cx.serde in Phase 11.2–11.3")
-pub(pkg) fn step_grapheme_dfa(state: u8, ch: char, /) -> (bool, u8) {
+pub(pkg) fn step_grapheme_dfa(state: u8, ch: char, /): (bool, u8) {
     let cls = grapheme_class(ch) as usize;
     let raw_idx: usize = (state as usize) *% 18_usize +% cls;
     if raw_idx >= 234_usize {
@@ -1709,51 +1708,51 @@ pub(pkg) fn step_grapheme_dfa(state: u8, ch: char, /) -> (bool, u8) {
 
 // ------------- Float & Integer Conversion Kernels -------------
 /| Branch-minimal 64-bit leading-zero count (`0..=64`) with zero intrinsic dependencies.
-fn leading_zeros_u64(value: u64, /) -> u64 {
+fn leading_zeros_u64(value: u64, /): u64 {
     if value == 0_u64 {
         return 64_u64;
     }
     var rem: u64 = value;
     var count = 0_u64;
     if (rem >> 32_u64) == 0_u64 {
-        count = count +% 32_u64;
+        count +%= 32_u64;
         rem <<= 32_u64;
     }
     if (rem >> 48_u64) == 0_u64 {
-        count = count +% 16_u64;
+        count +%= 16_u64;
         rem <<= 16_u64;
     }
     if (rem >> 56_u64) == 0_u64 {
-        count = count +% 8_u64;
+        count +%= 8_u64;
         rem <<= 8_u64;
     }
     if (rem >> 60_u64) == 0_u64 {
-        count = count +% 4_u64;
+        count +%= 4_u64;
         rem <<= 4_u64;
     }
     if (rem >> 62_u64) == 0_u64 {
-        count = count +% 2_u64;
+        count +%= 2_u64;
         rem <<= 2_u64;
     }
     if (rem >> 63_u64) == 0_u64 {
-        count = count +% 1_u64;
+        count +%= 1_u64;
     }
     count
 }
 
 /| Exact `floor(bin_exp * log10(2))` for `|bin_exp| <= 1650`.
-fn floor_log10_pow2(bin_exp: i32, /) -> i32 = (bin_exp *% 315_653) >> 20;
+fn floor_log10_pow2(bin_exp: i32, /): i32 => (bin_exp *% 315_653) >> 20;
 
 /| Exact `floor(bin_exp * log10(2) - log10(4 / 3))` for irregular power-of-two lower boundaries.
-fn floor_log10_pow2_minus_log10_4_over_3(bin_exp: i32, /) -> i32 =
+fn floor_log10_pow2_minus_log10_4_over_3(bin_exp: i32, /): i32 =>
     (bin_exp *% 631_305 -% 261_663) >> 21;
 
 /| Exact `floor(exp10 * log2(10))` for `exp10 in -351..=350`.
-fn floor_log2_pow10(exp10: i32, /) -> i32 = (exp10 *% 1_741_647) >> 19;
+fn floor_log2_pow10(exp10: i32, /): i32 => (exp10 *% 1_741_647) >> 19;
 
 /| Reconstructs the normalized 128-bit `(hi, lo)` significand of `10^exp10` (`<= 1.52 ULP_128`) for `exp10 in -351..=350`.
 @expect(unused-pkg-visibility, reason: "reserved for cx.io and cx.serde in Phase 11.2–11.3")
-pub(pkg) fn pow10_sig128(exp10: i32, /) -> (u64, u64) {
+pub(pkg) fn pow10_sig128(exp10: i32, /): (u64, u64) {
     let shifted = (exp10 +% 351) as u32;
     let coarse_idx = ((shifted *% 9710_u32) >> 18_u32) as usize;
     let fine_idx = (shifted % 27_u32) as usize;
@@ -1775,7 +1774,7 @@ pub(pkg) fn pow10_sig128(exp10: i32, /) -> (u64, u64) {
 }
 
 /| Computes upper 64 bits (with sticky bit `0`) of `((pow_hi : pow_lo) + 2) * (scaled_sig << beta)` for Schubfach.
-fn umul192_upper64_modified(pow_hi: u64, pow_lo: u64, scaled_sig: u64, beta: u64, /) -> u64 {
+fn umul192_upper64_modified(pow_hi: u64, pow_lo: u64, scaled_sig: u64, beta: u64, /): u64 {
     let y_shifted: u64 = scaled_sig << (beta & 7_u64);
     let (guard_lo, carry0) = carrying_add_u64(pow_lo, 2_u64, false);
     let guard_hi: u64 = pow_hi +% (carry0 as u64);
@@ -1787,7 +1786,7 @@ fn umul192_upper64_modified(pow_hi: u64, pow_lo: u64, scaled_sig: u64, beta: u64
 
 // ---------- Eisel-Lemire Subnormal & Stack Fallback -----------
 /| Resolves `eisel_lemire_f64` subnormals (`biased_exp in -52..=0`), returning `.None` on ambiguous ties.
-fn eisel_lemire_subnormal_f64(prod_hi: u64, prod_lo: u64, msb: i32, biased_exp: i32, /) -> u64? {
+fn eisel_lemire_subnormal_f64(prod_hi: u64, prod_lo: u64, msb: i32, biased_exp: i32, /): u64? {
     let total_sh = (((9 +% msb) +% (1 -% biased_exp)) as u32) as u64;
     if total_sh >= 64_u64 {
         return .None;
@@ -1814,10 +1813,10 @@ fn eisel_lemire_subnormal_f64(prod_hi: u64, prod_lo: u64, msb: i32, biased_exp: 
 }
 
 /| Shifts `val` left by `shift_amt & 63` in loop-free `u64` SSA so VRP proves `rhs < 64` without widening.
-fn shl_u64_masked(val: u64, shift_amt: u32, /) -> u64 = val << ((shift_amt as u64) & 63_u64);
+fn shl_u64_masked(val: u64, shift_amt: u32, /): u64 => val << ((shift_amt as u64) & 63_u64);
 
 /| Shifts BCD `digit` left by `shift_k & 31` in loop-free `u64` SSA so VRP proves `rhs < 64` without widening.
-fn shl_digit_u64(digit: u8, shift_k: u32, /) -> u64 = (digit as u64) << ((shift_k as u64) & 31_u64);
+fn shl_digit_u64(digit: u8, shift_k: u32, /): u64 => (digit as u64) << ((shift_k as u64) & 31_u64);
 
 /| Multiplies BCD buffer `digits[0..*num_digits]` in place by `2^shift_k` (`shift_k in 1..=29`), updating `*dec_pt` and `*is_trunc`.
 fn dec_buf_left_shift(
@@ -1835,9 +1834,9 @@ fn dec_buf_left_shift(
     var write_pos: usize = num_digits.* +% new_lead;
     var acc: u64 = 0;
     while read_pos > 0 {
-        read_pos = read_pos -% 1;
-        write_pos = write_pos -% 1;
-        acc = acc +% shl_digit_u64(digits[read_pos % 864_usize], shift_k);
+        read_pos -%= 1;
+        write_pos -%= 1;
+        acc +%= shl_digit_u64(digits[read_pos % 864_usize], shift_k);
         let quo: u64 = acc / 10_u64;
         let rem = ((acc -% quo *% 10_u64) & 0xFF_u64) as u8;
         let slot1: usize = write_pos;
@@ -1849,7 +1848,7 @@ fn dec_buf_left_shift(
         acc = quo;
     }
     while acc > 0 {
-        write_pos = write_pos -% 1;
+        write_pos -%= 1;
         let quo: u64 = acc / 10_u64;
         let rem = ((acc -% quo *% 10_u64) & 0xFF_u64) as u8;
         let slot2: usize = write_pos;
@@ -1859,7 +1858,7 @@ fn dec_buf_left_shift(
         acc = quo;
     }
     while write_pos > 0 {
-        write_pos = write_pos -% 1;
+        write_pos -%= 1;
         let slot3: usize = write_pos;
         if slot3 < MAX_DEC_DIGITS {
             digits[slot3] = 0;
@@ -1869,10 +1868,10 @@ fn dec_buf_left_shift(
     if total_len > MAX_DEC_DIGITS {
         total_len = MAX_DEC_DIGITS;
     }
-    dec_pt.* = dec_pt.* +% (new_lead_u8 as i32);
+    dec_pt.* +%= new_lead_u8 as i32;
     var lead_zeros: usize = 0;
     while lead_zeros < total_len and digits[lead_zeros % 864_usize] == 0 {
-        lead_zeros = lead_zeros +% 1;
+        lead_zeros +%= 1;
     }
     if lead_zeros > 0 {
         var idx: usize = lead_zeros;
@@ -1881,13 +1880,13 @@ fn dec_buf_left_shift(
             if dst_idx < MAX_DEC_DIGITS {
                 digits[dst_idx] = digits[idx % 864_usize];
             }
-            idx = idx +% 1;
+            idx +%= 1;
         }
-        total_len = total_len -% lead_zeros;
-        dec_pt.* = dec_pt.* -% ((lead_zeros & 0x3FF_usize) as i32);
+        total_len -%= lead_zeros;
+        dec_pt.* -%= (lead_zeros & 0x3FF_usize) as i32;
     }
     while total_len > 0 and digits[(total_len -% 1) % 864_usize] == 0 {
-        total_len = total_len -% 1;
+        total_len -%= 1;
     }
     num_digits.* = total_len;
 }
@@ -1910,61 +1909,61 @@ fn dec_buf_right_shift(
     while (acc >> k_clamped) == 0_u64 {
         if read_pos < cur_len {
             acc = acc *% 10_u64 +% (digits[read_pos % 864_usize] as u64);
-            read_pos = read_pos +% 1;
+            read_pos +%= 1;
         } else {
             if acc == 0_u64 {
                 num_digits.* = 0;
                 return;
             }
             while (acc >> k_clamped) == 0_u64 {
-                acc = acc *% 10_u64;
-                dec_pt.* = dec_pt.* -% 1;
+                acc *%= 10_u64;
+                dec_pt.* -%= 1;
             }
             break;
         }
     }
-    dec_pt.* = dec_pt.* -% ((read_pos as i32) -% 1);
+    dec_pt.* -%= (read_pos as i32) -% 1;
     while read_pos < cur_len {
         let out_dig = (acc >> k_clamped) as u8;
         acc &= rem_mask;
         if write_pos < MAX_DEC_DIGITS {
             digits[write_pos] = out_dig;
-            write_pos = write_pos +% 1;
+            write_pos +%= 1;
         } else if out_dig != 0 {
             is_trunc.* = true;
         }
         acc = acc *% 10_u64 +% (digits[read_pos % 864_usize] as u64);
-        read_pos = read_pos +% 1;
+        read_pos +%= 1;
     }
     let first_rem_dig = (acc >> k_clamped) as u8;
     acc &= rem_mask;
     if write_pos < MAX_DEC_DIGITS {
         digits[write_pos] = first_rem_dig;
-        write_pos = write_pos +% 1;
+        write_pos +%= 1;
     } else if first_rem_dig != 0 {
         is_trunc.* = true;
     }
     while acc > 0_u64 {
-        acc = acc *% 10_u64;
+        acc *%= 10_u64;
         let tail_dig = (acc >> k_clamped) as u8;
         acc &= rem_mask;
         if write_pos < MAX_DEC_DIGITS {
             digits[write_pos] = tail_dig;
-            write_pos = write_pos +% 1;
+            write_pos +%= 1;
         } else if tail_dig != 0 {
             is_trunc.* = true;
             break;
         }
     }
     while write_pos > 0 and digits[(write_pos -% 1) % 864_usize] == 0 {
-        write_pos = write_pos -% 1;
+        write_pos -%= 1;
     }
     num_digits.* = write_pos;
 }
 
 /| Converts positive finite `val` (`f64`) to its shortest round-trip `(decimal_significand, base10_exp)` pair via `Schubfach`.
 @expect(unused-pkg-visibility, reason: "reserved for cx.io and cx.serde in Phase 11.2–11.3")
-pub(pkg) fn schubfach_to_decimal_f64(val: f64, /) -> (u64, i32) {
+pub(pkg) fn schubfach_to_decimal_f64(val: f64, /): (u64, i32) {
     let bits: u64 = @bit_cast[u64](val);
     let bin_exp = ((bits >> 52_u64) & 0x7FF_u64) as i32;
     var bin_sig: u64 = bits & 0x000F_FFFF_FFFF_FFFF_u64;
@@ -1998,7 +1997,7 @@ pub(pkg) fn schubfach_to_decimal_f64(val: f64, /) -> (u64, i32) {
         var exp10: i32 = k +% 1;
         while dec_sig % 10_u64 == 0_u64 {
             dec_sig /= 10_u64;
-            exp10 = exp10 +% 1;
+            exp10 +%= 1;
         }
         return (dec_sig, exp10);
     }
@@ -2014,14 +2013,14 @@ pub(pkg) fn schubfach_to_decimal_f64(val: f64, /) -> (u64, i32) {
     var exp10: i32 = k;
     while dec_sig % 10_u64 == 0_u64 {
         dec_sig /= 10_u64;
-        exp10 = exp10 +% 1;
+        exp10 +%= 1;
     }
     return (dec_sig, exp10);
 }
 
 /| Converts positive finite `val` (`f32`) to its shortest round-trip `(decimal_significand, base10_exp)` pair via `Schubfach`.
 @expect(unused-pkg-visibility, reason: "reserved for cx.io and cx.serde in Phase 11.2–11.3")
-pub(pkg) fn schubfach_to_decimal_f32(val: f32, /) -> (u32, i32) {
+pub(pkg) fn schubfach_to_decimal_f32(val: f32, /): (u32, i32) {
     let bits: u32 = @bit_cast[u32](val);
     let bin_exp = ((bits >> 23_u32) & 0xFF_u32) as i32;
     var bin_sig = (bits & 0x007F_FFFF_u32) as u64;
@@ -2055,7 +2054,7 @@ pub(pkg) fn schubfach_to_decimal_f32(val: f32, /) -> (u32, i32) {
         var exp10: i32 = k +% 1;
         while dec_sig % 10_u64 == 0_u64 {
             dec_sig /= 10_u64;
-            exp10 = exp10 +% 1;
+            exp10 +%= 1;
         }
         return (dec_sig as u32, exp10);
     }
@@ -2071,14 +2070,13 @@ pub(pkg) fn schubfach_to_decimal_f32(val: f32, /) -> (u32, i32) {
     var exp10: i32 = k;
     while dec_sig % 10_u64 == 0_u64 {
         dec_sig /= 10_u64;
-        exp10 = exp10 +% 1;
+        exp10 +%= 1;
     }
     return (dec_sig as u32, exp10);
 }
 
-/| Fast `Eisel–Lemire` `u64 * 10^exp10 -> f64` converter; returns `.None` only on ambiguous halfway ties (`< 0.001%`).
-@expect(unused-pkg-visibility, reason: "reserved for cx.io and cx.serde in Phase 11.2–11.3")
-pub(pkg) fn eisel_lemire_f64(mantissa: u64, exp10: i32, /) -> f64? {
+/| Fast `Eisel–Lemire` `u64 * 10^exp10 → f64` converter; returns `.None` only on ambiguous halfway ties (`< 0.001%`).
+pub(pkg) fn eisel_lemire_f64(mantissa: u64, exp10: i32, /): f64? {
     if mantissa == 0_u64 or exp10 < -342 {
         return .Some(0.0);
     }
@@ -2105,7 +2103,7 @@ pub(pkg) fn eisel_lemire_f64(mantissa: u64, exp10: i32, /) -> f64? {
         let (_, second_hi) = widening_mul_u64(norm_man, pow_lo);
         let (next_lo, carry_out) = carrying_add_u64(prod_lo, second_hi, false);
         prod_lo = next_lo;
-        prod_hi = prod_hi +% (carry_out as u64);
+        prod_hi +%= (carry_out as u64);
     }
 
     let msb = (prod_hi >> 63_u64) as i32;
@@ -2137,7 +2135,7 @@ pub(pkg) fn eisel_lemire_f64(mantissa: u64, exp10: i32, /) -> f64? {
     var x53: u64 = (x54 >> 1_u64) +% round_up;
     if x53 >= (1_u64 << 53_u64) {
         x53 >>= 1_u64;
-        biased_exp = biased_exp +% 1;
+        biased_exp +%= 1;
         if biased_exp >= 0x7FF {
             return .Some(@bit_cast[f64](0x7FF0_0000_0000_0000_u64));
         }
@@ -2147,9 +2145,9 @@ pub(pkg) fn eisel_lemire_f64(mantissa: u64, exp10: i32, /) -> f64? {
     )
 }
 
-/| Fast `Eisel–Lemire` `u64 * 10^exp10 -> f32` converter; returns `.None` only on ambiguous halfway ties.
+/| Fast `Eisel–Lemire` `u64 * 10^exp10 → f32` converter; returns `.None` only on ambiguous halfway ties.
 @expect(unused-pkg-visibility, reason: "reserved for cx.io and cx.serde in Phase 11.2–11.3")
-pub(pkg) fn eisel_lemire_f32(mantissa: u64, exp10: i32, /) -> f32? {
+pub(pkg) fn eisel_lemire_f32(mantissa: u64, exp10: i32, /): f32? {
     if mantissa == 0_u64 or exp10 < -65 {
         return .Some(0.0_f32);
     }
@@ -2168,7 +2166,7 @@ pub(pkg) fn eisel_lemire_f32(mantissa: u64, exp10: i32, /) -> f32? {
         let (_, second_hi) = widening_mul_u64(norm_man, pow_lo);
         let (next_lo, carry_out) = carrying_add_u64(prod_lo, second_hi, false);
         prod_lo = next_lo;
-        prod_hi = prod_hi +% (carry_out as u64);
+        prod_hi +%= (carry_out as u64);
     }
 
     let msb = (prod_hi >> 63_u64) as i32;
@@ -2214,7 +2212,7 @@ pub(pkg) fn eisel_lemire_f32(mantissa: u64, exp10: i32, /) -> f32? {
     var x24 = ((x25 >> 1_u64) +% round_up) as u32;
     if x24 >= (1_u32 << 24_u32) {
         x24 >>= 1_u32;
-        biased_exp = biased_exp +% 1;
+        biased_exp +%= 1;
         if biased_exp >= 0xFF {
             return .Some(@bit_cast[f32](0x7F80_0000_u32));
         }
@@ -2232,7 +2230,7 @@ fn decimal_shift_and_round_bits(
     exp_bias: i32,
     max_biased_exp: i32,
     /,
-) -> u64 {
+): u64 {
     var buf: [u8; 864] = [0; 864];
     var num_digits: usize = 0;
     var dec_pt: i32 = decimal_point;
@@ -2243,9 +2241,9 @@ fn decimal_shift_and_round_bits(
     let ascii_len: usize = ascii_digits.len();
     while scan_idx < ascii_len {
         let byte_val: u8 = ascii_digits[scan_idx];
-        scan_idx = scan_idx +% 1;
+        scan_idx +%= 1;
         if not seen_nonzero and byte_val == b'0' {
-            dec_pt = dec_pt -% 1;
+            dec_pt -%= 1;
         } else {
             seen_nonzero = true;
             let digit_val: u8 = byte_val -% b'0';
@@ -2259,7 +2257,7 @@ fn decimal_shift_and_round_bits(
         }
     }
     while num_digits > 0 and buf[(num_digits -% 1) % 864_usize] == 0 {
-        num_digits = num_digits -% 1;
+        num_digits -%= 1;
     }
     if num_digits == 0 {
         return 0_u64;
@@ -2286,7 +2284,7 @@ fn decimal_shift_and_round_bits(
             if est > 29 => 29_u32 else (est as u32) & 31_u32
         };
         dec_buf_right_shift(&mut buf, &mut num_digits, &mut dec_pt, &mut is_trunc, rstep);
-        exp2 = exp2 +% ((rstep & 31_u32) as i32);
+        exp2 +%= ((rstep & 31_u32) as i32);
         if num_digits == 0 {
             return 0_u64;
         }
@@ -2299,7 +2297,7 @@ fn decimal_shift_and_round_bits(
             if est > 29 => 29_u32 else (est as u32) & 31_u32
         };
         dec_buf_left_shift(&mut buf, &mut num_digits, &mut dec_pt, &mut is_trunc, lstep);
-        exp2 = exp2 -% ((lstep & 31_u32) as i32);
+        exp2 -%= ((lstep & 31_u32) as i32);
     }
 
     var biased_exp: i32 = (exp2 -% 1) +% exp_bias;
@@ -2318,7 +2316,7 @@ fn decimal_shift_and_round_bits(
     while rem_shift > 0 {
         let step_amt: u32 = if rem_shift > 29 => 29_u32 else (rem_shift as u32) & 31_u32;
         dec_buf_left_shift(&mut buf, &mut num_digits, &mut dec_pt, &mut is_trunc, step_amt);
-        rem_shift = rem_shift -% ((step_amt & 31_u32) as i32);
+        rem_shift -%= ((step_amt & 31_u32) as i32);
     }
 
     var int_sig: u64 = 0;
@@ -2327,7 +2325,7 @@ fn decimal_shift_and_round_bits(
     while i < int_digits {
         let d_val: u64 = if i < num_digits => buf[i % 864_usize] as u64 else 0_u64;
         int_sig = int_sig *% 10_u64 +% d_val;
-        i = i +% 1;
+        i +%= 1;
     }
 
     let cmp_half: i32 = if dec_pt < 0 {
@@ -2347,14 +2345,14 @@ fn decimal_shift_and_round_bits(
                 if buf[j % 864_usize] != 0 {
                     has_tail = true;
                 }
-                j = j +% 1;
+                j +%= 1;
             }
             if has_tail => 1 else 0
         }
     };
 
     if cmp_half > 0 or (cmp_half == 0 and (int_sig & 1_u64) == 1_u64) {
-        int_sig = int_sig +% 1_u64;
+        int_sig +%= 1_u64;
     }
     let mant_mask: u64 = shl_u64_masked(1_u64, mant_bits) -% 1_u64;
     if biased_exp == 0 {
@@ -2365,7 +2363,7 @@ fn decimal_shift_and_round_bits(
     }
     if int_sig >= shl_u64_masked(1_u64, mant_bits +% 1_u32) {
         int_sig >>= 1_u64;
-        biased_exp = biased_exp +% 1;
+        biased_exp +%= 1;
         if biased_exp >= max_biased_exp {
             return shl_u64_masked(max_biased_exp as u64, mant_bits);
         }
@@ -2386,7 +2384,7 @@ fn write_2digits(dst: *mut u8, idx: usize, /) {
 @expect(unused-pkg-visibility, reason: "reserved for cx.io and cx.serde in Phase 11.2–11.3")
 @std_cap_boundary(clears: [unsafe_op])
 @no_alloc @no_panic
-pub(pkg) fn format_u32_jeaiii(dst: *mut u8, val: u32, /) -> usize {
+pub(pkg) fn format_u32_jeaiii(dst: *mut u8, val: u32, /): usize {
     let wide = val as u64;
     if val < 100_u32 {
         if val < 10_u32 {
@@ -2551,10 +2549,8 @@ fn fmt_u32_fixed8(dst: *mut u8, val: u32, /) {
 }
 
 /| Formats `val` (`u64`) in base 10 into `dst[0..20]` via `jeaiii` 8-digit chunking.
-@expect(unused-pkg-visibility, reason: "reserved for cx.io and cx.serde in Phase 11.2–11.3")
-@std_cap_boundary(clears: [unsafe_op])
-@no_alloc @no_panic
-pub(pkg) fn format_u64_jeaiii(dst: *mut u8, val: u64, /) -> usize {
+@std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+pub(pkg) fn format_u64_jeaiii(dst: *mut u8, val: u64, /): usize {
     if val <= 0xFFFF_FFFF_u64 {
         return format_u32_jeaiii(dst, val as u32);
     }
@@ -2590,7 +2586,7 @@ pub(pkg) fn format_u64_jeaiii(dst: *mut u8, val: u64, /) -> usize {
 
 /| Copies `literal` into `buf` or returns `.Err(.BufferFull)`.
 @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-fn copy_ascii_to_buf(buf: &mut [u8], literal: str, /) -> str!FmtError {
+fn copy_ascii_to_buf(buf: &mut [u8], literal: str, /): str!FmtError {
     let n: usize = literal.len();
     if buf.len() < n {
         return .Err(.BufferFull);
@@ -2610,7 +2606,7 @@ fn render_schubfach_decimal(
     exp10: i32,
     max_fixed_int: i32,
     /,
-) -> str!FmtError {
+): str!FmtError {
     var digits_buf: [u8; 24] = [0_u8; 24];
     let num_digits: usize = format_u64_jeaiii(&raw mut digits_buf[0], dec_sig);
     let sci_exp: i32 = exp10 +% (num_digits as i32) -% 1;
@@ -2619,7 +2615,7 @@ fn render_schubfach_decimal(
     var pos: usize = 0;
     if is_neg {
         stage[pos] = b'-';
-        pos = pos +% 1;
+        pos +%= 1;
     }
 
     if sci_exp >= 0 and sci_exp < max_fixed_int {
@@ -2628,67 +2624,67 @@ fn render_schubfach_decimal(
             var i: usize = 0;
             while i < num_digits {
                 stage[pos] = digits_buf[i % 24_usize];
-                pos = pos +% 1;
-                i = i +% 1;
+                pos +%= 1;
+                i +%= 1;
             }
             var zeros: usize = int_len -% num_digits;
             while zeros > 0 {
                 stage[pos] = b'0';
-                pos = pos +% 1;
-                zeros = zeros -% 1;
+                pos +%= 1;
+                zeros -%= 1;
             }
             stage[pos] = b'.';
             stage[pos +% 1] = b'0';
-            pos = pos +% 2;
+            pos +%= 2;
         } else {
             var i: usize = 0;
             while i < int_len {
                 stage[pos] = digits_buf[i % 24_usize];
-                pos = pos +% 1;
-                i = i +% 1;
+                pos +%= 1;
+                i +%= 1;
             }
             stage[pos] = b'.';
-            pos = pos +% 1;
+            pos +%= 1;
             while i < num_digits {
                 stage[pos] = digits_buf[i % 24_usize];
-                pos = pos +% 1;
-                i = i +% 1;
+                pos +%= 1;
+                i +%= 1;
             }
         }
     } else if sci_exp >= -4 and sci_exp < 0 {
         stage[pos] = b'0';
         stage[pos +% 1] = b'.';
-        pos = pos +% 2;
+        pos +%= 2;
         var lead_z = ((0 -% sci_exp) -% 1) as usize;
         while lead_z > 0 {
             stage[pos] = b'0';
-            pos = pos +% 1;
-            lead_z = lead_z -% 1;
+            pos +%= 1;
+            lead_z -%= 1;
         }
         var i: usize = 0;
         while i < num_digits {
             stage[pos] = digits_buf[i % 24_usize];
-            pos = pos +% 1;
-            i = i +% 1;
+            pos +%= 1;
+            i +%= 1;
         }
     } else {
         stage[pos] = digits_buf[0];
-        pos = pos +% 1;
+        pos +%= 1;
         if num_digits > 1 {
             stage[pos] = b'.';
-            pos = pos +% 1;
+            pos +%= 1;
             var i: usize = 1;
             while i < num_digits {
                 stage[pos] = digits_buf[i % 24_usize];
-                pos = pos +% 1;
-                i = i +% 1;
+                pos +%= 1;
+                i +%= 1;
             }
         }
         stage[pos] = b'e';
-        pos = pos +% 1;
+        pos +%= 1;
         let abs_exp: u32 = if sci_exp < 0 {
             stage[pos] = b'-';
-            pos = pos +% 1;
+            pos +%= 1;
             (0 -% sci_exp) as u32
         } else {
             sci_exp as u32
@@ -2699,7 +2695,7 @@ fn render_schubfach_decimal(
             },
             abs_exp,
         );
-        pos = pos +% exp_len;
+        pos +%= exp_len;
     }
 
     if buf.len() < pos {
@@ -2713,7 +2709,7 @@ fn render_schubfach_decimal(
 
 /| Returns `true` if `bytes` matches `pat_lower` ASCII case-insensitively.
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-fn eq_ascii_lower_pat(bytes: &[u8], pat_lower: &[u8], /) -> bool {
+fn eq_ascii_lower_pat(bytes: &[u8], pat_lower: &[u8], /): bool {
     if bytes.len() != pat_lower.len() {
         return false;
     }
@@ -2722,14 +2718,14 @@ fn eq_ascii_lower_pat(bytes: &[u8], pat_lower: &[u8], /) -> bool {
         if (bytes[i] | 0x20_u8) != pat_lower[i] {
             return false;
         }
-        i = i +% 1;
+        i +%= 1;
     }
     true
 }
 
 /| Parses IEEE-754 decimal/special string into raw 64-bit (`is_f64 == true`) or 32-bit (`is_f64 == false`) bit pattern.
 @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
-fn parse_float_bits_core(text: str, is_f64: bool, /) -> u64!ParseFloatError {
+fn parse_float_bits_core(text: str, is_f64: bool, /): u64!ParseFloatError {
     let bytes: &[u8] = text.as_bytes();
     let total: usize = bytes.len();
     if total == 0 {
@@ -2777,36 +2773,36 @@ fn parse_float_bits_core(text: str, is_f64: bool, /) -> u64!ParseFloatError {
             if sig_digits == 0 and dig == 0_u8 {
                 if saw_dot {
                     if frac_exp_adj > -1_000_000_000_000_i64 {
-                        frac_exp_adj = frac_exp_adj -% 1_i64;
+                        frac_exp_adj -%= 1_i64;
                     }
                     if fb_dec_pt > -1_000_000_000_000_i64 {
-                        fb_dec_pt = fb_dec_pt -% 1_i64;
+                        fb_dec_pt -%= 1_i64;
                     }
                 }
             } else {
                 if sig_digits < 19 {
                     mantissa_19 = mantissa_19 *% 10_u64 +% (dig as u64);
                     if saw_dot and frac_exp_adj > -1_000_000_000_000_i64 {
-                        frac_exp_adj = frac_exp_adj -% 1_i64;
+                        frac_exp_adj -%= 1_i64;
                     }
                 } else if not saw_dot and extra_int_digits < 1_000_000_000_000_i64 {
-                    extra_int_digits = extra_int_digits +% 1_i64;
+                    extra_int_digits +%= 1_i64;
                 }
-                sig_digits = sig_digits +% 1;
+                sig_digits +%= 1;
                 if not saw_dot and fb_dec_pt < 1_000_000_000_000_i64 {
-                    fb_dec_pt = fb_dec_pt +% 1_i64;
+                    fb_dec_pt +%= 1_i64;
                 }
                 if fb_len < 799 {
                     fallback_digits[fb_len] = ch_b;
-                    fb_len = fb_len +% 1;
+                    fb_len +%= 1;
                 } else if dig != 0_u8 {
                     fb_truncated_nonzero = true;
                 }
             }
-            idx = idx +% 1;
+            idx +%= 1;
         } else if ch_b == b'.' and not saw_dot {
             saw_dot = true;
-            idx = idx +% 1;
+            idx +%= 1;
         } else {
             break;
         }
@@ -2818,16 +2814,16 @@ fn parse_float_bits_core(text: str, is_f64: bool, /) -> u64!ParseFloatError {
 
     var signed_exp64 = 0_i64;
     if idx < total and (bytes[idx] == b'e' or bytes[idx] == b'E') {
-        idx = idx +% 1;
+        idx +%= 1;
         if idx >= total {
             return .Err(.InvalidSyntax);
         }
         var exp_neg = false;
         if bytes[idx] == b'-' {
             exp_neg = true;
-            idx = idx +% 1;
+            idx +%= 1;
         } else if bytes[idx] == b'+' {
-            idx = idx +% 1;
+            idx +%= 1;
         }
         if idx >= total or bytes[idx] < b'0' or bytes[idx] > b'9' {
             return .Err(.InvalidSyntax);
@@ -2837,7 +2833,7 @@ fn parse_float_bits_core(text: str, is_f64: bool, /) -> u64!ParseFloatError {
             if raw_exp < 1_000_000_000_000_i64 {
                 raw_exp = raw_exp *% 10_i64 +% ((bytes[idx] -% b'0') as i64);
             }
-            idx = idx +% 1;
+            idx +%= 1;
         }
         signed_exp64 = if exp_neg => 0_i64 -% raw_exp else raw_exp;
     }
@@ -2894,7 +2890,7 @@ fn parse_float_bits_core(text: str, is_f64: bool, /) -> u64!ParseFloatError {
 // ------------------ FmtWriter Sink Callbacks ------------------
 /| Writes `chunk` into stack `SliceSink`, returning `.Err(.BufferFull)` if capacity is exceeded.
 @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-fn slice_sink_write(ctx: *mut opaque, chunk: &[u8], /) -> unit!FmtError {
+fn slice_sink_write(ctx: *mut opaque, chunk: &[u8], /): unit!FmtError {
     let sink_ptr = ctx as *mut SliceSink;
     if sink_ptr.is_null() {
         return .Ok(());
@@ -2910,14 +2906,14 @@ fn slice_sink_write(ctx: *mut opaque, chunk: &[u8], /) -> unit!FmtError {
         unsafe {
             @memcpy(sink.ptr.add(sink.pos) as *mut opaque, chunk.as_ptr() as *opaque, n);
         }
-        sink.pos = sink.pos +% n;
+        sink.pos +%= n;
     }
     .Ok(())
 }
 
 /| Appends raw unvalidated `chunk` bytes into `target` (UTF-8 validated once at `write_fmt` completion).
 @std_cap_boundary(clears: [unsafe_op])
-fn string_try_push_raw_bytes(target: &mut String, chunk: &[u8], /) -> unit!AllocError {
+fn string_try_push_raw_bytes(target: &mut String, chunk: &[u8], /): unit!AllocError {
     let add_len: usize = chunk.len();
     if add_len == 0 {
         return .Ok(());
@@ -2972,7 +2968,7 @@ fn string_rollback_len(target: &mut String, prev_len: usize, /) {
 
 /| Appends raw `chunk` bytes into `StringSink` during `String.fmt` / `String.write_fmt`.
 @std_cap_boundary(clears: [unsafe_op])
-fn string_sink_write(ctx: *mut opaque, chunk: &[u8], /) -> unit!FmtError {
+fn string_sink_write(ctx: *mut opaque, chunk: &[u8], /): unit!FmtError {
     let sink_ptr = ctx as *mut StringSink;
     if sink_ptr.is_null() {
         return .Ok(());
@@ -2995,7 +2991,7 @@ fn string_sink_write(ctx: *mut opaque, chunk: &[u8], /) -> unit!FmtError {
 
 /| Computes the exact joined UTF-8 byte length of `parts` separated by `sep`, panicking on `usize` overflow.
 @std_cap_boundary(clears: [alloc]) @no_alloc
-fn checked_join_byte_len(parts: &[str], sep: str, /) -> usize {
+fn checked_join_byte_len(parts: &[str], sep: str, /): usize {
     let count: usize = parts.len();
     if count == 0_usize {
         return 0_usize;
@@ -3020,13 +3016,13 @@ fn checked_join_byte_len(parts: &[str], sep: str, /) -> usize {
 
 /| Streams `args` (`FmtArgs`) into `out` without allocating via the `@fmt_write` compiler intrinsic.
 @expect(unused-pkg-visibility, reason: "reserved for cx.io and cx.serde in Phase 11.2–11.3")
-pub(pkg) fn render_fmt_args(out: &mut FmtWriter, args: FmtArgs, /) -> unit!FmtError {
+pub(pkg) fn render_fmt_args(out: &mut FmtWriter, args: FmtArgs, /): unit!FmtError {
     @fmt_write(out, args)
 }
 
 /| Looks up the UAX #29 runtime class (`0..=17`) of `ch` in $O(1)$ without bounds checks.
 @expect(unused-pkg-visibility, reason: "reserved for cx.io and cx.serde in Phase 11.2–11.3")
-pub(pkg) fn grapheme_class(ch: char, /) -> u8 {
+pub(pkg) fn grapheme_class(ch: char, /): u8 {
     let codepoint = ch as u32;
     if codepoint < 0x80_u32 {
         if codepoint == 0x0D_u32 {
@@ -3068,18 +3064,18 @@ pub(pkg) fn grapheme_class(ch: char, /) -> u8 {
 @expect(unused-pkg-visibility, reason: "reserved for cx.io and cx.serde in Phase 11.2–11.3")
 impl CowStr {
     /| Wraps a borrowed `str` slice without allocating.
-    pub(pkg) fn from_borrowed(text: str, /) -> Self {
+    pub(pkg) fn from_borrowed(text: str, /): Self {
         .Borrowed(text)
     }
 
     /| Wraps an owned `String` without copying.
-    pub(pkg) fn from_owned(owned_str: own String, /) -> Self {
+    pub(pkg) fn from_owned(owned_str: own String, /): Self {
         .Owned(own owned_str)
     }
 
     /| Borrows the underlying UTF-8 `str` view in place without copying inline `String` bytes onto the stack.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub(pkg) fn as_str(&self) -> str {
+    pub(pkg) fn as_str(&self): str {
         if self is .Borrowed(view) {
             return view;
         }
@@ -3091,27 +3087,27 @@ impl CowStr {
     }
 
     /| Borrows the underlying UTF-8 bytes `&[u8]`.
-    pub(pkg) fn as_bytes(&self) -> &[u8] {
+    pub(pkg) fn as_bytes(&self): &[u8] {
         self.as_str().as_bytes()
     }
 
     /| Returns the UTF-8 byte length of `self`.
-    pub(pkg) fn len(&self) -> usize {
+    pub(pkg) fn len(&self): usize {
         self.as_str().len()
     }
 
     /| Returns `true` if `self` is empty.
-    pub(pkg) fn is_empty(&self) -> bool {
+    pub(pkg) fn is_empty(&self): bool {
         self.len() == 0
     }
 
     /| Returns `true` if `self` is `.Borrowed`.
-    pub(pkg) fn is_borrowed(&self) -> bool {
+    pub(pkg) fn is_borrowed(&self): bool {
         self is .Borrowed(_)
     }
 
     /| Converts `self` into an owned `String`, allocating only if `.Borrowed` and `> 23` bytes.
-    pub(pkg) fn into_owned(own self) -> String {
+    pub(pkg) fn into_owned(own self): String {
         match own self {
             .Borrowed(view) => String.from_str(view),
             .Owned(buf) => buf,
@@ -3122,7 +3118,7 @@ impl CowStr {
 impl GraphemeIndicesIter {
     /| Segments and returns the next `(byte_offset, grapheme_str)` pair, or `.None` when empty.
     @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
-    fn next(&mut self) -> (usize, str)? {
+    fn next(&mut self): (usize, str)? {
         if self.rem.is_empty() {
             return .None;
         }
@@ -3140,7 +3136,7 @@ impl GraphemeIndicesIter {
                 break;
             }
             state = next_state;
-            cluster_len = cluster_len +% next_w;
+            cluster_len +%= next_w;
         }
 
         let cluster_str: str = unsafe {
@@ -3160,7 +3156,7 @@ impl String {
 
     /| Constructs an empty inline `String` (`[0_u8; 24]`; callable at both runtime and `comptime`).
     @inline @no_alloc @no_panic
-    pub fn new() -> Self {
+    pub fn new(): Self {
         Self {
             raw_bytes: [0_u8; 24],
         }
@@ -3168,7 +3164,7 @@ impl String {
 
     /| Constructs a `String` from static `text` (`<= 23 B` inline SSO, `> 23 B` zero-alloc `STATIC_RODATA` view).
     @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
-    pub fn from_static(comptime text: str, /) -> Self {
+    pub fn from_static(comptime text: str, /): Self {
         let byte_len: usize = text.len();
         if byte_len <= STRING_INLINE_CAP {
             var inline_out = Self { raw_bytes: [0_u8; 24] };
@@ -3176,7 +3172,7 @@ impl String {
             var i: usize = 0;
             while i < byte_len {
                 inline_out.raw_bytes[i] = src_bytes[i];
-                i = i +% 1;
+                i +%= 1;
             }
             inline_out.raw_bytes[23] = byte_len as u8;
             return inline_out;
@@ -3197,7 +3193,7 @@ impl String {
     }
 
     /| Constructs an owned `String` copying `text` (inline when `<= 23 B`, else allocated via `context.allocator`).
-    pub fn from_str(text: str, /) -> Self {
+    pub fn from_str(text: str, /): Self {
         var out = Self.new();
         out.push_str(text);
         out
@@ -3205,7 +3201,7 @@ impl String {
 
     /| Constructs a `String` immediately in `HeapRepr` mode backed by `arena` so inline writes never clobber `alloc`.
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn in_arena(arena: &mut Arena, /, initial: str = "") -> Self {
+    pub fn in_arena(arena: &mut Arena, /, initial: str = ""): Self {
         let init_len: usize = initial.len();
         if init_len > (STRING_CAP_MASK_U32 as usize) {
             panic(f"String.in_arena initial length {init_len=} exceeds 2 GiB String max");
@@ -3238,7 +3234,7 @@ impl String {
     }
 
     /| Pre-allocates at least `cap` UTF-8 bytes (staying inline when `cap <= 23`), panicking on `AllocError`.
-    pub fn with_capacity(cap: usize, /) -> Self {
+    pub fn with_capacity(cap: usize, /): Self {
         Self.try_with_capacity(cap) catch {
             panic(f"String.with_capacity({cap=}) out of memory");
         }
@@ -3246,7 +3242,7 @@ impl String {
 
     /| Fallibly pre-allocates at least `cap` UTF-8 bytes (staying inline when `cap <= 23`).
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn try_with_capacity(cap: usize, /) -> Self!AllocError {
+    pub fn try_with_capacity(cap: usize, /): Self!AllocError {
         if cap <= STRING_INLINE_CAP {
             return .Ok(Self.new());
         }
@@ -3272,7 +3268,7 @@ impl String {
 
     /| Validates `bytes` as UTF-8 and transfers ownership into `String` in $O(1)$ without copying when `cap <= 2 GiB`.
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn from_utf8(bytes: own Vec[u8], /) -> String!Utf8Error {
+    pub fn from_utf8(bytes: own Vec[u8], /): String!Utf8Error {
         if validate_utf8_detailed_from(bytes.as_slice(), 0) is .Some(err) {
             return .Err(err);
         }
@@ -3322,7 +3318,7 @@ impl String {
 
     /| Formats `args` into a new `String` (staying 100% stack/SSO-resident when output `<= 23` bytes).
     @overload
-    pub fn fmt(args: FmtArgs, /) -> Self {
+    pub fn fmt(args: FmtArgs, /): Self {
         var out = Self.new();
         out.write_fmt(args);
         out
@@ -3330,13 +3326,13 @@ impl String {
 
     /| Returns `true` if `self` currently stores its bytes inline (`raw_bytes[23] < 0x80`).
     @inline @no_alloc @no_panic
-    pub fn is_inline(&self) -> bool {
+    pub fn is_inline(&self): bool {
         (self.raw_bytes[23] & STRING_HEAP_FLAG_U8) == 0_u8
     }
 
     /| Returns the UTF-8 byte length of `self`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn len(&self) -> usize {
+    pub fn len(&self): usize {
         let tag_byte: u8 = self.raw_bytes[23];
         if (tag_byte & STRING_HEAP_FLAG_U8) == 0_u8 {
             return tag_byte as usize;
@@ -3349,7 +3345,7 @@ impl String {
 
     /| Returns the UTF-8 byte capacity (`23` when inline, `0` for static `.rodata`, or heap capacity).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn capacity(&self) -> usize {
+    pub fn capacity(&self): usize {
         if self.is_inline() {
             return STRING_INLINE_CAP;
         }
@@ -3361,13 +3357,13 @@ impl String {
 
     /| Returns `true` if `self` has byte length `0`.
     @inline @no_alloc @no_panic
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(&self): bool {
         self.len() == 0
     }
 
     /| Borrows `self` as a zero-allocation `str` slice.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn as_str(&self) -> str {
+    pub fn as_str(&self): str {
         let tag_byte: u8 = self.raw_bytes[23];
         if (tag_byte & STRING_HEAP_FLAG_U8) == 0_u8 {
             return unsafe {
@@ -3386,13 +3382,13 @@ impl String {
 
     /| Borrows `self` as a UTF-8 byte slice `&[u8]`.
     @inline @no_alloc @no_panic
-    pub fn as_bytes(&self) -> &[u8] {
+    pub fn as_bytes(&self): &[u8] {
         self.as_str().as_bytes()
     }
 
     /| Ensures non-inline `HeapRepr` with mutable capacity `>= required_len`, preserving `arena` handles.
     @std_cap_boundary(clears: [unsafe_op])
-    fn reserve_non_inline(&mut self, required_len: usize, /) -> unit!AllocError {
+    fn reserve_non_inline(&mut self, required_len: usize, /): unit!AllocError {
         if required_len > (STRING_CAP_MASK_U32 as usize) {
             return .Err(.OutOfMemory);
         }
@@ -3476,7 +3472,7 @@ impl String {
     }
 
     /| Fallibly reserves capacity for at least `additional` more UTF-8 bytes.
-    pub fn try_reserve(&mut self, additional: usize, /) -> unit!AllocError {
+    pub fn try_reserve(&mut self, additional: usize, /): unit!AllocError {
         if additional == 0 {
             return .Ok(());
         }
@@ -3500,7 +3496,7 @@ impl String {
 
     /| Fallibly appends `extra` to `self` without panicking on `AllocError`.
     @inline
-    pub fn try_push_str(&mut self, extra: str, /) -> unit!AllocError {
+    pub fn try_push_str(&mut self, extra: str, /): unit!AllocError {
         string_try_push_raw_bytes(self, extra.as_bytes())
     }
 
@@ -3513,7 +3509,7 @@ impl String {
 
     /| Fallibly encodes and appends Unicode scalar `ch` to `self`.
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn try_push_char(&mut self, ch: char, /) -> unit!AllocError {
+    pub fn try_push_char(&mut self, ch: char, /): unit!AllocError {
         var encoded: [u8; 4] = [0_u8; 4];
         let width: usize = encode_utf8_char(ch, &mut encoded);
         string_try_push_raw_bytes(
@@ -3600,7 +3596,7 @@ impl String {
 
     /| Consumes `self` into `Vec[u8]` (`O(1)` zero-copy transfer when heap/arena-backed).
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn into_bytes(own self) -> Vec[u8] {
+    pub fn into_bytes(own self): Vec[u8] {
         if self.is_inline() {
             let inline_len = self.raw_bytes[23] as usize;
             if inline_len == 0 {
@@ -3652,7 +3648,7 @@ impl AutoDrop for String {
 impl Default for String {
     /| Returns an empty inline `String`.
     @inline @no_alloc @no_panic
-    pub fn default() -> Self {
+    pub fn default(): Self {
         Self.new()
     }
 }
@@ -3660,7 +3656,7 @@ impl Default for String {
 impl Clone for String {
     /| Clones `self` (`0` heap allocs when `len() <= 23` or `STATIC_RODATA`).
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn clone(&self) -> Self {
+    pub fn clone(&self): Self {
         if self.is_inline() {
             return Self { raw_bytes: self.raw_bytes };
         }
@@ -3677,7 +3673,7 @@ impl Clone for String {
 impl Equatable for String {
     /| Compares two `String` values by UTF-8 byte content.
     @inline @no_alloc @no_panic
-    pub fn eq(&self, other: &Self, /) -> bool {
+    pub fn eq(&self, other: &Self, /): bool {
         self.as_str() == other.as_str()
     }
 }
@@ -3685,7 +3681,7 @@ impl Equatable for String {
 impl Comparable for String {
     /| Orders two `String` values lexicographically by UTF-8 bytes.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    pub fn cmp(&self, other: &Self, /) -> Ordering {
+    pub fn cmp(&self, other: &Self, /): Ordering {
         let lhs_b: &[u8] = self.as_bytes();
         let rhs_b: &[u8] = other.as_bytes();
         let lhs_len: usize = lhs_b.len();
@@ -3706,7 +3702,7 @@ impl Comparable for String {
             } else if lb > rb {
                 return .Greater;
             }
-            i = i +% 1;
+            i +%= 1;
         }
         if lhs_len < rhs_len {
             return .Less;
@@ -3728,7 +3724,7 @@ impl Hash for String {
 impl Display for String {
     /| Streams `self.as_str()` into `out` honoring padding in `spec`.
     @overload @inline @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         out.write_padded(self.as_bytes(), spec)
     }
 }
@@ -3736,7 +3732,7 @@ impl Display for String {
 impl Debug for String {
     /| Formats `self` as an escaped quoted string literal into `out`.
     @no_alloc
-    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         _ = spec;
         @fmt_write(out, f"{self.as_str():?}")
     }
@@ -3746,14 +3742,14 @@ impl Debug for String {
 impl Default for CowStr {
     /| Returns `.Borrowed("")`.
     @no_alloc @no_panic
-    pub fn default() -> Self {
+    pub fn default(): Self {
         .Borrowed("")
     }
 }
 
 impl Clone for CowStr {
     /| Clones `self` (`0` allocs when `.Borrowed` or inline `.Owned`).
-    pub fn clone(&self) -> Self {
+    pub fn clone(&self): Self {
         match self {
             .Borrowed(view) => .Borrowed(view),
             .Owned(&buf) => .Owned(buf.clone()),
@@ -3764,7 +3760,7 @@ impl Clone for CowStr {
 impl Equatable for CowStr {
     /| Compares two `CowStr` values by UTF-8 content.
     @no_alloc @no_panic
-    pub fn eq(&self, other: &Self, /) -> bool {
+    pub fn eq(&self, other: &Self, /): bool {
         self.as_str() == other.as_str()
     }
 }
@@ -3772,7 +3768,7 @@ impl Equatable for CowStr {
 impl Comparable for CowStr {
     /| Orders two `CowStr` values lexicographically.
     @no_alloc @no_panic
-    pub fn cmp(&self, other: &Self, /) -> Ordering {
+    pub fn cmp(&self, other: &Self, /): Ordering {
         let lhs_view: str = self.as_str();
         let rhs_view: str = other.as_str();
         if lhs_view < rhs_view {
@@ -3795,7 +3791,7 @@ impl Hash for CowStr {
 impl Display for CowStr {
     /| Formats `self.as_str()` with `spec`.
     @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         out.write_padded(self.as_bytes(), spec)
     }
 }
@@ -3803,7 +3799,7 @@ impl Display for CowStr {
 impl Debug for CowStr {
     /| Formats `self` as a debug-escaped string literal.
     @no_alloc
-    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         _ = spec;
         @fmt_write(out, f"{self.as_str():?}")
     }
@@ -3813,7 +3809,7 @@ impl Debug for CowStr {
 impl str {
     /| Returns `true` if `self` begins with `prefix` (`self` passed by value as 16B `Copy` slice).
     @inline @no_alloc @no_panic
-    pub fn starts_with(self, prefix: str, /) -> bool {
+    pub fn starts_with(self, prefix: str, /): bool {
         let hay: &[u8] = self.as_bytes();
         let pre: &[u8] = prefix.as_bytes();
         if pre.len() > hay.len() {
@@ -3824,7 +3820,7 @@ impl str {
 
     /| Returns `true` if `self` ends with `suffix`.
     @inline @no_alloc @no_panic
-    pub fn ends_with(self, suffix: str, /) -> bool {
+    pub fn ends_with(self, suffix: str, /): bool {
         let hay: &[u8] = self.as_bytes();
         let suf: &[u8] = suffix.as_bytes();
         if suf.len() > hay.len() {
@@ -3835,7 +3831,7 @@ impl str {
 
     /| Strips `prefix` from the start of `self`, returning `.Some(rest)` or `.None`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn strip_prefix(self, prefix: str, /) -> str? {
+    pub fn strip_prefix(self, prefix: str, /): str? {
         if not self.starts_with(prefix) {
             return .None;
         }
@@ -3852,7 +3848,7 @@ impl str {
 
     /| Strips `suffix` from the end of `self`, returning `.Some(head)` or `.None`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn strip_suffix(self, suffix: str, /) -> str? {
+    pub fn strip_suffix(self, suffix: str, /): str? {
         if not self.ends_with(suffix) {
             return .None;
         }
@@ -3866,19 +3862,19 @@ impl str {
 
     /| Returns the first byte index of `needle` inside `self` (16-byte SIMD filter + scalar tail), or `.None`.
     @no_alloc @no_panic
-    pub fn find(self, needle: str, /) -> usize? {
+    pub fn find(self, needle: str, /): usize? {
         (ActiveStrOps {}).find_bytes(self.as_bytes(), needle.as_bytes())
     }
 
     /| Returns `true` if `needle` occurs anywhere inside `self`.
     @inline @no_alloc @no_panic
-    pub fn contains(self, needle: str, /) -> bool {
+    pub fn contains(self, needle: str, /): bool {
         self.find(needle) is .Some(_)
     }
 
     /| Returns the last byte index of `needle` inside `self`, or `.None`.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    pub fn rfind(self, needle: str, /) -> usize? {
+    pub fn rfind(self, needle: str, /): usize? {
         let hay: &[u8] = self.as_bytes();
         let ndl: &[u8] = needle.as_bytes();
         let n_len: usize = ndl.len();
@@ -3896,7 +3892,7 @@ impl str {
         let last_b: u8 = ndl[last_off];
         var pos: usize = h_len -% n_len +% 1;
         while pos > 0 {
-            pos = pos -% 1;
+            pos -%= 1;
             if unsafe {
                 hay_ptr.add(pos).read()
             }
@@ -3924,7 +3920,7 @@ impl str {
 
     /| Compares `self` and `other` for ASCII case-insensitive equality (`A..Z` == `a..z`).
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    pub fn eq_ascii_ignore_case(self, other: str, /) -> bool {
+    pub fn eq_ascii_ignore_case(self, other: str, /): bool {
         let len: usize = self.len();
         if len != other.len() {
             return false;
@@ -3946,14 +3942,14 @@ impl str {
                     return false;
                 }
             }
-            i = i +% 1;
+            i +%= 1;
         }
         true
     }
 
     /| Returns `true` if every byte in `self` is `< 0x80` (`8`-byte `u64` `0x8080…` SWAR scan).
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    pub fn is_ascii(self) -> bool {
+    pub fn is_ascii(self): bool {
         let bytes: &[u8] = self.as_bytes();
         let len: usize = bytes.len();
         let ptr: *u8 = bytes.as_ptr();
@@ -3970,7 +3966,7 @@ impl str {
                 != 0_u64 {
                 return false;
             }
-            i = i +% 8;
+            i +%= 8;
         }
         while i < len {
             if unsafe {
@@ -3979,14 +3975,14 @@ impl str {
                 >= 0x80_u8 {
                 return false;
             }
-            i = i +% 1;
+            i +%= 1;
         }
         true
     }
 
     /| Trims leading characters present in `chars` (default `" \t\r\n"`), returning a zero-alloc `str` sub-slice.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    pub fn trim_start(self, *, chars: str = " \t\r\n") -> str {
+    pub fn trim_start(self, *, chars: str = " \t\r\n"): str {
         if chars.is_empty() {
             return self;
         }
@@ -3998,7 +3994,7 @@ impl str {
             if not is_char_in_trim_set(chars, ch) {
                 break;
             }
-            start = start +% width;
+            start +%= width;
         }
         unsafe {
             @str_from_utf8_unchecked(@slice_from_raw_parts(self.as_ptr().add(start), total -% start))
@@ -4007,7 +4003,7 @@ impl str {
 
     /| Trims trailing characters present in `chars` (default `" \t\r\n"`), returning a zero-alloc `str` sub-slice.
     @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
-    pub fn trim_end(self, *, chars: str = " \t\r\n") -> str {
+    pub fn trim_end(self, *, chars: str = " \t\r\n"): str {
         if chars.is_empty() {
             return self;
         }
@@ -4018,7 +4014,7 @@ impl str {
             if not is_char_in_trim_set(chars, ch) {
                 break;
             }
-            end_idx = end_idx -% width;
+            end_idx -%= width;
         }
         unsafe {
             @str_from_utf8_unchecked(@slice_from_raw_parts(self.as_ptr(), end_idx))
@@ -4027,13 +4023,13 @@ impl str {
 
     /| Trims both leading and trailing characters present in `chars` (default `" \t\r\n"`).
     @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
-    pub fn trim(self, *, chars: str = " \t\r\n") -> str {
+    pub fn trim(self, *, chars: str = " \t\r\n"): str {
         self.trim_start(chars: chars).trim_end(chars: chars)
     }
 
     /| Returns a lazy zero-allocation iterator splitting `self` around `sep`.
     @inline @no_alloc @no_panic
-    pub fn split(self, sep: str = " ", /, *, keep_empty: bool = true) -> SplitIter {
+    pub fn split(self, sep: str = " ", /, *, keep_empty: bool = true): SplitIter {
         SplitIter {
             text: self,
             sep,
@@ -4044,13 +4040,13 @@ impl str {
 
     /| Returns a lazy zero-allocation iterator yielding non-empty Unicode-whitespace-separated words.
     @inline @no_alloc @no_panic
-    pub fn split_whitespace(self) -> SplitWhitespaceIter {
+    pub fn split_whitespace(self): SplitWhitespaceIter {
         SplitWhitespaceIter { rem: self }
     }
 
     /| Splits `self` on the first occurrence of `sep`, returning `(before, after)` or `.None`.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    pub fn split_once(self, sep: str, /) -> (str, str)? {
+    pub fn split_once(self, sep: str, /): (str, str)? {
         if self.find(sep) is .Some(idx) {
             let ptr: *u8 = self.as_ptr();
             let after_start: usize = idx +% sep.len();
@@ -4069,7 +4065,7 @@ impl str {
 
     /| Splits `self` on the last occurrence of `sep`, returning `(before, after)` or `.None`.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    pub fn rsplit_once(self, sep: str, /) -> (str, str)? {
+    pub fn rsplit_once(self, sep: str, /): (str, str)? {
         if self.rfind(sep) is .Some(idx) {
             let ptr: *u8 = self.as_ptr();
             let after_start: usize = idx +% sep.len();
@@ -4088,19 +4084,19 @@ impl str {
 
     /| Returns a lazy line iterator stripping `\n` and `\r\n` endings.
     @inline @no_alloc @no_panic
-    pub fn lines(self) -> LinesIter {
+    pub fn lines(self): LinesIter {
         LinesIter { rem: self }
     }
 
     /| Returns a lazy iterator over the decoded `char` Unicode scalars of `self`.
     @inline @no_alloc @no_panic
-    pub fn chars(self) -> CharsIter {
+    pub fn chars(self): CharsIter {
         CharsIter { rem: self.as_bytes() }
     }
 
     /| Returns a lazy iterator yielding `(byte_offset, char)` pairs across `self`.
     @inline @no_alloc @no_panic
-    pub fn char_indices(self) -> CharIndicesIter {
+    pub fn char_indices(self): CharIndicesIter {
         CharIndicesIter {
             rem: self.as_bytes(),
             offset: 0,
@@ -4109,12 +4105,12 @@ impl str {
 
     /| Returns a lazy iterator yielding UAX #29 Extended Grapheme Cluster `str` slices.
     @inline @no_alloc @no_panic
-    pub fn graphemes(self) -> GraphemeIter {
+    pub fn graphemes(self): GraphemeIter {
         GraphemeIter { rem: self.as_bytes() }
     }
 
     /| Returns a lazy iterator yielding `(byte_offset, grapheme_str)` pairs across `self`.
-    pub(pkg) fn grapheme_indices(self) -> GraphemeIndicesIter {
+    pub(pkg) fn grapheme_indices(self): GraphemeIndicesIter {
         GraphemeIndicesIter {
             rem: self.as_bytes(),
             offset: 0,
@@ -4123,7 +4119,7 @@ impl str {
 
     /| Computes terminal display columns using ONLY `WCWIDTH_*` + scalar RI/ZWJ/VS16/skin-tone state (`0` `GCB_*` refs!).
     @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
-    pub fn display_width(self) -> usize {
+    pub fn display_width(self): usize {
         var total_cols: usize = 0;
         var prev_was_zwj = false;
         var ri_odd = false;
@@ -4139,19 +4135,19 @@ impl str {
                 ri_odd = false;
             } else if codepoint == 0xFE0F_u32 {
                 if prev_base_cols == 1 {
-                    total_cols = total_cols +% 1;
+                    total_cols +%= 1;
                     prev_base_cols = 2;
                 }
                 prev_was_zwj = false;
             } else if codepoint == 0xFE0E_u32 {
                 if prev_base_cols == 2 {
-                    total_cols = total_cols -% 1;
+                    total_cols -%= 1;
                     prev_base_cols = 1;
                 }
                 prev_was_zwj = false;
             } else if codepoint >= 0x1_F3FB_u32 and codepoint <= 0x1_F3FF_u32 {
                 if prev_base_cols == 0 {
-                    total_cols = total_cols +% 2;
+                    total_cols +%= 2;
                     prev_base_cols = 2;
                 }
                 prev_was_zwj = false;
@@ -4160,7 +4156,7 @@ impl str {
                 if ri_odd {
                     ri_odd = false;
                 } else {
-                    total_cols = total_cols +% 2;
+                    total_cols +%= 2;
                     ri_odd = true;
                     prev_base_cols = 2;
                 }
@@ -4172,7 +4168,7 @@ impl str {
                 if prev_was_zwj {
                     prev_was_zwj = false;
                 } else if cols > 0 {
-                    total_cols = total_cols +% cols;
+                    total_cols +%= cols;
                     prev_base_cols = cols;
                 }
             }
@@ -4182,7 +4178,7 @@ impl str {
 
     /| Returns a new `String` with ASCII `A..Z` mapped to `a..z` in place (`0` heap allocs when `<= 23` bytes).
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn to_ascii_lowercase(self) -> String {
+    pub fn to_ascii_lowercase(self): String {
         var out = String.from_str(self);
         let len: usize = out.len();
         if len == 0 {
@@ -4217,7 +4213,7 @@ impl str {
 
     /| Returns a new `String` with ASCII `a..z` mapped to `A..Z` in place (`0` heap allocs when `<= 23` bytes).
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn to_ascii_uppercase(self) -> String {
+    pub fn to_ascii_uppercase(self): String {
         var out = String.from_str(self);
         let len: usize = out.len();
         if len == 0 {
@@ -4252,7 +4248,7 @@ impl str {
 
     /| Replaces up to `max_count` non-overlapping occurrences of `from` with `to`, returning an SSO `String`.
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn replace(self, from: str, to: str, /, *, max_count: usize = usize.MAX) -> String {
+    pub fn replace(self, from: str, to: str, /, *, max_count: usize = usize.MAX): String {
         if max_count == 0 {
             return String.from_str(self);
         }
@@ -4263,7 +4259,7 @@ impl str {
             while rem.len() > 0 {
                 if count < max_count {
                     out.push_str(to);
-                    count = count +% 1;
+                    count +%= 1;
                 }
                 let cur_rem: &[u8] = rem;
                 let (ch, width) = decode_utf8_first(cur_rem);
@@ -4297,7 +4293,7 @@ impl str {
                         @slice_from_raw_parts(ptr.add(next_start), cursor.len() -% next_start),
                     )
                 };
-                replaced = replaced +% 1;
+                replaced +%= 1;
             } else {
                 break;
             }
@@ -4316,7 +4312,7 @@ impl str {
         /,
         *,
         max_count: usize = usize.MAX,
-    ) -> str {
+    ): str {
         if max_count == 0 {
             return self;
         }
@@ -4331,7 +4327,7 @@ impl str {
             while rem.len() > 0 {
                 if count < max_count {
                     builder.push_str(to);
-                    count = count +% 1;
+                    count +%= 1;
                 }
                 let cur_rem: &[u8] = rem;
                 let (ch, width) = decode_utf8_first(cur_rem);
@@ -4372,7 +4368,7 @@ impl str {
                         @slice_from_raw_parts(ptr.add(next_start), cursor.len() -% next_start),
                     )
                 };
-                replaced = replaced +% 1;
+                replaced +%= 1;
             } else {
                 break;
             }
@@ -4393,13 +4389,13 @@ impl str {
 
     /| Convenience method forwarding `self.parse_int[T](radix: …)` to `cx.str.parse_int`.
     @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-    pub fn parse_int[T: Integer](self, *, radix: u8 is 2..=36 = DEFAULT_RADIX) -> T!ParseIntError {
+    pub fn parse_int[T: Integer](self, *, radix: u8 is 2..=36 = DEFAULT_RADIX): T!ParseIntError {
         parse_int[T](self, radix: radix)
     }
 
     /| Convenience method forwarding `self.parse_float[T]()` to `cx.str.parse_float`.
     @no_alloc @no_panic
-    pub fn parse_float[T: Float](self) -> T!ParseFloatError {
+    pub fn parse_float[T: Float](self): T!ParseFloatError {
         parse_float[T](self)
     }
 }
@@ -4408,7 +4404,7 @@ impl str {
 impl CharsIter {
     /| Decodes and returns the next `char`, or `.None` when exhausted.
     @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-    pub fn next(&mut self) -> char? {
+    pub fn next(&mut self): char? {
         if self.rem.is_empty() {
             return .None;
         }
@@ -4421,7 +4417,7 @@ impl CharsIter {
 impl CharIndicesIter {
     /| Decodes and returns the next `(byte_offset, char)` pair, or `.None` when exhausted.
     @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-    pub fn next(&mut self) -> (usize, char)? {
+    pub fn next(&mut self): (usize, char)? {
         if self.rem.is_empty() {
             return .None;
         }
@@ -4436,7 +4432,7 @@ impl CharIndicesIter {
 impl GraphemeIter {
     /| Segments and returns the next UAX #29 Extended Grapheme Cluster `str`, or `.None` when empty.
     @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
-    pub fn next(&mut self) -> str? {
+    pub fn next(&mut self): str? {
         if self.rem.is_empty() {
             return .None;
         }
@@ -4453,7 +4449,7 @@ impl GraphemeIter {
                 break;
             }
             state = next_state;
-            cluster_len = cluster_len +% next_w;
+            cluster_len +%= next_w;
         }
 
         let cluster_str: str = unsafe {
@@ -4467,7 +4463,7 @@ impl GraphemeIter {
 impl SplitIter {
     /| Advances and returns the next delimited `str` segment, or `.None` when exhausted.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    pub fn next(&mut self) -> str? {
+    pub fn next(&mut self): str? {
         while not self.done {
             if self.sep.is_empty() {
                 if self.text.is_empty() {
@@ -4515,7 +4511,7 @@ impl SplitIter {
 impl SplitWhitespaceIter {
     /| Advances past Unicode whitespace and returns the next non-empty word `str`, or `.None`.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    pub fn next(&mut self) -> str? {
+    pub fn next(&mut self): str? {
         let bytes: &[u8] = self.rem.as_bytes();
         let total: usize = bytes.len();
         var start: usize = 0;
@@ -4524,7 +4520,7 @@ impl SplitWhitespaceIter {
             if not is_unicode_whitespace(ch) {
                 break;
             }
-            start = start +% width;
+            start +%= width;
         }
         if start >= total {
             self.rem = "";
@@ -4536,7 +4532,7 @@ impl SplitWhitespaceIter {
             if is_unicode_whitespace(ch) {
                 break;
             }
-            end_idx = end_idx +% width;
+            end_idx +%= width;
         }
         let ptr: *u8 = self.rem.as_ptr();
         let word: str = unsafe {
@@ -4552,7 +4548,7 @@ impl SplitWhitespaceIter {
 impl LinesIter {
     /| Returns the next line stripped of `\n` or `\r\n`, or `.None` when empty.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    pub fn next(&mut self) -> str? {
+    pub fn next(&mut self): str? {
         if self.rem.is_empty() {
             return .None;
         }
@@ -4574,7 +4570,7 @@ impl LinesIter {
 
 // -------------- Join, UTF-8, Width & Numeric API --------------
 /| Concatenates `parts` separated by `sep` into a `String` (`0` heap allocs when result `<= 23` bytes).
-pub fn join(parts: &[str], sep: str = "", /) -> String {
+pub fn join(parts: &[str], sep: str = "", /): String {
     let count: usize = parts.len();
     if count == 0 {
         return String.new();
@@ -4594,7 +4590,7 @@ pub fn join(parts: &[str], sep: str = "", /) -> String {
 
 /| Concatenates `parts` separated by `sep` directly inside `arena`, returning a borrowed `str`.
 @std_cap_boundary(clears: [unsafe_op])
-pub fn join_in(arena: &mut Arena, parts: &[str], sep: str = "", /) -> str {
+pub fn join_in(arena: &mut Arena, parts: &[str], sep: str = "", /): str {
     let count: usize = parts.len();
     if count == 0 {
         return "";
@@ -4618,14 +4614,14 @@ pub fn join_in(arena: &mut Arena, parts: &[str], sep: str = "", /) -> str {
             unsafe {
                 @memcpy(buf_ptr.add(pos) as *mut opaque, sep_ptr as *opaque, sep_len);
             }
-            pos = pos +% sep_len;
+            pos +%= sep_len;
         }
         let part_len: usize = parts[idx].len();
         if part_len > 0 {
             unsafe {
                 @memcpy(buf_ptr.add(pos) as *mut opaque, parts[idx].as_ptr() as *opaque, part_len);
             }
-            pos = pos +% part_len;
+            pos +%= part_len;
         }
         idx += 1;
     }
@@ -4636,13 +4632,13 @@ pub fn join_in(arena: &mut Arena, parts: &[str], sep: str = "", /) -> str {
 
 /| Validates `bytes` as well-formed UTF-8 using Keiser–Lemire SIMD + 8-byte SWAR.
 @inline @no_alloc @no_panic
-pub fn is_valid_utf8(bytes: &[u8], /) -> bool {
+pub fn is_valid_utf8(bytes: &[u8], /): bool {
     (ActiveStrOps {}).is_valid_utf8_fast(bytes)
 }
 
 /| Validates `bytes` as UTF-8 and borrows it as `str` (`0` allocs), or returns exact `Utf8Error`.
 @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-pub fn from_utf8(bytes: &[u8], /) -> str!Utf8Error {
+pub fn from_utf8(bytes: &[u8], /): str!Utf8Error {
     if (ActiveStrOps {}).is_valid_utf8_fast(bytes) {
         return .Ok(
             unsafe {
@@ -4662,7 +4658,7 @@ pub fn from_utf8(bytes: &[u8], /) -> str!Utf8Error {
 
 /| Returns the Markus Kuhn / Unicode 16.0 terminal column width of `ch` (`-1` for C0/C1 controls, `0`, `1`, or `2`).
 @no_alloc @no_panic
-pub fn char_width(ch: char, /) -> i8 {
+pub fn char_width(ch: char, /): i8 {
     let codepoint = ch as u32;
     if codepoint < 0xA0_u32 {
         if codepoint == 0_u32 {
@@ -4701,7 +4697,7 @@ pub fn char_width(ch: char, /) -> i8 {
 
 /| Parses `text` in base `radix` (`2..=36`, keyword-only) into integer `T` without overflow traps.
 @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
-pub fn parse_int[T: Integer](text: str, /, *, radix: u8 is 2..=36 = DEFAULT_RADIX) -> T!ParseIntError {
+pub fn parse_int[T: Integer](text: str, /, *, radix: u8 is 2..=36 = DEFAULT_RADIX): T!ParseIntError {
     let bytes: &[u8] = text.as_bytes();
     let total: usize = bytes.len();
     if total == 0 {
@@ -4753,7 +4749,7 @@ pub fn parse_int[T: Integer](text: str, /, *, radix: u8 is 2..=36 = DEFAULT_RADI
             return .Err(.Overflow);
         }
         acc = acc *% rad_128 +% dig_128;
-        idx = idx +% 1;
+        idx +%= 1;
     }
 
     if is_neg {
@@ -4764,7 +4760,7 @@ pub fn parse_int[T: Integer](text: str, /, *, radix: u8 is 2..=36 = DEFAULT_RADI
 
 /| Parses IEEE-754 `f32` or `f64` from `text` via `Eisel–Lemire` + Nigel Tao's `[u8; 864]` exact fallback.
 @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-pub fn parse_float[T: Float](text: str, /) -> T!ParseFloatError {
+pub fn parse_float[T: Float](text: str, /): T!ParseFloatError {
     comptime if @size_of[T]() == 8 {
         let bits64: u64 = parse_float_bits_core(text, true)?;
         return .Ok(
@@ -4790,7 +4786,7 @@ pub fn format_int[T: Integer](
     *,
     radix: u8 is 2..=36 = DEFAULT_RADIX,
     upper: bool = false,
-) -> str!FmtError {
+): str!FmtError {
     let is_neg: bool = @implements[T, Signed]() and (value < (0 as T));
     let abs_mag: u128 = if is_neg => 0_u128 -% ((value as i128) as u128) else value as u128;
 
@@ -4830,14 +4826,14 @@ pub fn format_int[T: Integer](
         while rem_val > 0_u128 {
             let quo: u128 = rem_val / rad_128;
             let dig = (rem_val -% (quo *% rad_128)) as u8;
-            write_cursor = write_cursor -% 1;
+            write_cursor -%= 1;
             rev_buf[write_cursor % 130_usize] = if dig < 10_u8 => b'0' +% dig
                 else alpha_base +% (dig -% 10_u8);
             rem_val = quo;
         }
     }
     if is_neg {
-        write_cursor = write_cursor -% 1;
+        write_cursor -%= 1;
         rev_buf[write_cursor % 130_usize] = b'-';
     }
     let out_len: usize = 130 -% write_cursor;
@@ -4856,7 +4852,7 @@ pub fn format_int[T: Integer](
 
 /| Formats `value` (`f32` or `f64`) into `buf` with shortest IEEE-754 round-trip `Schubfach` output.
 @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-pub fn format_float[T: Float](buf: &mut [u8], value: T, /) -> str!FmtError {
+pub fn format_float[T: Float](buf: &mut [u8], value: T, /): str!FmtError {
     comptime if @size_of[T]() == 8 {
         let bits64: u64 = unsafe {
             @ptr_read(&raw value as *u64)
@@ -4912,7 +4908,7 @@ pub fn format_float[T: Float](buf: &mut [u8], value: T, /) -> str!FmtError {
 
 /| Formats `args` directly into stack/caller byte slice `buf` (`@no_alloc`), returning `.Err(.IoFailure)` on invalid UTF-8.
 @std_cap_boundary(clears: [unsafe_op]) @no_alloc
-pub fn format_into(buf: &mut [u8], args: FmtArgs, /) -> str!FmtError {
+pub fn format_into(buf: &mut [u8], args: FmtArgs, /): str!FmtError {
     var sink = SliceSink {
         ptr: buf.as_mut_ptr(),
         cap: buf.len(),

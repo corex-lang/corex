@@ -203,6 +203,8 @@ const LspMethod = enum(u8) {
     prepare_rename,
     /// `textDocument/rename` hygiene-checked cross-file workspace rename request.
     rename,
+    /// `workspace/willRenameFiles` module-specifier import refactoring request (`DR-30` `ADR-30D`).
+    will_rename_files,
 };
 
 // ---------------- JSON-RPC 2.0 & Framing Types ----------------
@@ -749,6 +751,14 @@ const WorkspaceSymbolCandidate = struct {
     is_deprecated: bool,
 };
 
+/// Single synthesized `TextEdit` attached to a completion item via `additionalTextEdits` (`DR-30` `ImportMap`).
+const CompletionAdditionalEdit = struct {
+    /// Target insertion range inside the active document.
+    range: LspRange,
+    /// Formatted header `use <canon_mod_path>.<Sym>;\n` insertion text.
+    new_text: []const u8,
+};
+
 /// Ranked completion item candidate for `textDocument/completion`.
 const CompletionCandidate = struct {
     /// Primary completion label inserted on acceptance.
@@ -761,6 +771,8 @@ const CompletionCandidate = struct {
     sort_tier: u8 = 2,
     /// `true` when target symbol carries `@deprecated`.
     is_deprecated: bool = false,
+    /// Optional header `use` auto-import edit emitted in `additionalTextEdits`.
+    additional_edit: ?CompletionAdditionalEdit = null,
 };
 
 /// Hierarchical outline node emitted by `textDocument/documentSymbol`.
@@ -831,6 +843,8 @@ pub const LspSession = struct {
     trace_mode: TraceMode = .off,
     /// Owned normalized workspace root directory path (`null` when single-file/untitled).
     workspace_root_dir: ?[]u8 = null,
+    /// Owned normalized prefix locating `core/lib.cx` and `stdlib/cx/lib.cx` (`null` when unmounted).
+    stdlib_repo_prefix: ?[]u8 = null,
     /// Owned normalized `corex.toml` path if discovered during `initialize`.
     manifest_path: ?[]u8 = null,
     /// Effective `[lsp]` configuration resolved from `corex.toml` (`DR-25` §3.1 & Ruling 2.2).
@@ -876,6 +890,7 @@ pub const LspSession = struct {
             try db.setInternalCore(true);
         }
         db.is_lsp_session = true;
+        db.setIdeLosslessMode(true);
         db.setIncludeTests(true);
         db.setEmbedIo(io);
         db.setTargetSpec(codegen_abi.TargetSpec.host());
@@ -919,6 +934,7 @@ pub const LspSession = struct {
         self.mounted_file_set.deinit(self.allocator);
         self.mounted_files.deinit(self.allocator);
         if (self.workspace_root_dir) |ws_dir| self.allocator.free(ws_dir);
+        if (self.stdlib_repo_prefix) |std_pref| self.allocator.free(std_pref);
         if (self.manifest_path) |m_path| self.allocator.free(m_path);
         if (self.cached_stray_dotfile_dir) |dot_dir| self.allocator.free(dot_dir);
         self.semantic_tokens_cache.deinit();
@@ -1250,6 +1266,7 @@ const LSP_METHOD_MAP = std.StaticStringMap(LspMethod).initComptime(.{
     .{ "textDocument/typeDefinition", .type_definition },
     .{ "workspace/didChangeWatchedFiles", .did_change_watched_files },
     .{ "workspace/symbol", .workspace_symbol },
+    .{ "workspace/willRenameFiles", .will_rename_files },
 });
 
 /// Contextual `test` / `bench` item introducer token tag in `tok_special`.
@@ -1303,7 +1320,7 @@ const CFG_KEY_SPEC_MAP = std.StaticStringMap(CfgKeySpec).initComptime(.{
         "cpu_has",
         CfgKeySpec{
             .kind = .predicate_fn,
-            .signature = "fn target.cpu_has(feature: str) -> bool",
+            .signature = "fn target.cpu_has(feature: str): bool",
             .summary = "Returns `true` when CPU target feature `feature` (e.g., `\"avx2\"`, `\"neon\"`) is enabled.",
         },
     },
@@ -1845,7 +1862,7 @@ const BUILTIN_ATTR_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
         "soa",
         HoverDocSpec{
             .signature = "@soa",
-            .summary = "Enables Structure-of-Arrays (`#soa [T]`) multi-array column layout transformation for cache-dense SIMD iteration.",
+            .summary = "Enables Structure-of-Arrays (`@soa [T]`) multi-array column layout transformation for cache-dense SIMD iteration.",
         },
     },
     .{
@@ -2105,21 +2122,21 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     .{
         "align_of",
         HoverDocSpec{
-            .signature = "@align_of[T]() -> usize",
+            .signature = "@align_of[T](): usize",
             .summary = "Returns the compile-time minimum byte alignment of type `T`.",
         },
     },
     .{
         "as_bytes",
         HoverDocSpec{
-            .signature = "@as_bytes[T](val: &T) -> &[u8]",
+            .signature = "@as_bytes[T](val: &T): &[u8]",
             .summary = "Reinterprets an immutable `IntoBytes`-safe value reference as a zero-copy read-only byte slice.",
         },
     },
     .{
         "atomic_cmpxchg",
         HoverDocSpec{
-            .signature = "@atomic_cmpxchg[T](ptr: *mut T, expected: T, desired: T, ok_ord: u8, fail_ord: u8) -> (T, bool)",
+            .signature = "@atomic_cmpxchg[T](ptr: *mut T, expected: T, desired: T, ok_ord: u8, fail_ord: u8): (T, bool)",
             .summary = "Atomically compares `ptr.*` with `expected`, stores `desired` if equal, and returns `(prev, swapped)`. Requires `unsafe`.",
         },
     },
@@ -2133,28 +2150,28 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     .{
         "atomic_load",
         HoverDocSpec{
-            .signature = "@atomic_load[T](ptr: *T, order: u8) -> T",
+            .signature = "@atomic_load[T](ptr: *T, order: u8): T",
             .summary = "Atomically loads and returns the value at `ptr` using memory ordering `order`. Requires `unsafe`.",
         },
     },
     .{
         "atomic_rmw_add",
         HoverDocSpec{
-            .signature = "@atomic_rmw_add[T](ptr: *mut T, delta: T, order: u8) -> T",
+            .signature = "@atomic_rmw_add[T](ptr: *mut T, delta: T, order: u8): T",
             .summary = "Atomically adds `delta` to `ptr.*` (wrapping) and returns the previous value. Requires `unsafe`.",
         },
     },
     .{
         "atomic_rmw_sub",
         HoverDocSpec{
-            .signature = "@atomic_rmw_sub[T](ptr: *mut T, delta: T, order: u8) -> T",
+            .signature = "@atomic_rmw_sub[T](ptr: *mut T, delta: T, order: u8): T",
             .summary = "Atomically subtracts `delta` from `ptr.*` (wrapping) and returns the previous value. Requires `unsafe`.",
         },
     },
     .{
         "atomic_rmw_xchg",
         HoverDocSpec{
-            .signature = "@atomic_rmw_xchg[T](ptr: *mut T, new_val: T, order: u8) -> T",
+            .signature = "@atomic_rmw_xchg[T](ptr: *mut T, new_val: T, order: u8): T",
             .summary = "Atomically replaces `ptr.*` with `new_val` and returns the previous value. Requires `unsafe`.",
         },
     },
@@ -2168,14 +2185,14 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     .{
         "bit_cast",
         HoverDocSpec{
-            .signature = "@bit_cast[Dst, Src](val: Src) -> Dst",
+            .signature = "@bit_cast[Dst, Src](val: Src): Dst",
             .summary = "Reinterprets the bit pattern of `val` as `Dst`; statically verifies `@size_of[Src]() == @size_of[Dst]()` and bit validity.",
         },
     },
     .{
         "black_box",
         HoverDocSpec{
-            .signature = "@black_box[T](val: own T) -> T",
+            .signature = "@black_box[T](val: own T): T",
             .summary = "Optimization barrier preventing constant folding, dead-code elimination, or loop-invariant hoisting of `val`.",
         },
     },
@@ -2189,7 +2206,7 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     .{
         "caller_location",
         HoverDocSpec{
-            .signature = "@caller_location() -> SourceLoc",
+            .signature = "@caller_location(): SourceLoc",
             .summary = "Captures the caller's compile-time file, line, and column `SourceLoc` at the call site.",
         },
     },
@@ -2203,21 +2220,21 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     .{
         "compile_error",
         HoverDocSpec{
-            .signature = "@compile_error(msg: str) -> never",
+            .signature = "@compile_error(msg: str): never",
             .summary = "Unconditionally aborts compilation with diagnostic message `msg` when reached during semantic/comptime evaluation.",
         },
     },
     .{
         "ctx_next_rng_seed",
         HoverDocSpec{
-            .signature = "@ctx_next_rng_seed() -> u64",
+            .signature = "@ctx_next_rng_seed(): u64",
             .summary = "Deterministically advances `context.rng_seed` in place via WyRand and returns the next 64-bit seed.",
         },
     },
     .{
         "default_init",
         HoverDocSpec{
-            .signature = "@default_init[T]() -> T",
+            .signature = "@default_init[T](): T",
             .summary = "Constructs the canonical zero/default representation of scalar, pointer, or default-initializable type `T`.",
         },
     },
@@ -2238,7 +2255,7 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     .{
         "embed_bytes",
         HoverDocSpec{
-            .signature = "@embed_bytes(\"relative/path\") -> &[u8]",
+            .signature = "@embed_bytes(\"relative/path\"): &[u8]",
             .summary = "Embeds a workspace-sandboxed file directly into `.rodata` at compile time as an immutable byte slice.",
         },
     },
@@ -2252,14 +2269,14 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     .{
         "field_attr_lookup",
         HoverDocSpec{
-            .signature = "@field_attr_lookup[T, Attr](comptime field_name: str) -> Attr?",
+            .signature = "@field_attr_lookup[T, Attr](comptime field_name: str): Attr?",
             .summary = "Queries compile-time `@attribute_schema` metadata `Attr` attached to field `field_name` of `T`.",
         },
     },
     .{
         "fmt_write",
         HoverDocSpec{
-            .signature = "@fmt_write(out: &mut FmtWriter, args: FmtArgs) -> unit!FmtError",
+            .signature = "@fmt_write(out: &mut FmtWriter, args: FmtArgs): unit!FmtError",
             .summary = "Streams formatted `FmtArgs` pieces and typed arguments directly into `FmtWriter` with zero heap allocation.",
         },
     },
@@ -2273,35 +2290,35 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     .{
         "from_be_bytes",
         HoverDocSpec{
-            .signature = "@from_be_bytes[T](bytes: [u8; @size_of[T]()]) -> T",
+            .signature = "@from_be_bytes[T](bytes: [u8; @size_of[T]()]): T",
             .summary = "Decodes scalar `T` from big-endian byte array `bytes`.",
         },
     },
     .{
         "from_bytes",
         HoverDocSpec{
-            .signature = "@from_bytes[T](bytes: &[u8]) -> T",
+            .signature = "@from_bytes[T](bytes: &[u8]): T",
             .summary = "Reads a `FromBytes`-verified value `T` from `bytes` with compile-time/checked size validation.",
         },
     },
     .{
         "from_le_bytes",
         HoverDocSpec{
-            .signature = "@from_le_bytes[T](bytes: [u8; @size_of[T]()]) -> T",
+            .signature = "@from_le_bytes[T](bytes: [u8; @size_of[T]()]): T",
             .summary = "Decodes scalar `T` from little-endian byte array `bytes`.",
         },
     },
     .{
         "has_field",
         HoverDocSpec{
-            .signature = "@has_field[T](comptime field_name: str) -> bool",
+            .signature = "@has_field[T](comptime field_name: str): bool",
             .summary = "Returns `true` at compile time if nominal type `T` declares a field named `field_name`.",
         },
     },
     .{
         "implements",
         HoverDocSpec{
-            .signature = "@implements[T, Trait]() -> bool",
+            .signature = "@implements[T, Trait](): bool",
             .summary = "Returns `true` at compile time if type `T` satisfies trait or Constrained Type Group `Trait`.",
         },
     },
@@ -2329,14 +2346,14 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     .{
         "panic",
         HoverDocSpec{
-            .signature = "@panic(msg: str) -> never",
+            .signature = "@panic(msg: str): never",
             .summary = "Triggers an immediate unrecoverable panic abort/unwind with message `msg`.",
         },
     },
     .{
         "poll_reload",
         HoverDocSpec{
-            .signature = "@poll_reload() -> bool",
+            .signature = "@poll_reload(): bool",
             .summary = "Polls the development hot-reload coordinator for updated module artifacts.",
         },
     },
@@ -2357,7 +2374,7 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     .{
         "ptr_read",
         HoverDocSpec{
-            .signature = "@ptr_read[T](ptr: *T) -> T",
+            .signature = "@ptr_read[T](ptr: *T): T",
             .summary = "Bitwise-reads a value of `T` from `ptr` without moving out of safe references. Requires `unsafe`.",
         },
     },
@@ -2371,196 +2388,196 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     .{
         "simd_add",
         HoverDocSpec{
-            .signature = "@simd_add[T, const N: usize](lhs: Simd[T, N], rhs: Simd[T, N]) -> Simd[T, N]",
+            .signature = "@simd_add[T, const N: usize](lhs: Simd[T, N], rhs: Simd[T, N]): Simd[T, N]",
             .summary = "Performs lane-wise hardware SIMD addition across `N` lanes of `T`.",
         },
     },
     .{
         "simd_and",
         HoverDocSpec{
-            .signature = "@simd_and(lhs: [u8; 16], rhs: [u8; 16]) -> [u8; 16]",
+            .signature = "@simd_and(lhs: [u8; 16], rhs: [u8; 16]): [u8; 16]",
             .summary = "Performs 128-bit lane-wise bitwise AND across 16 byte lanes.",
         },
     },
     .{
         "simd_bitmask",
         HoverDocSpec{
-            .signature = "@simd_bitmask(vec: [u8; 16]) -> u16",
+            .signature = "@simd_bitmask(vec: [u8; 16]): u16",
             .summary = "Extracts the most-significant bit of each of the 16 byte lanes into a 16-bit mask.",
         },
     },
     .{
         "simd_eq",
         HoverDocSpec{
-            .signature = "@simd_eq(lhs: [u8; 16], rhs: [u8; 16]) -> [u8; 16]",
+            .signature = "@simd_eq(lhs: [u8; 16], rhs: [u8; 16]): [u8; 16]",
             .summary = "Compares 16 byte lanes for equality (`0xFF` where equal, `0x00` otherwise).",
         },
     },
     .{
         "simd_gt_s8",
         HoverDocSpec{
-            .signature = "@simd_gt_s8(lhs: [u8; 16], rhs: [u8; 16]) -> [u8; 16]",
+            .signature = "@simd_gt_s8(lhs: [u8; 16], rhs: [u8; 16]): [u8; 16]",
             .summary = "Compares 16 signed `i8` lanes for `>` (`0xFF` where greater, `0x00` otherwise).",
         },
     },
     .{
         "simd_load_unaligned",
         HoverDocSpec{
-            .signature = "@simd_load_unaligned[Vec](ptr: *u8) -> Vec",
+            .signature = "@simd_load_unaligned[Vec](ptr: *u8): Vec",
             .summary = "Loads an unaligned SIMD vector `Vec` from `ptr`. Requires `unsafe`.",
         },
     },
     .{
         "simd_lt_s8",
         HoverDocSpec{
-            .signature = "@simd_lt_s8(lhs: [u8; 16], rhs: [u8; 16]) -> [u8; 16]",
+            .signature = "@simd_lt_s8(lhs: [u8; 16], rhs: [u8; 16]): [u8; 16]",
             .summary = "Compares 16 signed `i8` lanes for `<` (`0xFF` where less, `0x00` otherwise).",
         },
     },
     .{
         "simd_mul",
         HoverDocSpec{
-            .signature = "@simd_mul[T, const N: usize](lhs: Simd[T, N], rhs: Simd[T, N]) -> Simd[T, N]",
+            .signature = "@simd_mul[T, const N: usize](lhs: Simd[T, N], rhs: Simd[T, N]): Simd[T, N]",
             .summary = "Performs lane-wise hardware SIMD multiplication across `N` lanes of `T`.",
         },
     },
     .{
         "simd_or",
         HoverDocSpec{
-            .signature = "@simd_or(lhs: [u8; 16], rhs: [u8; 16]) -> [u8; 16]",
+            .signature = "@simd_or(lhs: [u8; 16], rhs: [u8; 16]): [u8; 16]",
             .summary = "Performs 128-bit lane-wise bitwise OR across 16 byte lanes.",
         },
     },
     .{
         "simd_reduce_add",
         HoverDocSpec{
-            .signature = "@simd_reduce_add[T, const N: usize](vec: Simd[T, N]) -> T",
+            .signature = "@simd_reduce_add[T, const N: usize](vec: Simd[T, N]): T",
             .summary = "Horizontally sums all `N` lanes of `vec` into a single scalar `T`.",
         },
     },
     .{
         "simd_rotl",
         HoverDocSpec{
-            .signature = "@simd_rotl[T, const N: usize](vec: Simd[T, N], bits: u32) -> Simd[T, N]",
+            .signature = "@simd_rotl[T, const N: usize](vec: Simd[T, N], bits: u32): Simd[T, N]",
             .summary = "Bitwise rotates each unsigned integer lane of `vec` left by `bits & (T.BITS - 1)`.",
         },
     },
     .{
         "simd_rotr",
         HoverDocSpec{
-            .signature = "@simd_rotr[T, const N: usize](vec: Simd[T, N], bits: u32) -> Simd[T, N]",
+            .signature = "@simd_rotr[T, const N: usize](vec: Simd[T, N], bits: u32): Simd[T, N]",
             .summary = "Bitwise rotates each unsigned integer lane of `vec` right by `bits & (T.BITS - 1)`.",
         },
     },
     .{
         "simd_shl",
         HoverDocSpec{
-            .signature = "@simd_shl[T, const N: usize](vec: Simd[T, N], bits: u32) -> Simd[T, N]",
+            .signature = "@simd_shl[T, const N: usize](vec: Simd[T, N], bits: u32): Simd[T, N]",
             .summary = "Shifts each integer lane of `vec` left by `bits` (`0` when `bits >= T.BITS`).",
         },
     },
     .{
         "simd_shl_u8",
         HoverDocSpec{
-            .signature = "@simd_shl_u8(vec: [u8; 16], shift: u32) -> [u8; 16]",
+            .signature = "@simd_shl_u8(vec: [u8; 16], shift: u32): [u8; 16]",
             .summary = "Shifts each of the 16 unsigned byte lanes left by `shift` bits.",
         },
     },
     .{
         "simd_shr",
         HoverDocSpec{
-            .signature = "@simd_shr[T, const N: usize](vec: Simd[T, N], bits: u32) -> Simd[T, N]",
+            .signature = "@simd_shr[T, const N: usize](vec: Simd[T, N], bits: u32): Simd[T, N]",
             .summary = "Shifts each integer lane of `vec` right by `bits` (logical for unsigned, arithmetic for signed).",
         },
     },
     .{
         "simd_shr_u8",
         HoverDocSpec{
-            .signature = "@simd_shr_u8(vec: [u8; 16], shift: u32) -> [u8; 16]",
+            .signature = "@simd_shr_u8(vec: [u8; 16], shift: u32): [u8; 16]",
             .summary = "Shifts each of the 16 unsigned byte lanes logically right by `shift` bits.",
         },
     },
     .{
         "simd_shuffle",
         HoverDocSpec{
-            .signature = "@simd_shuffle[T, const N: usize](vec: Simd[T, N], mask: [u32; N]) -> Simd[T, N]",
+            .signature = "@simd_shuffle[T, const N: usize](vec: Simd[T, N], mask: [u32; N]): Simd[T, N]",
             .summary = "Permutes lanes of `vec` according to `mask[i] & (N - 1)` across all `N` lanes.",
         },
     },
     .{
         "simd_splat",
         HoverDocSpec{
-            .signature = "@simd_splat[T, const N: usize](scalar: T) -> Simd[T, N]",
+            .signature = "@simd_splat[T, const N: usize](scalar: T): Simd[T, N]",
             .summary = "Broadcasts `scalar` across all `N` lanes of a `Simd[T, N]` vector.",
         },
     },
     .{
         "simd_sub",
         HoverDocSpec{
-            .signature = "@simd_sub[T, const N: usize](lhs: Simd[T, N], rhs: Simd[T, N]) -> Simd[T, N]",
+            .signature = "@simd_sub[T, const N: usize](lhs: Simd[T, N], rhs: Simd[T, N]): Simd[T, N]",
             .summary = "Performs lane-wise hardware SIMD subtraction across `N` lanes of `T`.",
         },
     },
     .{
         "simd_swizzle",
         HoverDocSpec{
-            .signature = "@simd_swizzle(table: [u8; 16], indices: [u8; 16]) -> [u8; 16]",
+            .signature = "@simd_swizzle(table: [u8; 16], indices: [u8; 16]): [u8; 16]",
             .summary = "Byte-wise table lookup (`pshufb` / `tbl` / `i8x16.swizzle`), yielding `0` when index `>= 16`.",
         },
     },
     .{
         "simd_xor",
         HoverDocSpec{
-            .signature = "@simd_xor(lhs: [u8; 16], rhs: [u8; 16]) -> [u8; 16]",
+            .signature = "@simd_xor(lhs: [u8; 16], rhs: [u8; 16]): [u8; 16]",
             .summary = "Performs 128-bit lane-wise bitwise XOR across 16 byte lanes.",
         },
     },
     .{
         "size_of",
         HoverDocSpec{
-            .signature = "@size_of[T]() -> usize",
+            .signature = "@size_of[T](): usize",
             .summary = "Returns the compile-time stride size in bytes of type `T`.",
         },
     },
     .{
         "slice_from_raw_parts",
         HoverDocSpec{
-            .signature = "@slice_from_raw_parts[T](ptr: *T, len: usize) -> &[T]",
+            .signature = "@slice_from_raw_parts[T](ptr: *T, len: usize): &[T]",
             .summary = "Constructs an immutable slice view over `len` initialized elements at `ptr`. Requires `unsafe`.",
         },
     },
     .{
         "slice_from_raw_parts_mut",
         HoverDocSpec{
-            .signature = "@slice_from_raw_parts_mut[T](ptr: *mut T, len: usize) -> &mut [T]",
+            .signature = "@slice_from_raw_parts_mut[T](ptr: *mut T, len: usize): &mut [T]",
             .summary = "Constructs an exclusive mutable slice view over `len` initialized elements at `ptr`. Requires `unsafe`.",
         },
     },
     .{
         "sqrt",
         HoverDocSpec{
-            .signature = "@sqrt(val: Float) -> Float",
+            .signature = "@sqrt(val: Float): Float",
             .summary = "Computes the IEEE-754 hardware square root of `f32` or `f64` value `val`.",
         },
     },
     .{
         "str_from_utf8_unchecked",
         HoverDocSpec{
-            .signature = "@str_from_utf8_unchecked(bytes: &[u8]) -> str",
+            .signature = "@str_from_utf8_unchecked(bytes: &[u8]): str",
             .summary = "Reinterprets pre-validated UTF-8 `bytes` as `str` in O(1) time. Requires `unsafe`.",
         },
     },
     .{
         "sys_exit",
         HoverDocSpec{
-            .signature = "@sys_exit(code: i32) -> never",
+            .signature = "@sys_exit(code: i32): never",
             .summary = "Terminates the current process immediately with status `code` via target OS/WASI syscall.",
         },
     },
     .{
         "sys_mmap",
         HoverDocSpec{
-            .signature = "@sys_mmap(byte_len: usize) -> *mut u8",
+            .signature = "@sys_mmap(byte_len: usize): *mut u8",
             .summary = "Requests page-aligned anonymous virtual memory from the OS (`VirtualAlloc` / `mmap`), or null on failure.",
         },
     },
@@ -2574,77 +2591,77 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
     .{
         "sys_write",
         HoverDocSpec{
-            .signature = "@sys_write(fd: i32, ptr: *u8, len: usize) -> isize",
+            .signature = "@sys_write(fd: i32, ptr: *u8, len: usize): isize",
             .summary = "Writes `len` bytes from `ptr` to file descriptor `fd` via low-level target syscall.",
         },
     },
     .{
         "tls_alloc_state",
         HoverDocSpec{
-            .signature = "@tls_alloc_state() -> *mut opaque",
+            .signature = "@tls_alloc_state(): *mut opaque",
             .summary = "Returns the zero-initialized 384-byte thread-local `System` allocator bin state pointer.",
         },
     },
     .{
         "tls_scratch_ptr",
         HoverDocSpec{
-            .signature = "@tls_scratch_ptr() -> *mut opaque",
+            .signature = "@tls_scratch_ptr(): *mut opaque",
             .summary = "Returns the zero-initialized 64-byte thread-local `[Arena; 2]` dual-scratch backing pointer.",
         },
     },
     .{
         "to_be_bytes",
         HoverDocSpec{
-            .signature = "@to_be_bytes[T](val: T) -> [u8; @size_of[T]()]",
+            .signature = "@to_be_bytes[T](val: T): [u8; @size_of[T]()]",
             .summary = "Encodes scalar `val` into its big-endian fixed-size byte array representation.",
         },
     },
     .{
         "to_le_bytes",
         HoverDocSpec{
-            .signature = "@to_le_bytes[T](val: T) -> [u8; @size_of[T]()]",
+            .signature = "@to_le_bytes[T](val: T): [u8; @size_of[T]()]",
             .summary = "Encodes scalar `val` into its little-endian fixed-size byte array representation.",
         },
     },
     .{
         "trap",
         HoverDocSpec{
-            .signature = "@trap() -> never",
+            .signature = "@trap(): never",
             .summary = "Emits an immediate hardware illegal-instruction trap (`ud2` / `brk` / `unreachable`).",
         },
     },
     .{
         "type_info",
         HoverDocSpec{
-            .signature = "@type_info[T]() -> TypeInfo",
+            .signature = "@type_info[T](): TypeInfo",
             .summary = "Returns the compile-time `cx.meta.TypeInfo` structural reflection mirror for `T`.",
         },
     },
     .{
         "type_info_id",
         HoverDocSpec{
-            .signature = "@type_info_id(comptime id: MetaId) -> TypeInfo",
+            .signature = "@type_info_id(comptime id: MetaId): TypeInfo",
             .summary = "Resolves a `cx.meta.MetaId` handle back into its compile-time `TypeInfo` structural reflection mirror.",
         },
     },
     .{
         "type_name",
         HoverDocSpec{
-            .signature = "@type_name[T]() -> str",
+            .signature = "@type_name[T](): str",
             .summary = "Returns the canonical compile-time UTF-8 string name of type `T`.",
         },
     },
     .{
         "view_bytes",
         HoverDocSpec{
-            .signature = "@view_bytes[T](ptr: *T, byte_len: usize) -> &[u8]",
+            .signature = "@view_bytes[T](ptr: *T, byte_len: usize): &[u8]",
             .summary = "Constructs a bounded read-only byte slice view over `byte_len` bytes starting at `ptr`. Requires `unsafe`.",
         },
     },
     .{
         "wasm_memory_grow",
         HoverDocSpec{
-            .signature = "@wasm_memory_grow(mem_idx: u32, delta_pages: usize) -> usize",
+            .signature = "@wasm_memory_grow(mem_idx: u32, delta_pages: usize): usize",
             .summary = "Grows WebAssembly linear memory `mem_idx` by `delta_pages` 64-KiB pages (`usize.MAX` on failure).",
         },
     },
@@ -2709,7 +2726,6 @@ const COMPLETION_KEYWORDS = [_][]const u8{
     "let",
     "loop",
     "match",
-    "mod",
     "mut",
     "not",
     "or",
@@ -3599,7 +3615,19 @@ fn findNearestManifestToml(
     return null;
 }
 
-/// Shallowly mounts `parent_fid` and binds its external `mod <child>;` disk files without body typechecking.
+/// Records all `FileId` targets reachable via `CompilerDb.file_use_edges` into `session.mounted_files`.
+fn syncDiscoveredUseEdgesIntoMountedFiles(session: *LspSession) !void {
+    var edge_it = session.db.file_use_edges.valueIterator();
+    while (edge_it.next()) |targets_list| {
+        for (targets_list.items) |target_fid| {
+            if (target_fid.isNone()) continue;
+            _ = session.vfs.getLineIndex(target_fid) catch {};
+            try session.recordMountedFile(target_fid);
+        }
+    }
+}
+
+/// Shallowly mounts `parent_fid` and discovers its reachable `HeaderUseItem` `.cx` module graph (`DR-30`).
 fn mountExternalSubmodulesShallow(
     session: *LspSession,
     parent_fid: FileId,
@@ -3626,87 +3654,22 @@ fn mountExternalSubmodulesShallow(
     }
     try session.db.setFilePath(parent_fid, parent_path);
 
-    var ext_mod_names: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer ext_mod_names.deinit(session.allocator);
-    {
-        const parsed_art = session.db.parseCst(parent_fid) catch return;
-        const item_tree = session.db.extractItemTree(parent_fid) catch return;
-        for (item_tree.entries) |entry| {
-            if (entry.kind != .mod_decl or entry.name_text.len == 0) continue;
-            if (!entry.ast_node.isNone() and
-                entry.ast_node.asInt() < parsed_art.ast_arena.countNodes() and
-                parsed_art.ast_arena.getNode(entry.ast_node).rhs.tag == .extra)
-            {
-                continue;
-            }
-            try ext_mod_names.append(session.allocator, entry.name_text);
-        }
-    }
-
-    const parent_dir = std.fs.path.dirname(parent_path) orelse ".";
-    const parent_base = std.fs.path.basename(parent_path);
-    const parent_stem = std.fs.path.stem(parent_path);
-    const is_hub_file = HUB_MODULE_BASENAME_SET.has(parent_base);
-
-    for (ext_mod_names.items) |mod_name| {
-        var cand_paths: [4]?[]u8 = @splat(null);
-        defer {
-            for (cand_paths) |maybe_path| {
-                if (maybe_path) |owned_p| session.allocator.free(owned_p);
-            }
-        }
-        var cand_len: usize = 0;
-        if (!is_hub_file) {
-            cand_paths[cand_len] = try std.fmt.allocPrint(
-                session.allocator,
-                "{s}/{s}/{s}.cx",
-                .{ parent_dir, parent_stem, mod_name },
-            );
-            cand_len += 1;
-            cand_paths[cand_len] = try std.fmt.allocPrint(
-                session.allocator,
-                "{s}/{s}/{s}/mod.cx",
-                .{ parent_dir, parent_stem, mod_name },
-            );
-            cand_len += 1;
-        }
-        cand_paths[cand_len] = try std.fmt.allocPrint(session.allocator, "{s}/{s}.cx", .{ parent_dir, mod_name });
-        cand_len += 1;
-        cand_paths[cand_len] = try std.fmt.allocPrint(
-            session.allocator,
-            "{s}/{s}/mod.cx",
-            .{ parent_dir, mod_name },
-        );
-        cand_len += 1;
-
-        var i: usize = 0;
-        while (i < cand_len) : (i += 1) {
-            const cand_str = cand_paths[i].?;
-            if (session.vfs.resolveOrCreatePath(session.io, cand_str, pkg_id)) |child_fid| {
-                _ = session.vfs.getLineIndex(child_fid) catch {};
-                try session.db.bindExternalModule(parent_fid, mod_name, child_fid);
-                const child_dur: Durability = if (pkg_id == .std_core)
-                    .high
-                else if (pkg_id == .root)
-                    .medium
-                else
-                    default_durability;
-                try mountExternalSubmodulesShallow(
-                    session,
-                    child_fid,
-                    cand_str,
-                    child_dur,
-                    pkg_id,
-                    visited_fids,
-                    depth + 1,
-                );
-                break;
-            } else |_| {}
-        }
-    }
+    const child_dur: Durability = if (pkg_id == .std_core)
+        .high
+    else if (pkg_id == .root)
+        .medium
+    else
+        default_durability;
+    try session.db.discoverAndMountReachableUseGraph(&.{parent_fid}, .{
+        .io = session.io,
+        .vfs_map = &session.vfs,
+        .stdlib_repo_prefix = session.stdlib_repo_prefix,
+        .default_durability = child_dur,
+    });
+    try syncDiscoveredUseEdgesIntoMountedFiles(session);
 }
 
-/// Shallowly mounts virtual `/cx/<pkg>@<ver>/…` `.cxtree` modules at `Durability.high`.
+/// Shallowly mounts virtual `/cx/<pkg>@<ver>/…` `.cxtree` modules at `Durability.high` via `HeaderUseItem` BFS.
 fn mountCxTreeSubmodulesShallow(
     session: *LspSession,
     parent_fid: FileId,
@@ -3725,78 +3688,16 @@ fn mountCxTreeSubmodulesShallow(
     try session.db.setFilePackageId(parent_fid, pkg_id);
     try session.db.setFilePath(parent_fid, parent_vpath);
 
-    var ext_mod_names: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer ext_mod_names.deinit(session.allocator);
-    {
-        const parsed_art = session.db.parseCst(parent_fid) catch return;
-        const item_tree = session.db.extractItemTree(parent_fid) catch return;
-        for (item_tree.entries) |entry| {
-            if (entry.kind != .mod_decl or entry.name_text.len == 0) continue;
-            if (!entry.ast_node.isNone() and
-                parsed_art.ast_arena.getNode(entry.ast_node).rhs.tag == .extra)
-            {
-                continue;
-            }
-            try ext_mod_names.append(session.allocator, entry.name_text);
-        }
-    }
-
-    const parent_dir = std.fs.path.dirname(parent_vpath) orelse "";
-    const parent_base = std.fs.path.basename(parent_vpath);
-    const parent_stem = std.fs.path.stem(parent_vpath);
-    const is_hub_file = HUB_MODULE_BASENAME_SET.has(parent_base);
-
-    for (ext_mod_names.items) |mod_name| {
-        var cand_paths: [4]?[]u8 = @splat(null);
-        defer {
-            for (cand_paths) |maybe_p| {
-                if (maybe_p) |owned_p| session.allocator.free(owned_p);
-            }
-        }
-        var cand_len: usize = 0;
-        if (!is_hub_file) {
-            cand_paths[cand_len] = try std.fmt.allocPrint(
-                session.allocator,
-                "{s}/{s}/{s}.cx",
-                .{ parent_dir, parent_stem, mod_name },
-            );
-            cand_len += 1;
-            cand_paths[cand_len] = try std.fmt.allocPrint(
-                session.allocator,
-                "{s}/{s}/{s}/mod.cx",
-                .{ parent_dir, parent_stem, mod_name },
-            );
-            cand_len += 1;
-        }
-        cand_paths[cand_len] = try std.fmt.allocPrint(session.allocator, "{s}/{s}.cx", .{ parent_dir, mod_name });
-        cand_len += 1;
-        cand_paths[cand_len] = try std.fmt.allocPrint(
-            session.allocator,
-            "{s}/{s}/mod.cx",
-            .{ parent_dir, mod_name },
-        );
-        cand_len += 1;
-
-        var i: usize = 0;
-        while (i < cand_len) : (i += 1) {
-            const cand_vpath = cand_paths[i].?;
-            const vpath_id = session.vfs.interner.lookup(cand_vpath) orelse continue;
-            const child_fid = session.vfs.path_to_file_id.get(vpath_id) orelse continue;
-            try session.db.bindExternalModule(parent_fid, mod_name, child_fid);
-            try mountCxTreeSubmodulesShallow(
-                session,
-                child_fid,
-                cand_vpath,
-                pkg_id,
-                visited_fids,
-                depth + 1,
-            );
-            break;
-        }
-    }
+    try session.db.discoverAndMountReachableUseGraph(&.{parent_fid}, .{
+        .io = session.io,
+        .vfs_map = &session.vfs,
+        .stdlib_repo_prefix = session.stdlib_repo_prefix,
+        .default_durability = .high,
+    });
+    try syncDiscoveredUseEdgesIntoMountedFiles(session);
 }
 
-/// Lazily mounts `core/root.cx` and optional `stdlib/cx/mod.cx` (`PackageId.std_core`) in `session`.
+/// Lazily mounts the 53-file `STD_CORE_CANONICAL_MODULES` (`core/lib.cx`, `stdlib/cx/lib.cx`, & submodules) in `session`.
 fn mountWorkspaceCoreStdlibLazy(
     session: *LspSession,
     visited_fids: *std.AutoHashMapUnmanaged(u32, void),
@@ -3811,7 +3712,7 @@ fn mountWorkspaceCoreStdlibLazy(
     if (session.workspace_root_dir) |ws_root| {
         const trimmed = std.mem.trimEnd(u8, ws_root, "/");
         const ws_prefix = try std.fmt.allocPrint(session.allocator, "{s}/", .{trimmed});
-        const ws_core = try std.fmt.allocPrint(session.allocator, "{s}core/root.cx", .{ws_prefix});
+        const ws_core = try std.fmt.allocPrint(session.allocator, "{s}core/lib.cx", .{ws_prefix});
         if (session.vfs.resolveOrCreatePath(session.io, ws_core, .std_core)) |fid| {
             prefix_opt = ws_prefix;
             core_path_opt = ws_core;
@@ -3823,9 +3724,9 @@ fn mountWorkspaceCoreStdlibLazy(
     }
 
     if (core_fid.isNone()) {
-        if (session.vfs.resolveOrCreatePath(session.io, "core/root.cx", .std_core)) |fid| {
+        if (session.vfs.resolveOrCreatePath(session.io, "core/lib.cx", .std_core)) |fid| {
             prefix_opt = try session.allocator.dupe(u8, "");
-            core_path_opt = try session.allocator.dupe(u8, "core/root.cx");
+            core_path_opt = try session.allocator.dupe(u8, "core/lib.cx");
             core_fid = fid;
         } else |_| {}
     }
@@ -3836,7 +3737,7 @@ fn mountWorkspaceCoreStdlibLazy(
             const rel_parents = [_][]const u8{ "..", "../..", "../../.." };
             for (rel_parents) |rel_up| {
                 const cand_prefix = try std.fmt.allocPrint(session.allocator, "{s}/{s}/", .{ exe_dir, rel_up });
-                const cand_core = try std.fmt.allocPrint(session.allocator, "{s}core/root.cx", .{cand_prefix});
+                const cand_core = try std.fmt.allocPrint(session.allocator, "{s}core/lib.cx", .{cand_prefix});
                 if (session.vfs.resolveOrCreatePath(session.io, cand_core, .std_core)) |fid| {
                     prefix_opt = cand_prefix;
                     core_path_opt = cand_core;
@@ -3852,39 +3753,72 @@ fn mountWorkspaceCoreStdlibLazy(
 
     if (core_fid.isNone()) return;
     const active_prefix = prefix_opt.?;
-    const chosen_core_path = core_path_opt.?;
+    if (session.stdlib_repo_prefix) |old_pref| session.allocator.free(old_pref);
+    session.stdlib_repo_prefix = try session.allocator.dupe(u8, active_prefix);
 
-    _ = session.vfs.getLineIndex(core_fid) catch {};
-    try mountExternalSubmodulesShallow(
-        session,
-        core_fid,
-        chosen_core_path,
-        core_durability,
-        .std_core,
-        visited_fids,
-        0,
-    );
+    var cx_fid: FileId = .none;
+    var std_seeds: std.ArrayListUnmanaged(FileId) = .empty;
+    defer std_seeds.deinit(session.allocator);
+
+    for (query_db.STD_CORE_CANONICAL_MODULES) |rel_mod_path| {
+        const full_mod_path = try std.fmt.allocPrint(session.allocator, "{s}{s}", .{ active_prefix, rel_mod_path });
+        defer session.allocator.free(full_mod_path);
+        const mod_fid = session.vfs.resolveOrCreatePath(session.io, full_mod_path, .std_core) catch continue;
+        _ = session.vfs.getLineIndex(mod_fid) catch {};
+        try visited_fids.put(session.allocator, mod_fid.asInt(), {});
+        try session.recordMountedFile(mod_fid);
+
+        const is_open_overlay = session.open_doc_versions.contains(mod_fid.asInt());
+        const mod_src = getLiveDocumentSource(session, mod_fid) orelse "";
+        const eff_dur: Durability = if (is_open_overlay) .low else core_durability;
+        if (!is_open_overlay or !session.db.source_inputs.contains(mod_fid.asInt())) {
+            _ = try session.db.setInput(mod_fid, mod_src, eff_dur);
+        }
+        try session.db.setFilePackageId(mod_fid, .std_core);
+        try session.db.setFilePath(mod_fid, full_mod_path);
+        if (std.mem.startsWith(u8, rel_mod_path, "core/")) {
+            try session.db.symbol_table.markCoreKernelFile(mod_fid);
+        }
+        if (std.mem.eql(u8, rel_mod_path, "stdlib/cx/lib.cx")) {
+            cx_fid = mod_fid;
+        }
+        try std_seeds.append(session.allocator, mod_fid);
+
+        // Bind direct `core.<stem>` and `cx.<stem>` top-level modules so `cx.<stem>` expressions resolve immediately:
+        if (std.mem.startsWith(u8, rel_mod_path, "core/") and !std.mem.eql(u8, rel_mod_path, "core/lib.cx")) {
+            const sub_rel = rel_mod_path["core/".len .. rel_mod_path.len - 3];
+            if (std.mem.indexOfScalar(u8, sub_rel, '/') == null) {
+                try session.db.bindExternalModule(core_fid, sub_rel, mod_fid);
+            }
+        } else if (!cx_fid.isNone() and
+            std.mem.startsWith(u8, rel_mod_path, "stdlib/cx/") and
+            !std.mem.eql(u8, rel_mod_path, "stdlib/cx/lib.cx"))
+        {
+            const sub_rel = rel_mod_path["stdlib/cx/".len .. rel_mod_path.len - 3];
+            if (std.mem.indexOfScalar(u8, sub_rel, '/') == null) {
+                try session.db.bindExternalModule(cx_fid, sub_rel, mod_fid);
+            }
+        }
+    }
+
     try session.db.registerRootModule("core", core_fid);
-
-    const cx_mod_path = try std.fmt.allocPrint(session.allocator, "{s}stdlib/cx/mod.cx", .{active_prefix});
-    defer session.allocator.free(cx_mod_path);
-    if (session.vfs.resolveOrCreatePath(session.io, cx_mod_path, .std_core)) |cx_fid| {
-        _ = session.vfs.getLineIndex(cx_fid) catch {};
-        try mountExternalSubmodulesShallow(
-            session,
-            cx_fid,
-            cx_mod_path,
-            core_durability,
-            .std_core,
-            visited_fids,
-            0,
-        );
+    if (!cx_fid.isNone()) {
         try session.db.registerCxStdlibPreludeRoot(cx_fid);
-        _ = session.db.resolveSignatures(core_fid) catch {};
-        _ = session.db.resolveSignatures(cx_fid) catch {};
-    } else |_| {
+    } else {
         try session.db.registerRootModule("cx", core_fid);
-        _ = session.db.resolveSignatures(core_fid) catch {};
+    }
+
+    try session.db.discoverAndMountReachableUseGraph(std_seeds.items, .{
+        .io = session.io,
+        .vfs_map = &session.vfs,
+        .stdlib_repo_prefix = session.stdlib_repo_prefix,
+        .default_durability = core_durability,
+    });
+    try syncDiscoveredUseEdgesIntoMountedFiles(session);
+
+    _ = session.db.resolveSignatures(core_fid) catch {};
+    if (!cx_fid.isNone()) {
+        _ = session.db.resolveSignatures(cx_fid) catch {};
     }
 }
 
@@ -4065,7 +3999,7 @@ fn mountWorkspaceGraphLazy(session: *LspSession) !void {
                                 session.allocator.free(mounted_ids);
 
                                 const entry_rel = pkg_node.lib_root_rel_path orelse
-                                    pkg_node.bin_root_rel_path orelse "src/root.cx";
+                                    pkg_node.bin_root_rel_path orelse "src/lib.cx";
                                 const entry_vpath = try std.fmt.allocPrint(
                                     session.allocator,
                                     "/cx/{s}@{s}/{s}",
@@ -4107,7 +4041,7 @@ fn mountWorkspaceGraphLazy(session: *LspSession) !void {
                                 pkg_node.bin_root_rel_path,
                             };
                             if (entry_rels[0] == null and entry_rels[1] == null) {
-                                entry_rels[0] = "src/root.cx";
+                                entry_rels[0] = "src/lib.cx";
                                 entry_rels[1] = "src/main.cx";
                             }
                             for (entry_rels) |maybe_rel| {
@@ -4234,6 +4168,22 @@ fn mountWorkspaceGraphLazy(session: *LspSession) !void {
                         }
                     }
                     try session.db.retainPackageDepBindings(&active_dep_keys);
+
+                    var mounted_ws_fids: std.ArrayListUnmanaged(FileId) = .empty;
+                    defer mounted_ws_fids.deinit(session.allocator);
+                    var vf_it = visited_fids.keyIterator();
+                    while (vf_it.next()) |raw_fid_ptr| {
+                        const m_fid = FileId.fromInt(raw_fid_ptr.*);
+                        if (session.db.getFilePackageId(m_fid) != .std_core) {
+                            try mounted_ws_fids.append(session.allocator, m_fid);
+                        }
+                    }
+                    if (mounted_ws_fids.items.len > 0) {
+                        session.db.discoverAndMountReachableUseGraph(
+                            mounted_ws_fids.items,
+                            .{ .vfs_map = &session.vfs, .io = session.io },
+                        ) catch {};
+                    }
                 }
             } else |_| {}
         } else |_| {}
@@ -4332,13 +4282,17 @@ fn handleInitializeRequest(
     try body_writer.writeAll(",\"hoverProvider\":true,\"definitionProvider\":true,\"typeDefinitionProvider\":true");
     try body_writer.writeAll(",\"referencesProvider\":true,\"documentHighlightProvider\":true");
     try body_writer.writeAll(",\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true");
-    try body_writer.writeAll(",\"completionProvider\":{\"triggerCharacters\":[\".\",\"@\",\":\"],\"resolveProvider\":false}");
+    try body_writer.writeAll(",\"completionProvider\":{\"triggerCharacters\":[\".\",\"@\",\":\",\"/\",\"^\"],\"resolveProvider\":false}");
     try body_writer.writeAll(",\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\",\"[\"],\"retriggerCharacters\":[\",\"]}");
     try body_writer.writeAll(",\"inlayHintProvider\":true");
     try body_writer.writeAll(",\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}");
     try body_writer.writeAll(",\"codeLensProvider\":{\"resolveProvider\":false}");
     try body_writer.writeAll(",\"documentFormattingProvider\":true,\"documentRangeFormattingProvider\":true");
-    try body_writer.writeAll(",\"renameProvider\":{\"prepareProvider\":true}}");
+    try body_writer.writeAll(",\"renameProvider\":{\"prepareProvider\":true}");
+    try body_writer.writeAll(
+        ",\"workspace\":{\"fileOperations\":{\"willRename\":{\"filters\":[{\"scheme\":\"file\"," ++
+            "\"pattern\":{\"glob\":\"**/*.cx\",\"matches\":\"file\"}}]}}}}",
+    );
     try body_writer.writeAll(",\"serverInfo\":{\"name\":\"corex-lsp\",\"version\":\"0.1.0\"}}}");
     try flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
 }
@@ -4495,7 +4449,7 @@ fn classifyStdCorePath(
                 {
                     return .{ .pkg_id = .std_core, .is_core_kernel = true };
                 }
-            } else if (std.mem.eql(u8, core_vpath, "core/root.cx") and std.mem.startsWith(u8, norm_path, "core/")) {
+            } else if (std.mem.eql(u8, core_vpath, "core/lib.cx") and std.mem.startsWith(u8, norm_path, "core/")) {
                 return .{ .pkg_id = .std_core, .is_core_kernel = true };
             }
         }
@@ -4511,7 +4465,7 @@ fn classifyStdCorePath(
     return .{ .pkg_id = .root, .is_core_kernel = false };
 }
 
-/// Reloads an unopened `core/root.cx` or `stdlib/cx/mod.cx` hub from disk so newly added `pub mod` items bind live.
+/// Reloads an unopened `core/lib.cx` or `stdlib/cx/lib.cx` root from disk so newly added `pub use` items bind live.
 fn refreshUnopenedStdCoreHubFromDisk(
     session: *LspSession,
     arena_alloc: std.mem.Allocator,
@@ -4536,7 +4490,7 @@ fn refreshUnopenedStdCoreHubFromDisk(
     _ = session.db.resolveSignatures(hub_fid) catch {};
 }
 
-/// Refreshes unopened `core/root.cx` and `stdlib/cx/mod.cx` hubs when a new `.std_core` module is opened.
+/// Refreshes unopened `core/lib.cx` and `stdlib/cx/lib.cx` roots when a new `.std_core` module is opened.
 fn refreshStdCoreHubsIfNeeded(session: *LspSession, arena_alloc: std.mem.Allocator) !void {
     if (session.db.interner.lookup("core")) |core_sym| {
         if (session.db.root_module_files.get(core_sym.asInt())) |core_fid| {
@@ -4828,6 +4782,16 @@ fn handleDidChangeNotificationBatch(
         _ = try session.db.setInputWithEdit(fid, working_src, .low, folded_edit.?);
     } else {
         _ = try session.db.setInput(fid, working_src, .low);
+    }
+    if (std.mem.indexOf(u8, working_src, "use ") != null) {
+        const child_dur: Durability = if (pkg_id == .std_core) .high else .medium;
+        session.db.discoverAndMountReachableUseGraph(&.{fid}, .{
+            .io = session.io,
+            .vfs_map = &session.vfs,
+            .stdlib_repo_prefix = session.stdlib_repo_prefix,
+            .default_durability = child_dur,
+        }) catch {};
+        try syncDiscoveredUseEdgesIntoMountedFiles(session);
     }
     try queuePushDiagnostics(session, fid);
 }
@@ -6021,7 +5985,7 @@ fn populateUseTreeSemanticTokens(
     while (cur < end_idx) {
         const sub_id = CstNodeIndex.fromInt(@intCast(cur));
         const sub = parsed_art.cst_arena.getNode(sub_id);
-        if (sub.kind == .use_tree) {
+        if (sub.kind == .use_tree or sub.kind == .use_symbol_tree) {
             has_nested = true;
             cur += @max(@as(usize, sub.subtree_size), 1);
             continue;
@@ -6143,7 +6107,7 @@ fn populateUseTreeSemanticTokens(
         while (cur < end_idx) {
             const sub_id = CstNodeIndex.fromInt(@intCast(cur));
             const sub = parsed_art.cst_arena.getNode(sub_id);
-            if (sub.kind == .use_tree) {
+            if (sub.kind == .use_tree or sub.kind == .use_symbol_tree) {
                 try populateUseTreeSemanticTokens(
                     session,
                     file_id,
@@ -6164,7 +6128,7 @@ fn populateUseTreeSemanticTokens(
     }
 }
 
-/// Populates module and target semantic tokens across `.mod_item`, `.use_tree`, and qualified `mod.sub.Item` chains.
+/// Populates module and target semantic tokens across `.use_item` (`/` specifiers + `.` symbol trees) and qualified chains.
 /// Byte offset window `[start_byte, end_byte]` used to restrict viewport `semanticTokens/range` scans.
 const SemanticByteWindow = struct {
     start_byte: u32,
@@ -6199,50 +6163,88 @@ fn populateModuleUseAndPathSemanticTokens(
     tok_ns_tier: []u8,
 ) !void {
     const mod_scope = session.db.symbol_table.file_module_scopes.get(file_id.asInt()) orelse .none;
-    const is_std_file = session.db.symbol_table.getFilePackageId(file_id) == .std_core;
     const cst_total = parsed_art.cst_arena.countNodes();
     const tok_count = parsed_art.token_buffer.countTokens();
 
-    // [1] Annotate `.mod_item` declaration names and top-level `.use_item` -> `.use_tree` subtrees:
+    // [1] Annotate top-level `.use_item` (`/` `.use_module_spec` + optional `.` `.use_symbol_tree`) subtrees:
     var cst_idx: usize = 0;
     while (cst_idx < cst_total) {
         const node_id = CstNodeIndex.fromInt(@intCast(cst_idx));
         const node_rec = parsed_art.cst_arena.getNode(node_id);
-        if (node_rec.kind == .mod_item) {
-            const sub_end = @min(cst_idx + @max(@as(usize, node_rec.subtree_size), 1), cst_total);
-            var saw_mod_kw = false;
-            var leaf_i = cst_idx + 1;
-            while (leaf_i < sub_end) : (leaf_i += 1) {
-                const sub = parsed_art.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(leaf_i)));
-                if (sub.kind == .attribute and sub.subtree_size > 1) {
-                    leaf_i += @as(usize, sub.subtree_size) - 1;
-                    continue;
-                }
-                if (sub.subtree_size <= 1 and !sub.flags.is_bracketed and
-                    !sub.flags.is_missing_or_injected and !sub.token.isNone() and sub.token.asInt() < tok_count)
-                {
-                    const l_kind = parsed_art.token_buffer.getToken(sub.token).kind;
-                    if (l_kind == .kw_mod) {
-                        saw_mod_kw = true;
-                    } else if (saw_mod_kw and isIdentifierOrKeywordToken(l_kind)) {
-                        tok_ns_tier[sub.token.asInt()] = if (is_std_file) 2 else 1;
-                        tok_is_decl[sub.token.asInt()] = true;
-                        break;
-                    } else if (l_kind == .lbrace or l_kind == .semi) {
-                        break;
-                    }
-                }
-            }
-            cst_idx += 1;
-            continue;
-        }
         if (node_rec.kind == .use_item and !mod_scope.isNone()) {
             const use_end = @min(cst_idx + @max(@as(usize, node_rec.subtree_size), 1), cst_total);
+            if (symbol_resolver.extractHeaderUseSpecView(
+                src,
+                file_id,
+                &parsed_art.token_buffer,
+                &parsed_art.cst_arena,
+                node_id,
+            )) |hdr_view| {
+                const seg_tokens = hdr_view.asSegmentTokens();
+                const is_std_spec = hdr_view.kind == .rooted_path and seg_tokens.len > 0 and blk_std: {
+                    const first_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, seg_tokens[0]);
+                    break :blk_std std.mem.eql(u8, first_lex, "cx") or std.mem.eql(u8, first_lex, "core");
+                };
+                for (seg_tokens) |seg_tok| {
+                    if (!seg_tok.isNone() and seg_tok.asInt() < tok_count) {
+                        tok_ns_tier[seg_tok.asInt()] = if (is_std_spec) 2 else 1;
+                    }
+                }
+                if (!hdr_view.mod_alias_token.isNone() and hdr_view.mod_alias_token.asInt() < tok_count and
+                    parsed_art.token_buffer.getToken(hdr_view.mod_alias_token).kind != .underscore)
+                {
+                    tok_ns_tier[hdr_view.mod_alias_token.asInt()] = if (is_std_spec) 2 else 1;
+                    tok_is_decl[hdr_view.mod_alias_token.asInt()] = true;
+                }
+                if (!hdr_view.symbol_tree_cst.isNone()) {
+                    var target_scope = mod_scope;
+                    if (session.db.symbol_table.lookupUseItemTargetFile(file_id, hdr_view.use_item_cst)) |mounted_fid| {
+                        if (session.db.symbol_table.file_module_scopes.get(mounted_fid.asInt())) |file_sc| {
+                            target_scope = file_sc;
+                        }
+                    } else if (is_std_spec and seg_tokens.len == 2 and
+                        std.mem.eql(u8, symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, seg_tokens[1]), "meta"))
+                    {
+                        target_scope = try session.db.symbol_table.ensureCxMetaScope(&session.db.interner);
+                    } else if (is_std_spec) {
+                        var walk_sc = try session.db.symbol_table.ensureCxRootScope(&session.db.interner);
+                        for (seg_tokens[1..]) |sub_tok| {
+                            const sub_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, sub_tok);
+                            if (session.db.interner.lookup(sub_lex)) |sub_id| {
+                                const sub_sym = session.db.symbol_table.lookupInScopeDirect(walk_sc, sub_id, NamespaceMask.ALL);
+                                if (!sub_sym.isNone()) {
+                                    walk_sc = session.db.symbol_table.getSymbol(
+                                        session.db.symbol_table.unwrapAliasSymbolIdx(sub_sym),
+                                    ).target_scope;
+                                    continue;
+                                }
+                            }
+                            walk_sc = .none;
+                            break;
+                        }
+                        if (!walk_sc.isNone()) target_scope = walk_sc;
+                    }
+                    try populateUseTreeSemanticTokens(
+                        session,
+                        file_id,
+                        src,
+                        parsed_art,
+                        hdr_view.symbol_tree_cst,
+                        mod_scope,
+                        target_scope,
+                        is_std_spec,
+                        tok_symbols,
+                        tok_ns_tier,
+                    );
+                }
+                cst_idx = use_end;
+                continue;
+            }
             var sub_cur = cst_idx + 1;
             while (sub_cur < use_end) {
                 const sub_id = CstNodeIndex.fromInt(@intCast(sub_cur));
                 const sub_rec = parsed_art.cst_arena.getNode(sub_id);
-                if (sub_rec.kind == .use_tree) {
+                if (sub_rec.kind == .use_tree or sub_rec.kind == .use_symbol_tree) {
                     try populateUseTreeSemanticTokens(
                         session,
                         file_id,
@@ -6651,7 +6653,7 @@ fn computeSemanticTokensData(
     for (entries) |entry| {
         try session.db.unwindIfCanceled();
         switch (entry.kind) {
-            .mod_decl, .use_decl, .ffi_extern_block => continue,
+            .file_cfg_decl, .use_decl, .ffi_extern_block => continue,
             else => {},
         }
         if (win_opt) |wb| {
@@ -6697,7 +6699,7 @@ fn computeSemanticTokensData(
             if (!focal_tok.isNone() and focal_tok.asInt() < tok_count) {
                 if (!resolved_sym.isNone()) {
                     tok_symbols[focal_tok.asInt()] = resolved_sym;
-                    if (ast_node.tag == .bind_pat or ast_node.tag == .local_var_decl) {
+                    if (ast_node.tag == .bind_pat or ast_node.tag == .bind_sub_pat or ast_node.tag == .local_var_decl) {
                         tok_is_decl[focal_tok.asInt()] = true;
                     }
                 } else if (parsed_art.token_buffer.getToken(focal_tok).kind == .type_ident) {
@@ -6757,6 +6759,9 @@ fn computeSemanticTokensData(
         var sym_raw = bounds.sym_start;
         while (sym_raw < bounds.sym_end and sym_raw < session.db.symbol_table.countSymbols()) : (sym_raw += 1) {
             const sym_idx = SymbolIndex.fromInt(sym_raw);
+            if (session.db.symbol_table.impl_member_target_ord.get(sym_idx.asInt())) |ord| {
+                if (ord > 0) continue;
+            }
             const sym = session.db.symbol_table.getSymbol(sym_idx).*;
             if (sym.decl_span.file_id != file_id or sym.flags.is_imported) continue;
             const live_span = resolveLiveSymbolDeclSpanFast(
@@ -7059,7 +7064,12 @@ fn computeSemanticTokensData(
                 .tok_type = SEM_TOK_VARIABLE,
                 .mod_bits = SEM_MOD_READONLY | SEM_MOD_STATIC | tok_extra_mods[tok_i],
             },
-            .ident => if (prev_tok_kind == .dot)
+            .ident => if (prev_tok_kind == .caret)
+                .{
+                    .tok_type = SEM_TOK_MACRO,
+                    .mod_bits = SEM_MOD_READONLY | tok_extra_mods[tok_i],
+                }
+            else if (prev_tok_kind == .dot)
                 .{
                     .tok_type = if (isFollowedByCallParen(&parsed_art.token_buffer, tok_i))
                         SEM_TOK_METHOD
@@ -7073,6 +7083,11 @@ fn computeSemanticTokensData(
                 .{ .tok_type = SEM_TOK_NAMESPACE, .mod_bits = SEM_MOD_DEFAULT_LIB }
             else
                 .{ .tok_type = SEM_TOK_VARIABLE, .mod_bits = tok_extra_mods[tok_i] },
+            .caret => if (tok_i + 1 < tok_count and
+                isUserIdentifierToken(parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(tok_i + 1))).kind))
+                .{ .tok_type = SEM_TOK_OPERATOR, .mod_bits = 0 }
+            else
+                null,
             .kw_self_val => .{ .tok_type = SEM_TOK_PARAMETER, .mod_bits = SEM_MOD_DEFAULT_LIB | tok_extra_mods[tok_i] },
             .kw_self_type => .{ .tok_type = SEM_TOK_TYPE, .mod_bits = 0 },
             .kw_own => .{ .tok_type = SEM_TOK_MODIFIER, .mod_bits = SEM_MOD_CONSUMED_MOVE },
@@ -7880,6 +7895,339 @@ fn resolveDeriveTraitCursorSymbol(
     return builtin_fallback;
 }
 
+/// Resolved symmetric `^label` declaration and jump-reference bundle within an enclosing callable (`DR-32` `ADR-32A`).
+const ResolvedControlLabel = struct {
+    /// Clean label identifier without leading `^` (e.g., `"outer"`).
+    label_name: []const u8,
+    /// Identifier token index immediately following `^` at the cursor position.
+    cursor_ident_tok: TokenIndex,
+    /// Byte span of `cursor_ident_tok` (strictly after `^`, returned by `prepareRename`).
+    cursor_ident_span: Span,
+    /// Full `^label` byte span at the cursor position (including `^`).
+    cursor_full_span: Span,
+    /// Declaration identifier token index on the target `^label (for|while|loop|match)`.
+    decl_ident_tok: TokenIndex,
+    /// Byte span of `decl_ident_tok` (strictly after `^`).
+    decl_ident_span: Span,
+    /// Target control-flow CST node (`.for_stmt`, `.while_stmt`, `.loop_expr`, or `.match_expr`).
+    target_control_cst: CstNodeIndex,
+    /// Control-flow introducer keyword (`"for"`, `"while"`, `"loop"`, or `"match"`).
+    construct_kw: []const u8,
+    /// Inferred value or scrutinee `TypeId` of the labeled control-flow construct (`err_ty` when statement-only).
+    inferred_ty: TypeId,
+    /// Innermost callable CST subtree start index bounding label visibility.
+    callable_cst_start: usize,
+    /// Innermost callable CST subtree exclusive end index bounding label visibility.
+    callable_cst_end: usize,
+    /// All matching identifier spans (after `^`): `[0]` is declaration, `[1..]` are `break`/`continue` sites.
+    all_ident_spans: []const Span,
+    /// Parallel flags (`true` on declaration `[0]`, `false` on `break`/`continue` references).
+    all_is_decl: []const bool,
+};
+
+/// Returns `true` when `cst_kind` introduces a callable boundary across which `^label` scopes never cross (`ADR-32A`).
+inline fn isControlLabelCallableBoundaryCst(cst_kind: CstNodeKind) bool {
+    return switch (cst_kind) {
+        .fn_item, .closure_expr, .test_item, .bench_item, .subscript_item => true,
+        else => false,
+    };
+}
+
+/// Extracts the label identifier `TokenIndex` (after `^`) from a labeled control-flow CST header, or `.none`.
+fn extractControlHeaderLabelIdentTok(
+    token_buffer: *const TokenBuffer,
+    cst_arena: *const LosslessCstArena,
+    control_cst_idx: usize,
+    control_end_idx: usize,
+) struct { label_ident_tok: TokenIndex, construct_kw: []const u8 } {
+    const tok_total = token_buffer.countTokens();
+    const control_kind = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(control_cst_idx))).kind;
+    const kw_str: []const u8 = switch (control_kind) {
+        .for_stmt => "for",
+        .while_stmt => "while",
+        .loop_expr => "loop",
+        .match_expr => "match",
+        else => return .{ .label_ident_tok = .none, .construct_kw = "" },
+    };
+
+    var cur = control_cst_idx + 1;
+    while (cur < control_end_idx) {
+        const sub = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
+        if (sub.kind == .loop_label) {
+            const lbl_end = @min(cur + @max(@as(usize, sub.subtree_size), 1), control_end_idx);
+            var lbl_cur = cur + 1;
+            while (lbl_cur < lbl_end) : (lbl_cur += 1) {
+                const leaf = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(lbl_cur)));
+                if (leaf.subtree_size <= 1 and !leaf.token.isNone() and leaf.token.asInt() < tok_total and
+                    isUserIdentifierToken(token_buffer.getToken(leaf.token).kind))
+                {
+                    return .{ .label_ident_tok = leaf.token, .construct_kw = kw_str };
+                }
+            }
+            return .{ .label_ident_tok = .none, .construct_kw = kw_str };
+        }
+        if (sub.subtree_size <= 1 and !sub.token.isNone() and sub.token.asInt() < tok_total) {
+            const tk = token_buffer.getToken(sub.token).kind;
+            if (tk == .kw_for or tk == .kw_while or tk == .kw_loop or tk == .kw_match) break;
+        }
+        cur += 1;
+    }
+    return .{ .label_ident_tok = .none, .construct_kw = kw_str };
+}
+
+/// Resolves a symmetric `^label` at `(file_id, pos)` when the cursor rests on `^` or its byte-adjacent label identifier.
+fn resolveControlLabelAtCursor(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    file_id: FileId,
+    pos: LspPosition,
+) !?ResolvedControlLabel {
+    const src = getLiveDocumentSource(session, file_id) orelse return null;
+    const cursor_byte = lspPositionToByteOffset(session, file_id, pos);
+    _ = try session.db.parseCst(file_id);
+    _ = try session.db.resolveSignatures(file_id);
+    const entries = (try session.db.extractItemTree(file_id)).entries;
+    var parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse return null;
+    const tok_total = parsed_art.token_buffer.countTokens();
+    const cst_total = parsed_art.cst_arena.countNodes();
+    if (tok_total == 0 or cst_total == 0) return null;
+
+    const raw_tok = findTokenAtCursorByte(&parsed_art.token_buffer, cursor_byte);
+    if (raw_tok.isNone() or raw_tok.asInt() >= tok_total) return null;
+
+    var caret_tok: TokenIndex = .none;
+    var ident_tok: TokenIndex = .none;
+    const raw_rec = parsed_art.token_buffer.getToken(raw_tok);
+    if (raw_rec.kind == .caret and raw_tok.asInt() + 1 < tok_total) {
+        const next_tok = TokenIndex.fromInt(raw_tok.asInt() + 1);
+        const next_rec = parsed_art.token_buffer.getToken(next_tok);
+        if (isUserIdentifierToken(next_rec.kind) and next_rec.byte_offset == raw_rec.byte_offset + raw_rec.byte_len) {
+            caret_tok = raw_tok;
+            ident_tok = next_tok;
+        }
+    } else if (isUserIdentifierToken(raw_rec.kind) and raw_tok.asInt() > 0) {
+        const prev_tok = TokenIndex.fromInt(raw_tok.asInt() - 1);
+        const prev_rec = parsed_art.token_buffer.getToken(prev_tok);
+        if (prev_rec.kind == .caret and raw_rec.byte_offset == prev_rec.byte_offset + prev_rec.byte_len) {
+            caret_tok = prev_tok;
+            ident_tok = raw_tok;
+        }
+    }
+    if (caret_tok.isNone() or ident_tok.isNone()) return null;
+
+    const label_name = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, ident_tok);
+    if (label_name.len == 0) return null;
+
+    const caret_rec = parsed_art.token_buffer.getToken(caret_tok);
+    const ident_rec = parsed_art.token_buffer.getToken(ident_tok);
+    const cursor_ident_span = Span.init(file_id, ident_rec.byte_offset, ident_rec.byte_offset +| ident_rec.byte_len);
+    const cursor_full_span = Span.init(file_id, caret_rec.byte_offset, ident_rec.byte_offset +| ident_rec.byte_len);
+
+    // [1] Locate the innermost enclosing callable CST subtree `[callable_start, callable_end)`:
+    var callable_start: usize = 0;
+    var callable_end: usize = cst_total;
+    var enclosing_def_id: DefId = .NONE;
+    for (entries) |entry| {
+        if (computeCstSubtreeByteSpan(file_id, &parsed_art.token_buffer, &parsed_art.cst_arena, entry.cst_node)) |esp| {
+            if (cursor_ident_span.start_byte >= esp.start_byte and cursor_ident_span.end_byte <= esp.end_byte) {
+                enclosing_def_id = entry.def_id;
+                callable_start = entry.cst_node.asInt();
+                callable_end = @min(
+                    callable_start + @max(@as(usize, parsed_art.cst_arena.getNode(entry.cst_node).subtree_size), 1),
+                    cst_total,
+                );
+                break;
+            }
+        }
+    }
+    {
+        var scan_c = callable_start;
+        while (scan_c < callable_end) : (scan_c += 1) {
+            const sub_id = CstNodeIndex.fromInt(@intCast(scan_c));
+            const sub_rec = parsed_art.cst_arena.getNode(sub_id);
+            if (!isControlLabelCallableBoundaryCst(sub_rec.kind)) continue;
+            if (computeCstSubtreeByteSpan(file_id, &parsed_art.token_buffer, &parsed_art.cst_arena, sub_id)) |csp| {
+                if (cursor_ident_span.start_byte >= csp.start_byte and cursor_ident_span.end_byte <= csp.end_byte) {
+                    callable_start = scan_c;
+                    callable_end = @min(scan_c + @max(@as(usize, sub_rec.subtree_size), 1), cst_total);
+                }
+            }
+        }
+    }
+
+    // [2] Locate the innermost enclosing labeled control construct declaring `^<label_name>` around `cursor_ident_span`:
+    var matched_control_cst: CstNodeIndex = .none;
+    var matched_decl_tok: TokenIndex = .none;
+    var matched_kw: []const u8 = "";
+    {
+        var cur = callable_start + 1;
+        while (cur < callable_end) {
+            const sub_id = CstNodeIndex.fromInt(@intCast(cur));
+            const sub_rec = parsed_art.cst_arena.getNode(sub_id);
+            const sub_end = @min(cur + @max(@as(usize, sub_rec.subtree_size), 1), callable_end);
+            if (isControlLabelCallableBoundaryCst(sub_rec.kind)) {
+                cur = sub_end;
+                continue;
+            }
+            if (sub_rec.kind == .for_stmt or sub_rec.kind == .while_stmt or
+                sub_rec.kind == .loop_expr or sub_rec.kind == .match_expr)
+            {
+                const hdr = extractControlHeaderLabelIdentTok(&parsed_art.token_buffer, &parsed_art.cst_arena, cur, sub_end);
+                if (!hdr.label_ident_tok.isNone()) {
+                    const cand_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, hdr.label_ident_tok);
+                    if (std.mem.eql(u8, cand_lex, label_name)) {
+                        if (computeCstSubtreeByteSpan(file_id, &parsed_art.token_buffer, &parsed_art.cst_arena, sub_id)) |sp| {
+                            if (cursor_ident_span.start_byte >= sp.start_byte and cursor_ident_span.end_byte <= sp.end_byte) {
+                                matched_control_cst = sub_id;
+                                matched_decl_tok = hdr.label_ident_tok;
+                                matched_kw = hdr.construct_kw;
+                            }
+                        }
+                    }
+                }
+            }
+            cur += 1;
+        }
+    }
+    if (matched_control_cst.isNone() or matched_decl_tok.isNone()) return null;
+
+    // [3] Collect the declaration span `[0]` and all `break ^label` / `continue ^label` spans inside `matched_control_cst`
+    // (stopping at nested callable/closure boundaries):
+    const ctrl_start: usize = matched_control_cst.asInt();
+    const ctrl_end = @min(
+        ctrl_start + @max(@as(usize, parsed_art.cst_arena.getNode(matched_control_cst).subtree_size), 1),
+        callable_end,
+    );
+    var ident_spans: std.ArrayListUnmanaged(Span) = .empty;
+    var is_decl_flags: std.ArrayListUnmanaged(bool) = .empty;
+    const decl_span = parsed_art.token_buffer.getTokenSpan(file_id, matched_decl_tok);
+    try ident_spans.append(arena_alloc, decl_span);
+    try is_decl_flags.append(arena_alloc, true);
+
+    {
+        var cur = ctrl_start + 1;
+        while (cur < ctrl_end) {
+            const sub_id = CstNodeIndex.fromInt(@intCast(cur));
+            const sub_rec = parsed_art.cst_arena.getNode(sub_id);
+            const sub_end = @min(cur + @max(@as(usize, sub_rec.subtree_size), 1), ctrl_end);
+            if (isControlLabelCallableBoundaryCst(sub_rec.kind)) {
+                cur = sub_end;
+                continue;
+            }
+            if (sub_rec.subtree_size <= 1 and !sub_rec.token.isNone() and sub_rec.token != matched_decl_tok and
+                sub_rec.token.asInt() < tok_total)
+            {
+                const leaf_tok = sub_rec.token;
+                const leaf_rec = parsed_art.token_buffer.getToken(leaf_tok);
+                if (isUserIdentifierToken(leaf_rec.kind) and leaf_tok.asInt() >= 2) {
+                    const prev_one = parsed_art.token_buffer.getToken(TokenIndex.fromInt(leaf_tok.asInt() - 1));
+                    const prev_two = parsed_art.token_buffer.getToken(TokenIndex.fromInt(leaf_tok.asInt() - 2));
+                    if (prev_one.kind == .caret and
+                        (prev_two.kind == .kw_break or prev_two.kind == .kw_continue) and
+                        std.mem.eql(u8, symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, leaf_tok), label_name))
+                    {
+                        try ident_spans.append(arena_alloc, parsed_art.token_buffer.getTokenSpan(file_id, leaf_tok));
+                        try is_decl_flags.append(arena_alloc, false);
+                    }
+                }
+            }
+            cur += 1;
+        }
+    }
+
+    // [4] Query `BodySemanticSideTables` for the inferred break/match type of `matched_control_cst` if available:
+    var inferred_ty: TypeId = .err_ty;
+    if (!enclosing_def_id.isNone()) {
+        if (session.db.getDefSideTables(enclosing_def_id) catch null) |side_tables| {
+            parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse return null;
+            var ast_raw = side_tables.ast_start;
+            const ast_limit = @min(side_tables.ast_end, @as(u32, @intCast(parsed_art.ast_arena.countNodes())));
+            while (ast_raw < ast_limit) : (ast_raw += 1) {
+                const ast_id = NodeIndex.fromInt(ast_raw);
+                if (parsed_art.ast_arena.getCstOrigin(ast_id) == matched_control_cst) {
+                    const cand_ty = side_tables.getNodeType(ast_id);
+                    if (!cand_ty.isError()) inferred_ty = cand_ty;
+                    break;
+                }
+            }
+        }
+    }
+
+    return .{
+        .label_name = label_name,
+        .cursor_ident_tok = ident_tok,
+        .cursor_ident_span = cursor_ident_span,
+        .cursor_full_span = cursor_full_span,
+        .decl_ident_tok = matched_decl_tok,
+        .decl_ident_span = decl_span,
+        .target_control_cst = matched_control_cst,
+        .construct_kw = matched_kw,
+        .inferred_ty = inferred_ty,
+        .callable_cst_start = callable_start,
+        .callable_cst_end = callable_end,
+        .all_ident_spans = ident_spans.items,
+        .all_is_decl = is_decl_flags.items,
+    };
+}
+
+/// Formats `Self ∈ {T1, T2, …}` when `enclosing_def_id` is a multi-target `impl` (`DR-26B`), or `null` for single-target items.
+fn formatEnclosingMultiTargetImplSelf(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    file_id: FileId,
+    enclosing_def_id: DefId,
+) !?[]const u8 {
+    if (enclosing_def_id.isNone()) return null;
+    const src = getLiveDocumentSource(session, file_id) orelse return null;
+    const item_tree = session.db.extractItemTree(file_id) catch return null;
+    const entry = item_tree.getEntry(enclosing_def_id) orelse return null;
+    if (entry.kind != .impl_decl or entry.ast_node.isNone()) return null;
+    const parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse return null;
+    if (entry.ast_node.asInt() >= parsed_art.ast_arena.countNodes()) return null;
+
+    const extra_ends = try syntax_arenas.computeAstNodeExtraEnds(arena_alloc, &parsed_art.ast_arena);
+    const impl_view = parsed_art.ast_arena.getImplDeclView(entry.ast_node, extra_ends);
+    if (impl_view.countTargets() < 2) return null;
+
+    var set_buf = std.Io.Writer.Allocating.init(arena_alloc);
+    try set_buf.writer.writeAll("Self ∈ {");
+    var emitted_count: usize = 0;
+    for (0..impl_view.countTargets()) |target_idx| {
+        const target_ast = impl_view.getTarget(target_idx);
+        if (target_ast.isNone() or target_ast.asInt() >= parsed_art.ast_arena.countNodes()) continue;
+        const target_cst = parsed_art.ast_arena.getCstOrigin(target_ast);
+        if (!target_cst.isNone() and target_cst.asInt() < parsed_art.cst_arena.countNodes()) {
+            const c_start: usize = target_cst.asInt();
+            const c_end = @min(
+                c_start + @max(@as(usize, parsed_art.cst_arena.getNode(target_cst).subtree_size), 1),
+                parsed_art.cst_arena.countNodes(),
+            );
+            var one_ty = std.Io.Writer.Allocating.init(arena_alloc);
+            if (try writeCstTokenRangeCompact(
+                src,
+                &parsed_art.token_buffer,
+                &parsed_art.cst_arena,
+                c_start,
+                c_end,
+                &one_ty.writer,
+            )) {
+                if (emitted_count > 0) try set_buf.writer.writeAll(", ");
+                try set_buf.writer.writeAll(one_ty.written());
+                emitted_count += 1;
+                continue;
+            }
+        }
+        const t_main = parsed_art.ast_arena.getNode(target_ast).main_token;
+        if (!t_main.isNone() and t_main.asInt() < parsed_art.token_buffer.countTokens()) {
+            if (emitted_count > 0) try set_buf.writer.writeAll(", ");
+            try set_buf.writer.writeAll(symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, t_main));
+            emitted_count += 1;
+        }
+    }
+    try set_buf.writer.writeByte('}');
+    return if (emitted_count >= 2) set_buf.written() else null;
+}
+
 /// Resolves the semantic symbol and type at `(file_id, pos)` across AST side tables, `use` trees, and declarations.
 fn resolveCursorTarget(
     session: *LspSession,
@@ -7938,12 +8286,28 @@ fn resolveCursorTarget(
             result.token_span.start_byte <= entry_span.end_byte)
         {
             result.enclosing_def_id = entry.def_id;
-            if (entry.kind == .mod_decl and std.mem.eql(u8, entry.name_text, tok_lex)) {
-                const mod_key_id = session.db.interner.lookup(tok_lex) orelse .empty;
-                if (!mod_key_id.isNone()) {
-                    const ext_key: u64 = (@as(u64, file_id.asInt()) << 32) | @as(u64, mod_key_id.asInt());
-                    if (session.db.external_mod_files.get(ext_key)) |bound_child_fid| {
-                        result.external_mod_file_id = bound_child_fid;
+            if (entry.kind == .use_decl and !entry.cst_node.isNone()) {
+                if (symbol_resolver.extractHeaderUseSpecView(
+                    src,
+                    file_id,
+                    &parsed_art.token_buffer,
+                    &parsed_art.cst_arena,
+                    entry.cst_node,
+                )) |hdr_view| {
+                    for (hdr_view.asSegmentTokens()) |seg_tok| {
+                        if (seg_tok == tok_idx) {
+                            if (session.db.symbol_table.lookupUseItemTargetFile(file_id, hdr_view.use_item_cst)) |mounted_fid| {
+                                result.external_mod_file_id = mounted_fid;
+                                return result;
+                            }
+                            break;
+                        }
+                    }
+                    if (hdr_view.mod_alias_token == tok_idx) {
+                        if (session.db.symbol_table.lookupUseItemTargetFile(file_id, hdr_view.use_item_cst)) |mounted_fid| {
+                            result.external_mod_file_id = mounted_fid;
+                            return result;
+                        }
                     }
                 }
             }
@@ -7986,7 +8350,7 @@ fn resolveCursorTarget(
     // [2] Inspect enclosing `DefId` `BodySemanticSideTables` for exact token symbol/type hit:
     if (!result.enclosing_def_id.isNone()) {
         if (item_tree.getEntry(result.enclosing_def_id)) |enc_entry| {
-            if (enc_entry.kind != .mod_decl and enc_entry.kind != .use_decl and
+            if (enc_entry.kind != .file_cfg_decl and enc_entry.kind != .use_decl and
                 enc_entry.kind != .ffi_extern_block)
             {
                 if (try session.db.getDefSideTables(result.enclosing_def_id)) |side_tables| {
@@ -8145,6 +8509,9 @@ fn resolveCursorTarget(
         var sym_raw = bounds.sym_start;
         while (sym_raw < bounds.sym_end and sym_raw < session.db.symbol_table.countSymbols()) : (sym_raw += 1) {
             const sym_idx = SymbolIndex.fromInt(sym_raw);
+            if (session.db.symbol_table.impl_member_target_ord.get(sym_idx.asInt())) |ord| {
+                if (ord > 0) continue;
+            }
             const sym = session.db.symbol_table.getSymbol(sym_idx).*;
             if (!std.mem.eql(u8, sym.name_text, tok_lex)) continue;
             // Glob imports have `decl_span.file_id != file_id`; skip unless declared in `file_id`:
@@ -8265,7 +8632,7 @@ fn resolveCursorTarget(
         }
 
         const is_contextual_mod_kw = symbol_resolver.isModuleSegmentExtraToken(tok_rec.kind) and
-            (prev_kind == .dot or prev_kind == .kw_mod or prev_kind == .kw_use or prev_kind == .lbrace);
+            (prev_kind == .dot or prev_kind == .slash or prev_kind == .kw_use or prev_kind == .lbrace);
         if (isUserIdentifierToken(tok_rec.kind) or
             tok_rec.kind == .kw_self_val or
             tok_rec.kind == .kw_self_type or
@@ -8368,7 +8735,7 @@ fn extractFileModuleDocComments(
     return joinDocLines(arena_alloc, doc_lines.items);
 }
 
-/// Resolves the backing `.cx` `FileId` for a file-backed `.module_sym` (or `.none` for inline `mod { … }`).
+/// Resolves the backing `.cx` `FileId` for a file-backed `.module_sym`.
 fn resolveModuleBackingFileId(
     session: *LspSession,
     target: CursorTarget,
@@ -8376,26 +8743,8 @@ fn resolveModuleBackingFileId(
 ) FileId {
     if (!target.external_mod_file_id.isNone()) return target.external_mod_file_id;
 
-    // Check whether `sym` is an inline `mod foo { … }` block (`rhs.tag == .extra`):
     if (!sym.decl_span.file_id.isNone()) {
         const decl_fid = sym.decl_span.file_id;
-        _ = session.db.parseCst(decl_fid) catch {};
-        if (session.db.parsed_artifacts.getPtr(decl_fid.asInt())) |parsed_art| {
-            var check_ast = sym.ast_node;
-            if (!sym.def_id.isNone() and sym.def_id.fileId() == decl_fid) {
-                if (session.db.extractItemTree(decl_fid) catch null) |tree| {
-                    if (tree.getEntry(sym.def_id)) |live_entry| {
-                        check_ast = live_entry.ast_node;
-                    }
-                }
-            }
-            if (!check_ast.isNone() and check_ast.asInt() < parsed_art.ast_arena.countNodes()) {
-                const mod_ast = parsed_art.ast_arena.getNode(check_ast);
-                if (mod_ast.tag == .mod_decl and mod_ast.rhs.tag == .extra) {
-                    return .none;
-                }
-            }
-        }
         if (!sym.name.isNone()) {
             const ext_key: u64 = (@as(u64, decl_fid.asInt()) << 32) | @as(u64, sym.name.asInt());
             if (session.db.external_mod_files.get(ext_key)) |bound_fid| {
@@ -8522,7 +8871,6 @@ fn extractDeclarationDocComments(
                 .kw_unsafe,
                 .kw_comptime,
                 .kw_bit_field,
-                .kw_mod,
                 => true,
                 else => false,
             };
@@ -8985,6 +9333,24 @@ fn writeFormattedFnSignature(
                 cur = pl_end;
                 continue;
             }
+            if (node.kind == .return_type and arrow_cst == null) {
+                const rt_end = @min(cur + @max(@as(usize, node.subtree_size), 1), end_idx);
+                var rt_cur = cur + 1;
+                while (rt_cur < rt_end) : (rt_cur += 1) {
+                    const rt_leaf = dc.parsed.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(rt_cur)));
+                    if (rt_leaf.subtree_size <= 1 and !rt_leaf.token.isNone() and
+                        rt_leaf.token.asInt() < dc.parsed.token_buffer.countTokens() and
+                        dc.parsed.token_buffer.getToken(rt_leaf.token).kind == .colon)
+                    {
+                        if (rt_cur + 1 < rt_end) {
+                            cst_ret_range = .{ .start = rt_cur + 1, .end = rt_end };
+                        }
+                        break;
+                    }
+                }
+                cur = rt_end;
+                continue;
+            }
             const is_leaf = node.subtree_size <= 1 and !node.flags.is_bracketed;
             if (is_leaf and !node.flags.is_missing_or_injected and !node.token.isNone() and
                 node.token.asInt() < dc.parsed.token_buffer.countTokens())
@@ -8992,7 +9358,7 @@ fn writeFormattedFnSignature(
                 const tk = dc.parsed.token_buffer.getToken(node.token).kind;
                 if (!after_params and tk == .kw_async) {
                     cst_is_async = true;
-                } else if (after_params and tk == .arrow and arrow_cst == null) {
+                } else if (after_params and tk == .colon and arrow_cst == null) {
                     arrow_cst = cur + 1;
                 } else if (after_params and tk == .semi and arrow_cst != null) {
                     ret_end_cst = cur;
@@ -9188,7 +9554,7 @@ fn writeFormattedFnSignature(
                     &session.db.interner,
                     &type_buf,
                 );
-                try ret_suffix_buf.writer.print(" -> {s}", .{formatted_ret});
+                try ret_suffix_buf.writer.print(": {s}", .{formatted_ret});
             }
         }
     }
@@ -9206,7 +9572,7 @@ fn writeFormattedFnSignature(
         )) {
             const ret_str = ret_alloc.written();
             if (ret_str.len > 0 and !std.mem.eql(u8, ret_str, "unit")) {
-                try ret_suffix_buf.writer.print(" -> {s}", .{ret_str});
+                try ret_suffix_buf.writer.print(": {s}", .{ret_str});
             }
         }
     }
@@ -9393,6 +9759,29 @@ fn handleHoverRequest(
         return writeNullResultFrame(session, out_writer, rpc_id);
     }
 
+    // [0] Symmetric `^label` control-flow hover (`ADR-32A`):
+    if (try resolveControlLabelAtCursor(session, arena_alloc, fid, pos)) |ctrl_lbl| {
+        var lbl_ty_buf: [256]u8 = undefined;
+        const ty_suffix: []const u8 = if (!ctrl_lbl.inferred_ty.isError() and ctrl_lbl.inferred_ty != .unit_ty)
+            try std.fmt.allocPrint(
+                arena_alloc,
+                ": {s}",
+                .{session.db.type_pool.formatType(ctrl_lbl.inferred_ty, &session.db.symbol_table, &lbl_ty_buf)},
+            )
+        else
+            "";
+        const jump_summary: []const u8 = if (std.mem.eql(u8, ctrl_lbl.construct_kw, "match"))
+            "Labeled `match` dispatch target (`continue ^label next_state`)."
+        else
+            "Labeled loop control-flow target (`break ^label` / `continue ^label`).";
+        const lbl_md = try std.fmt.allocPrint(
+            arena_alloc,
+            "```corex\n^{s} {s}{s}\n```\n\n{s}",
+            .{ ctrl_lbl.label_name, ctrl_lbl.construct_kw, ty_suffix, jump_summary },
+        );
+        return writeMarkdownHoverFrame(session, fid, ctrl_lbl.cursor_full_span, lbl_md, out_writer, rpc_id);
+    }
+
     // [1] Literal suppression, `&self`/`&mut self`/`own self` redirect, and `@attribute`/`@intrinsic` hover:
     var receiver_prefix_span: ?Span = null;
     if (getLiveDocumentSource(session, fid)) |live_src| {
@@ -9464,7 +9853,7 @@ fn handleHoverRequest(
                     const fmt_span = parsed_cst.token_buffer.getTokenSpan(fid, raw_tok);
                     var hit_enclosing_def = false;
                     for (item_tree.entries) |entry| {
-                        if (entry.kind == .mod_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) {
+                        if (entry.kind == .file_cfg_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) {
                             continue;
                         }
                         const live_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse break;
@@ -9719,6 +10108,52 @@ fn handleHoverRequest(
     }
     if (target.token_index.isNone()) {
         return writeNullResultFrame(session, out_writer, rpc_id);
+    }
+
+    const multi_impl_self_opt = try formatEnclosingMultiTargetImplSelf(
+        session,
+        arena_alloc,
+        fid,
+        target.enclosing_def_id,
+    );
+
+    // [1a] Multi-target `impl T1 | T2` hover on `Self` / `self` (`DR-26B`):
+    if (multi_impl_self_opt) |multi_self_str| {
+        if (session.db.parsed_artifacts.getPtr(fid.asInt())) |parsed_art| {
+            if (target.token_index.asInt() < parsed_art.token_buffer.countTokens()) {
+                const tok_kind = parsed_art.token_buffer.getToken(target.token_index).kind;
+                if (tok_kind == .kw_self_type) {
+                    const self_ty_md = try std.fmt.allocPrint(
+                        arena_alloc,
+                        "```corex\ntype {s}\n```",
+                        .{multi_self_str},
+                    );
+                    return writeMarkdownHoverFrame(session, fid, target.token_span, self_ty_md, out_writer, rpc_id);
+                } else if (tok_kind == .kw_self_val) {
+                    const self_val_md = try std.fmt.allocPrint(
+                        arena_alloc,
+                        "```corex\nself  // {s}\n```",
+                        .{multi_self_str},
+                    );
+                    return writeMarkdownHoverFrame(session, fid, target.token_span, self_val_md, out_writer, rpc_id);
+                }
+            }
+        }
+    }
+
+    // [1a-mod] Header `use` `/` module specifier hover displaying target file `/#` module doc comments (`DR-30`):
+    if (target.symbol_index.isNone() and !target.external_mod_file_id.isNone()) {
+        if (getLiveDocumentSource(session, fid)) |live_src| {
+            if (session.db.parsed_artifacts.getPtr(fid.asInt())) |parsed_art| {
+                const seg_lex = symbol_resolver.extractTokenSlice(live_src, &parsed_art.token_buffer, target.token_index);
+                const mod_doc = try extractFileModuleDocComments(session, arena_alloc, target.external_mod_file_id);
+                const mod_md = if (mod_doc.len > 0)
+                    try std.fmt.allocPrint(arena_alloc, "```corex\nmod {s}\n```\n\n{s}", .{ seg_lex, mod_doc })
+                else
+                    try std.fmt.allocPrint(arena_alloc, "```corex\nmod {s}\n```", .{seg_lex});
+                return writeMarkdownHoverFrame(session, fid, target.token_span, mod_md, out_writer, rpc_id);
+            }
+        }
     }
 
     // [1b] `self` / `&self` / `&mut self` / `own self` signature parameter & `Self` fallback:
@@ -10170,6 +10605,12 @@ fn handleHoverRequest(
         }
     }
 
+    if (multi_impl_self_opt) |multi_self_str| {
+        if (std.mem.indexOf(u8, md_alloc.written(), "Self ∈ {") == null) {
+            try mw.print("\n\n---\n\n<sub>`{s}`</sub>", .{multi_self_str});
+        }
+    }
+
     return writeMarkdownHoverFrame(session, fid, target.token_span, md_alloc.written(), out_writer, rpc_id);
 }
 
@@ -10399,7 +10840,7 @@ fn tryBuildCfgPredicateHover(
         if (cfg_spec.kind == .namespace and next_kind != .dot) return null;
 
         const sig_str: []const u8 = if (cfg_spec.kind == .feature_selector and next_kind == .lparen)
-            "fn cfg.feature(name: str) -> bool"
+            "fn cfg.feature(name: str): bool"
         else
             cfg_spec.signature;
 
@@ -10480,6 +10921,20 @@ fn handleDefinitionOrTypeDefinition(
     const fid = try resolveDocumentFileId(session, arena_alloc, raw_uri);
     if (fid.isNone()) {
         return writeNullResultFrame(session, out_writer, rpc_id);
+    }
+
+    // [0] Symmetric `^label` control-flow definition (`ADR-32A`):
+    if (!is_type_def) {
+        if (try resolveControlLabelAtCursor(session, arena_alloc, fid, pos)) |ctrl_lbl| {
+            session.outbound_buf.clearRetainingCapacity();
+            const body_writer = &session.outbound_buf.writer;
+            try body_writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+            try writeJsonRpcId(body_writer, rpc_id);
+            try body_writer.writeAll(",\"result\":");
+            try writeLspLocationJson(session, arena_alloc, body_writer, ctrl_lbl.decl_ident_span);
+            try body_writer.writeByte('}');
+            return flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
+        }
     }
 
     const target = try resolveCursorTarget(session, fid, pos);
@@ -10563,7 +11018,7 @@ fn appendUniqueRefHit(
     try hits.append(arena_alloc, cand_hit);
 }
 
-/// Scans `cst_root` (`use_item` or inline `mod_item`) for `<orig_name> as <alias_name>` leaves and records `orig_name` spans.
+/// Scans `cst_root` (`use_item` CST subtree) for `<orig_name> as <alias_name>` leaves and records `orig_name` spans.
 fn collectUseAliasOriginHitsInSubtree(
     arena_alloc: std.mem.Allocator,
     scan_fid: FileId,
@@ -10823,9 +11278,9 @@ fn collectSymbolOccurrencesInFile(
                         .ref_scope = mod_scope,
                     }, max_cap);
                 } else if (cand_rec.name != sym.name) {
-                    // Scan live `ItemTree` `.use_decl` / `.mod_decl` CST subtrees for `use prefix.{bar as my_alias}`:
+                    // Scan live `ItemTree` `.use_decl` CST subtrees for `use prefix.{bar as my_alias}`:
                     for (entries) |live_item| {
-                        if (live_item.kind != .use_decl and live_item.kind != .mod_decl) continue;
+                        if (live_item.kind != .use_decl) continue;
                         try collectUseAliasOriginHitsInSubtree(
                             arena_alloc,
                             scan_fid,
@@ -10848,7 +11303,7 @@ fn collectSymbolOccurrencesInFile(
     for (entries) |entry| {
         if (out_hits.items.len >= max_cap) break;
         if (!only_def_id.isNone() and entry.def_id != only_def_id) continue;
-        if (entry.kind == .mod_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) continue;
+        if (entry.kind == .file_cfg_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) continue;
 
         if (only_def_id.isNone()) {
             if (computeCstSubtreeByteSpan(
@@ -10895,7 +11350,7 @@ fn collectSymbolOccurrencesInFile(
         while (ast_scan < ast_limit) : (ast_scan += 1) {
             const n_id = NodeIndex.fromInt(ast_scan);
             const n_rec = parsed_art.ast_arena.getNode(n_id);
-            if (n_rec.tag == .bind_pat or n_rec.tag == .local_var_decl) {
+            if (n_rec.tag == .bind_pat or n_rec.tag == .bind_sub_pat or n_rec.tag == .local_var_decl) {
                 if (!n_rec.main_token.isNone()) try write_tok_set.put(arena_alloc, n_rec.main_token.asInt(), {});
             } else if (n_rec.tag == .walrus_expr and n_rec.lhs.tag == .token) {
                 try write_tok_set.put(arena_alloc, n_rec.lhs.payload, {});
@@ -10972,6 +11427,32 @@ fn collectSymbolOccurrencesInFile(
                     }
                 }
             }
+        }
+
+        // Also collect pattern binder tokens (`[h, ..&mid, t]`, `x := SubPat`, `(A(x) | B(x))`, & `where` guard binders):
+        const body_tok_count = parsed_art.token_buffer.countTokens();
+        for (side_tables.binder_tokens) |bt| {
+            if (bt.sym_idx.isNone() or bt.sym_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
+            const is_matched_binder = if (is_explicit_local_alias)
+                (resolveLiveExplicitAliasSymbol(session, scan_fid, bt.sym_idx) == canonical_sym)
+            else
+                (resolveLiveCanonicalSymbol(session, bt.sym_idx) == canonical_sym);
+            if (!is_matched_binder) continue;
+            const bt_tok = side_tables.resolveBinderToken(&parsed_art.ast_arena, body_tok_count, bt) orelse continue;
+            if (!isUserIdentifierToken(parsed_art.token_buffer.getToken(bt_tok).kind)) continue;
+            const cand_sp = parsed_art.token_buffer.getTokenSpan(scan_fid, bt_tok);
+            if (!is_including_declaration) {
+                if (live_canonical_decl) |live_decl| {
+                    if (cand_sp.start_byte == live_decl.start_byte and cand_sp.end_byte == live_decl.end_byte) {
+                        continue;
+                    }
+                }
+            }
+            try appendUniqueRefHit(arena_alloc, out_hits, .{
+                .span = cand_sp,
+                .is_write_access = true,
+                .ref_scope = mod_scope,
+            }, max_cap);
         }
 
         // Also collect occurrences inside `f"…"` / `f#"…"#` interpolation holes via live `fmt_tok_base`:
@@ -11209,6 +11690,131 @@ fn hasExplicitFileAliasForTarget(
     return false;
 }
 
+/// Collects `canonical_sym` plus any co-located multi-target `impl T1 | T2` sibling symbol slots sharing its exact declaration span (`DR-26B`).
+fn collectColocatedImplSiblingSymbols(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    canonical_sym: SymbolIndex,
+    enclosing_def_id: DefId,
+    out_syms: *std.ArrayListUnmanaged(SymbolIndex),
+) !void {
+    try out_syms.append(arena_alloc, canonical_sym);
+    if (canonical_sym.isNone() or canonical_sym.asInt() >= session.db.symbol_table.countSymbols()) return;
+    const base_sym = session.db.symbol_table.getSymbol(canonical_sym).*;
+    const decl_fid = base_sym.decl_span.file_id;
+    if (decl_fid.isNone()) return;
+
+    const base_live = session.db.resolveLiveSymbolDeclSpan(canonical_sym) catch base_sym.decl_span;
+
+    // [1] Check file Pass-1 / signature symbol bounds (covers multi-target `impl T1 | T2` shared methods/consts/types & params):
+    if (session.db.getFileLiveSymbolBounds(decl_fid)) |bounds| {
+        const clamped_end = @min(bounds.sym_end, session.db.symbol_table.countSymbols());
+        var raw_s: u32 = bounds.sym_start;
+        while (raw_s < clamped_end) : (raw_s += 1) {
+            const cand_idx = SymbolIndex.fromInt(raw_s);
+            if (cand_idx == canonical_sym) continue;
+            const cand_sym = session.db.symbol_table.getSymbol(cand_idx).*;
+            if (cand_sym.kind != base_sym.kind or cand_sym.name != base_sym.name or
+                cand_sym.decl_span.file_id != decl_fid)
+            {
+                continue;
+            }
+            const cand_live = session.db.resolveLiveSymbolDeclSpan(cand_idx) catch cand_sym.decl_span;
+            if (cand_live.file_id == base_live.file_id and
+                cand_live.start_byte == base_live.start_byte and
+                cand_live.end_byte == base_live.end_byte)
+            {
+                try out_syms.append(arena_alloc, cand_idx);
+            }
+        }
+    }
+
+    // [2] For body-local bindings inside a multi-target `impl` method, inspect `side_tables` for co-located target clones:
+    const is_body_local = switch (base_sym.kind) {
+        .local_let_sym, .local_var_sym, .param_sym => true,
+        else => false,
+    };
+    if (is_body_local and !enclosing_def_id.isNone()) {
+        if (session.db.getDefSideTables(enclosing_def_id) catch null) |side_tables| {
+            for (side_tables.node_symbols) |rec_idx| {
+                if (rec_idx.isNone() or rec_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
+                var already_seen = false;
+                for (out_syms.items) |existing_s| {
+                    if (existing_s == rec_idx) {
+                        already_seen = true;
+                        break;
+                    }
+                }
+                if (already_seen) continue;
+                const rec_sym = session.db.symbol_table.getSymbol(rec_idx).*;
+                if (rec_sym.kind == base_sym.kind and rec_sym.name == base_sym.name and
+                    rec_sym.decl_span.file_id == base_sym.decl_span.file_id and
+                    rec_sym.decl_span.start_byte == base_sym.decl_span.start_byte and
+                    rec_sym.decl_span.end_byte == base_sym.decl_span.end_byte)
+                {
+                    try out_syms.append(arena_alloc, rec_idx);
+                }
+            }
+        }
+    }
+
+    // [3] For workspace `trait` / `impl Trait for T` members, keep `trait` declarations and all `impl` methods in sync:
+    if ((base_sym.kind == .fn_sym or base_sym.kind == .const_sym or base_sym.kind == .type_alias_sym) and
+        !base_sym.name.isNone())
+    {
+        var owner_trait_idx: SymbolIndex = .none;
+        if (!base_sym.scope_id.isNone() and
+            session.db.symbol_table.scope_arena.getScope(base_sym.scope_id).kind == .trait_scope)
+        {
+            if (session.db.symbol_table.trait_scope_to_symbol.get(base_sym.scope_id.asInt())) |mapped_t| {
+                owner_trait_idx = mapped_t;
+            }
+        } else if (session.db.symbol_table.impl_method_trait.get(canonical_sym.asInt())) |mapped_t| {
+            owner_trait_idx = mapped_t;
+        }
+        if (!owner_trait_idx.isNone() and owner_trait_idx.asInt() < session.db.symbol_table.countSymbols()) {
+            const trait_sym = session.db.symbol_table.getSymbol(owner_trait_idx).*;
+            if (!trait_sym.decl_span.file_id.isNone() and
+                !isReadOnlyNonWorkspaceFile(session, trait_sym.decl_span.file_id))
+            {
+                const appendUnique = struct {
+                    fn run(
+                        alloc: std.mem.Allocator,
+                        list: *std.ArrayListUnmanaged(SymbolIndex),
+                        cand: SymbolIndex,
+                    ) !void {
+                        for (list.items) |ex| {
+                            if (ex == cand) return;
+                        }
+                        try list.append(alloc, cand);
+                    }
+                }.run;
+                if (!trait_sym.target_scope.isNone()) {
+                    for (session.db.symbol_table.getScopeMembers(trait_sym.target_scope)) |tm_idx| {
+                        const tm_sym = session.db.symbol_table.getSymbol(tm_idx).*;
+                        if (tm_sym.kind == base_sym.kind and tm_sym.name == base_sym.name) {
+                            try appendUnique(arena_alloc, out_syms, tm_idx);
+                        }
+                    }
+                }
+                var impl_it = session.db.symbol_table.impl_method_trait.iterator();
+                while (impl_it.next()) |impl_kv| {
+                    if (impl_kv.value_ptr.* != owner_trait_idx) continue;
+                    if (impl_kv.key_ptr.* >= session.db.symbol_table.countSymbols()) continue;
+                    const cm_idx = SymbolIndex.fromInt(impl_kv.key_ptr.*);
+                    const cm_sym = session.db.symbol_table.getSymbol(cm_idx).*;
+                    if (cm_sym.kind == base_sym.kind and cm_sym.name == base_sym.name and
+                        !cm_sym.decl_span.file_id.isNone() and
+                        !isReadOnlyNonWorkspaceFile(session, cm_sym.decl_span.file_id))
+                    {
+                        try appendUnique(arena_alloc, out_syms, cm_idx);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Handles `textDocument/documentHighlight`: intra-file `Read = 2` vs `Write = 3` symbol highlights.
 fn handleDocumentHighlightRequest(
     session: *LspSession,
@@ -11225,6 +11831,23 @@ fn handleDocumentHighlightRequest(
     const fid = try resolveDocumentFileId(session, arena_alloc, raw_uri);
     if (fid.isNone()) return writeNullResultFrame(session, out_writer, rpc_id);
 
+    if (try resolveControlLabelAtCursor(session, arena_alloc, fid, pos)) |ctrl_lbl| {
+        session.outbound_buf.clearRetainingCapacity();
+        const body_writer = &session.outbound_buf.writer;
+        try body_writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+        try writeJsonRpcId(body_writer, rpc_id);
+        try body_writer.writeAll(",\"result\":[");
+        for (ctrl_lbl.all_ident_spans, 0..) |lbl_sp, i| {
+            if (i > 0) try body_writer.writeByte(',');
+            const range = spanToLspRange(session, fid, lbl_sp);
+            try body_writer.writeAll("{\"range\":");
+            try writeLspRangeJson(body_writer, range);
+            try body_writer.print(",\"kind\":{d}}}", .{@as(u8, if (ctrl_lbl.all_is_decl[i]) 3 else 2)});
+        }
+        try body_writer.writeAll("]}");
+        return flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
+    }
+
     const target = try resolveCursorTarget(session, fid, pos);
     if (target.symbol_index.isNone()) return writeNullResultFrame(session, out_writer, rpc_id);
 
@@ -11236,18 +11859,23 @@ fn handleDocumentHighlightRequest(
     };
     const restrict_def = if (is_local) target.enclosing_def_id else DefId.NONE;
 
+    var colocated_syms: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+    try collectColocatedImplSiblingSymbols(session, arena_alloc, canonical_sym, target.enclosing_def_id, &colocated_syms);
+
     var hits: std.ArrayListUnmanaged(ReferenceHit) = .empty;
-    try collectSymbolOccurrencesInFile(
-        session,
-        arena_alloc,
-        fid,
-        canonical_sym,
-        false,
-        true,
-        restrict_def,
-        MAX_REFERENCES,
-        &hits,
-    );
+    for (colocated_syms.items) |sib_sym| {
+        try collectSymbolOccurrencesInFile(
+            session,
+            arena_alloc,
+            fid,
+            sib_sym,
+            false,
+            true,
+            restrict_def,
+            MAX_REFERENCES,
+            &hits,
+        );
+    }
 
     session.outbound_buf.clearRetainingCapacity();
     const body_writer = &session.outbound_buf.writer;
@@ -11285,6 +11913,23 @@ fn handleReferencesRequest(
     const fid = try resolveDocumentFileId(session, arena_alloc, raw_uri);
     if (fid.isNone()) return writeNullResultFrame(session, out_writer, rpc_id);
 
+    if (try resolveControlLabelAtCursor(session, arena_alloc, fid, pos)) |ctrl_lbl| {
+        session.outbound_buf.clearRetainingCapacity();
+        const body_writer = &session.outbound_buf.writer;
+        try body_writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+        try writeJsonRpcId(body_writer, rpc_id);
+        try body_writer.writeAll(",\"result\":[");
+        var emitted: usize = 0;
+        for (ctrl_lbl.all_ident_spans, 0..) |lbl_sp, i| {
+            if (!is_including_declaration and ctrl_lbl.all_is_decl[i]) continue;
+            if (emitted > 0) try body_writer.writeByte(',');
+            try writeLspLocationJson(session, arena_alloc, body_writer, lbl_sp);
+            emitted += 1;
+        }
+        try body_writer.writeAll("]}");
+        return flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
+    }
+
     const target = try resolveCursorTarget(session, fid, pos);
     if (target.symbol_index.isNone()) return writeNullResultFrame(session, out_writer, rpc_id);
 
@@ -11295,20 +11940,25 @@ fn handleReferencesRequest(
         else => false,
     };
 
+    var colocated_syms: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+    try collectColocatedImplSiblingSymbols(session, arena_alloc, canonical_sym, target.enclosing_def_id, &colocated_syms);
+
     var hits: std.ArrayListUnmanaged(ReferenceHit) = .empty;
     if (is_local) {
-        // Fast path; local/parameter symbols scan ONLY the single enclosing `DefId`:
-        try collectSymbolOccurrencesInFile(
-            session,
-            arena_alloc,
-            fid,
-            canonical_sym,
-            false,
-            is_including_declaration,
-            target.enclosing_def_id,
-            MAX_REFERENCES,
-            &hits,
-        );
+        // Fast path; local/parameter symbols scan ONLY the single enclosing `DefId` (deduplicating multi-target `impl` clones):
+        for (colocated_syms.items) |sib_sym| {
+            try collectSymbolOccurrencesInFile(
+                session,
+                arena_alloc,
+                fid,
+                sib_sym,
+                false,
+                is_including_declaration,
+                target.enclosing_def_id,
+                MAX_REFERENCES,
+                &hits,
+            );
+        }
     } else {
         const decl_fid = sym.decl_span.file_id;
         const def_pkg_id = session.db.symbol_table.getFilePackageId(decl_fid);
@@ -11347,17 +11997,19 @@ fn handleReferencesRequest(
                 }
             }
 
-            try collectSymbolOccurrencesInFile(
-                session,
-                arena_alloc,
-                cand_fid,
-                canonical_sym,
-                false,
-                is_including_declaration,
-                .NONE,
-                MAX_REFERENCES,
-                &hits,
-            );
+            for (colocated_syms.items) |sib_sym| {
+                try collectSymbolOccurrencesInFile(
+                    session,
+                    arena_alloc,
+                    cand_fid,
+                    sib_sym,
+                    false,
+                    is_including_declaration,
+                    .NONE,
+                    MAX_REFERENCES,
+                    &hits,
+                );
+            }
         }
     }
 
@@ -11461,6 +12113,9 @@ fn appendContainerDocumentSymbolChildren(
 ) !void {
     for (bucket) |c_idx| {
         if (c_idx == matched_sym_idx) continue;
+        if (session.db.symbol_table.impl_member_target_ord.get(c_idx.asInt())) |ord| {
+            if (ord > 0) continue;
+        }
         const c_sym = session.db.symbol_table.getSymbol(c_idx).*;
         const parsed_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse return;
         const c_live = resolveLiveSymbolDeclSpanFast(
@@ -11550,7 +12205,7 @@ fn handleDocumentSymbolRequest(
 
     // [2] Assemble top-level `DocumentSymbolItem`s with $O(1)$ bucket lookups per `ItemTreeEntry`:
     for (entries) |entry| {
-        if (entry.kind == .use_decl or entry.kind == .ffi_extern_block) continue;
+        if (entry.kind == .file_cfg_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) continue;
         parsed_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse
             return writeNullResultFrame(session, out_writer, rpc_id);
         const full_span = computeCstSubtreeByteSpan(
@@ -11621,7 +12276,6 @@ fn handleDocumentSymbolRequest(
         }
 
         const lsp_kind: u8 = switch (entry.kind) {
-            .mod_decl => 2,
             .fn_decl, .test_decl, .bench_decl, .subscript_decl => 12,
             .struct_decl, .union_decl => 23,
             .enum_decl => 10,
@@ -11721,6 +12375,9 @@ fn handleWorkspaceSymbolRequest(
         var sym_raw = bounds.sym_start;
         while (sym_raw < bounds.sym_end and sym_raw < session.db.symbol_table.countSymbols()) : (sym_raw += 1) {
             const sym_idx = SymbolIndex.fromInt(sym_raw);
+            if (session.db.symbol_table.impl_member_target_ord.get(sym_idx.asInt())) |ord| {
+                if (ord > 0) continue;
+            }
             const sym = session.db.symbol_table.getSymbol(sym_idx).*;
             if (sym.flags.is_builtin or sym.flags.is_imported) continue;
             switch (sym.kind) {
@@ -12073,7 +12730,7 @@ fn populateDotTargetCompletions(
                 try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                     .label = "default",
                     .kind = 2,
-                    .detail = try std.fmt.allocPrint(arena_alloc, "fn() -> {s}", .{nom_label}),
+                    .detail = try std.fmt.allocPrint(arena_alloc, "fn(): {s}", .{nom_label}),
                     .sort_tier = 1,
                 });
             }
@@ -12083,7 +12740,7 @@ fn populateDotTargetCompletions(
                     .kind = 2,
                     .detail = try std.fmt.allocPrint(
                         arena_alloc,
-                        "fn(&mut Deserializer) -> {s}!SerdeError",
+                        "fn(&mut Deserializer): {s}!SerdeError",
                         .{nom_label},
                     ),
                     .sort_tier = 1,
@@ -12095,7 +12752,7 @@ fn populateDotTargetCompletions(
                     .kind = 2,
                     .detail = try std.fmt.allocPrint(
                         arena_alloc,
-                        "fn(&mut ChoiceCursor) -> {s}!ArbitraryError",
+                        "fn(&mut ChoiceCursor): {s}!ArbitraryError",
                         .{nom_label},
                     ),
                     .sort_tier = 1,
@@ -12136,19 +12793,19 @@ fn populateDotTargetCompletions(
                         try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                             .label = "is_null",
                             .kind = 2,
-                            .detail = "fn(&self) -> bool",
+                            .detail = "fn(&self): bool",
                             .sort_tier = 1,
                         });
                         try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                             .label = "offset",
                             .kind = 2,
-                            .detail = "unsafe fn(self, count: isize) -> Self",
+                            .detail = "unsafe fn(self, count: isize): Self",
                             .sort_tier = 1,
                         });
                         try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                             .label = "add",
                             .kind = 2,
-                            .detail = "unsafe fn(self, count: usize) -> Self",
+                            .detail = "unsafe fn(self, count: usize): Self",
                             .sort_tier = 1,
                         });
                     },
@@ -12161,13 +12818,13 @@ fn populateDotTargetCompletions(
                         );
                         const as_ptr_detail = try std.fmt.allocPrint(
                             arena_alloc,
-                            "fn(&self) -> *{s}",
+                            "fn(&self): *{s}",
                             .{elem_str},
                         );
                         try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                             .label = "len",
                             .kind = 2,
-                            .detail = "fn(&self) -> usize",
+                            .detail = "fn(&self): usize",
                             .sort_tier = 1,
                         });
                         try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
@@ -12179,7 +12836,7 @@ fn populateDotTargetCompletions(
                         if (is_mutable_recv) {
                             const as_mut_ptr_detail = try std.fmt.allocPrint(
                                 arena_alloc,
-                                "fn(&mut self) -> *mut {s}",
+                                "fn(&mut self): *mut {s}",
                                 .{elem_str},
                             );
                             try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
@@ -12192,7 +12849,7 @@ fn populateDotTargetCompletions(
                         try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                             .label = "is_empty",
                             .kind = 2,
-                            .detail = "fn(&self) -> bool",
+                            .detail = "fn(&self): bool",
                             .sort_tier = 1,
                         });
                     },
@@ -12200,16 +12857,16 @@ fn populateDotTargetCompletions(
                         try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                             .label = "len",
                             .kind = 2,
-                            .detail = "fn(&self) -> usize",
+                            .detail = "fn(&self): usize",
                             .sort_tier = 1,
                         });
                         try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                             .label = "is_empty",
                             .kind = 2,
-                            .detail = "fn(&self) -> bool",
+                            .detail = "fn(&self): bool",
                             .sort_tier = 1,
                         });
-                        // Expose visible `#soa` per-field column slices (`[FieldType]`):
+                        // Expose visible `@soa` per-field column slices (`[FieldType]`):
                         const elem_ty = TypeId.fromInt(recv_node.lhs);
                         const elem_nom = unwrapTypeToNominalSymbol(
                             &session.db.type_pool,
@@ -12255,13 +12912,13 @@ fn populateDotTargetCompletions(
                         try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                             .label = "is_some",
                             .kind = 2,
-                            .detail = "fn(&self) -> bool",
+                            .detail = "fn(&self): bool",
                             .sort_tier = 1,
                         });
                         try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                             .label = "is_none",
                             .kind = 2,
-                            .detail = "fn(&self) -> bool",
+                            .detail = "fn(&self): bool",
                             .sort_tier = 1,
                         });
                     },
@@ -12269,13 +12926,13 @@ fn populateDotTargetCompletions(
                         try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                             .label = "is_ok",
                             .kind = 2,
-                            .detail = "fn(&self) -> bool",
+                            .detail = "fn(&self): bool",
                             .sort_tier = 1,
                         });
                         try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                             .label = "is_err",
                             .kind = 2,
-                            .detail = "fn(&self) -> bool",
+                            .detail = "fn(&self): bool",
                             .sort_tier = 1,
                         });
                     },
@@ -12285,25 +12942,25 @@ fn populateDotTargetCompletions(
                 try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                     .label = "len",
                     .kind = 2,
-                    .detail = "fn(&self) -> usize",
+                    .detail = "fn(&self): usize",
                     .sort_tier = 1,
                 });
                 try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                     .label = "as_ptr",
                     .kind = 2,
-                    .detail = "fn(&self) -> *u8",
+                    .detail = "fn(&self): *u8",
                     .sort_tier = 1,
                 });
                 try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                     .label = "is_empty",
                     .kind = 2,
-                    .detail = "fn(&self) -> bool",
+                    .detail = "fn(&self): bool",
                     .sort_tier = 1,
                 });
                 try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                     .label = "as_bytes",
                     .kind = 2,
-                    .detail = "fn(self) -> [u8]",
+                    .detail = "fn(self): [u8]",
                     .sort_tier = 1,
                 });
             } else if (type_system.TypeGroupMask.containsPrimitive(type_system.TypeGroupMask.INTEGER, deref_ty)) {
@@ -12373,7 +13030,7 @@ fn populateDotTargetCompletions(
                 try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                     .label = "eq",
                     .kind = 2,
-                    .detail = "fn(&self, other: &Self) -> bool",
+                    .detail = "fn(&self, other: &Self): bool",
                     .sort_tier = 1,
                 });
             }
@@ -12381,7 +13038,7 @@ fn populateDotTargetCompletions(
                 try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                     .label = "cmp",
                     .kind = 2,
-                    .detail = "fn(&self, other: &Self) -> Ordering",
+                    .detail = "fn(&self, other: &Self): Ordering",
                     .sort_tier = 1,
                 });
             }
@@ -12389,7 +13046,7 @@ fn populateDotTargetCompletions(
                 try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                     .label = "hash",
                     .kind = 2,
-                    .detail = "fn(&self) -> u64",
+                    .detail = "fn(&self): u64",
                     .sort_tier = 1,
                 });
             }
@@ -12397,7 +13054,7 @@ fn populateDotTargetCompletions(
                 try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                     .label = "debug",
                     .kind = 2,
-                    .detail = "fn(&self) -> str",
+                    .detail = "fn(&self): str",
                     .sort_tier = 1,
                 });
             }
@@ -12405,7 +13062,7 @@ fn populateDotTargetCompletions(
                 try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                     .label = "serialize",
                     .kind = 2,
-                    .detail = "fn(&self, ser: &mut Serializer, /) -> unit!SerdeError",
+                    .detail = "fn(&self, ser: &mut Serializer, /): unit!SerdeError",
                     .sort_tier = 1,
                 });
             }
@@ -12413,7 +13070,7 @@ fn populateDotTargetCompletions(
                 try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                     .label = "clone",
                     .kind = 2,
-                    .detail = "fn(&self) -> Self",
+                    .detail = "fn(&self): Self",
                     .sort_tier = 1,
                 });
             }
@@ -12431,7 +13088,7 @@ fn collectEntryLiveScopeParamSymbols(
     if (entry.def_id.isNone()) return;
     const entry_fid = entry.def_id.fileId();
     _ = session.db.resolveSignatures(entry_fid) catch {};
-    if (entry.kind != .mod_decl and entry.kind != .use_decl and entry.kind != .ffi_extern_block) {
+    if (entry.kind != .file_cfg_decl and entry.kind != .use_decl and entry.kind != .ffi_extern_block) {
         _ = session.db.getDefSignature(entry.def_id) catch {};
     }
 
@@ -12752,7 +13409,875 @@ fn isCursorInsideLintAttrArgs(
     return std.mem.eql(u8, attr_name, "expect") or std.mem.eql(u8, attr_name, "allow");
 }
 
-/// Handles `textDocument/completion`: dot-completion (`IncompleteDotTarget`), `@` attributes, and lexical scope (`<= 256`).
+/// Infers the owning package source root directory (`…/src` or package directory) for `file_path`.
+fn inferSourceRootForPath(session: *const LspSession, file_id: FileId, file_path: []const u8) []const u8 {
+    const pkg_id = session.db.symbol_table.getFilePackageId(file_id);
+    if (session.db.package_source_roots.get(pkg_id)) |explicit_root| {
+        if (vfs_sourcemap.isPathWithinRoot(explicit_root, file_path)) {
+            return explicit_root;
+        }
+    }
+    if (pkg_id == .std_core) {
+        if (std.mem.indexOf(u8, file_path, "stdlib/cx/")) |std_idx| {
+            return file_path[0 .. std_idx + "stdlib/cx".len];
+        }
+        if (std.mem.indexOf(u8, file_path, "core/")) |core_idx| {
+            return file_path[0 .. core_idx + "core".len];
+        }
+    }
+    if (session.db.package_root_files.get(pkg_id)) |root_fid| {
+        if (session.db.file_paths.get(root_fid.asInt())) |root_path| {
+            if (std.mem.lastIndexOfScalar(u8, root_path, '/')) |slash_pos| {
+                const root_dir = root_path[0..slash_pos];
+                if (vfs_sourcemap.isPathWithinRoot(root_dir, file_path)) {
+                    return root_dir;
+                }
+            } else {
+                return "";
+            }
+        }
+    }
+    if (std.mem.lastIndexOfScalar(u8, file_path, '/')) |slash_pos| {
+        return file_path[0..slash_pos];
+    }
+    return "";
+}
+
+/// Computes the canonical `DR-30` intra-package `/` module specifier from `caller_path` to `target_path` (avoiding `W0216`).
+fn computeCanonicalIntraPkgModuleSpec(
+    session: *const LspSession,
+    arena_alloc: std.mem.Allocator,
+    caller_fid: FileId,
+    caller_path: []const u8,
+    target_path: []const u8,
+) !?[]const u8 {
+    if (!std.mem.endsWith(u8, target_path, ".cx")) return null;
+    const target_base = std.fs.path.basename(target_path);
+    if (std.mem.eql(u8, target_base, "mod.cx") or std.mem.eql(u8, target_base, "index.cx") or
+        std.mem.eql(u8, target_base, "main.cx"))
+    {
+        return null;
+    }
+
+    const src_root = inferSourceRootForPath(session, caller_fid, caller_path);
+    if (src_root.len > 0 and !vfs_sourcemap.isPathWithinRoot(src_root, target_path)) return null;
+
+    const caller_dir: []const u8 = if (std.mem.lastIndexOfScalar(u8, caller_path, '/')) |sl| caller_path[0..sl] else "";
+    const target_no_ext = target_path[0 .. target_path.len - 3];
+
+    // Root `lib.cx` imports via own package snake name (or `pkg`):
+    if (std.mem.eql(u8, target_base, "lib.cx")) {
+        const pkg_id = session.db.symbol_table.getFilePackageId(caller_fid);
+        if (session.db.package_names.get(pkg_id)) |snake_sym| {
+            const snake_str = session.db.interner.get(snake_sym);
+            if (snake_str.len > 0) return snake_str;
+        }
+        return "pkg";
+    }
+
+    // Same directory or child subtree (`./…`):
+    if (caller_dir.len > 0 and std.mem.startsWith(u8, target_no_ext, caller_dir) and
+        target_no_ext.len > caller_dir.len and target_no_ext[caller_dir.len] == '/')
+    {
+        return try std.fmt.allocPrint(arena_alloc, ".{s}", .{target_no_ext[caller_dir.len..]});
+    }
+    if (caller_dir.len == 0 and std.mem.indexOfScalar(u8, target_no_ext, '/') == null) {
+        return try std.fmt.allocPrint(arena_alloc, "./{s}", .{target_no_ext});
+    }
+
+    // 1-hop parent directory (`../…`):
+    if (std.mem.lastIndexOfScalar(u8, caller_dir, '/')) |parent_sl| {
+        const parent_dir = caller_dir[0..parent_sl];
+        if ((parent_dir.len == 0 or src_root.len == 0 or vfs_sourcemap.isPathWithinRoot(src_root, parent_dir)) and
+            std.mem.startsWith(u8, target_no_ext, parent_dir) and
+            target_no_ext.len > parent_dir.len and target_no_ext[parent_dir.len] == '/')
+        {
+            const rel_after = target_no_ext[parent_dir.len + 1 ..];
+            if (std.mem.indexOfScalar(u8, rel_after, '/') == null) {
+                return try std.fmt.allocPrint(arena_alloc, "../{s}", .{rel_after});
+            }
+        }
+    }
+
+    // Multi-hop cross-branch inside `src_root` -> `<own_pkg>/<rel_path>` (`W0216` prefers rooted package path over `../../`):
+    if (src_root.len > 0 and std.mem.startsWith(u8, target_no_ext, src_root) and
+        target_no_ext.len > src_root.len and target_no_ext[src_root.len] == '/')
+    {
+        const rel_from_root = target_no_ext[src_root.len + 1 ..];
+        const pkg_id = session.db.symbol_table.getFilePackageId(caller_fid);
+        var pkg_root_name: []const u8 = "pkg";
+        if (session.db.package_names.get(pkg_id)) |snake_sym| {
+            const snake_str = session.db.interner.get(snake_sym);
+            if (snake_str.len > 0) pkg_root_name = snake_str;
+        }
+        return try std.fmt.allocPrint(arena_alloc, "{s}/{s}", .{ pkg_root_name, rel_from_root });
+    }
+
+    return null;
+}
+
+/// Computes the canonical `/` module specifier from `caller_fid` to `target_fid` (`null` when unimportable).
+fn computeCanonicalModuleSpecForFile(
+    session: *const LspSession,
+    arena_alloc: std.mem.Allocator,
+    caller_fid: FileId,
+    target_fid: FileId,
+) !?[]const u8 {
+    if (caller_fid == target_fid or target_fid.isNone()) return null;
+    if (!session.db.symbol_table.canImportModule(caller_fid, target_fid)) return null;
+
+    const caller_pkg = session.db.symbol_table.getFilePackageId(caller_fid);
+    const target_pkg = session.db.symbol_table.getFilePackageId(target_fid);
+    const target_path = session.db.file_paths.get(target_fid.asInt()) orelse session.vfs.getFilePath(target_fid);
+    if (target_path.len == 0 or !std.mem.endsWith(u8, target_path, ".cx")) return null;
+
+    if (target_pkg == caller_pkg and
+        session.db.symbol_table.isCoreKernelFile(target_fid) == session.db.symbol_table.isCoreKernelFile(caller_fid))
+    {
+        const caller_path = session.db.file_paths.get(caller_fid.asInt()) orelse session.vfs.getFilePath(caller_fid);
+        return computeCanonicalIntraPkgModuleSpec(session, arena_alloc, caller_fid, caller_path, target_path);
+    }
+
+    if (target_pkg == .std_core) {
+        if (std.mem.indexOf(u8, target_path, "stdlib/cx/")) |std_pos| {
+            const sub_with_ext = target_path[std_pos + "stdlib/cx/".len ..];
+            if (std.mem.eql(u8, sub_with_ext, "lib.cx")) return "cx";
+            return try std.fmt.allocPrint(arena_alloc, "cx/{s}", .{sub_with_ext[0 .. sub_with_ext.len - 3]});
+        }
+        if (std.mem.indexOf(u8, target_path, "core/")) |core_pos| {
+            const sub_with_ext = target_path[core_pos + "core/".len ..];
+            const is_core_allowed = caller_pkg == .std_core or
+                (caller_pkg == .root and (session.db.is_internal_core or session.db.isStdlibFile(caller_fid)));
+            if (is_core_allowed) {
+                if (std.mem.eql(u8, sub_with_ext, "lib.cx")) return "core";
+                return try std.fmt.allocPrint(arena_alloc, "core/{s}", .{sub_with_ext[0 .. sub_with_ext.len - 3]});
+            }
+            const sub_no_ext = sub_with_ext[0 .. sub_with_ext.len - 3];
+            if (symbol_resolver.CX_KERNEL_OVERLAY_SEGMENTS.has(sub_no_ext)) {
+                return try std.fmt.allocPrint(arena_alloc, "cx/{s}", .{sub_no_ext});
+            }
+            return null;
+        }
+        return null;
+    }
+
+    // External dependency package (`target_pkg != caller_pkg`): find alias bound for `(caller_pkg, target_pkg)`:
+    var dep_alias: ?[]const u8 = null;
+    if (session.db.package_names.get(target_pkg)) |def_snake| {
+        const snake_str = session.db.interner.get(def_snake);
+        if (snake_str.len > 0) dep_alias = snake_str;
+    }
+    var dep_it = session.db.package_dep_files.iterator();
+    while (dep_it.next()) |dep_kv| {
+        if (dep_kv.key_ptr.caller_pkg == caller_pkg and
+            session.db.symbol_table.getFilePackageId(dep_kv.value_ptr.*) == target_pkg)
+        {
+            dep_alias = session.db.interner.get(dep_kv.key_ptr.alias_sym);
+            break;
+        }
+    }
+    const alias_root = dep_alias orelse return null;
+    const target_src_root = inferSourceRootForPath(session, target_fid, target_path);
+    const target_base = std.fs.path.basename(target_path);
+    if (std.mem.eql(u8, target_base, "lib.cx")) return alias_root;
+    if (std.mem.eql(u8, target_base, "mod.cx") or std.mem.eql(u8, target_base, "index.cx") or
+        std.mem.eql(u8, target_base, "main.cx"))
+    {
+        return null;
+    }
+    if (target_src_root.len > 0 and std.mem.startsWith(u8, target_path, target_src_root) and
+        target_path.len > target_src_root.len + 4 and target_path[target_src_root.len] == '/')
+    {
+        const sub_rel = target_path[target_src_root.len + 1 .. target_path.len - 3];
+        return try std.fmt.allocPrint(arena_alloc, "{s}/{s}", .{ alias_root, sub_rel });
+    }
+    return null;
+}
+
+/// Classifies a canonical `/` module path into its `DR-30` `ADR-30B.4` 4-tier header `use` tier (`1..4`).
+fn classifyUseModuleSpecTier(session: *const LspSession, caller_fid: FileId, mod_spec: []const u8) u8 {
+    if (std.mem.startsWith(u8, mod_spec, "./") or std.mem.startsWith(u8, mod_spec, "../")) return 4;
+    if (std.mem.eql(u8, mod_spec, "cx") or std.mem.startsWith(u8, mod_spec, "cx/") or
+        std.mem.eql(u8, mod_spec, "core") or std.mem.startsWith(u8, mod_spec, "core/"))
+    {
+        return 1;
+    }
+    if (std.mem.eql(u8, mod_spec, "pkg") or std.mem.startsWith(u8, mod_spec, "pkg/")) return 3;
+    const caller_pkg = session.db.symbol_table.getFilePackageId(caller_fid);
+    if (session.db.package_names.get(caller_pkg)) |own_snake| {
+        const own_str = session.db.interner.get(own_snake);
+        if (own_str.len > 0 and (std.mem.eql(u8, mod_spec, own_str) or
+            (std.mem.startsWith(u8, mod_spec, own_str) and
+                mod_spec.len > own_str.len and mod_spec[own_str.len] == '/')))
+        {
+            return 3;
+        }
+    }
+    return 2;
+}
+
+/// Synthesizes a 4-tier header `use <canon_mod_path>.<sym_name>;\n` `CompletionAdditionalEdit` for `caller_fid` (`DR-30`).
+fn buildAutoImportAdditionalEdit(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    caller_fid: FileId,
+    src: []const u8,
+    entries: []const query_db.ItemTreeEntry,
+    parsed_art: *const query_db.ParsedCstArtifact,
+    canon_mod_path: []const u8,
+    sym_name: []const u8,
+) !CompletionAdditionalEdit {
+    const target_tier = classifyUseModuleSpecTier(session, caller_fid, canon_mod_path);
+    var last_same_or_lower_end_line_off: ?u32 = null;
+    var last_same_tier_matched = false;
+    var first_higher_start_line_off: ?u32 = null;
+    var saw_any_header_use = false;
+
+    for (entries) |entry| {
+        if (entry.kind == .file_cfg_decl) continue;
+        if (entry.kind != .use_decl) break;
+        const use_sp = computeCstSubtreeByteSpan(
+            caller_fid,
+            &parsed_art.token_buffer,
+            &parsed_art.cst_arena,
+            entry.cst_node,
+        ) orelse continue;
+        const hdr_view = symbol_resolver.extractHeaderUseSpecView(
+            src,
+            caller_fid,
+            &parsed_art.token_buffer,
+            &parsed_art.cst_arena,
+            entry.cst_node,
+        ) orelse continue;
+        if (hdr_view.has_cfg_attr or hdr_view.visibility != .private) continue;
+
+        saw_any_header_use = true;
+        const spec_start = @min(@as(usize, hdr_view.spec_span.start_byte), src.len);
+        const spec_end = @min(@max(@as(usize, hdr_view.spec_span.end_byte), spec_start), src.len);
+        const entry_tier = classifyUseModuleSpecTier(session, caller_fid, src[spec_start..spec_end]);
+
+        var line_end_u: usize = @min(@as(usize, use_sp.end_byte), src.len);
+        while (line_end_u < src.len and src[line_end_u] != '\n') : (line_end_u += 1) {}
+        if (line_end_u < src.len and src[line_end_u] == '\n') line_end_u += 1;
+
+        var line_start_u: usize = @min(@as(usize, use_sp.start_byte), src.len);
+        while (line_start_u > 0 and src[line_start_u - 1] != '\n') : (line_start_u -= 1) {}
+
+        if (entry_tier <= target_tier) {
+            last_same_or_lower_end_line_off = @intCast(line_end_u);
+            last_same_tier_matched = (entry_tier == target_tier);
+        } else if (first_higher_start_line_off == null) {
+            first_higher_start_line_off = @intCast(line_start_u);
+        }
+    }
+
+    if (saw_any_header_use) {
+        if (last_same_or_lower_end_line_off) |after_off| {
+            const ins_pos = byteOffsetToLspPosition(session, caller_fid, after_off);
+            const new_text = if (last_same_tier_matched)
+                try std.fmt.allocPrint(arena_alloc, "use {s}.{s};\n", .{ canon_mod_path, sym_name })
+            else
+                try std.fmt.allocPrint(arena_alloc, "\nuse {s}.{s};\n", .{ canon_mod_path, sym_name });
+            return .{ .range = .{ .start = ins_pos, .end = ins_pos }, .new_text = new_text };
+        }
+        if (first_higher_start_line_off) |before_off| {
+            const ins_pos = byteOffsetToLspPosition(session, caller_fid, before_off);
+            const new_text = try std.fmt.allocPrint(arena_alloc, "use {s}.{s};\n\n", .{ canon_mod_path, sym_name });
+            return .{ .range = .{ .start = ins_pos, .end = ins_pos }, .new_text = new_text };
+        }
+    }
+
+    // No unattributed private header `use` yet: insert right below BOM/shebang/frontmatter, `/#` module docs, and `@cfg(…);`:
+    var insert_off: usize = skipLeadingBomAndShebang(src);
+    var saw_header_preamble = false;
+    while (insert_off < src.len) {
+        var line_end = insert_off;
+        while (line_end < src.len and src[line_end] != '\n') : (line_end += 1) {}
+        const trimmed = std.mem.trim(u8, src[insert_off..line_end], " \t\r");
+        if (trimmed.len == 0 and !saw_header_preamble) {
+            insert_off = if (line_end < src.len) line_end + 1 else src.len;
+            continue;
+        }
+        if (std.mem.startsWith(u8, trimmed, "/#")) {
+            saw_header_preamble = true;
+            insert_off = if (line_end < src.len) line_end + 1 else src.len;
+            continue;
+        }
+        break;
+    }
+    for (entries) |entry| {
+        if (entry.kind != .file_cfg_decl) break;
+        if (computeCstSubtreeByteSpan(
+            caller_fid,
+            &parsed_art.token_buffer,
+            &parsed_art.cst_arena,
+            entry.cst_node,
+        )) |cfg_sp| {
+            var cfg_line_end: usize = @min(@as(usize, cfg_sp.end_byte), src.len);
+            while (cfg_line_end < src.len and src[cfg_line_end] != '\n') : (cfg_line_end += 1) {}
+            if (cfg_line_end < src.len and src[cfg_line_end] == '\n') cfg_line_end += 1;
+            insert_off = @max(insert_off, cfg_line_end);
+            saw_header_preamble = true;
+        }
+    }
+
+    const has_blank_after = insert_off < src.len and
+        (src[insert_off] == '\n' or (insert_off + 1 < src.len and src[insert_off] == '\r' and src[insert_off + 1] == '\n'));
+    if (saw_header_preamble and has_blank_after) {
+        if (src[insert_off] == '\r') insert_off += 1;
+        if (insert_off < src.len and src[insert_off] == '\n') insert_off += 1;
+        const ins_pos = byteOffsetToLspPosition(session, caller_fid, @intCast(insert_off));
+        const new_text = try std.fmt.allocPrint(arena_alloc, "use {s}.{s};\n\n", .{ canon_mod_path, sym_name });
+        return .{ .range = .{ .start = ins_pos, .end = ins_pos }, .new_text = new_text };
+    }
+
+    const ins_pos = byteOffsetToLspPosition(session, caller_fid, @intCast(insert_off));
+    const lead_nl: []const u8 = if (saw_header_preamble) "\n" else "";
+    const trail_nl: []const u8 = if (insert_off < src.len and !has_blank_after) "\n" else "";
+    const new_text = try std.fmt.allocPrint(
+        arena_alloc,
+        "{s}use {s}.{s};\n{s}",
+        .{ lead_nl, canon_mod_path, sym_name, trail_nl },
+    );
+    return .{ .range = .{ .start = ins_pos, .end = ins_pos }, .new_text = new_text };
+}
+
+/// Populates unimported visible symbols across workspace/stdlib/dependency modules with `additionalTextEdits` (`DR-30` `ImportMap`).
+fn populateAutoImportCompletions(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    caller_fid: FileId,
+    src: []const u8,
+    entries: []const query_db.ItemTreeEntry,
+    parsed_art: *const query_db.ParsedCstArtifact,
+    prefix: []const u8,
+    is_types_only: bool,
+    seen_labels: *std.StringHashMapUnmanaged(void),
+    out_items: *std.ArrayListUnmanaged(CompletionCandidate),
+) !void {
+    if (out_items.items.len >= MAX_COMPLETION_ITEMS) return;
+    const caller_pkg = session.db.symbol_table.getFilePackageId(caller_fid);
+
+    const BestFacade = struct {
+        sym_idx: SymbolIndex,
+        mod_spec: []const u8,
+        slash_count: u16,
+    };
+    var best_by_canon_sym: std.AutoHashMapUnmanaged(u32, BestFacade) = .empty;
+    var ordered_canon_syms: std.ArrayListUnmanaged(u32) = .empty;
+
+    for (session.mounted_files.items) |cand_fid| {
+        if (cand_fid == caller_fid or cand_fid.isNone()) continue;
+        try session.db.unwindIfCanceled();
+        if (!session.db.symbol_table.canImportModule(caller_fid, cand_fid)) continue;
+
+        const cand_pkg = session.db.symbol_table.getFilePackageId(cand_fid);
+        const mod_spec = (try computeCanonicalModuleSpecForFile(session, arena_alloc, caller_fid, cand_fid)) orelse continue;
+
+        _ = session.db.resolveSignatures(cand_fid) catch continue;
+        const cand_mod_scope = session.db.symbol_table.file_module_scopes.get(cand_fid.asInt()) orelse continue;
+
+        var slash_count: u16 = 0;
+        for (mod_spec) |ch_b| {
+            if (ch_b == '/') slash_count += 1;
+        }
+
+        for (session.db.symbol_table.getScopeMembers(cand_mod_scope)) |mem_idx| {
+            const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
+            if (mem_sym.flags.is_builtin or mem_sym.name_text.len == 0 or std.mem.startsWith(u8, mem_sym.name_text, "_")) {
+                continue;
+            }
+            if (prefix.len > 0 and !std.ascii.startsWithIgnoreCase(mem_sym.name_text, prefix)) continue;
+            if (seen_labels.contains(mem_sym.name_text)) continue;
+
+            // Intra-package: route ONLY directly to the defining `.cx` file (never private barrel hops -> `W0217`!):
+            if (cand_pkg == caller_pkg and (mem_sym.flags.is_imported or mem_sym.kind == .use_alias_sym)) continue;
+            if (!session.db.symbol_table.canAccessSymbolFromFile(caller_fid, mem_idx)) continue;
+
+            const canon_idx = session.db.symbol_table.unwrapAliasSymbolIdx(mem_idx);
+            if (canon_idx.isNone() or canon_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
+            const canon_sym = session.db.symbol_table.getSymbol(canon_idx).*;
+            if (canon_sym.kind == .module_sym) continue;
+            if (is_types_only and canon_sym.namespace != .type_ns) continue;
+            // Ensure exported facade symbol name matches canonical symbol name:
+            if (!std.mem.eql(u8, mem_sym.name_text, canon_sym.name_text)) continue;
+
+            const gop = try best_by_canon_sym.getOrPut(arena_alloc, canon_idx.asInt());
+            if (!gop.found_existing) {
+                try ordered_canon_syms.append(arena_alloc, canon_idx.asInt());
+                gop.value_ptr.* = .{
+                    .sym_idx = canon_idx,
+                    .mod_spec = mod_spec,
+                    .slash_count = slash_count,
+                };
+            } else if (slash_count < gop.value_ptr.slash_count or
+                (slash_count == gop.value_ptr.slash_count and mod_spec.len < gop.value_ptr.mod_spec.len))
+            {
+                // Cross-package shortest public facade wins (`cx/serde` beats `cx/serde/json`):
+                gop.value_ptr.* = .{
+                    .sym_idx = canon_idx,
+                    .mod_spec = mod_spec,
+                    .slash_count = slash_count,
+                };
+            }
+        }
+    }
+
+    for (ordered_canon_syms.items) |raw_canon| {
+        if (out_items.items.len >= MAX_COMPLETION_ITEMS) break;
+        const best = best_by_canon_sym.get(raw_canon) orelse continue;
+        const canon_sym = session.db.symbol_table.getSymbol(best.sym_idx).*;
+        if (seen_labels.contains(canon_sym.name_text)) continue;
+
+        const add_edit = try buildAutoImportAdditionalEdit(
+            session,
+            arena_alloc,
+            caller_fid,
+            src,
+            entries,
+            parsed_art,
+            best.mod_spec,
+            canon_sym.name_text,
+        );
+        const auto_detail = try std.fmt.allocPrint(
+            arena_alloc,
+            "use {s}.{s};",
+            .{ best.mod_spec, canon_sym.name_text },
+        );
+        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
+            .label = canon_sym.name_text,
+            .kind = toLspCompletionKind(canon_sym.kind, &session.db.symbol_table.scope_arena, canon_sym.scope_id),
+            .detail = auto_detail,
+            .sort_tier = if (is_types_only) 2 else 3,
+            .is_deprecated = canon_sym.extra_flags.is_deprecated or
+                session.db.symbol_table.getDeprecatedMeta(best.sym_idx) != null,
+            .additional_edit = add_edit,
+        });
+    }
+}
+
+/// Extracts the active `/` module path prefix if `ident_start` sits inside a header `use <mod_prefix>[<ident>]` specifier.
+fn extractUseModuleSlashCompletionPrefix(src: []const u8, ident_start: usize) ?[]const u8 {
+    var line_start = ident_start;
+    while (line_start > 0 and src[line_start - 1] != '\n') : (line_start -= 1) {}
+    const before_ident = std.mem.trimStart(u8, src[line_start..ident_start], " \t");
+
+    var after_use: []const u8 = "";
+    if (std.mem.startsWith(u8, before_ident, "use ")) {
+        after_use = std.mem.trimStart(u8, before_ident["use ".len..], " \t");
+    } else if (std.mem.indexOf(u8, before_ident, " use ")) |u_pos| {
+        after_use = std.mem.trimStart(u8, before_ident[u_pos + " use ".len ..], " \t");
+    } else {
+        return null;
+    }
+
+    if (after_use.len == 0 or after_use[after_use.len - 1] != '/') return null;
+    // Reject if `;`, `{`, ` `, or `"as"` already terminated the `/` module specifier:
+    for (after_use) |ch_b| {
+        if (ch_b == ';' or ch_b == '{' or ch_b == '"' or ch_b == ' ' or ch_b == '\t') return null;
+    }
+    return after_use;
+}
+
+/// Populates VFS `/` module path completions inside header `use <mod_prefix>` (`DR-30`, filtering via `canImportModule`).
+fn populateUseSlashModuleCompletions(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    caller_fid: FileId,
+    mod_prefix_with_slash: []const u8,
+    ident_prefix: []const u8,
+    seen_labels: *std.StringHashMapUnmanaged(void),
+    out_items: *std.ArrayListUnmanaged(CompletionCandidate),
+) !void {
+    const caller_path = session.db.file_paths.get(caller_fid.asInt()) orelse session.vfs.getFilePath(caller_fid);
+    const caller_dir: []const u8 = if (std.mem.lastIndexOfScalar(u8, caller_path, '/')) |sl| caller_path[0..sl] else "";
+    const caller_src_root = inferSourceRootForPath(session, caller_fid, caller_path);
+
+    // [1] Relative `./…` or `../…` VFS module path completion:
+    if (std.mem.startsWith(u8, mod_prefix_with_slash, "./") or std.mem.startsWith(u8, mod_prefix_with_slash, "../")) {
+        var base_dir = caller_dir;
+        var rem_spec = mod_prefix_with_slash;
+        if (std.mem.startsWith(u8, rem_spec, "./")) {
+            rem_spec = rem_spec[2..];
+        } else {
+            while (std.mem.startsWith(u8, rem_spec, "../")) {
+                rem_spec = rem_spec[3..];
+                if (std.mem.lastIndexOfScalar(u8, base_dir, '/')) |p_sl| {
+                    base_dir = base_dir[0..p_sl];
+                } else {
+                    base_dir = "";
+                }
+            }
+        }
+        const rem_trimmed = std.mem.trimEnd(u8, rem_spec, "/");
+        const target_dir = if (rem_trimmed.len == 0)
+            base_dir
+        else if (base_dir.len == 0)
+            rem_trimmed
+        else
+            try std.fmt.allocPrint(arena_alloc, "{s}/{s}", .{ base_dir, rem_trimmed });
+
+        if (caller_src_root.len > 0 and target_dir.len > 0 and !vfs_sourcemap.isPathWithinRoot(caller_src_root, target_dir)) {
+            return;
+        }
+        const caller_pkg = session.db.symbol_table.getFilePackageId(caller_fid);
+        for (session.mounted_files.items) |cand_fid| {
+            if (cand_fid == caller_fid or session.db.symbol_table.getFilePackageId(cand_fid) != caller_pkg) continue;
+            if (!session.db.symbol_table.canImportModule(caller_fid, cand_fid)) continue;
+            const cand_path = session.db.file_paths.get(cand_fid.asInt()) orelse session.vfs.getFilePath(cand_fid);
+            if (!std.mem.endsWith(u8, cand_path, ".cx")) continue;
+
+            const rel_tail: []const u8 = if (target_dir.len == 0)
+                cand_path
+            else if (std.mem.startsWith(u8, cand_path, target_dir) and
+                cand_path.len > target_dir.len and cand_path[target_dir.len] == '/')
+                cand_path[target_dir.len + 1 ..]
+            else
+                continue;
+
+            if (std.mem.indexOfScalar(u8, rel_tail, '/')) |next_sl| {
+                const sub_dir_seg = rel_tail[0..next_sl];
+                try appendUniqueCompletion(arena_alloc, seen_labels, out_items, ident_prefix, .{
+                    .label = sub_dir_seg,
+                    .kind = 19,
+                    .detail = "module directory",
+                    .sort_tier = 1,
+                });
+            } else {
+                const stem = rel_tail[0 .. rel_tail.len - 3];
+                if (std.mem.eql(u8, stem, "lib") or std.mem.eql(u8, stem, "main") or
+                    std.mem.eql(u8, stem, "mod") or std.mem.eql(u8, stem, "index"))
+                {
+                    continue;
+                }
+                try appendUniqueCompletion(arena_alloc, seen_labels, out_items, ident_prefix, .{
+                    .label = stem,
+                    .kind = 9,
+                    .detail = try std.fmt.allocPrint(arena_alloc, "{s}{s}", .{ mod_prefix_with_slash, stem }),
+                    .sort_tier = 0,
+                });
+            }
+        }
+        return;
+    }
+
+    // [2] Rooted `cx/…`, `core/…`, `pkg/…`, `<own_pkg>/…`, or `<dep>/…` module path completion:
+    if (std.mem.eql(u8, mod_prefix_with_slash, "cx/")) {
+        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, ident_prefix, .{
+            .label = "meta",
+            .kind = 9,
+            .detail = "cx/meta",
+            .sort_tier = 0,
+        });
+    }
+    if (std.mem.startsWith(u8, mod_prefix_with_slash, "cx/") or std.mem.startsWith(u8, mod_prefix_with_slash, "core/")) {
+        const is_core_req = std.mem.startsWith(u8, mod_prefix_with_slash, "core/");
+        if (is_core_req and !session.db.isCoreAllowedForFile(caller_fid)) return;
+
+        for (query_db.STD_CORE_CANONICAL_MODULES) |rel_mod| {
+            var logical_spec: []const u8 = "";
+            if (std.mem.startsWith(u8, rel_mod, "stdlib/cx/")) {
+                const sub_ext = rel_mod["stdlib/cx/".len..];
+                if (std.mem.eql(u8, sub_ext, "lib.cx")) continue;
+                logical_spec = try std.fmt.allocPrint(arena_alloc, "cx/{s}", .{sub_ext[0 .. sub_ext.len - 3]});
+            } else if (std.mem.startsWith(u8, rel_mod, "core/")) {
+                const sub_ext = rel_mod["core/".len..];
+                if (std.mem.eql(u8, sub_ext, "lib.cx")) continue;
+                const sub_no_ext = sub_ext[0 .. sub_ext.len - 3];
+                if (is_core_req) {
+                    logical_spec = try std.fmt.allocPrint(arena_alloc, "core/{s}", .{sub_no_ext});
+                } else if (symbol_resolver.CX_KERNEL_OVERLAY_SEGMENTS.has(sub_no_ext)) {
+                    logical_spec = try std.fmt.allocPrint(arena_alloc, "cx/{s}", .{sub_no_ext});
+                } else {
+                    continue;
+                }
+            }
+            if (!std.mem.startsWith(u8, logical_spec, mod_prefix_with_slash)) continue;
+            const tail_seg = logical_spec[mod_prefix_with_slash.len..];
+            if (tail_seg.len == 0) continue;
+            if (std.mem.indexOfScalar(u8, tail_seg, '/')) |sl_idx| {
+                try appendUniqueCompletion(arena_alloc, seen_labels, out_items, ident_prefix, .{
+                    .label = tail_seg[0..sl_idx],
+                    .kind = 19,
+                    .detail = "module directory",
+                    .sort_tier = 1,
+                });
+            } else {
+                try appendUniqueCompletion(arena_alloc, seen_labels, out_items, ident_prefix, .{
+                    .label = tail_seg,
+                    .kind = 9,
+                    .detail = logical_spec,
+                    .sort_tier = 0,
+                });
+            }
+        }
+    }
+
+    for (session.mounted_files.items) |cand_fid| {
+        if (cand_fid == caller_fid or !session.db.symbol_table.canImportModule(caller_fid, cand_fid)) continue;
+        const cand_spec = (try computeCanonicalModuleSpecForFile(session, arena_alloc, caller_fid, cand_fid)) orelse blk_alt: {
+            // Also match rooted `<own_pkg>/…` / `pkg/…` even when intra-package canonical form would be `./…`:
+            const caller_pkg = session.db.symbol_table.getFilePackageId(caller_fid);
+            if (session.db.symbol_table.getFilePackageId(cand_fid) != caller_pkg) break :blk_alt null;
+            const cand_path = session.db.file_paths.get(cand_fid.asInt()) orelse session.vfs.getFilePath(cand_fid);
+            if (!std.mem.endsWith(u8, cand_path, ".cx")) break :blk_alt null;
+            const c_base = std.fs.path.basename(cand_path);
+            if (std.mem.eql(u8, c_base, "lib.cx") or std.mem.eql(u8, c_base, "main.cx") or
+                std.mem.eql(u8, c_base, "mod.cx") or std.mem.eql(u8, c_base, "index.cx"))
+            {
+                break :blk_alt null;
+            }
+            if (caller_src_root.len > 0 and std.mem.startsWith(u8, cand_path, caller_src_root) and
+                cand_path.len > caller_src_root.len + 4 and cand_path[caller_src_root.len] == '/')
+            {
+                const first_sl = std.mem.indexOfScalar(u8, mod_prefix_with_slash, '/') orelse break :blk_alt null;
+                const root_head = mod_prefix_with_slash[0..first_sl];
+                const is_own_root = std.mem.eql(u8, root_head, "pkg") or blk_own: {
+                    if (session.db.package_names.get(caller_pkg)) |own_s| {
+                        break :blk_own std.mem.eql(u8, root_head, session.db.interner.get(own_s));
+                    }
+                    break :blk_own false;
+                };
+                if (is_own_root) {
+                    const rel_sub = cand_path[caller_src_root.len + 1 .. cand_path.len - 3];
+                    break :blk_alt try std.fmt.allocPrint(arena_alloc, "{s}/{s}", .{ root_head, rel_sub });
+                }
+            }
+            break :blk_alt null;
+        } orelse continue;
+
+        if (!std.mem.startsWith(u8, cand_spec, mod_prefix_with_slash)) continue;
+        const tail_seg = cand_spec[mod_prefix_with_slash.len..];
+        if (tail_seg.len == 0) continue;
+        if (std.mem.indexOfScalar(u8, tail_seg, '/')) |sl_idx| {
+            try appendUniqueCompletion(arena_alloc, seen_labels, out_items, ident_prefix, .{
+                .label = tail_seg[0..sl_idx],
+                .kind = 19,
+                .detail = "module directory",
+                .sort_tier = 1,
+            });
+        } else {
+            try appendUniqueCompletion(arena_alloc, seen_labels, out_items, ident_prefix, .{
+                .label = tail_seg,
+                .kind = 9,
+                .detail = cand_spec,
+                .sort_tier = 0,
+            });
+        }
+    }
+}
+
+/// Detects whether `caret_byte_offset` follows `break` or `continue` (`break ^` / `continue ^`), returning `is_break`.
+fn detectControlLabelCompletionContext(
+    token_buffer: *const TokenBuffer,
+    caret_byte_offset: u32,
+) ?struct { is_break: bool } {
+    const caret_tok = findExactTokenAtByteOffset(token_buffer, caret_byte_offset) orelse
+        findTokenAtCursorByte(token_buffer, caret_byte_offset);
+    if (caret_tok.isNone() or caret_tok.asInt() == 0 or caret_tok.asInt() >= token_buffer.countTokens()) return null;
+    const caret_rec = token_buffer.getToken(caret_tok);
+    const prev_idx = if (caret_rec.kind == .caret)
+        caret_tok.asInt() - 1
+    else if (caret_tok.asInt() >= 2 and
+        token_buffer.getToken(TokenIndex.fromInt(caret_tok.asInt() - 1)).kind == .caret)
+        caret_tok.asInt() - 2
+    else
+        return null;
+    const prev_kind = token_buffer.getToken(TokenIndex.fromInt(@intCast(prev_idx))).kind;
+    if (prev_kind == .kw_break) return .{ .is_break = true };
+    if (prev_kind == .kw_continue) return .{ .is_break = false };
+    return null;
+}
+
+/// Populates active enclosing `^label` completions inside the innermost callable (`ADR-32A`).
+fn populateEnclosingControlLabelCompletions(
+    src: []const u8,
+    file_id: FileId,
+    entries: []const query_db.ItemTreeEntry,
+    parsed_art: *const query_db.ParsedCstArtifact,
+    cursor_byte: u32,
+    is_break: bool,
+    prefix: []const u8,
+    arena_alloc: std.mem.Allocator,
+    seen_labels: *std.StringHashMapUnmanaged(void),
+    out_items: *std.ArrayListUnmanaged(CompletionCandidate),
+) !void {
+    const cst_total = parsed_art.cst_arena.countNodes();
+    if (cst_total == 0) return;
+
+    var callable_start: usize = 0;
+    var callable_end: usize = cst_total;
+    for (entries) |entry| {
+        if (computeCstSubtreeByteSpan(file_id, &parsed_art.token_buffer, &parsed_art.cst_arena, entry.cst_node)) |esp| {
+            if (cursor_byte >= esp.start_byte and cursor_byte <= esp.end_byte) {
+                callable_start = entry.cst_node.asInt();
+                callable_end = @min(
+                    callable_start + @max(@as(usize, parsed_art.cst_arena.getNode(entry.cst_node).subtree_size), 1),
+                    cst_total,
+                );
+                break;
+            }
+        }
+    }
+    var scan_c = callable_start;
+    while (scan_c < callable_end) : (scan_c += 1) {
+        const sub_id = CstNodeIndex.fromInt(@intCast(scan_c));
+        const sub_rec = parsed_art.cst_arena.getNode(sub_id);
+        if (!isControlLabelCallableBoundaryCst(sub_rec.kind)) continue;
+        if (computeCstSubtreeByteSpan(file_id, &parsed_art.token_buffer, &parsed_art.cst_arena, sub_id)) |csp| {
+            if (cursor_byte >= csp.start_byte and cursor_byte <= csp.end_byte) {
+                callable_start = scan_c;
+                callable_end = @min(scan_c + @max(@as(usize, sub_rec.subtree_size), 1), cst_total);
+            }
+        }
+    }
+
+    var cur = callable_start + 1;
+    while (cur < callable_end) {
+        const sub_id = CstNodeIndex.fromInt(@intCast(cur));
+        const sub_rec = parsed_art.cst_arena.getNode(sub_id);
+        const sub_end = @min(cur + @max(@as(usize, sub_rec.subtree_size), 1), callable_end);
+        if (isControlLabelCallableBoundaryCst(sub_rec.kind)) {
+            cur = sub_end;
+            continue;
+        }
+        const is_loop_node = (sub_rec.kind == .for_stmt or sub_rec.kind == .while_stmt or sub_rec.kind == .loop_expr);
+        const is_match_node = (sub_rec.kind == .match_expr and !is_break);
+        if (is_loop_node or is_match_node) {
+            if (computeCstSubtreeByteSpan(file_id, &parsed_art.token_buffer, &parsed_art.cst_arena, sub_id)) |sp| {
+                if (cursor_byte >= sp.start_byte and cursor_byte <= sp.end_byte) {
+                    const hdr = extractControlHeaderLabelIdentTok(&parsed_art.token_buffer, &parsed_art.cst_arena, cur, sub_end);
+                    if (!hdr.label_ident_tok.isNone()) {
+                        const lbl_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, hdr.label_ident_tok);
+                        try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
+                            .label = lbl_lex,
+                            .kind = 18,
+                            .detail = try std.fmt.allocPrint(arena_alloc, "^{s} {s}", .{ lbl_lex, hdr.construct_kw }),
+                            .sort_tier = 0,
+                        });
+                    }
+                }
+            }
+        }
+        cur += 1;
+    }
+}
+
+/// Returns `true` when `colon_byte_offset` introduces a `DR-29` type annotation (`fn …(): `, `|…|: `, `let x: `, `param: `).
+fn isTypeAnnotationColonContext(
+    src: []const u8,
+    token_buffer: *const TokenBuffer,
+    colon_byte_offset: u32,
+) bool {
+    if (colon_byte_offset > 0 and colon_byte_offset < src.len and src[colon_byte_offset - 1] == ':') return false;
+    if (colon_byte_offset + 1 < src.len and (src[colon_byte_offset + 1] == ':' or src[colon_byte_offset + 1] == '=')) return false;
+
+    const colon_tok = findExactTokenAtByteOffset(token_buffer, colon_byte_offset) orelse
+        findTokenAtCursorByte(token_buffer, colon_byte_offset);
+    if (colon_tok.isNone() or colon_tok.asInt() == 0 or colon_tok.asInt() >= token_buffer.countTokens()) return false;
+    const colon_rec = token_buffer.getToken(colon_tok);
+    const prev_idx: usize = if (colon_rec.kind == .colon)
+        colon_tok.asInt() - 1
+    else if (colon_rec.byte_offset < colon_byte_offset)
+        colon_tok.asInt()
+    else
+        colon_tok.asInt() - 1;
+    const prev_rec = token_buffer.getToken(TokenIndex.fromInt(@intCast(prev_idx)));
+
+    // `fn …(): ` or `|…|: ` or `||: ` callable return type slot:
+    if (prev_rec.kind == .rparen or prev_rec.kind == .pipe or prev_rec.kind == .pipepipe) return true;
+
+    // `let x: `, `var y: `, `const C: `, `enum E: `, `bit_field B: `, `param: `, or `struct S { field: `:
+    // Exclude struct literal `Foo { field: val }` and named call argument `foo(arg: val)`:
+    if (!isUserIdentifierToken(prev_rec.kind)) return false;
+    if (prev_idx > 0) {
+        const before_tok = TokenIndex.fromInt(@intCast(prev_idx - 1));
+        const before_ident_kind = token_buffer.getToken(before_tok).kind;
+        switch (before_ident_kind) {
+            .kw_let, .kw_var, .kw_const, .kw_enum, .kw_bit_field => return true,
+            .ident => if (std.mem.eql(u8, symbol_resolver.extractTokenSlice(src, token_buffer, before_tok), "static")) return true,
+            else => {},
+        }
+    }
+
+    // Walk backward up to 64 tokens to check the innermost unmatched `(`, `|`, or `{`:
+    var paren_depth: i32 = 0;
+    var brace_depth: i32 = 0;
+    var pipe_seen = false;
+    var back_i: usize = prev_idx;
+    var steps: usize = 0;
+    while (back_i > 0 and steps < 64) : (steps += 1) {
+        back_i -= 1;
+        const bk = token_buffer.getToken(TokenIndex.fromInt(@intCast(back_i))).kind;
+        switch (bk) {
+            .rparen => paren_depth += 1,
+            .lparen => {
+                if (paren_depth > 0) {
+                    paren_depth -= 1;
+                } else {
+                    // `fn foo(param: ` or `fn(x: ` vs `call(label: `:
+                    var fn_scan = back_i;
+                    var brack_d: i32 = 0;
+                    while (fn_scan > 0) {
+                        fn_scan -= 1;
+                        const f_tok = TokenIndex.fromInt(@intCast(fn_scan));
+                        const fk = token_buffer.getToken(f_tok).kind;
+                        if (fk == .rbracket) {
+                            brack_d += 1;
+                            continue;
+                        }
+                        if (brack_d > 0) {
+                            if (fk == .lbracket) brack_d -= 1;
+                            continue;
+                        }
+                        if (fk == .kw_fn or fk == .kw_subscript) return true;
+                        if (fk == .string_lit and fn_scan > 0) {
+                            const bench_tok = TokenIndex.fromInt(@intCast(fn_scan - 1));
+                            if (token_buffer.getToken(bench_tok).kind == .ident and
+                                std.mem.eql(u8, symbol_resolver.extractTokenSlice(src, token_buffer, bench_tok), "bench"))
+                            {
+                                return true;
+                            }
+                        }
+                        if (isUserIdentifierToken(fk)) {
+                            return fn_scan > 0 and
+                                token_buffer.getToken(TokenIndex.fromInt(@intCast(fn_scan - 1))).kind == .kw_fn;
+                        }
+                        return false;
+                    }
+                    return false;
+                }
+            },
+            .pipe => {
+                if (paren_depth == 0 and brace_depth == 0) {
+                    pipe_seen = true;
+                    break;
+                }
+            },
+            .rbrace => brace_depth += 1,
+            .lbrace => {
+                if (brace_depth > 0) {
+                    brace_depth -= 1;
+                } else {
+                    // `struct Foo { field: ` or `union U { field: ` vs `Foo { field: expr }`:
+                    var st_scan = back_i;
+                    while (st_scan > 0) {
+                        st_scan -= 1;
+                        const sk = token_buffer.getToken(TokenIndex.fromInt(@intCast(st_scan))).kind;
+                        if (sk == .kw_struct or sk == .kw_union or sk == .kw_bit_field) return true;
+                        if (sk == .semi or sk == .lbrace or sk == .rbrace or sk == .eq) return false;
+                    }
+                    return false;
+                }
+            },
+            .semi => if (paren_depth == 0 and brace_depth == 0) break,
+            else => {},
+        }
+    }
+    return pipe_seen;
+}
+
+/// Handles `textDocument/completion`: `.`, `@`, `:` (`TypeHole`), `/` (`use` module path), `^` (`^label`), and `ImportMap` (`<= 256`).
 fn handleCompletionRequest(
     session: *LspSession,
     arena_alloc: std.mem.Allocator,
@@ -12797,8 +14322,20 @@ fn handleCompletionRequest(
     var trigger_pos: usize = ident_start;
     while (trigger_pos > 0 and (src[trigger_pos - 1] == ' ' or src[trigger_pos - 1] == '\t')) : (trigger_pos -= 1) {}
     const is_after_at = (trigger_pos > 0 and src[trigger_pos - 1] == '@');
-    const is_after_dot = (trigger_pos > 0 and src[trigger_pos - 1] == '.');
+    const is_after_dot = (trigger_pos > 0 and src[trigger_pos - 1] == '.' and
+        !(ident_start >= 2 and src[ident_start - 1] == '/' and src[ident_start - 2] == '.'));
     const dot_byte_offset: u32 = if (is_after_dot) @intCast(trigger_pos - 1) else 0;
+    const is_after_caret = (ident_start > 0 and src[ident_start - 1] == '^');
+    const caret_byte_offset: u32 = if (is_after_caret) @intCast(ident_start - 1) else 0;
+    var colon_scan_pos: usize = trigger_pos;
+    if (colon_scan_pos > 0 and (src[colon_scan_pos - 1] == '&' or src[colon_scan_pos - 1] == '*')) {
+        colon_scan_pos -= 1;
+        while (colon_scan_pos > 0 and (src[colon_scan_pos - 1] == ' ' or src[colon_scan_pos - 1] == '\t')) : (colon_scan_pos -= 1) {}
+    }
+    const is_after_type_colon = (!is_after_at and !is_after_dot and !is_after_caret and
+        colon_scan_pos > 0 and src[colon_scan_pos - 1] == ':' and
+        isTypeAnnotationColonContext(src, &parsed_art.token_buffer, @intCast(colon_scan_pos - 1)));
+    const use_slash_prefix_opt = extractUseModuleSlashCompletionPrefix(src, ident_start);
 
     var items: std.ArrayListUnmanaged(CompletionCandidate) = .empty;
     var seen_labels: std.StringHashMapUnmanaged(void) = .empty;
@@ -12860,6 +14397,31 @@ fn handleCompletionRequest(
             .detail = "reason: \"…\" rationale",
             .sort_tier = 1,
         });
+    } else if (!is_inside_fmt_hole and use_slash_prefix_opt != null) {
+        try populateUseSlashModuleCompletions(
+            session,
+            arena_alloc,
+            fid,
+            use_slash_prefix_opt.?,
+            prefix,
+            &seen_labels,
+            &items,
+        );
+    } else if (is_after_caret) {
+        if (detectControlLabelCompletionContext(&parsed_art.token_buffer, caret_byte_offset)) |lbl_ctx| {
+            try populateEnclosingControlLabelCompletions(
+                src,
+                fid,
+                entries,
+                parsed_art,
+                cursor_byte,
+                lbl_ctx.is_break,
+                prefix,
+                arena_alloc,
+                &seen_labels,
+                &items,
+            );
+        }
     } else if (is_after_at) {
         if (!is_inside_fmt_hole) {
             try appendUniqueCompletion(arena_alloc, &seen_labels, &items, prefix, .{
@@ -12893,7 +14455,7 @@ fn handleCompletionRequest(
 
         // Locate enclosing `DefId` and match `.incomplete_member_access` or `.field_access`/`.method_call`:
         for (entries) |entry| {
-            if (entry.kind == .mod_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) continue;
+            if (entry.kind == .file_cfg_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) continue;
             const entry_span = computeCstSubtreeByteSpan(
                 fid,
                 &parsed_art.token_buffer,
@@ -13119,11 +14681,116 @@ fn handleCompletionRequest(
                 &items,
             );
         }
+    } else if (is_after_type_colon) {
+        // `DR-29` `:` TypeHole completion: generic type params, `Self`, visible types/traits/modules, primitives, & auto-imports:
+        for (entries) |entry| {
+            if (entry.kind == .file_cfg_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) continue;
+            const entry_span = computeCstSubtreeByteSpan(
+                fid,
+                &parsed_art.token_buffer,
+                &parsed_art.cst_arena,
+                entry.cst_node,
+            ) orelse continue;
+            if (cursor_byte < entry_span.start_byte or cursor_byte > entry_span.end_byte) continue;
+
+            if (entry.kind == .impl_decl or entry.kind == .trait_decl or
+                entry.kind == .struct_decl or entry.kind == .enum_decl or entry.kind == .union_decl)
+            {
+                try appendUniqueCompletion(arena_alloc, &seen_labels, &items, prefix, .{
+                    .label = "Self",
+                    .kind = 22,
+                    .detail = "enclosing nominal or trait type",
+                    .sort_tier = 0,
+                });
+            }
+            var live_param_syms: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+            try collectEntryLiveScopeParamSymbols(session, arena_alloc, entry, &live_param_syms);
+            for (live_param_syms.items) |param_idx| {
+                const param_sym = session.db.symbol_table.getSymbol(param_idx).*;
+                if (param_sym.kind != .type_param_sym) continue;
+                try appendUniqueCompletion(arena_alloc, &seen_labels, &items, prefix, .{
+                    .label = param_sym.name_text,
+                    .kind = 25,
+                    .detail = "generic type parameter",
+                    .sort_tier = 0,
+                });
+            }
+            break;
+        }
+
+        var cur_scope = mod_scope;
+        var scope_hops: usize = 0;
+        while (!cur_scope.isNone() and cur_scope.asInt() < session.db.symbol_table.scope_arena.countScopes() and
+            scope_hops < 32 and items.items.len < MAX_COMPLETION_ITEMS) : (scope_hops += 1)
+        {
+            for (session.db.symbol_table.getScopeMembers(cur_scope)) |mem_idx| {
+                if (items.items.len >= MAX_COMPLETION_ITEMS) break;
+                const mem_sym = session.db.symbol_table.getSymbol(mem_idx).*;
+                if (mem_sym.namespace != .type_ns and mem_sym.kind != .module_sym) continue;
+                if (!session.options.is_internal_core and std.mem.eql(u8, mem_sym.name_text, "core")) continue;
+                const def_scope = session.db.symbol_table.scope_arena.getScope(mem_sym.scope_id);
+                if (!mem_sym.flags.is_builtin and !mem_sym.visibility.isVisibleFrom(
+                    def_scope.enclosing_module,
+                    def_scope.pkg_id,
+                    mod_scope,
+                    caller_pkg_id,
+                    &session.db.symbol_table.scope_arena,
+                )) {
+                    continue;
+                }
+                try appendUniqueCompletion(arena_alloc, &seen_labels, &items, prefix, .{
+                    .label = mem_sym.name_text,
+                    .kind = toLspCompletionKind(mem_sym.kind, &session.db.symbol_table.scope_arena, mem_sym.scope_id),
+                    .sort_tier = if (cur_scope == mod_scope) 0 else 1,
+                    .is_deprecated = mem_sym.extra_flags.is_deprecated or
+                        session.db.symbol_table.getDeprecatedMeta(mem_idx) != null,
+                });
+            }
+            cur_scope = session.db.symbol_table.scope_arena.getScope(cur_scope).parent;
+        }
+
+        for (symbol_resolver.BUILTIN_TYPE_AND_GROUP_MAP.keys()) |builtin_ty_name| {
+            if (items.items.len >= MAX_COMPLETION_ITEMS) break;
+            try appendUniqueCompletion(arena_alloc, &seen_labels, &items, prefix, .{
+                .label = builtin_ty_name,
+                .kind = 22,
+                .detail = "built-in type",
+                .sort_tier = 1,
+            });
+        }
+        try appendUniqueCompletion(arena_alloc, &seen_labels, &items, prefix, .{
+            .label = "cx",
+            .kind = 9,
+            .detail = "CoreX standard library namespace",
+            .sort_tier = 1,
+        });
+        for ([_][]const u8{ "fn", "own" }) |ty_kw| {
+            try appendUniqueCompletion(arena_alloc, &seen_labels, &items, prefix, .{
+                .label = ty_kw,
+                .kind = 14,
+                .sort_tier = 2,
+            });
+        }
+
+        if (!is_inside_fmt_hole) {
+            try populateAutoImportCompletions(
+                session,
+                arena_alloc,
+                fid,
+                src,
+                entries,
+                parsed_art,
+                prefix,
+                true,
+                &seen_labels,
+                &items,
+            );
+        }
     } else {
-        // Lexical scope completion; active `DefId` live locals/params + module chain + `cx` + keywords:
+        // Lexical scope completion; active `DefId` live locals/params + module chain + `cx` + keywords + `ImportMap`:
         var type_buf: [256]u8 = undefined;
         for (entries) |entry| {
-            if (entry.kind == .mod_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) continue;
+            if (entry.kind == .file_cfg_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) continue;
             const entry_span = computeCstSubtreeByteSpan(
                 fid,
                 &parsed_art.token_buffer,
@@ -13184,6 +14851,28 @@ fn handleCompletionRequest(
                         .label = sym.name_text,
                         .kind = toLspCompletionKind(sym.kind, &session.db.symbol_table.scope_arena, sym.scope_id),
                         .detail = detail_str,
+                        .sort_tier = 0,
+                    });
+                }
+                const body_tok_count = parsed_art.token_buffer.countTokens();
+                for (side_tables.binder_tokens) |bt| {
+                    if (items.items.len >= MAX_COMPLETION_ITEMS) break;
+                    if (bt.sym_idx.isNone() or bt.sym_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
+                    if ((try seen_local_syms.getOrPut(arena_alloc, bt.sym_idx.asInt())).found_existing) continue;
+                    const bt_tok = side_tables.resolveBinderToken(&parsed_art.ast_arena, body_tok_count, bt) orelse continue;
+                    if (parsed_art.token_buffer.getToken(bt_tok).byte_offset > cursor_byte) continue;
+                    const b_sym = session.db.symbol_table.getSymbol(bt.sym_idx).*;
+                    const b_detail: []const u8 = if (!b_sym.type_id.isError() and b_sym.type_id != .unit_ty)
+                        try arena_alloc.dupe(
+                            u8,
+                            session.db.type_pool.formatType(b_sym.type_id, &session.db.symbol_table, &type_buf),
+                        )
+                    else
+                        "";
+                    try appendUniqueCompletion(arena_alloc, &seen_labels, &items, prefix, .{
+                        .label = b_sym.name_text,
+                        .kind = toLspCompletionKind(b_sym.kind, &session.db.symbol_table.scope_arena, b_sym.scope_id),
+                        .detail = b_detail,
                         .sort_tier = 0,
                     });
                 }
@@ -13251,6 +14940,21 @@ fn handleCompletionRequest(
                 .sort_tier = 3,
             });
         }
+
+        if (!is_inside_fmt_hole and prefix.len > 0) {
+            try populateAutoImportCompletions(
+                session,
+                arena_alloc,
+                fid,
+                src,
+                entries,
+                parsed_art,
+                prefix,
+                false,
+                &seen_labels,
+                &items,
+            );
+        }
     }
 
     std.mem.sort(CompletionCandidate, items.items, {}, isCompletionCandidateBefore);
@@ -13280,6 +14984,13 @@ fn handleCompletionRequest(
         }
         if (cand_item.is_deprecated) {
             try body_writer.writeAll(",\"tags\":[1]");
+        }
+        if (cand_item.additional_edit) |add_ed| {
+            try body_writer.writeAll(",\"additionalTextEdits\":[{\"range\":");
+            try writeLspRangeJson(body_writer, add_ed.range);
+            try body_writer.writeAll(",\"newText\":");
+            try writeJsonString(body_writer, add_ed.new_text);
+            try body_writer.writeAll("}]");
         }
         try body_writer.writeByte('}');
     }
@@ -13436,7 +15147,7 @@ fn handleSignatureHelpRequest(
     }
 
     for (entries) |entry| {
-        if (entry.kind == .mod_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) continue;
+        if (entry.kind == .file_cfg_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) continue;
         const entry_span = computeCstSubtreeByteSpan(
             fid,
             &parsed_art.token_buffer,
@@ -13665,7 +15376,7 @@ fn handleInlayHintRequest(
 
     for (entries) |entry| {
         if (emitted_hints >= MAX_INLAY_HINTS) break;
-        if (entry.kind == .mod_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) continue;
+        if (entry.kind == .file_cfg_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) continue;
         parsed_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse break;
         const entry_span = computeCstSubtreeByteSpan(
             fid,
@@ -14568,42 +16279,14 @@ fn validateRenamableSymbolAtCursor(
     if (!session.db.source_inputs.contains(decl_fid.asInt())) return null;
     if (isReadOnlyNonWorkspaceFile(session, decl_fid)) return null;
 
-    // Reject external `mod foo;` file declarations (only inline `mod foo { … }` is a pure text rename):
+    // File-backed modules (`1 File == 1 Module`) are refactored via `workspace/willRenameFiles`, not `F2` identifier rename:
     if (effective_sym.kind == .module_sym) {
-        if (!target.external_mod_file_id.isNone()) return null;
-        const mod_name_id = session.db.interner.lookup(effective_sym.name_text) orelse .empty;
-        if (!mod_name_id.isNone()) {
-            const ext_key: u64 = (@as(u64, decl_fid.asInt()) << 32) | @as(u64, mod_name_id.asInt());
-            if (session.db.external_mod_files.contains(ext_key)) return null;
-        }
-        _ = try session.db.parseCst(decl_fid);
-        const decl_tree = try session.db.extractItemTree(decl_fid);
-        var decl_parsed = session.db.parsed_artifacts.getPtr(decl_fid.asInt()) orelse return null;
-        var live_mod_ast: NodeIndex = .none;
-        if (!effective_sym.def_id.isNone() and effective_sym.def_id.fileId() == decl_fid) {
-            if (decl_tree.getEntry(effective_sym.def_id)) |mod_entry| {
-                if (!mod_entry.ast_node.isNone() and mod_entry.ast_node.asInt() < decl_parsed.ast_arena.countNodes()) {
-                    live_mod_ast = mod_entry.ast_node;
-                }
-            }
-        }
-        if (!live_mod_ast.isNone()) {
-            if (decl_parsed.ast_arena.getNode(live_mod_ast).rhs.tag != .extra) return null;
-        } else {
-            const live_mod_span = try session.db.resolveLiveSymbolDeclSpan(effective_idx);
-            decl_parsed = session.db.parsed_artifacts.getPtr(decl_fid.asInt()) orelse return null;
-            if (findExactTokenAtByteOffset(&decl_parsed.token_buffer, live_mod_span.start_byte)) |mod_ident_tok| {
-                const next_tok_raw = mod_ident_tok.asInt() + 1;
-                if (next_tok_raw >= decl_parsed.token_buffer.countTokens() or
-                    decl_parsed.token_buffer.getToken(TokenIndex.fromInt(next_tok_raw)).kind != .lbrace)
-                {
-                    return null;
-                }
-            } else if (!effective_sym.ast_node.isNone() and
-                effective_sym.ast_node.asInt() < decl_parsed.ast_arena.countNodes())
-            {
-                if (decl_parsed.ast_arena.getNode(effective_sym.ast_node).rhs.tag != .extra) return null;
-            } else {
+        return null;
+    }
+    if (session.db.symbol_table.impl_method_trait.get(effective_idx.asInt())) |mapped_trait_idx| {
+        if (!mapped_trait_idx.isNone() and mapped_trait_idx.asInt() < session.db.symbol_table.countSymbols()) {
+            const trait_fid = session.db.symbol_table.getSymbol(mapped_trait_idx).decl_span.file_id;
+            if (trait_fid.isNone() or isReadOnlyNonWorkspaceFile(session, trait_fid)) {
                 return null;
             }
         }
@@ -14755,7 +16438,7 @@ fn tryBuildShorthandExpansionEdit(
             (try session.db.extractItemTree(file_id)).entries,
         );
         for (entries) |entry| {
-            if (entry.kind == .mod_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) continue;
+            if (entry.kind == .file_cfg_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) continue;
             const side_tables = (try session.db.getDefSideTables(entry.def_id)) orelse continue;
             const live_parsed = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse break;
             const ast_limit = @min(side_tables.ast_end, @as(u32, @intCast(live_parsed.ast_arena.countNodes())));
@@ -14820,21 +16503,33 @@ fn tryBuildShorthandExpansionEdit(
     return null;
 }
 
+/// Returns `true` if `cand_idx` is one of the co-located multi-target `impl` symbol slots in `colocated_syms`.
+inline fn isColocatedRenameTargetSymbol(colocated_syms: []const SymbolIndex, cand_idx: SymbolIndex) bool {
+    for (colocated_syms) |target_idx| {
+        if (target_idx == cand_idx) return true;
+    }
+    return false;
+}
+
 /// Verifies `E0408` sibling collisions and upward/downward lexical shadowing hazards (`true` when hazard detected).
 fn hasRenameCollisionOrShadowingHazard(
     session: *LspSession,
     validated: ValidatedRenameTarget,
+    colocated_syms: []const SymbolIndex,
     new_name: []const u8,
     hits: []const ReferenceHit,
 ) !bool {
     const target_sym = session.db.symbol_table.getSymbol(validated.target_sym_idx).*;
 
-    // [1] Check direct `E0408` sibling collision in `target_sym.scope_id`:
-    for (session.db.symbol_table.getScopeMembers(target_sym.scope_id)) |sib_idx| {
-        if (sib_idx == validated.target_sym_idx) continue;
-        const sib_sym = session.db.symbol_table.getSymbol(sib_idx).*;
-        if (sib_sym.namespace == target_sym.namespace and std.mem.eql(u8, sib_sym.name_text, new_name)) {
-            return true;
+    // [1] Check direct `E0408` sibling collision across `scope_id` of all co-located target instantiations:
+    for (colocated_syms) |target_slot_idx| {
+        const slot_sym = session.db.symbol_table.getSymbol(target_slot_idx).*;
+        for (session.db.symbol_table.getScopeMembers(slot_sym.scope_id)) |sib_idx| {
+            if (isColocatedRenameTargetSymbol(colocated_syms, sib_idx)) continue;
+            const sib_sym = session.db.symbol_table.getSymbol(sib_idx).*;
+            if (sib_sym.namespace == target_sym.namespace and std.mem.eql(u8, sib_sym.name_text, new_name)) {
+                return true;
+            }
         }
     }
 
@@ -14866,9 +16561,9 @@ fn hasRenameCollisionOrShadowingHazard(
                     while (ast_raw < ast_limit) : (ast_raw += 1) {
                         const ast_id = NodeIndex.fromInt(ast_raw);
                         const other_idx = side_tables.getNodeSymbol(ast_id);
-                        if (other_idx.isNone() or other_idx == validated.target_sym_idx) continue;
+                        if (other_idx.isNone() or isColocatedRenameTargetSymbol(colocated_syms, other_idx)) continue;
                         const unwrapped_other = resolveLiveCanonicalSymbol(session, other_idx);
-                        if (unwrapped_other == validated.target_sym_idx) continue;
+                        if (isColocatedRenameTargetSymbol(colocated_syms, unwrapped_other)) continue;
                         const other_sym = session.db.symbol_table.getSymbol(unwrapped_other).*;
                         if (other_sym.namespace != target_sym.namespace or
                             !std.mem.eql(u8, other_sym.name_text, new_name))
@@ -14895,7 +16590,7 @@ fn hasRenameCollisionOrShadowingHazard(
                     var live_param_syms: std.ArrayListUnmanaged(SymbolIndex) = .empty;
                     try collectEntryLiveScopeParamSymbols(session, scratch_alloc, enc_entry_ptr.*, &live_param_syms);
                     for (live_param_syms.items) |cand_idx| {
-                        if (cand_idx == validated.target_sym_idx) continue;
+                        if (isColocatedRenameTargetSymbol(colocated_syms, cand_idx)) continue;
                         const cand_sym = session.db.symbol_table.getSymbol(cand_idx).*;
                         if (cand_sym.namespace == target_sym.namespace and
                             std.mem.eql(u8, cand_sym.name_text, new_name))
@@ -14916,7 +16611,7 @@ fn hasRenameCollisionOrShadowingHazard(
                     }
 
                     for (side_tables.node_symbols) |recorded_idx| {
-                        if (recorded_idx.isNone() or recorded_idx == validated.target_sym_idx) continue;
+                        if (recorded_idx.isNone() or isColocatedRenameTargetSymbol(colocated_syms, recorded_idx)) continue;
                         if (recorded_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
                         const cand_sym = session.db.symbol_table.getSymbol(recorded_idx).*;
                         const is_body_local = switch (cand_sym.kind) {
@@ -14953,9 +16648,9 @@ fn hasRenameCollisionOrShadowingHazard(
                         const fmt_tok_base = parsed_art.token_buffer.getToken(fmt_main_tok).byte_offset;
                         for (interp_kv.value_ptr.holes) |hole| {
                             for (hole.tokens) |htok| {
-                                if (htok.symbol_index.isNone() or htok.symbol_index == validated.target_sym_idx) continue;
+                                if (htok.symbol_index.isNone() or isColocatedRenameTargetSymbol(colocated_syms, htok.symbol_index)) continue;
                                 const unwrapped_htok = resolveLiveCanonicalSymbol(session, htok.symbol_index);
-                                if (unwrapped_htok.isNone() or unwrapped_htok == validated.target_sym_idx) continue;
+                                if (unwrapped_htok.isNone() or isColocatedRenameTargetSymbol(colocated_syms, unwrapped_htok)) continue;
                                 const other_sym = session.db.symbol_table.getSymbol(unwrapped_htok).*;
                                 if (other_sym.namespace != target_sym.namespace or
                                     !std.mem.eql(u8, other_sym.name_text, new_name))
@@ -14999,7 +16694,11 @@ fn hasRenameCollisionOrShadowingHazard(
             if (session.db.symbol_table.file_module_scopes.get(h_fid.asInt())) |h_mod_scope| {
                 for (session.db.symbol_table.getScopeMembers(h_mod_scope)) |m_idx| {
                     const unwrapped_m = resolveLiveCanonicalSymbol(session, m_idx);
-                    if (m_idx == validated.target_sym_idx or unwrapped_m == validated.target_sym_idx) continue;
+                    if (isColocatedRenameTargetSymbol(colocated_syms, m_idx) or
+                        isColocatedRenameTargetSymbol(colocated_syms, unwrapped_m))
+                    {
+                        continue;
+                    }
                     const m_sym = session.db.symbol_table.getSymbol(m_idx).*;
                     if (m_sym.namespace == target_sym.namespace and std.mem.eql(u8, m_sym.name_text, new_name)) {
                         return true;
@@ -15036,7 +16735,7 @@ fn hasRenameCollisionOrShadowingHazard(
                 var entry_params: std.ArrayListUnmanaged(SymbolIndex) = .empty;
                 try collectEntryLiveScopeParamSymbols(session, scratch_alloc, entry, &entry_params);
                 for (entry_params.items) |param_idx| {
-                    if (param_idx == validated.target_sym_idx) continue;
+                    if (isColocatedRenameTargetSymbol(colocated_syms, param_idx)) continue;
                     const param_sym = session.db.symbol_table.getSymbol(param_idx).*;
                     if (param_sym.namespace == target_sym.namespace and
                         std.mem.eql(u8, param_sym.name_text, new_name))
@@ -15045,10 +16744,10 @@ fn hasRenameCollisionOrShadowingHazard(
                     }
                 }
 
-                if (entry.kind != .mod_decl and entry.kind != .use_decl and entry.kind != .ffi_extern_block) {
+                if (entry.kind != .file_cfg_decl and entry.kind != .use_decl and entry.kind != .ffi_extern_block) {
                     if (try session.db.getDefSideTables(entry.def_id)) |entry_side_tables| {
                         for (entry_side_tables.node_symbols) |recorded_idx| {
-                            if (recorded_idx.isNone() or recorded_idx == validated.target_sym_idx) continue;
+                            if (recorded_idx.isNone() or isColocatedRenameTargetSymbol(colocated_syms, recorded_idx)) continue;
                             if (recorded_idx.asInt() >= session.db.symbol_table.countSymbols()) continue;
                             const loc_sym = session.db.symbol_table.getSymbol(recorded_idx).*;
                             const is_inner_local = switch (loc_sym.kind) {
@@ -15070,7 +16769,7 @@ fn hasRenameCollisionOrShadowingHazard(
                         while (entry_interp_it.next()) |interp_ptr| {
                             for (interp_ptr.holes) |hole| {
                                 for (hole.tokens) |htok| {
-                                    if (htok.symbol_index.isNone() or htok.symbol_index == validated.target_sym_idx) {
+                                    if (htok.symbol_index.isNone() or isColocatedRenameTargetSymbol(colocated_syms, htok.symbol_index)) {
                                         continue;
                                     }
                                     if (htok.symbol_index.asInt() >= session.db.symbol_table.countSymbols()) continue;
@@ -15132,6 +16831,22 @@ fn handlePrepareRenameRequest(
     const fid = try resolveDocumentFileId(session, arena_alloc, raw_uri);
     if (fid.isNone()) return writeNullResultFrame(session, out_writer, rpc_id);
 
+    if (!isReadOnlyNonWorkspaceFile(session, fid)) {
+        if (try resolveControlLabelAtCursor(session, arena_alloc, fid, pos)) |ctrl_lbl| {
+            const lbl_range = spanToLspRange(session, fid, ctrl_lbl.cursor_ident_span);
+            session.outbound_buf.clearRetainingCapacity();
+            const body_writer = &session.outbound_buf.writer;
+            try body_writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+            try writeJsonRpcId(body_writer, rpc_id);
+            try body_writer.writeAll(",\"result\":{\"range\":");
+            try writeLspRangeJson(body_writer, lbl_range);
+            try body_writer.writeAll(",\"placeholder\":");
+            try writeJsonString(body_writer, ctrl_lbl.label_name);
+            try body_writer.writeAll("}}");
+            return flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
+        }
+    }
+
     const validated = (try validateRenamableSymbolAtCursor(session, fid, pos)) orelse {
         return writeNullResultFrame(session, out_writer, rpc_id);
     };
@@ -15158,7 +16873,63 @@ fn isRenameEditBefore(_: void, lhs_edit: RenamePlanEdit, rhs_edit: RenamePlanEdi
     return lhs_edit.end_byte < rhs_edit.end_byte;
 }
 
-/// Handles `textDocument/rename`: enforces `PackageId.root`, `DR-03` casing, shorthand expansion & shadowing hygiene.
+/// Validates that `clean_label` is a canonical `DR-03` `snake_case` identifier for `^label` renaming (`ADR-32A`).
+fn isValidControlLabelRenameIdentifier(clean_label: []const u8) bool {
+    if (clean_label.len == 0 or NON_RENAMABLE_IDENT_SET.has(clean_label)) return false;
+    if (!std.ascii.isAlphabetic(clean_label[0]) and clean_label[0] != '_') return false;
+    for (clean_label[1..]) |ch_b| {
+        if (!std.ascii.isAlphanumeric(ch_b) and ch_b != '_') return false;
+    }
+    const cls = lexer.classifyIdentifierOrKeyword(clean_label);
+    return cls.kind == .ident and cls.is_canonical and !symbol_resolver.BUILTIN_TYPE_AND_GROUP_MAP.has(clean_label);
+}
+
+/// Returns `true` when renaming `ctrl_lbl` to `new_label` would shadow an enclosing or nested `^label` in the same callable (`E0456`).
+fn hasControlLabelShadowingCollision(
+    src: []const u8,
+    file_id: FileId,
+    parsed_art: *const query_db.ParsedCstArtifact,
+    ctrl_lbl: ResolvedControlLabel,
+    new_label: []const u8,
+) bool {
+    const target_span = computeCstSubtreeByteSpan(
+        file_id,
+        &parsed_art.token_buffer,
+        &parsed_art.cst_arena,
+        ctrl_lbl.target_control_cst,
+    ) orelse return false;
+
+    var cur = ctrl_lbl.callable_cst_start + 1;
+    while (cur < ctrl_lbl.callable_cst_end) {
+        const sub_id = CstNodeIndex.fromInt(@intCast(cur));
+        const sub_rec = parsed_art.cst_arena.getNode(sub_id);
+        const sub_end = @min(cur + @max(@as(usize, sub_rec.subtree_size), 1), ctrl_lbl.callable_cst_end);
+        if (isControlLabelCallableBoundaryCst(sub_rec.kind)) {
+            cur = sub_end;
+            continue;
+        }
+        if (sub_id != ctrl_lbl.target_control_cst and
+            (sub_rec.kind == .for_stmt or sub_rec.kind == .while_stmt or
+                sub_rec.kind == .loop_expr or sub_rec.kind == .match_expr))
+        {
+            const hdr = extractControlHeaderLabelIdentTok(&parsed_art.token_buffer, &parsed_art.cst_arena, cur, sub_end);
+            if (!hdr.label_ident_tok.isNone()) {
+                const cand_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, hdr.label_ident_tok);
+                if (std.mem.eql(u8, cand_lex, new_label)) {
+                    if (computeCstSubtreeByteSpan(file_id, &parsed_art.token_buffer, &parsed_art.cst_arena, sub_id)) |sp| {
+                        const is_enclosing = (sp.start_byte <= target_span.start_byte and target_span.end_byte <= sp.end_byte);
+                        const is_nested = (target_span.start_byte <= sp.start_byte and sp.end_byte <= target_span.end_byte);
+                        if (is_enclosing or is_nested) return true;
+                    }
+                }
+            }
+        }
+        cur += 1;
+    }
+    return false;
+}
+
+/// Handles `textDocument/rename`: enforces `PackageId.root`, `DR-03` casing, `^label` hygiene, shorthand expansion & shadowing hygiene.
 fn handleRenameRequest(
     session: *LspSession,
     arena_alloc: std.mem.Allocator,
@@ -15183,6 +16954,75 @@ fn handleRenameRequest(
             LSP_REQUEST_FAILED,
             "document is read-only or not mounted in workspace",
         );
+    }
+
+    // [0] Symmetric `^label` rename (`F2` updates identifier spans strictly after `^` at declaration and jumps):
+    if (try resolveControlLabelAtCursor(session, arena_alloc, fid, pos)) |ctrl_lbl| {
+        const clean_lbl = if (std.mem.startsWith(u8, new_name, "^")) new_name[1..] else new_name;
+        if (!isValidControlLabelRenameIdentifier(clean_lbl)) {
+            return sendJsonRpcError(
+                session,
+                out_writer,
+                rpc_id,
+                JSONRPC_INVALID_PARAMS,
+                "invalid CoreX control label identifier (`snake_case` required)",
+            );
+        }
+        if (std.mem.eql(u8, clean_lbl, ctrl_lbl.label_name)) {
+            session.outbound_buf.clearRetainingCapacity();
+            const body_writer = &session.outbound_buf.writer;
+            try body_writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+            try writeJsonRpcId(body_writer, rpc_id);
+            try body_writer.writeAll(",\"result\":{\"changes\":{}}}");
+            return flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
+        }
+        const live_src = getLiveDocumentSource(session, fid) orelse "";
+        const parsed_art = try session.db.parseCst(fid);
+        if (hasControlLabelShadowingCollision(live_src, fid, parsed_art, ctrl_lbl, clean_lbl)) {
+            return sendJsonRpcError(
+                session,
+                out_writer,
+                rpc_id,
+                LSP_REQUEST_FAILED,
+                "control label rename rejected due to enclosing or nested `^label` shadowing (E0456)",
+            );
+        }
+        var lbl_edits: std.ArrayListUnmanaged(RenamePlanEdit) = .empty;
+        for (ctrl_lbl.all_ident_spans) |sp| {
+            try lbl_edits.append(arena_alloc, .{
+                .file_id = fid,
+                .start_byte = sp.start_byte,
+                .end_byte = sp.end_byte,
+                .replacement = clean_lbl,
+            });
+        }
+        std.mem.sort(RenamePlanEdit, lbl_edits.items, {}, isRenameEditBefore);
+        const doc_uri = try resolveOutboundUri(session, arena_alloc, fid);
+        session.outbound_buf.clearRetainingCapacity();
+        const body_writer = &session.outbound_buf.writer;
+        try body_writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+        try writeJsonRpcId(body_writer, rpc_id);
+        try body_writer.writeAll(",\"result\":{\"changes\":{");
+        try writeJsonString(body_writer, doc_uri);
+        try body_writer.writeAll(":[");
+        var prev_end: u32 = 0;
+        var has_prev_lbl = false;
+        var emitted_lbl: usize = 0;
+        for (lbl_edits.items) |ed| {
+            if (has_prev_lbl and ed.start_byte < prev_end) continue;
+            if (emitted_lbl > 0) try body_writer.writeByte(',');
+            const ed_range = spanToLspRange(session, fid, Span.init(fid, ed.start_byte, ed.end_byte));
+            try body_writer.writeAll("{\"range\":");
+            try writeLspRangeJson(body_writer, ed_range);
+            try body_writer.writeAll(",\"newText\":");
+            try writeJsonString(body_writer, ed.replacement);
+            try body_writer.writeByte('}');
+            prev_end = ed.end_byte;
+            has_prev_lbl = true;
+            emitted_lbl += 1;
+        }
+        try body_writer.writeAll("]}}}");
+        return flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
     }
 
     const validated = (try validateRenamableSymbolAtCursor(session, fid, pos)) orelse {
@@ -15220,20 +17060,35 @@ fn handleRenameRequest(
         else => false,
     };
 
-    // Collect all occurrences across `PackageId.root` (both open `.low` and unopened `.medium` `.cx` files!):
-    var hits: std.ArrayListUnmanaged(ReferenceHit) = .empty;
-    if (is_local or validated.is_explicit_local_alias) {
-        try collectSymbolOccurrencesInFile(
+    var colocated_syms: std.ArrayListUnmanaged(SymbolIndex) = .empty;
+    if (validated.is_explicit_local_alias) {
+        try colocated_syms.append(arena_alloc, validated.target_sym_idx);
+    } else {
+        try collectColocatedImplSiblingSymbols(
             session,
             arena_alloc,
-            fid,
             validated.target_sym_idx,
-            validated.is_explicit_local_alias,
-            true,
-            if (is_local) validated.enclosing_def_id else .NONE,
-            MAX_REFERENCES * 4,
-            &hits,
+            validated.enclosing_def_id,
+            &colocated_syms,
         );
+    }
+
+    // Collect all occurrences across `PackageId.root` (deduplicating co-located multi-target `impl` spans):
+    var hits: std.ArrayListUnmanaged(ReferenceHit) = .empty;
+    if (is_local or validated.is_explicit_local_alias) {
+        for (colocated_syms.items) |sib_sym| {
+            try collectSymbolOccurrencesInFile(
+                session,
+                arena_alloc,
+                fid,
+                sib_sym,
+                validated.is_explicit_local_alias,
+                true,
+                if (is_local) validated.enclosing_def_id else .NONE,
+                MAX_REFERENCES * 4,
+                &hits,
+            );
+        }
     } else {
         const decl_fid = target_sym.decl_span.file_id;
         for (session.mounted_files.items) |cand_fid| {
@@ -15243,22 +17098,24 @@ fn handleRenameRequest(
             if (cand_fid != decl_fid and std.mem.indexOf(u8, cand_src, validated.old_name) == null) {
                 continue;
             }
-            try collectSymbolOccurrencesInFile(
-                session,
-                arena_alloc,
-                cand_fid,
-                validated.target_sym_idx,
-                false,
-                true,
-                .NONE,
-                MAX_REFERENCES * 4,
-                &hits,
-            );
+            for (colocated_syms.items) |sib_sym| {
+                try collectSymbolOccurrencesInFile(
+                    session,
+                    arena_alloc,
+                    cand_fid,
+                    sib_sym,
+                    false,
+                    true,
+                    .NONE,
+                    MAX_REFERENCES * 4,
+                    &hits,
+                );
+            }
         }
     }
 
     // Verify `E0408` sibling collisions and upward/downward lexical shadowing hazards BEFORE emitting edits:
-    if (try hasRenameCollisionOrShadowingHazard(session, validated, new_name, hits.items)) {
+    if (try hasRenameCollisionOrShadowingHazard(session, validated, colocated_syms.items, new_name, hits.items)) {
         return sendJsonRpcError(
             session,
             out_writer,
@@ -15317,6 +17174,230 @@ fn handleRenameRequest(
     std.mem.sort(RenamePlanEdit, planned_edits.items, {}, isRenameEditBefore);
 
     // Emit `WorkspaceEdit.changes` grouped by client URI, deduplicating identical spans:
+    session.outbound_buf.clearRetainingCapacity();
+    const body_writer = &session.outbound_buf.writer;
+    try body_writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+    try writeJsonRpcId(body_writer, rpc_id);
+    try body_writer.writeAll(",\"result\":{\"changes\":{");
+
+    var edit_idx: usize = 0;
+    var file_group_count: usize = 0;
+    while (edit_idx < planned_edits.items.len) {
+        const group_fid = planned_edits.items[edit_idx].file_id;
+        const group_uri = try resolveOutboundUri(session, arena_alloc, group_fid);
+        if (file_group_count > 0) try body_writer.writeByte(',');
+        try writeJsonString(body_writer, group_uri);
+        try body_writer.writeAll(":[");
+
+        var item_in_file: usize = 0;
+        var prev_end_byte: u32 = 0;
+        var has_prev = false;
+        while (edit_idx < planned_edits.items.len and planned_edits.items[edit_idx].file_id == group_fid) : (edit_idx += 1) {
+            const ed = planned_edits.items[edit_idx];
+            if (has_prev and ed.start_byte < prev_end_byte) continue;
+            const ed_range = spanToLspRange(session, group_fid, Span.init(group_fid, ed.start_byte, ed.end_byte));
+            if (item_in_file > 0) try body_writer.writeByte(',');
+            try body_writer.writeAll("{\"range\":");
+            try writeLspRangeJson(body_writer, ed_range);
+            try body_writer.writeAll(",\"newText\":");
+            try writeJsonString(body_writer, ed.replacement);
+            try body_writer.writeByte('}');
+            prev_end_byte = ed.end_byte;
+            has_prev = true;
+            item_in_file += 1;
+        }
+        try body_writer.writeByte(']');
+        file_group_count += 1;
+    }
+
+    try body_writer.writeAll("}}}");
+    try flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
+}
+
+/// Resolves the normalized `.cx` target path referenced by an intra-package `HeaderUseSpecView` (`null` for external packages).
+fn resolveHeaderUseIntraPkgTargetPath(
+    session: *const LspSession,
+    arena_alloc: std.mem.Allocator,
+    caller_fid: FileId,
+    caller_path: []const u8,
+    caller_src: []const u8,
+    token_buffer: *const TokenBuffer,
+    hdr_view: *const symbol_resolver.HeaderUseSpecView,
+) !?[]const u8 {
+    if (session.db.symbol_table.lookupUseItemTargetFile(caller_fid, hdr_view.use_item_cst)) |mounted_fid| {
+        if (session.db.symbol_table.getFilePackageId(mounted_fid) == session.db.symbol_table.getFilePackageId(caller_fid)) {
+            const p_str = session.db.file_paths.get(mounted_fid.asInt()) orelse session.vfs.getFilePath(mounted_fid);
+            if (p_str.len > 0) return p_str;
+        }
+    }
+
+    const seg_tokens = hdr_view.asSegmentTokens();
+    if (seg_tokens.len == 0) return null;
+    const caller_dir: []const u8 = if (std.mem.lastIndexOfScalar(u8, caller_path, '/')) |sl| caller_path[0..sl] else "";
+    const src_root = inferSourceRootForPath(session, caller_fid, caller_path);
+
+    switch (hdr_view.kind) {
+        .relative_current, .relative_parent => {
+            var base_dir = caller_dir;
+            if (hdr_view.kind == .relative_parent) {
+                var hops: u8 = hdr_view.up_hops;
+                while (hops > 0) : (hops -= 1) {
+                    if (std.mem.lastIndexOfScalar(u8, base_dir, '/')) |p_sl| {
+                        base_dir = base_dir[0..p_sl];
+                    } else {
+                        base_dir = "";
+                    }
+                }
+            }
+            var joined = std.Io.Writer.Allocating.init(arena_alloc);
+            if (base_dir.len > 0) try joined.writer.writeAll(base_dir);
+            for (seg_tokens, 0..) |seg_tok, i| {
+                if (base_dir.len > 0 or i > 0) try joined.writer.writeByte('/');
+                try joined.writer.writeAll(symbol_resolver.extractTokenSlice(caller_src, token_buffer, seg_tok));
+            }
+            try joined.writer.writeAll(".cx");
+            return joined.written();
+        },
+        .rooted_path => {
+            if (src_root.len == 0) return null;
+            const head_lex = symbol_resolver.extractTokenSlice(caller_src, token_buffer, seg_tokens[0]);
+            const caller_pkg = session.db.symbol_table.getFilePackageId(caller_fid);
+            const is_own_pkg = std.mem.eql(u8, head_lex, "pkg") or blk_own: {
+                if (session.db.package_names.get(caller_pkg)) |own_s| {
+                    break :blk_own std.mem.eql(u8, head_lex, session.db.interner.get(own_s));
+                }
+                break :blk_own false;
+            };
+            if (!is_own_pkg) return null;
+            if (seg_tokens.len == 1) {
+                return try std.fmt.allocPrint(arena_alloc, "{s}/lib.cx", .{src_root});
+            }
+            var joined = std.Io.Writer.Allocating.init(arena_alloc);
+            try joined.writer.writeAll(src_root);
+            for (seg_tokens[1..]) |seg_tok| {
+                try joined.writer.writeByte('/');
+                try joined.writer.writeAll(symbol_resolver.extractTokenSlice(caller_src, token_buffer, seg_tok));
+            }
+            try joined.writer.writeAll(".cx");
+            return joined.written();
+        },
+        else => return null,
+    }
+}
+
+/// Handles `workspace/willRenameFiles`: updates `/` module specifiers across workspace `.cx` files on file rename/move (`DR-30` `ADR-30D`).
+fn handleWillRenameFilesRequest(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    params: JsonValue,
+    out_writer: *std.Io.Writer,
+    rpc_id: JsonRpcId,
+) !void {
+    const files_val = params.getField("files") orelse JsonValue{ .null_val = {} };
+    if (files_val != .array_val or files_val.array_val.len == 0) {
+        session.outbound_buf.clearRetainingCapacity();
+        const body_writer = &session.outbound_buf.writer;
+        try body_writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+        try writeJsonRpcId(body_writer, rpc_id);
+        try body_writer.writeAll(",\"result\":{\"changes\":{}}}");
+        return flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
+    }
+
+    var renamed_path_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    const rename_limit = @min(files_val.array_val.len, 256);
+    for (files_val.array_val[0..rename_limit]) |file_item| {
+        const old_uri = file_item.getStringField("oldUri") orelse continue;
+        const new_uri = file_item.getStringField("newUri") orelse continue;
+        if (old_uri.len == 0 or old_uri.len > MAX_LSP_URI_BYTES or
+            new_uri.len == 0 or new_uri.len > MAX_LSP_URI_BYTES)
+        {
+            continue;
+        }
+        const old_norm = decodeFileUriToNormalizedPath(arena_alloc, old_uri) catch continue;
+        const new_norm = decodeFileUriToNormalizedPath(arena_alloc, new_uri) catch continue;
+        if (!std.mem.endsWith(u8, old_norm, ".cx") or !std.mem.endsWith(u8, new_norm, ".cx")) continue;
+        if (std.mem.eql(u8, old_norm, new_norm)) continue;
+        try renamed_path_map.put(arena_alloc, old_norm, new_norm);
+    }
+
+    if (renamed_path_map.count() == 0) {
+        session.outbound_buf.clearRetainingCapacity();
+        const body_writer = &session.outbound_buf.writer;
+        try body_writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+        try writeJsonRpcId(body_writer, rpc_id);
+        try body_writer.writeAll(",\"result\":{\"changes\":{}}}");
+        return flushOutboundJsonFrame(out_writer, session.outbound_buf.written());
+    }
+
+    var planned_edits: std.ArrayListUnmanaged(RenamePlanEdit) = .empty;
+    for (session.mounted_files.items) |caller_fid| {
+        try session.db.unwindIfCanceled();
+        if (isReadOnlyNonWorkspaceFile(session, caller_fid)) continue;
+        const caller_path = session.db.file_paths.get(caller_fid.asInt()) orelse session.vfs.getFilePath(caller_fid);
+        if (!std.mem.endsWith(u8, caller_path, ".cx")) continue;
+        const caller_src = getLiveDocumentSource(session, caller_fid) orelse continue;
+
+        const effective_caller_path = renamed_path_map.get(caller_path) orelse caller_path;
+        const old_caller_dir = std.fs.path.dirname(caller_path) orelse "";
+        const new_caller_dir = std.fs.path.dirname(effective_caller_path) orelse "";
+        const did_caller_dir_change = !std.mem.eql(u8, old_caller_dir, new_caller_dir);
+
+        if (!did_caller_dir_change and std.mem.indexOf(u8, caller_src, "use ") == null) continue;
+
+        _ = session.db.parseCst(caller_fid) catch continue;
+        _ = session.db.resolveSignatures(caller_fid) catch {};
+        const entries = (session.db.extractItemTree(caller_fid) catch continue).entries;
+        const parsed_art = session.db.parsed_artifacts.getPtr(caller_fid.asInt()) orelse continue;
+
+        for (entries) |entry| {
+            if (entry.kind != .use_decl or entry.cst_node.isNone()) continue;
+            var hdr_view = symbol_resolver.extractHeaderUseSpecView(
+                caller_src,
+                caller_fid,
+                &parsed_art.token_buffer,
+                &parsed_art.cst_arena,
+                entry.cst_node,
+            ) orelse continue;
+            if (hdr_view.is_legacy_use_tree) continue;
+
+            const old_target_path = (try resolveHeaderUseIntraPkgTargetPath(
+                session,
+                arena_alloc,
+                caller_fid,
+                caller_path,
+                caller_src,
+                &parsed_art.token_buffer,
+                &hdr_view,
+            )) orelse continue;
+
+            const moved_target_opt = renamed_path_map.get(old_target_path);
+            const is_rel_spec = (hdr_view.kind == .relative_current or hdr_view.kind == .relative_parent);
+            if (moved_target_opt == null and !(did_caller_dir_change and is_rel_spec)) continue;
+
+            const effective_target_path = moved_target_opt orelse old_target_path;
+            const new_spec = (try computeCanonicalIntraPkgModuleSpec(
+                session,
+                arena_alloc,
+                caller_fid,
+                effective_caller_path,
+                effective_target_path,
+            )) orelse continue;
+
+            const sp_start = @min(@as(usize, hdr_view.spec_span.start_byte), caller_src.len);
+            const sp_end = @min(@max(@as(usize, hdr_view.spec_span.end_byte), sp_start), caller_src.len);
+            if (std.mem.eql(u8, caller_src[sp_start..sp_end], new_spec)) continue;
+
+            try planned_edits.append(arena_alloc, .{
+                .file_id = caller_fid,
+                .start_byte = hdr_view.spec_span.start_byte,
+                .end_byte = hdr_view.spec_span.end_byte,
+                .replacement = new_spec,
+            });
+        }
+    }
+
+    std.mem.sort(RenamePlanEdit, planned_edits.items, {}, isRenameEditBefore);
+
     session.outbound_buf.clearRetainingCapacity();
     const body_writer = &session.outbound_buf.writer;
     try body_writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
@@ -15555,6 +17636,7 @@ fn dispatchSingleJsonMessage(
         .range_formatting => handleFormattingRequest(session, arena_alloc, params, true, out_writer, rpc_id),
         .prepare_rename => handlePrepareRenameRequest(session, arena_alloc, params, out_writer, rpc_id),
         .rename => handleRenameRequest(session, arena_alloc, params, out_writer, rpc_id),
+        .will_rename_files => handleWillRenameFilesRequest(session, arena_alloc, params, out_writer, rpc_id),
     };
 
     dispatch_res catch |err| switch (err) {
@@ -15993,9 +18075,9 @@ test "test_lsp_framing_json_security_caps_surrogates_uri_codec_and_lifecycle" {
         defer allocator.free(win_pct);
         try std.testing.expectEqualStrings("d:/my proj/lib.cx", win_pct);
 
-        const cxtree_uri = try decodeFileUriToNormalizedPath(allocator, "file:///cx/http@1.2.0/src/root.cx");
+        const cxtree_uri = try decodeFileUriToNormalizedPath(allocator, "file:///cx/http@1.2.0/src/lib.cx");
         defer allocator.free(cxtree_uri);
-        try std.testing.expectEqualStrings("/cx/http@1.2.0/src/root.cx", cxtree_uri);
+        try std.testing.expectEqualStrings("/cx/http@1.2.0/src/lib.cx", cxtree_uri);
     }
 
     // [2] Surrogate-pair decoding (`\uD800\uDF48` -> `\u{10348}`), lone-surrogate rejection & depth cap:
@@ -16090,7 +18172,7 @@ test "test_lsp_utf8_vs_utf16_did_change_and_multi_change_coalescing" {
             &inbound,
             "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{" ++
                 "\"uri\":\"file:///D%3A/virt/enc.cx\",\"languageId\":\"corex\",\"version\":1," ++
-                "\"text\":\"pub fn check() -> i32 {\\n    let _label = \\\"𐍈\\\"; let val = 10;\\n    1000 + val * 2\\n}\\n\"}}}",
+                "\"text\":\"pub fn check(): i32 {\\n    let _label = \\\"𐍈\\\"; let val = 10;\\n    1000 + val * 2\\n}\\n\"}}}",
         );
 
         // Replace `10` with `42` on line 1 (`"    let _label = \"𐍈\"; let val = "` = 35 UTF-8 cols vs 33 UTF-16 cols):
@@ -16233,14 +18315,14 @@ test "test_lsp_hover_dr17_bullets_doc_trivia_and_dot_completion" {
     const sample_cx =
         "pub const PREV_ITEM: i32 = 1; /| trailing comment on previous item\n" ++
         "/| Computes doubled coordinate sum.\n" ++
-        "pub fn sum_point(pt: Point) -> i32 {\n" ++
+        "pub fn sum_point(pt: Point): i32 {\n" ++
         "    return pt.x_val + pt.y_val;\n" ++
         "}\n" ++
         "pub struct Point {\n" ++
         "    pub x_val: i32,\n" ++
         "    pub y_val: i32,\n" ++
         "}\n" ++
-        "pub fn complete_me(pt: Point) -> i32 {\n" ++
+        "pub fn complete_me(pt: Point): i32 {\n" ++
         "    return pt.\n" ++
         "}\n";
 
@@ -16320,7 +18402,7 @@ test "test_lsp_shorthand_init_and_se15_pattern_rename_plus_dr03_and_collision_hy
         "    pub x: i32,\n" ++
         "    pub y: i32,\n" ++
         "}\n" ++
-        "pub fn build_and_unpack(val: i32) -> i32 {\n" ++
+        "pub fn build_and_unpack(val: i32): i32 {\n" ++
         "    let x = val;\n" ++
         "    let pt = Point { x, y: 2 };\n" ++
         "    let Point { var x, y: other_y } = pt;\n" ++
@@ -16481,7 +18563,7 @@ test "test_lsp_redteam_257_overlay_lru_eviction_formatting_and_did_change" {
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
         const guard_fid = FileId.fromInt(1);
-        _ = try db.setInput(guard_fid, "   pub fn guard_fn() -> i32 { 1 }\n", .low);
+        _ = try db.setInput(guard_fid, "   pub fn guard_fn(): i32 { 1 }\n", .low);
         const parsed_art = try db.parseCst(guard_fid);
         var fmt_res = try fmt_engine.formatTokensAndCst(
             allocator,
@@ -16509,14 +18591,14 @@ test "test_lsp_redteam_257_overlay_lru_eviction_formatting_and_did_change" {
         &inbound,
         "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{" ++
             "\"uri\":\"file:///virt/evict_0.cx\",\"languageId\":\"corex\",\"version\":1," ++
-            "\"text\":\"   pub fn   first_fn ( ) -> i32 { 7 }\\n\"}}}",
+            "\"text\":\"   pub fn   first_fn ( ): i32 { 7 }\\n\"}}}",
     );
     try appendTestLspFrame(
         allocator,
         &inbound,
         "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{" ++
             "\"uri\":\"file:///virt/evict_1.cx\",\"languageId\":\"corex\",\"version\":1," ++
-            "\"text\":\"pub fn second_fn(seed: i32) -> i32 {\\n    seed + 7\\n}\\n\"}}}",
+            "\"text\":\"pub fn second_fn(seed: i32): i32 {\\n    seed + 7\\n}\\n\"}}}",
     );
 
     var file_idx: usize = 2;
@@ -16525,7 +18607,7 @@ test "test_lsp_redteam_257_overlay_lru_eviction_formatting_and_did_change" {
             allocator,
             "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{" ++
                 "\"uri\":\"file:///virt/evict_{d}.cx\",\"languageId\":\"corex\",\"version\":1," ++
-                "\"text\":\"pub fn pad_{d}() -> i32 {{ return 0; }}\\n\"}}}}}}",
+                "\"text\":\"pub fn pad_{d}(): i32 {{ return 0; }}\\n\"}}}}}}",
             .{ file_idx, file_idx },
         );
         defer allocator.free(extra_open);
@@ -16574,7 +18656,7 @@ test "test_lsp_redteam_257_overlay_lru_eviction_formatting_and_did_change" {
     const frames = try extractTestOutboundPayloads(allocator, out_alloc.written());
     defer allocator.free(frames);
     try std.testing.expect(frames.len >= 5);
-    try std.testing.expect(std.mem.indexOf(u8, frames[1], "pub fn first_fn() -> i32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[1], "pub fn first_fn(): i32") != null);
     try std.testing.expect(std.mem.indexOf(u8, frames[2], "\"items\":[]") != null);
     // `evict_1.cx` after splicing `"99"` is already canonically formatted (`"result":[]`):
     try std.testing.expect(std.mem.indexOf(u8, frames[3], "\"result\":[]") != null);
@@ -16594,31 +18676,38 @@ test "test_lsp_redteam_early_cutoff_shrunk_fn_stale_cst_references_rename_hover"
             "\"general\":{\"positionEncodings\":[\"utf-8\"]},\"textDocument\":{\"diagnostic\":{}}}}}",
     );
 
+    const sub_ns_src =
+        "pub fn target_op(): i32 {\n" ++
+        "    return 5;\n" ++
+        "}\n";
+    var open_sub_buf = std.Io.Writer.Allocating.init(allocator);
+    defer open_sub_buf.deinit();
+    try open_sub_buf.writer.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":" ++
+            "{\"uri\":\"file:///virt/sub_ns.cx\",\"languageId\":\"corex\",\"version\":1,\"text\":",
+    );
+    try writeJsonString(&open_sub_buf.writer, sub_ns_src);
+    try open_sub_buf.writer.writeAll("}}}");
+    try appendTestLspFrame(allocator, &inbound, open_sub_buf.written());
+
     const cutoff_src =
-        "pub fn shrink_me() -> i32 {\n" ++
+        "use ./sub_ns.{target_op as op_alias};\n" ++
+        "pub fn shrink_me(): i32 {\n" ++
         "    let alpha = 10;\n" ++
         "    let beta = 20;\n" ++
         "    let gamma = 30;\n" ++
         "    let delta = 40;\n" ++
         "    return alpha + beta + gamma + delta;\n" ++
         "}\n" ++
-        "pub mod sub_ns {\n" ++
-        "    pub fn target_op() -> i32 {\n" ++
-        "        return 5;\n" ++
-        "    }\n" ++
-        "}\n" ++
-        "use sub_ns.{target_op as op_alias};\n" ++
         "/| Doc on trailing struct after shrink.\n" ++
         "pub struct AfterStruct {\n" ++
         "    pub val: i32,\n" ++
         "}\n" ++
-        "pub mod inline_after {\n" ++
-        "    pub fn call_it() -> i32 {\n" ++
-        "        return 1;\n" ++
-        "    }\n" ++
+        "pub fn call_it(): i32 {\n" ++
+        "    return 1;\n" ++
         "}\n" ++
-        "pub fn use_site() -> i32 {\n" ++
-        "    return op_alias();\n" ++
+        "pub fn use_site(): i32 {\n" ++
+        "    return op_alias() + call_it();\n" ++
         "}\n";
 
     var open_buf = std.Io.Writer.Allocating.init(allocator);
@@ -16636,42 +18725,42 @@ test "test_lsp_redteam_early_cutoff_shrunk_fn_stale_cst_references_rename_hover"
         allocator,
         &inbound,
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/references\",\"params\":{" ++
-            "\"textDocument\":{\"uri\":\"file:///virt/cutoff.cx\"}," ++
-            "\"position\":{\"line\":8,\"character\":11},\"context\":{\"includeDeclaration\":true}}}",
+            "\"textDocument\":{\"uri\":\"file:///virt/sub_ns.cx\"}," ++
+            "\"position\":{\"line\":0,\"character\":7},\"context\":{\"includeDeclaration\":true}}}",
     );
 
-    // Shrink `shrink_me` body (`lines 1..6` -> `"    return 1;\n"`), triggering body-only Early Cutoff:
+    // Shrink `shrink_me` body (`lines 2..7` -> `"    return 1;\n"`), triggering body-only Early Cutoff:
     try appendTestLspFrame(
         allocator,
         &inbound,
         "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{" ++
             "\"textDocument\":{\"uri\":\"file:///virt/cutoff.cx\",\"version\":2}," ++
-            "\"contentChanges\":[{\"range\":{\"start\":{\"line\":1,\"character\":0}," ++
-            "\"end\":{\"line\":6,\"character\":0}},\"text\":\"    return 1;\\n\"}]}}",
+            "\"contentChanges\":[{\"range\":{\"start\":{\"line\":2,\"character\":0}," ++
+            "\"end\":{\"line\":7,\"character\":0}},\"text\":\"    return 1;\\n\"}]}}",
     );
 
-    // [1] `references` on `target_op` (now line 4, col 11) must locate `use sub_ns.{target_op as op_alias}` on line 8:
+    // [1] `references` on `target_op` in `sub_ns.cx` must locate `use ./sub_ns.{target_op as op_alias}` on line 0:
     try appendTestLspFrame(
         allocator,
         &inbound,
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/references\",\"params\":{" ++
-            "\"textDocument\":{\"uri\":\"file:///virt/cutoff.cx\"}," ++
-            "\"position\":{\"line\":4,\"character\":11},\"context\":{\"includeDeclaration\":true}}}",
+            "\"textDocument\":{\"uri\":\"file:///virt/sub_ns.cx\"}," ++
+            "\"position\":{\"line\":0,\"character\":7},\"context\":{\"includeDeclaration\":true}}}",
     );
-    // [2] `hover` on `AfterStruct` (now line 10, col 11) must extract doc comment via live `ItemTree`:
+    // [2] `hover` on `AfterStruct` (now line 5, col 11) must extract doc comment via live `ItemTree`:
     try appendTestLspFrame(
         allocator,
         &inbound,
         "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/hover\",\"params\":{" ++
-            "\"textDocument\":{\"uri\":\"file:///virt/cutoff.cx\"},\"position\":{\"line\":10,\"character\":11}}}",
+            "\"textDocument\":{\"uri\":\"file:///virt/cutoff.cx\"},\"position\":{\"line\":5,\"character\":11}}}",
     );
-    // [3] `rename` on inline `mod inline_after` (now line 13, col 8) must resolve live `ItemTree` AST node:
+    // [3] `rename` on `call_it` (now line 8, col 7) must resolve live `ItemTree` AST node after shrink:
     try appendTestLspFrame(
         allocator,
         &inbound,
         "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/rename\",\"params\":{" ++
             "\"textDocument\":{\"uri\":\"file:///virt/cutoff.cx\"}," ++
-            "\"position\":{\"line\":13,\"character\":8},\"newName\":\"renamed_inline\"}}",
+            "\"position\":{\"line\":8,\"character\":7},\"newName\":\"renamed_inline\"}}",
     );
     try appendTestLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\",\"params\":null}");
     try appendTestLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
@@ -16686,7 +18775,7 @@ test "test_lsp_redteam_early_cutoff_shrunk_fn_stale_cst_references_rename_hover"
     const frames = try extractTestOutboundPayloads(allocator, out_alloc.written());
     defer allocator.free(frames);
     try std.testing.expect(frames.len >= 6);
-    try std.testing.expect(std.mem.indexOf(u8, frames[2], "\"line\":8,\"character\":12") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[2], "\"line\":0,\"character\":14") != null);
     try std.testing.expect(std.mem.indexOf(u8, frames[3], "Doc on trailing struct after shrink.") != null);
     try std.testing.expect(std.mem.indexOf(u8, frames[4], "\"newText\":\"renamed_inline\"") != null);
 }
@@ -16701,7 +18790,7 @@ test "test_lsp_redteam_readonly_pkg_guards_and_non_empty_code_action_edits" {
     session.state = .initialized;
 
     // Mount a `.std_core` file (`Durability.high`) and an external `PackageId >= 2` `.cxtree` file:
-    const std_text = "   pub fn std_fn(flag: bool) -> bool { return !flag; }\n";
+    const std_text = "   pub fn std_fn(flag: bool): bool { return !flag; }\n";
     const std_fid = try session.vfs.setEditorOverlay(io, "/cx/std/ro_core.cx", std_text, .std_core, false);
     _ = try session.db.setInput(std_fid, std_text, .high);
     try session.db.setFilePackageId(std_fid, .std_core);
@@ -16709,7 +18798,7 @@ test "test_lsp_redteam_readonly_pkg_guards_and_non_empty_code_action_edits" {
     try session.recordMountedFile(std_fid);
 
     const ext_pkg = PackageId.fromInt(2);
-    const dep_text = "   pub fn dep_fn(flag: bool) -> bool { return !flag; }\n";
+    const dep_text = "   pub fn dep_fn(flag: bool): bool { return !flag; }\n";
     const dep_fid = try session.vfs.setEditorOverlay(io, "/cx/dep@1.0.0/src/lib.cx", dep_text, ext_pkg, false);
     _ = try session.db.setInput(dep_fid, dep_text, .medium);
     try session.db.setFilePackageId(dep_fid, ext_pkg);
@@ -16717,7 +18806,7 @@ test "test_lsp_redteam_readonly_pkg_guards_and_non_empty_code_action_edits" {
     try session.recordMountedFile(dep_fid);
 
     // Mount a `.root` workspace file and attach a synthetic diagnostic whose fix targets ONLY `dep_fid`:
-    const ws_text = "pub fn ws_fn() -> i32 {\n    return 1;\n}\n";
+    const ws_text = "pub fn ws_fn(): i32 {\n    return 1;\n}\n";
     const ws_fid = try session.vfs.setEditorOverlay(io, "d:/proj/ws_main.cx", ws_text, .root, true);
     try session.open_doc_versions.put(allocator, ws_fid.asInt(), 1);
     _ = try session.db.setInput(ws_fid, ws_text, .low);
@@ -16812,14 +18901,30 @@ test "test_lsp_redteam_dr22_slice_ptr_methods_and_soa_private_field_visibility" 
             "\"general\":{\"positionEncodings\":[\"utf-8\"]},\"textDocument\":{\"diagnostic\":{}}}}}",
     );
 
+    const model_src =
+        "@soa\n" ++
+        "pub struct Particle {\n" ++
+        "    pub pub_pos: f32,\n" ++
+        "    secret_mass: f32,\n" ++
+        "}\n";
+    var open_model_buf = std.Io.Writer.Allocating.init(allocator);
+    defer open_model_buf.deinit();
+    try open_model_buf.writer.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":" ++
+            "{\"uri\":\"file:///virt/model.cx\",\"languageId\":\"corex\",\"version\":1,\"text\":",
+    );
+    try writeJsonString(&open_model_buf.writer, model_src);
+    try open_model_buf.writer.writeAll("}}}");
+    try appendTestLspFrame(allocator, &inbound, open_model_buf.written());
+
     const comp_src =
-        "pub mod model {\n" ++
-        "    @soa\n" ++
-        "    pub struct Particle {\n" ++
-        "        pub pub_pos: f32,\n" ++
-        "        secret_mass: f32,\n" ++
-        "    }\n" ++
-        "}\n" ++
+        "use ./model;\n" ++
+        "// line 1\n" ++
+        "// line 2\n" ++
+        "// line 3\n" ++
+        "// line 4\n" ++
+        "// line 5\n" ++
+        "// line 6\n" ++
         "pub fn comp_shared_slice(shared_sl: &[i32]) {\n" ++
         "    shared_sl.\n" ++
         "}\n" ++
@@ -16829,7 +18934,7 @@ test "test_lsp_redteam_dr22_slice_ptr_methods_and_soa_private_field_visibility" 
         "pub fn comp_str(text_val: str) {\n" ++
         "    text_val.\n" ++
         "}\n" ++
-        "pub fn comp_soa(soa_pts: #soa [model.Particle]) {\n" ++
+        "pub fn comp_soa(soa_pts: &@soa [model.Particle]) {\n" ++
         "    soa_pts.\n" ++
         "}\n" ++
         "pub fn comp_immut_arr() {\n" ++
@@ -16886,36 +18991,36 @@ test "test_lsp_redteam_dr22_slice_ptr_methods_and_soa_private_field_visibility" 
 
     // `shared_sl: &[i32]` (`frames[1]`); Method `len` + `as_ptr`, no `as_mut_ptr`, no retired `ptr`:
     try std.testing.expect(
-        std.mem.indexOf(u8, frames[1], "{\"label\":\"len\",\"kind\":2,\"detail\":\"fn(&self) -> usize\"}") != null,
+        std.mem.indexOf(u8, frames[1], "{\"label\":\"len\",\"kind\":2,\"detail\":\"fn(&self): usize\"}") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, frames[1], "{\"label\":\"as_ptr\",\"kind\":2,\"detail\":\"fn(&self) -> *i32\"}") != null,
+        std.mem.indexOf(u8, frames[1], "{\"label\":\"as_ptr\",\"kind\":2,\"detail\":\"fn(&self): *i32\"}") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, frames[1], "\"label\":\"as_mut_ptr\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, frames[1], "\"label\":\"ptr\"") == null);
 
     // `mut_sl: &mut [i32]` (`frames[2]`); Method `len` + `as_ptr` + `as_mut_ptr`, no retired `ptr`:
     try std.testing.expect(
-        std.mem.indexOf(u8, frames[2], "{\"label\":\"as_ptr\",\"kind\":2,\"detail\":\"fn(&self) -> *i32\"}") != null,
+        std.mem.indexOf(u8, frames[2], "{\"label\":\"as_ptr\",\"kind\":2,\"detail\":\"fn(&self): *i32\"}") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, frames[2], "{\"label\":\"as_mut_ptr\",\"kind\":2,\"detail\":\"fn(&mut self) -> *mut i32\"}") != null,
+        std.mem.indexOf(u8, frames[2], "{\"label\":\"as_mut_ptr\",\"kind\":2,\"detail\":\"fn(&mut self): *mut i32\"}") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, frames[2], "\"label\":\"ptr\"") == null);
 
     // `text_val: str` (`frames[3]`); Method `len` + `as_ptr` (`*u8`), no `as_mut_ptr`, no retired `ptr`:
     try std.testing.expect(
-        std.mem.indexOf(u8, frames[3], "{\"label\":\"len\",\"kind\":2,\"detail\":\"fn(&self) -> usize\"}") != null,
+        std.mem.indexOf(u8, frames[3], "{\"label\":\"len\",\"kind\":2,\"detail\":\"fn(&self): usize\"}") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, frames[3], "{\"label\":\"as_ptr\",\"kind\":2,\"detail\":\"fn(&self) -> *u8\"}") != null,
+        std.mem.indexOf(u8, frames[3], "{\"label\":\"as_ptr\",\"kind\":2,\"detail\":\"fn(&self): *u8\"}") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, frames[3], "\"label\":\"as_mut_ptr\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, frames[3], "\"label\":\"ptr\"") == null);
 
-    // `soa_pts: #soa [model.Particle]` (`frames[4]`); `len` (`kind: 2`), `pub_pos` (`[f32]`), no private `secret_mass`:
+    // `soa_pts: &@soa [model.Particle]` (`frames[4]`); `len` (`kind: 2`), `pub_pos` (`[f32]`), no private `secret_mass`:
     try std.testing.expect(
-        std.mem.indexOf(u8, frames[4], "{\"label\":\"len\",\"kind\":2,\"detail\":\"fn(&self) -> usize\"}") != null,
+        std.mem.indexOf(u8, frames[4], "{\"label\":\"len\",\"kind\":2,\"detail\":\"fn(&self): usize\"}") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, frames[4], "\"label\":\"pub_pos\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, frames[4], "\"label\":\"secret_mass\"") == null);
@@ -16944,13 +19049,13 @@ test "test_lsp_redteam_rename_deleted_local_and_shifted_fn_shadowing_hazard" {
     );
 
     const hazard_v1 =
-        "pub fn pad_fn() -> i32 {\n" ++
+        "pub fn pad_fn(): i32 {\n" ++
         "    return 1;\n" ++
         "}\n" ++
-        "pub fn helper_fn() -> i32 {\n" ++
+        "pub fn helper_fn(): i32 {\n" ++
         "    return 9;\n" ++
         "}\n" ++
-        "pub fn work_fn(taken_param: i32) -> i32 {\n" ++
+        "pub fn work_fn(taken_param: i32): i32 {\n" ++
         "    let ghost_local = 10;\n" ++
         "    let keep_local = 20;\n" ++
         "    let stay_shadow = 30;\n" ++
@@ -16977,13 +19082,13 @@ test "test_lsp_redteam_rename_deleted_local_and_shifted_fn_shadowing_hazard" {
 
     // Delete `ghost_local` from `work_fn`:
     const hazard_v2 =
-        "pub fn pad_fn() -> i32 {\n" ++
+        "pub fn pad_fn(): i32 {\n" ++
         "    return 1;\n" ++
         "}\n" ++
-        "pub fn helper_fn() -> i32 {\n" ++
+        "pub fn helper_fn(): i32 {\n" ++
         "    return 9;\n" ++
         "}\n" ++
-        "pub fn work_fn(taken_param: i32) -> i32 {\n" ++
+        "pub fn work_fn(taken_param: i32): i32 {\n" ++
         "    let keep_local = 20;\n" ++
         "    let stay_shadow = 30;\n" ++
         "    return helper_fn() + keep_local + taken_param;\n" ++
@@ -17084,11 +19189,11 @@ test "test_lsp_redteam_collect_file_diagnostics_hashmap_rehash_no_uaf" {
 
     var src_buf = std.Io.Writer.Allocating.init(allocator);
     defer src_buf.deinit();
-    try src_buf.writer.writeAll("pub fn fn_0(flag: bool) -> bool {\n    let unused_0 = 1;\n    return !flag;\n}\n");
+    try src_buf.writer.writeAll("pub fn fn_0(flag: bool): bool {\n    let unused_0 = 1;\n    return !flag;\n}\n");
     var item_idx: usize = 1;
     while (item_idx < 16) : (item_idx += 1) {
         try src_buf.writer.print(
-            "pub fn fn_{d}() -> i32 {{\n    let unused_{d} = {d};\n    return {d};\n}}\n",
+            "pub fn fn_{d}(): i32 {{\n    let unused_{d} = {d};\n    return {d};\n}}\n",
             .{ item_idx, item_idx, item_idx, item_idx },
         );
     }
@@ -17167,7 +19272,7 @@ test "test_lsp_hover_attrs_variants_semantic_tokens_inlay_and_internal_rename" {
         "    Pending,\n" ++
         "}\n" ++
         "@inline @no_alloc @no_panic\n" ++
-        "pub fn check_poll(state: &Poll[u32], opt: u32?, ptr: *mut u32) -> bool {\n" ++
+        "pub fn check_poll(state: &Poll[u32], opt: u32?, ptr: *mut u32): bool {\n" ++
         "    let (prev_val, is_swapped) = unsafe { @atomic_cmpxchg(ptr, 0_u32, 1_u32, 4_u8, 4_u8) };\n" ++
         "    _ = prev_val;\n" ++
         "    _ = is_swapped;\n" ++
@@ -17181,7 +19286,7 @@ test "test_lsp_hover_attrs_variants_semantic_tokens_inlay_and_internal_rename" {
         "        .Pending => false,\n" ++
         "    };\n" ++
         "}\n" ++
-        "pub fn unannotated_helper(val: u32) -> u32 {\n" ++
+        "pub fn unannotated_helper(val: u32): u32 {\n" ++
         "    return val;\n" ++
         "}\n";
 
@@ -17355,27 +19460,27 @@ test "test_lsp_module_hover_file_docstring_and_coalesced_trivia_isolation" {
 
     const root_src =
         "/# Core Root Module Header (`core`)\n" ++
-        "/| One-liner summary on `pub mod async;` in `root.cx`.\n" ++
-        "pub mod async;\n" ++
-        "/| One-liner summary on `pub mod bare;` in `root.cx`.\n" ++
-        "pub mod bare;\n";
+        "/| One-liner summary on `pub use ./async;` in `lib.cx`.\n" ++
+        "pub use ./async;\n" ++
+        "/| One-liner summary on `pub use ./bare;` in `lib.cx`.\n" ++
+        "pub use ./bare;\n";
 
     const client_src =
-        "use cx.async;\n" ++
-        "pub fn check_poll(state: cx.async.Poll[u32]) -> bool {\n" ++
+        "use cx/async;\n" ++
+        "pub fn check_poll(state: cx.async.Poll[u32]): bool {\n" ++
         "    return match state {\n" ++
         "        .Ready(_) => true,\n" ++
         "        .Pending => false,\n" ++
         "    };\n" ++
         "}\n";
 
-    const root_fid = try session.vfs.setEditorOverlay(io, "d:/corex/core/root.cx", root_src, .std_core, true);
+    const root_fid = try session.vfs.setEditorOverlay(io, "d:/corex/core/lib.cx", root_src, .std_core, true);
     const async_fid = try session.vfs.setEditorOverlay(io, "d:/corex/core/async.cx", async_src, .std_core, true);
     const bare_fid = try session.vfs.setEditorOverlay(io, "d:/corex/core/bare.cx", bare_src, .std_core, true);
     const client_fid = try session.vfs.setEditorOverlay(io, "d:/corex/src/app.cx", client_src, .root, true);
 
     for ([_]struct { fid: FileId, path: []const u8, src: []const u8, pkg: PackageId }{
-        .{ .fid = root_fid, .path = "d:/corex/core/root.cx", .src = root_src, .pkg = .std_core },
+        .{ .fid = root_fid, .path = "d:/corex/core/lib.cx", .src = root_src, .pkg = .std_core },
         .{ .fid = async_fid, .path = "d:/corex/core/async.cx", .src = async_src, .pkg = .std_core },
         .{ .fid = bare_fid, .path = "d:/corex/core/bare.cx", .src = bare_src, .pkg = .std_core },
         .{ .fid = client_fid, .path = "d:/corex/src/app.cx", .src = client_src, .pkg = .root },
@@ -17384,29 +19489,39 @@ test "test_lsp_module_hover_file_docstring_and_coalesced_trivia_isolation" {
         _ = try session.db.setInput(entry.fid, entry.src, .low);
         try session.db.setFilePackageId(entry.fid, entry.pkg);
         try session.db.setFilePath(entry.fid, entry.path);
+        if (entry.pkg == .std_core) {
+            try session.db.symbol_table.markCoreKernelFile(entry.fid);
+        }
         try session.open_doc_versions.put(allocator, entry.fid.asInt(), 1);
         try session.recordMountedFile(entry.fid);
     }
+    session.stdlib_repo_prefix = try allocator.dupe(u8, "d:/corex/");
     try session.db.bindExternalModule(root_fid, "async", async_fid);
     try session.db.bindExternalModule(root_fid, "bare", bare_fid);
     try session.db.registerRootModule("core", root_fid);
     try session.db.registerRootModule("cx", root_fid);
+    try session.db.discoverAndMountReachableUseGraph(&.{ root_fid, client_fid }, .{
+        .io = io,
+        .vfs_map = &session.vfs,
+        .stdlib_repo_prefix = session.stdlib_repo_prefix,
+        .default_durability = .low,
+    });
     _ = try session.db.resolveSignatures(root_fid);
 
     const requests = [_][]const u8{
-        // [0] Hover `async` on `pub mod async;` in `core/root.cx` (line 2, col 9):
+        // [0] Hover `async` on `pub use ./async;` in `core/lib.cx` (line 2, col 11):
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":{" ++
-            "\"textDocument\":{\"uri\":\"file:///d:/corex/core/root.cx\"},\"position\":{\"line\":2,\"character\":9}}}",
-        // [1] Hover `bare` on `pub mod bare;` in `core/root.cx` (line 4, col 9) -> file has no `//!`, so zero docs:
+            "\"textDocument\":{\"uri\":\"file:///d:/corex/core/lib.cx\"},\"position\":{\"line\":2,\"character\":11}}}",
+        // [1] Hover `bare` on `pub use ./bare;` in `core/lib.cx` (line 4, col 11) -> file has no `/#`, so zero docs:
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{" ++
-            "\"textDocument\":{\"uri\":\"file:///d:/corex/core/root.cx\"},\"position\":{\"line\":4,\"character\":9}}}",
-        // [2] Hover `async` on `use cx.async;` in `src/app.cx` (line 0, col 9):
+            "\"textDocument\":{\"uri\":\"file:///d:/corex/core/lib.cx\"},\"position\":{\"line\":4,\"character\":11}}}",
+        // [2] Hover `async` on `use cx/async;` in `src/app.cx` (line 0, col 9):
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{" ++
             "\"textDocument\":{\"uri\":\"file:///d:/corex/src/app.cx\"},\"position\":{\"line\":0,\"character\":9}}}",
         // [3] Hover `async` in `cx.async.Poll[u32]` in `src/app.cx` (line 1, col 29):
         "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/hover\",\"params\":{" ++
             "\"textDocument\":{\"uri\":\"file:///d:/corex/src/app.cx\"},\"position\":{\"line\":1,\"character\":29}}}",
-        // [4] Hover `Poll` in `core/async.cx` (line 11, col 10) -> only `Poll`'s `///`, zero `//!` or `// ----`:
+        // [4] Hover `Poll` in `core/async.cx` (line 11, col 10) -> only `Poll`'s `/|`, zero `/#` or `// ----`:
         "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/hover\",\"params\":{" ++
             "\"textDocument\":{\"uri\":\"file:///d:/corex/core/async.cx\"},\"position\":{\"line\":11,\"character\":10}}}",
     };
@@ -17483,15 +19598,15 @@ test "test_lsp_dr24_fmt_string_holes_doc_prefixes_and_repr_hover" {
         "    pub x_val: i32,\n" ++
         "    pub y_val: i32,\n" ++
         "}\n" ++
-        "pub fn pad_top() -> i32 {\n" ++
+        "pub fn pad_top(): i32 {\n" ++
         "    return 1;\n" ++
         "}\n" ++
         "/| Formats pair summary.\n" ++
-        "pub fn describe_pair(pt: Pair, scale: i32) -> str {\n" ++
+        "pub fn describe_pair(pt: Pair, scale: i32): str {\n" ++
         "    let total = pt.x_val * scale;\n" ++
         "    return f\"pair({total=}, {pt.x_val:04})\";\n" ++
         "}\n" ++
-        "pub fn dot_in_hole(pt: Pair) -> str {\n" ++
+        "pub fn dot_in_hole(pt: Pair): str {\n" ++
         "    return f\"val={pt.}\";\n" ++
         "}\n";
 
@@ -17645,4 +19760,212 @@ test "test_lsp_dr24_fmt_string_holes_doc_prefixes_and_repr_hover" {
     try std.testing.expect(std.mem.indexOf(u8, frames[11], "\"label\":\"link_name\"") == null);
     // Semantic tokens (`frames[12]`) are non-empty:
     try std.testing.expect(std.mem.indexOf(u8, frames[12], "\"data\":[0,0,2,15,256") != null);
+}
+
+test "test_lsp_phase114a_triggers_auto_import_will_rename_labels_and_multi_impl" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var inbound: std.ArrayListUnmanaged(u8) = .empty;
+    defer inbound.deinit(allocator);
+
+    try appendTestLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{" ++
+            "\"general\":{\"positionEncodings\":[\"utf-8\"]},\"textDocument\":{\"diagnostic\":{}}}}}",
+    );
+
+    // [A] Mount workspace siblings (`math_ext.cx` + jailed `net/internal/secret.cx` + inactive `@cfg` `wasi_only.cx`):
+    const math_ext_src =
+        "pub struct Vec2 {\n" ++
+        "    pub x: f32,\n" ++
+        "    pub y: f32,\n" ++
+        "}\n" ++
+        "pub fn make_vec2(x: f32, y: f32): Vec2 => Vec2 { x, y };\n";
+    const jailed_src =
+        "pub struct SecretKey {\n" ++
+        "    pub raw: u64,\n" ++
+        "}\n";
+    const inactive_cfg_src =
+        "@cfg(target.os == .Wasi);\n\n" ++
+        "/| WASI-only helper retained losslessly in IDE.\n" ++
+        "pub fn wasi_clock(): u64 => 42_u64;\n";
+    const main_src =
+        "/# App Entrypoint\n\n" ++
+        "@cfg(target.ptr_width == 64);\n\n" ++
+        "use ./math_ext.make_vec2;\n\n" ++
+        "pub struct Alpha { pub v: i32 }\n" ++
+        "pub struct Beta { pub v: i32 }\n\n" ++
+        "impl Alpha | Beta {\n" ++
+        "    pub fn shared_bump(&self): i32 {\n" ++
+        "        return self.v + 1;\n" ++
+        "    }\n" ++
+        "}\n\n" ++
+        "pub fn run_app(a: Alpha, b: Beta, opt: i32?): i32 {\n" ++
+        "    var sum = a.shared_bump() + b.shared_bump();\n" ++
+        "    _ = make_vec2(1.0, 2.0);\n" ++
+        "    ^outer for idx in 0..4 {\n" ++
+        "        match opt {\n" ++
+        "            val := .Some(inner) where inner > idx => {\n" ++
+        "                _ = val;\n" ++
+        "                sum += inner;\n" ++
+        "                break ^outer;\n" ++
+        "            }\n" ++
+        "            _ => continue ^outer,\n" ++
+        "        }\n" ++
+        "    }\n" ++
+        "    return sum;\n" ++
+        "}\n" ++
+        "pub fn complete_slots(): Vec {\n" ++
+        "    use ./\n" ++
+        "    ^loop_target loop {\n" ++
+        "        break ^\n" ++
+        "    }\n" ++
+        "}\n";
+
+    for ([_]struct { uri: []const u8, text: []const u8 }{
+        .{ .uri = "file:///d:/ws/src/math_ext.cx", .text = math_ext_src },
+        .{ .uri = "file:///d:/ws/src/net/internal/secret.cx", .text = jailed_src },
+        .{ .uri = "file:///d:/ws/src/wasi_only.cx", .text = inactive_cfg_src },
+        .{ .uri = "file:///d:/ws/src/main.cx", .text = main_src },
+    }) |doc| {
+        var open_doc = std.Io.Writer.Allocating.init(allocator);
+        defer open_doc.deinit();
+        try open_doc.writer.writeAll(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":",
+        );
+        try writeJsonString(&open_doc.writer, doc.uri);
+        try open_doc.writer.writeAll(",\"languageId\":\"corex\",\"version\":1,\"text\":");
+        try writeJsonString(&open_doc.writer, doc.text);
+        try open_doc.writer.writeAll("}}}");
+        try appendTestLspFrame(allocator, &inbound, open_doc.written());
+    }
+
+    // [1] Hover on inactive `@cfg(target.os == .Wasi);` file (`wasi_clock` at line 3, col 8):
+    try appendTestLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{" ++
+            "\"textDocument\":{\"uri\":\"file:///d:/ws/src/wasi_only.cx\"},\"position\":{\"line\":3,\"character\":8}}}",
+    );
+    // [2] Multi-target `impl Alpha | Beta`: hover on `self` inside `shared_bump` (line 11, col 16) -> `Self ∈ {Alpha, Beta}`:
+    try appendTestLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{" ++
+            "\"textDocument\":{\"uri\":\"file:///d:/ws/src/main.cx\"},\"position\":{\"line\":11,\"character\":16}}}",
+    );
+    // [3] Multi-target `impl Alpha | Beta`: `rename` `shared_bump` -> `step_once` (updates decl + `a.` + `b.` with 0 duplicate edits):
+    try appendTestLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/rename\",\"params\":{" ++
+            "\"textDocument\":{\"uri\":\"file:///d:/ws/src/main.cx\"},\"position\":{\"line\":10,\"character\":12},\"newName\":\"step_once\"}}",
+    );
+    // [4] Symmetric `^outer` `prepareRename` on `^` (line 23, col 22) -> returns identifier range `23..28` (`outer`) & `rename` -> `search`:
+    try appendTestLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/prepareRename\",\"params\":{" ++
+            "\"textDocument\":{\"uri\":\"file:///d:/ws/src/main.cx\"},\"position\":{\"line\":23,\"character\":22}}}",
+    );
+    try appendTestLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/rename\",\"params\":{" ++
+            "\"textDocument\":{\"uri\":\"file:///d:/ws/src/main.cx\"},\"position\":{\"line\":23,\"character\":22},\"newName\":\"search\"}}",
+    );
+    // [5] `where` guard binding `inner` hover inside `where inner > idx` (line 20, col 39):
+    try appendTestLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/hover\",\"params\":{" ++
+            "\"textDocument\":{\"uri\":\"file:///d:/ws/src/main.cx\"},\"position\":{\"line\":20,\"character\":39}}}",
+    );
+    // [6] `:` TypeHole + Auto-Import completion on `pub fn complete_slots(): Vec` (line 30, col 28):
+    try appendTestLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/completion\",\"params\":{" ++
+            "\"textDocument\":{\"uri\":\"file:///d:/ws/src/main.cx\"},\"position\":{\"line\":30,\"character\":28}}}",
+    );
+    // [7] `/` VFS module path completion on `use ./` (line 31, col 10 -> offers `math_ext`, hides jailed `secret`):
+    try appendTestLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/completion\",\"params\":{" ++
+            "\"textDocument\":{\"uri\":\"file:///d:/ws/src/main.cx\"},\"position\":{\"line\":31,\"character\":10}}}",
+    );
+    // [8] `^` control-label completion on `break ^` (line 33, col 15 -> offers `loop_target`):
+    try appendTestLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/completion\",\"params\":{" ++
+            "\"textDocument\":{\"uri\":\"file:///d:/ws/src/main.cx\"},\"position\":{\"line\":33,\"character\":15}}}",
+    );
+    // [9] `workspace/willRenameFiles` renaming `src/math_ext.cx` -> `src/geom/vec2.cx`:
+    try appendTestLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"workspace/willRenameFiles\",\"params\":{\"files\":[{" ++
+            "\"oldUri\":\"file:///d:/ws/src/math_ext.cx\",\"newUri\":\"file:///d:/ws/src/geom/vec2.cx\"}]}}",
+    );
+    try appendTestLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"shutdown\",\"params\":null}");
+    try appendTestLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var fixed_reader = std.Io.Reader.fixed(inbound.items);
+    var out_alloc = std.Io.Writer.Allocating.init(allocator);
+    defer out_alloc.deinit();
+
+    const exit_code = try runServerStream(allocator, io, null, &fixed_reader, &out_alloc.writer, null, .{});
+    try std.testing.expectEqual(@as(u8, 0), exit_code);
+
+    const frames = try extractTestOutboundPayloads(allocator, out_alloc.written());
+    defer allocator.free(frames);
+    try std.testing.expect(frames.len >= 12);
+
+    // `initialize` (`frames[0]`) advertises `[".","@",":","/","^"]` and `willRename`:
+    try std.testing.expect(
+        std.mem.indexOf(u8, frames[0], "\"triggerCharacters\":[\".\",\"@\",\":\",\"/\",\"^\"]") != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, frames[0], "\"willRename\"") != null);
+
+    // Inactive `@cfg` file hover (`frames[1]`) succeeds with `: u64` signature:
+    try std.testing.expect(std.mem.indexOf(u8, frames[1], "pub fn wasi_clock(): u64") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[1], "WASI-only helper") != null);
+
+    // Multi-target `impl` hover (`frames[2]`) & deduplicated 3-site rename (`frames[3]`):
+    try std.testing.expect(std.mem.indexOf(u8, frames[2], "Self ∈ {Alpha, Beta}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[3], "\"newText\":\"step_once\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[3], "\"line\":10,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[3], "\"line\":16,") != null);
+
+    // `^outer` `prepareRename` (`frames[4]`) returns identifier range after `^` (`character: 23..28`) & `rename` (`frames[5]`):
+    try std.testing.expect(std.mem.indexOf(u8, frames[4], "\"placeholder\":\"outer\"") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, frames[4], "\"start\":{\"line\":23,\"character\":23},\"end\":{\"line\":23,\"character\":28}") != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, frames[5], "\"newText\":\"search\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[5], "\"line\":18,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[5], "\"line\":25,") != null);
+
+    // `where` guard binding `inner` hover (`frames[6]`):
+    try std.testing.expect(std.mem.indexOf(u8, frames[6], "let inner: i32") != null);
+
+    // `:` TypeHole + Auto-Import `Vec2` (`frames[7]`) emits `additionalTextEdits` with `use ./math_ext.Vec2;` and hides jailed `SecretKey`:
+    try std.testing.expect(std.mem.indexOf(u8, frames[7], "\"label\":\"Vec2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[7], "additionalTextEdits") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[7], "use ./math_ext.Vec2;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[7], "SecretKey") == null);
+
+    // `/` VFS module completion (`frames[8]`) offers `math_ext` and hides jailed `secret`:
+    try std.testing.expect(std.mem.indexOf(u8, frames[8], "\"label\":\"math_ext\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[8], "\"label\":\"secret\"") == null);
+
+    // `^` control-label completion (`frames[9]`) offers `loop_target`:
+    try std.testing.expect(std.mem.indexOf(u8, frames[9], "\"label\":\"loop_target\"") != null);
+
+    // `workspace/willRenameFiles` (`frames[10]`) updates `./math_ext` -> `./geom/vec2` in `main.cx`:
+    try std.testing.expect(std.mem.indexOf(u8, frames[10], "\"newText\":\"./geom/vec2\"") != null);
 }

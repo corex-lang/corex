@@ -1,9 +1,10 @@
 //! Phase 11.3 (`STD-04`) Language Server Protocol (`LSP 3.17`) End-to-End Verification Suite
 //!
-//! Exercises `corex.lsp_server.LspSession` across all four Phase 11.3 standard library modules
-//! (`stdlib/cx/cli.cx`, `stdlib/cx/serde.cx`, `stdlib/cx/test.cx`, and `stdlib/cx/bench.cx`) plus a
-//! multi-file consumer workspace using `@cli_command`, `@arg`, `@flag`, `@serde`, `@derive(Serialize,
-//! Deserialize, Arbitrary)`, `@no_fuzz_instrument`, `@black_box`, `test`, `async test`, and `bench`.
+//! Exercises `corex.lsp_server.LspSession` across the Phase 11.3 / Phase 11.4a standard library modules
+//! (`stdlib/cx/cli.cx`, `stdlib/cx/serde.cx`, `stdlib/cx/serde/{json,toml}.cx`, `stdlib/cx/test.cx`,
+//! `stdlib/cx/test/sim.cx`, and `stdlib/cx/bench.cx`) plus a multi-file consumer workspace using
+//! `@cli_command`, `@arg`, `@flag`, `@serde`, `@derive(Serialize, Deserialize, Arbitrary)`,
+//! `@no_fuzz_instrument`, `@black_box`, `test`, `async test`, and `bench`.
 //!
 //! All workspace fixtures execute inside isolated `.zig-cache/tmp/phase11_std04_lsp_*` directories
 //! under `std.testing.allocator` with zero memory leaks and zero host-state side effects.
@@ -430,18 +431,18 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         "/# STD-04 LSP Verification Workspace Root\n" ++
         "/#\n" ++
         "/# Mounts the `STD-04` verification module `app`.\n\n" ++
-        "/| End-to-end `STD-04` consumer module exercising `cx.{cli, serde, test, bench}`.\n" ++
-        "pub mod app;\n";
-    try writeWorkspaceFile(allocator, io, ws_dir, "src/root.cx", ws_root_cx);
+        "/| End-to-end `STD-04` consumer module exercising `cx/{cli, serde, test, bench}`.\n" ++
+        "pub use ./app;\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/lib.cx", ws_root_cx);
 
     const app_cx =
         "/# Phase 11.3 STD-04 End-to-End IDE Verification Fixture\n" ++
         "/#\n" ++
         "/# Exercises `@cli_command`, `@flag`, `@arg`, `@serde`, `@derive(Serialize, Deserialize, Arbitrary)`,\n" ++
         "/# `@no_fuzz_instrument`, `@black_box`, `test`, `async test`, and `bench` under `corex lsp`.\n\n" ++
-        "use cx.cli;\n" ++
-        "use cx.mem.Arena;\n" ++
-        "use cx.serde;\n\n" ++
+        "use cx/cli;\n" ++
+        "use cx/mem.Arena;\n" ++
+        "use cx/serde;\n\n" ++
         "// ---------------------------------------- TYPES ----------------------------------------\n" ++
         "/| Declarative CLI options parsed in zero heap allocations.\n" ++
         "@cli_command(name: \"std04-probe\", version: \"0.1.0\", about: \"STD-04 LSP probe\")\n" ++
@@ -467,13 +468,13 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         "}\n\n" ++
         "// -------------------------------------- INTERNALS --------------------------------------\n" ++
         "/| Scales `base_limit` when verbose tracing is active.\n" ++
-        "fn scale_retry_limit(base_limit: u32, is_verbose: bool, /) -> u32 {\n" ++
+        "fn scale_retry_limit(base_limit: u32, is_verbose: bool, /): u32 {\n" ++
         "    if is_verbose => base_limit +| 2_u32 else base_limit\n" ++
         "}\n\n" ++
         "// ------------------------------------- PUBLIC API --------------------------------------\n" ++
         "/| Parses CLI tokens and guards result via `@black_box` without SanCov instrumentation.\n" ++
         "@no_fuzz_instrument @no_alloc\n" ++
-        "pub fn parse_probe_cli(raw_args: &[str], /) -> AppCli!cli.CliError {\n" ++
+        "pub fn parse_probe_cli(raw_args: &[str], /): AppCli!cli.CliError {\n" ++
         "    let parsed_cli = cx.cli.parse_from_slice[AppCli](raw_args)?;\n" ++
         "    .Ok(@black_box(parsed_cli))\n" ++
         "}\n\n" ++
@@ -485,7 +486,7 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         "    samples_ns: &mut [f64],\n" ++
         "    is_verbose: bool,\n" ++
         "    /,\n" ++
-        ") -> u32!serde.SerdeError {\n" ++
+        "): u32!serde.SerdeError {\n" ++
         "    let decoded_dto = cx.serde.json.from_str[AppPayload](&mut arena.*, json_src)?;\n" ++
         "    let parsed_cst = cx.serde.toml.parse_cst(&mut arena.*, toml_src)?;\n" ++
         "    var editor = cx.serde.toml.TomlEditor.new(&mut arena.*, &parsed_cst);\n" ++
@@ -514,7 +515,7 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         "    let effective_limit = scale_retry_limit(sample_inp.retry_limit, false);\n" ++
         "    assert(effective_limit >= sample_inp.retry_limit);\n" ++
         "}\n\n" ++
-        "async test \"std04 async yield probe\" -> unit!i32 {\n" ++
+        "async test \"std04 async yield probe\": unit!i32 {\n" ++
         "    cx.async.yield_now().await;\n" ++
         "    .Ok({})\n" ++
         "}\n\n" ++
@@ -530,6 +531,13 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
     defer allocator.free(app_path);
     const app_uri = try resolvePathToFileUri(allocator, io, app_path);
     defer allocator.free(app_uri);
+
+    const serde_json_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/serde/json.cx");
+    defer allocator.free(serde_json_uri);
+    const serde_toml_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/serde/toml.cx");
+    defer allocator.free(serde_toml_uri);
+    const test_sim_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/test/sim.cx");
+    defer allocator.free(test_sim_uri);
 
     const std04_paths = [_][]const u8{
         "stdlib/cx/cli.cx",
@@ -621,31 +629,8 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         try std.testing.expect(std.mem.indexOf(u8, frame_json, "-32603") == null);
     }
 
-    // Confirm `core/root.cx` and all 20 `stdlib/cx/*.cx` modules are mounted inside `session`:
-    const expected_mounted_std = [_][]const u8{
-        "core/root.cx",
-        "stdlib/cx/mod.cx",
-        "stdlib/cx/mem.cx",
-        "stdlib/cx/math.cx",
-        "stdlib/cx/col.cx",
-        "stdlib/cx/str.cx",
-        "stdlib/cx/io.cx",
-        "stdlib/cx/path.cx",
-        "stdlib/cx/time.cx",
-        "stdlib/cx/env.cx",
-        "stdlib/cx/fs.cx",
-        "stdlib/cx/process.cx",
-        "stdlib/cx/async.cx",
-        "stdlib/cx/crypto.cx",
-        "stdlib/cx/http.cx",
-        "stdlib/cx/net.cx",
-        "stdlib/cx/sync.cx",
-        "stdlib/cx/bench.cx",
-        "stdlib/cx/cli.cx",
-        "stdlib/cx/serde.cx",
-        "stdlib/cx/test.cx",
-    };
-    for (expected_mounted_std) |std_rel_path| {
+    // Confirm all `53` canonical `core/` and `stdlib/cx/` modules are mounted inside `session`:
+    for (corex.query_db.STD_CORE_CANONICAL_MODULES) |std_rel_path| {
         const std_fid = try session.vfs.resolveOrCreatePath(io, std_rel_path, .std_core);
         try std.testing.expect(session.mounted_file_set.contains(std_fid.asInt()));
     }
@@ -742,9 +727,9 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         expected_uri: []const u8,
     }{
         .{ .position = parse_from_slice_pos, .expected_uri = std04_uris[0] },
-        .{ .position = json_from_str_pos, .expected_uri = std04_uris[1] },
-        .{ .position = toml_editor_pos, .expected_uri = std04_uris[1] },
-        .{ .position = run_with_seed_pos, .expected_uri = std04_uris[2] },
+        .{ .position = json_from_str_pos, .expected_uri = serde_json_uri },
+        .{ .position = toml_editor_pos, .expected_uri = serde_toml_uri },
+        .{ .position = run_with_seed_pos, .expected_uri = test_sim_uri },
         .{ .position = compute_mad_pos, .expected_uri = std04_uris[3] },
     };
     for (def_specs, 0..) |def_spec, i| {
@@ -821,8 +806,8 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         try appendLspFrame(allocator, &turn_2, ren_json);
     }
 
-    const mod_cx_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/mod.cx");
-    defer allocator.free(mod_cx_uri);
+    const lib_cx_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/lib.cx");
+    defer allocator.free(lib_cx_uri);
     const schema_and_derive_probes = [_]struct {
         /// Zero-based cursor coordinate inside `src/app.cx`.
         position: LineChar,
@@ -854,7 +839,7 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         .{
             .position = locateOffset(app_cx, "Default, Serialize, Deserialize, Arbitrary)", 1),
             .expected_hover = "pub trait Default",
-            .expected_def_uri = mod_cx_uri,
+            .expected_def_uri = lib_cx_uri,
         },
         .{
             .position = locateOffset(app_cx, "Serialize, Deserialize, Arbitrary)\npub struct AppPayload", 2),
@@ -902,7 +887,7 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
     // Assert `hover` signatures, `/|` docstrings, and `DR-17` inferred contract/stack footers across all 8 targets:
     const h_cli = findFrameByIdFragment(out_2.frames, "\"id\":20").?;
     try std.testing.expect(
-        std.mem.indexOf(u8, h_cli, "pub fn parse_from_slice[T](raw_args: &[str], /) -> T!CliError") != null,
+        std.mem.indexOf(u8, h_cli, "pub fn parse_from_slice[T](raw_args: &[str], /): T!CliError") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, h_cli, "Zero-allocation single-pass") != null);
     try std.testing.expect(std.mem.indexOf(u8, h_cli, "**caps:**") != null);
@@ -922,7 +907,7 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
 
     const h_sim = findFrameByIdFragment(out_2.frames, "\"id\":23").?;
     try std.testing.expect(
-        std.mem.indexOf(u8, h_sim, "pub fn run_with_seed(cfg: SimConfig, body: || -> unit, /) -> u64!SimViolation") != null,
+        std.mem.indexOf(u8, h_sim, "pub fn run_with_seed(cfg: SimConfig, body: ||, /): u64!SimViolation") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, h_sim, "SimWorld") != null);
 
@@ -932,7 +917,7 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
     try std.testing.expect(std.mem.indexOf(u8, h_mad, "BenchStats") != null);
 
     const h_black_box = findFrameByIdFragment(out_2.frames, "\"id\":25").?;
-    try std.testing.expect(std.mem.indexOf(u8, h_black_box, "@black_box[T](val: own T) -> T") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_black_box, "@black_box[T](val: own T): T") != null);
     try std.testing.expect(std.mem.indexOf(u8, h_black_box, "Optimization barrier") != null);
 
     const h_no_fuzz = findFrameByIdFragment(out_2.frames, "\"id\":26").?;
@@ -1103,7 +1088,7 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         std.mem.indexOf(u8, findFrameByIdFragment(out_v2.frames, "\"id\":73").?, "pub fn from_str") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, findFrameByIdFragment(out_v2.frames, "\"id\":74").?, std04_uris[1]) != null,
+        std.mem.indexOf(u8, findFrameByIdFragment(out_v2.frames, "\"id\":74").?, serde_json_uri) != null,
     );
     try std.testing.expect(
         std.mem.indexOf(u8, findFrameByIdFragment(out_v2.frames, "\"id\":75").?, "\"placeholder\":\"combined_score\"") != null,
@@ -1278,7 +1263,7 @@ test "test_lsp_phase11_std04_unimported_schema_derive_and_type_dot_completion" {
         "[package]\nname = \"lsp-std04-unimported\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
     );
 
-    // Deliberately omits `use cx.serde;`, `use cx.cli;`, and `use cx.test;` to verify fallback resolution:
+    // Deliberately omits `use cx/serde;`, `use cx/cli;`, and `use cx/test;` to verify fallback resolution:
     const main_cx =
         "/# Un-Imported Schema, Derive & Static Type Completion Fixture\n" ++
         "/#\n" ++
@@ -1309,7 +1294,7 @@ test "test_lsp_phase11_std04_unimported_schema_derive_and_type_dot_completion" {
         "}\n\n" ++
         "impl WireDto {\n" ++
         "    /| Explicit constructor coexisting with derived static associated functions.\n" ++
-        "    pub fn new() -> WireDto {\n" ++
+        "    pub fn new(): WireDto {\n" ++
         "        _ = EmptyDerived.;\n" ++
         "        WireDto.\n" ++
         "    }\n" ++
@@ -1329,8 +1314,8 @@ test "test_lsp_phase11_std04_unimported_schema_derive_and_type_dot_completion" {
     defer allocator.free(serde_uri);
     const test_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/test.cx");
     defer allocator.free(test_uri);
-    const mod_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/mod.cx");
-    defer allocator.free(mod_uri);
+    const lib_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/lib.cx");
+    defer allocator.free(lib_uri);
 
     var session = try lsp_server.LspSession.init(allocator, io, null, null, .{});
     defer session.deinit();
@@ -1400,7 +1385,7 @@ test "test_lsp_phase11_std04_unimported_schema_derive_and_type_dot_completion" {
         .{
             .position = locateOffset(main_cx, "Default, Serialize, Deserialize, Arbitrary)\npub struct WireDto", 2),
             .expected_hover = "pub trait Default",
-            .expected_def_uri = mod_uri,
+            .expected_def_uri = lib_uri,
         },
         .{
             .position = locateOffset(main_cx, "Serialize, Deserialize, Arbitrary)\npub struct WireDto", 2),
@@ -1498,19 +1483,19 @@ test "test_lsp_phase11_std04_unimported_schema_derive_and_type_dot_completion" {
         const ty_name = expected_type_names[idx];
         var detail_buf: [128]u8 = undefined;
         try std.testing.expectEqual(@as(usize, 1), countOccurrences(comp_frame, "\"label\":\"default\""));
-        const exp_def_detail = try std.fmt.bufPrint(&detail_buf, "\"detail\":\"fn() -> {s}\"", .{ty_name});
+        const exp_def_detail = try std.fmt.bufPrint(&detail_buf, "\"detail\":\"fn(): {s}\"", .{ty_name});
         try std.testing.expect(std.mem.indexOf(u8, comp_frame, exp_def_detail) != null);
         try std.testing.expectEqual(@as(usize, 1), countOccurrences(comp_frame, "\"label\":\"deserialize\""));
         const exp_de_detail = try std.fmt.bufPrint(
             &detail_buf,
-            "\"detail\":\"fn(&mut Deserializer) -> {s}!SerdeError\"",
+            "\"detail\":\"fn(&mut Deserializer): {s}!SerdeError\"",
             .{ty_name},
         );
         try std.testing.expect(std.mem.indexOf(u8, comp_frame, exp_de_detail) != null);
         try std.testing.expectEqual(@as(usize, 1), countOccurrences(comp_frame, "\"label\":\"arbitrary\""));
         const exp_arb_detail = try std.fmt.bufPrint(
             &detail_buf,
-            "\"detail\":\"fn(&mut ChoiceCursor) -> {s}!ArbitraryError\"",
+            "\"detail\":\"fn(&mut ChoiceCursor): {s}!ArbitraryError\"",
             .{ty_name},
         );
         try std.testing.expect(std.mem.indexOf(u8, comp_frame, exp_arb_detail) != null);

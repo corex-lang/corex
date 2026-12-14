@@ -1,0 +1,41 @@
+/# Cross-Platform OS and Simulated 32-Bit Futex Primitives (`cx.sync.futex`)
+/#
+/# Exposes low-level 32-bit `AtomicU32` park and wake operations routed through
+/# `context.reactor` under `corex test --sim` before delegating to native OS futex syscalls (`STD-03` §2.3).
+
+use core/atomic.AtomicU32;
+
+use ../sync.{
+    futex_wait_impl,
+    futex_wait_timeout_impl,
+    futex_wake_all_impl,
+    futex_wake_one_impl,
+};
+use ../time.Duration;
+
+// ------------------------------------- PUBLIC API --------------------------------------
+/| Atomically parks the calling thread while `addr` holds `expected` (`E0322` inside `@no_block`).
+@std_cap_boundary(emits: [blocking_sync], clears: [ffi, unsafe_op]) @no_alloc @no_panic
+pub fn wait(addr: &AtomicU32, expected: u32, /) {
+    futex_wait_impl(addr, expected);
+}
+
+/| Atomically parks while `addr` holds `expected` up to `timeout`, returning `false` on timeout.
+@expect(bool-predicate-naming, reason: "interior-mutable timed wait returns false on timeout")
+@std_cap_boundary(emits: [blocking_sync], clears: [ffi, unsafe_op])
+@no_alloc @no_panic
+pub fn wait_timeout(addr: &AtomicU32, expected: u32, timeout: Duration, /): bool {
+    futex_wait_timeout_impl(addr, expected, timeout)
+}
+
+/| Wakes up to one thread parked in `futex.wait` / `futex.wait_timeout` on `addr`.
+@std_cap_boundary(clears: [ffi, unsafe_op]) @inline @no_alloc @no_panic @no_block
+pub fn wake_one(addr: &AtomicU32, /) {
+    futex_wake_one_impl(addr);
+}
+
+/| Wakes all threads parked in `futex.wait` / `futex.wait_timeout` on `addr`.
+@std_cap_boundary(clears: [ffi, unsafe_op]) @inline @no_alloc @no_panic @no_block
+pub fn wake_all(addr: &AtomicU32, /) {
+    futex_wake_all_impl(addr);
+}

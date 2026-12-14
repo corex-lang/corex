@@ -15,7 +15,7 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   **Category:** `New Syntax` | `Syntax Refinement` | `Docstring & IDE UX` | `Stdlib Ergonomics`
     -   **Problem & Friction:** Concrete readability, boilerplate, or UX pain hit in real `.cx` code.
     -   **Candidate CoreX Design(s):** Concise before/after `.cx` snippets (including novel first-principles options alongside any cross-language precedent).
-    -   **Compiler & Tooling Impact:** `TokenKind` delta (`121 / 128` budget), `LL(k)` / Pratt ambiguity analysis, `corex fmt` / `corex check` / `corex upgrade` / `corex lsp` / `vscode-ext-corex` impact.
+    -   **Compiler & Tooling Impact:** `TokenKind` delta (`123 / 128` budget, `5` spare bits in `TokenSet128`), `LL(k)` / Pratt ambiguity analysis, `corex fmt` / `corex check` / `corex upgrade` / `corex lsp` / `vscode-ext-corex` impact.
     -   **Real Call-Site Evidence:** Exact count and representative `file:line` locations in `core/`, `stdlib/cx/`, or `compiler/`.
 4.  **Proactive `Deep research` (`DR-XX`) Triage:**
     -   Whenever a wishlist item, tooling surface, or newly encountered subsystem involves non-trivial grammar, diagnostics, IDE, or ecosystem trade-offs where first-principles synthesis would produce a demonstrably superior implementation, the **Lead Agent** must proactively classify it as **`Dedicated DR Recommended`** and prepare a self-contained `Deep research` prompt before implementation rather than designing ad hoc.
@@ -78,42 +78,6 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Real Call-Site Evidence:**
     -   Immediately applicable across `493+` fallible `T!E` / `T?` functions across `stdlib/cx/` (`+105` in `Phase 11.2a`, `+95` in `Phase 11.2b`, and `+213` in `Phase 11.3` across `CliError`, `SerdeError`, `ArbitraryError`, and `IoError`: `serde.cx` `143`, `test.cx` `33`, `cli.cx` `32`, `bench.cx` `5`).
 
-### `SW-003` – Multi-Target `impl` Blocks Over Closed `|` Type Unions (`impl Trait for T1 | T2 | …`)
-
--   **Category:** `New Syntax` (User-Proposed)
--   **Problem & Friction:**
-    -   Implementing a trait or inherent helper identically across several concrete primitive or sibling types currently forces copy-pasting the entire `impl` block `N` times (the exact boilerplate problem Rust works around with `macro_rules!`, which CoreX intentionally omits).
-    -   In `stdlib/cx/mod.cx:384-503`, `impl Hash` is repeated across `12` separate blocks (`95` lines) where `7` integer types (`u16`, `u32`, `u128`, `i8`, `i16`, `i32`, `i128`) have byte-for-byte identical `@to_le_bytes(self.*)` bodies; `Phase 11.3` (`cx.serde` `Serialize` / `Deserialize`) hit the same `12–17x` primitive repetition.
--   **Candidate CoreX Design(s):**
-    -   Allow a closed **`|`-separated type list** (or closed primitive `type` group alias, rather than `[u8, u16]` which already denotes slice types `[T]`) as the target of an `impl` block, desugaring statically to one concrete `impl` per listed type and type-checking the body with `Self` bound to each member type:
-
-        ```cx
-        // Before (55+ lines across 7 identical blocks in stdlib/cx/mod.cx:400-478):
-        impl Hash for u16 { … }
-        impl Hash for u32 { … }
-        impl Hash for u128 { … }
-        // …
-
-        // After (8 lines, zero macros, zero runtime cost):
-        impl Hash for u16 | u32 | u128 | i8 | i16 | i32 | i128 {
-            /| Writes `self` in Little-Endian byte order into `state`.
-            @no_alloc @no_panic
-            pub fn hash[H: Hasher](&self, state: &mut H, /) {
-                state.write(&@to_le_bytes(self.*));
-            }
-        }
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (reuses `TokenKind.pipe` `|`, matching `type G = A | B;` and `[T: A | B]` inline union bounds).
-    -   **Grammar & Coherence Soundness:** `100%` unambiguous (`|` is not valid inside a single concrete `Type` outside `[]` bounds, whereas `[u8, …]` collides with slices and `(u8, …)` collides with tuples). Because the union is a closed finite list of concrete types, Pass-1 / Sema simply expands and coherence-checks each concrete `(Trait, Type_k)` pair individually – avoiding open-ended blanket-`impl` solver conflicts while preserving zero-cost monomorphization.
-    -   **`corex lsp`:** Hover, go-to-definition, and find-references map all `K` expanded symbols cleanly back to the shared `impl` method span.
--   **Real Call-Site Evidence:**
-    -   `stdlib/cx/mod.cx:384-503` (`12` scalar `impl Hash` blocks collapsible into `2–3` blocks, saving ~70 LOC),
-    -   `stdlib/cx/str.cx:3720-3810` (`Display` / `Debug` / `Hash` forwarding shared across `String | CowStr`),
-    -   `stdlib/cx/crypto.cx:182-343` (`5` `@secret` key wrappers `Key16 | Key32 | Ed25519SigningKey | X25519Secret | P256Secret` sharing identical `zeroize(&mut self.bytes)` `AutoDrop` bodies) and `core/simd.cx:64-326` (`7` SIMD vector wrapper families),
-    -   `Phase 11.3` `STD-04` (`+73` repeated scalar `impl` blocks): `stdlib/cx/cli.cx:1627-1704` (`6` `CliFlagTarget`) & `2641-2795` (`17` `FromCliStr`), `stdlib/cx/serde.cx:3473-3666` (`17` `Serialize` + `17` `Deserialize`), and `stdlib/cx/test.cx:5335-5475` (`16` `Arbitrary`).
-
 ### `SW-005` – Civil Calendar, Timezone & Zero-Allocation Date/Time Formatting in `cx.time`
 
 -   **Category:** `Stdlib Ergonomics` (User-Requested)
@@ -125,34 +89,6 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   **`TokenKind` Delta:** `0` (pure `stdlib/cx/time.cx` types and traits; unused calendar helpers tree-shake to `0` bytes).
 -   **Real Call-Site Evidence:**
     -   `stdlib/cx/serde.cx:8891-9016` (`126`-LOC `try_classify_toml_datetime` hand-rolled RFC 3339 / TOML v1.1 date-time validator), plus `corex lsp` trace/log timestamps, `corex test` / `corex bench` run reports, and `pkg_cache` metadata.
-
-### `SW-006` – Statement-Terminated Braced Control Flow (`if` / `match` / `loop`) Before Next-Line `(expr)`
-
--   **Category:** `Syntax Refinement`
--   **Problem & Friction:**
-    -   When a statement-position `if cond { @panic(…); }` or `match` block (without `else`, returning `unit`) is followed on the next line by a parenthesized tail expression such as `(raw_word & 0xFFFF_u32) as u16` or `(ActiveStrOps {}).is_valid_utf8_fast(bytes)`, Pratt postfix continuation treats `(` on the next line as a call on the preceding `if` expression (`if cond { … }(expr)`), requiring an explicit `;` after `}` or unwrapping the outer parentheses.
--   **Candidate CoreX Design(s):**
-    -   Following Rust's statement-block rule, terminate braced control-flow expressions (`if`, `match`, `for`, `while`, `loop`, `{ … }`) at `}` in statement position when their type is `unit` (or when separated by a line break before `(` / `[`), rather than parsing next-line `(…)` as a postfix call on the block:
-
-        ```cx
-        // Before (requires `;` after `}` or dropping outer parens on tail):
-        if idx >= buf.len() {
-            panic("out of bounds");
-        };
-        (buf[idx] as u32 & 0x7F_u32) as u16
-
-        // After (braced statement terminates cleanly at `}`):
-        if idx >= buf.len() {
-            panic("out of bounds");
-        }
-        (buf[idx] as u32 & 0x7F_u32) as u16
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (`Parser.parseStmt` / Pratt postfix loop lookahead check on braced statements).
-    -   **`corex fmt` & `corex check` (`W0209`):** Eliminates postfix-call hazards when `W0209` (`needless-trailing-return`) strips `return ` before parenthesized tail expressions `(a & b) as u16`.
--   **Real Call-Site Evidence:**
-    -   Hit across `stdlib/cx/str.cx:735, 916, 1119, 1301, 4603`, `stdlib/cx/math.cx` bit-extraction tails, and `docs/COMPARISONS.md:259-263` (`12+` sites).
 
 ### `SW-007` – Safe Borrow-Propagating `match` Ergonomics on `&Enum` & `@repr(C)` Tagged Unions
 
@@ -250,26 +186,6 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Real Call-Site Evidence:**
     -   `212` raw null-pointer sites across `STD-02`–`STD-04` (`181` in `STD-02`+`STD-03` plus `+31` in `STD-04`: `25` `@default_init[*T]()` and `6` `0_usize as *T` across `cli.cx`, `serde.cx`, `test.cx`, and `bench.cx`).
 
-### `SW-011` – `@cfg(key != "value")` Inequality Predicate Support
-
--   **Category:** `Syntax Refinement`
--   **Problem & Friction:**
-    -   `@cfg(…)` predicates frequently express non-Windows POSIX/WASI gates or architecture exclusions, which currently must be parenthesized as `@cfg(not (target.os == "windows"))`.
--   **Candidate CoreX Design(s):**
-    -   Allow `!=` directly inside `@cfg` key-value comparisons alongside `==`:
-
-        ```cx
-        // Before:
-        @cfg(not (target.os == "windows"))
-        // After:
-        @cfg(target.os != "windows")
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (reuses `TokenKind.bang_eq` `!=` in `@cfg` evaluator and `corex.toml` target predicates).
--   **Real Call-Site Evidence:**
-    -   `85+` `@cfg(not (target.os == "…"))` sites across `stdlib/cx/fs.cx` (`41`), `stdlib/cx/process.cx` (`12`), `core/sys/linux.cx` (`11`), `stdlib/cx/io.cx` (`7`), `stdlib/cx/path.cx` (`5`), `core/sys/macos.cx` (`4`), `stdlib/cx/net.cx` (`2`), `stdlib/cx/env.cx` (`1`), and `core/sys/*.cx` (`7`), plus negated `@cfg(not (…))` OS/arch gates in `stdlib/cx/cli.cx` (`925, 1975`), `stdlib/cx/serde.cx` (`4695`), and `stdlib/cx/test.cx` (`573`).
-
 ### `SW-012` – `@linear` Obligation Discharge Along `errdefer` + `?` Early-Return Paths
 
 -   **Category:** `Syntax Refinement` / `SAST Ergonomics`
@@ -310,31 +226,6 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   **`TokenKind` Delta:** `0` (`hir.zig` `isRelocationFreeValueType` / `const_rodata_map` relocation support + `core/async.cx` field typing).
 -   **Real Call-Site Evidence:**
     -   `128` `ReactorVTable` / codec vtable sites across `stdlib/cx/{io,time,env,fs,process,sync,async,net,crypto,serde,test}.cx` (`+24` in `STD-04`: `serde.cx` `15` serializer/deserializer vtable builders & stack copies; `test.cx` `1` `SimWorldReactorVTable` + `8` wiring sites).
-
-### `SW-014` – Fat-Arrow Single-Expression Function Bodies (`fn sig => expr;`) Replacing `= expr;`
-
--   **Category:** `Syntax Refinement` (User-Proposed)
--   **Problem & Friction:**
-    -   `DR-21` (`SE-07`) introduced Kotlin/Scala-style `= expr;` single-expression function bodies (`pub fn is_eq(self) -> bool = self == .Equal;`) prior to `DR-24` (`ADR-24D`), which established `=>` as CoreX's brace-free single-expression value introducer (`if cond => a else b`, matching `Pattern => expr` in `match`).
-    -   In real `stdlib/cx/` code, `= expr;` collides visually on predicate methods returning `==` or `!=` (`pub fn is_eq(self) -> bool = self == .Equal;`) and overloads `=` inside function headers that already use `=` for parameter/type defaults or mutating `unit` shorthands (`pub fn reset(&mut self, val: u32 = 0) = self.count = val;`).
--   **Candidate CoreX Design(s):**
-    -   Replace `= expr;` on single-expression `fn` and `trait` method items with **`=> expr;`**, giving `=` (binding/assignment), `=>` (evaluates directly to a single expression without braces), and `{ … }` (statement block) one strict, non-overlapping role across the entire language:
-
-        ```cx
-        // Before (`=` collides with `==` / `!=` and parameter defaults):
-        pub fn is_eq(self) -> bool = self == .Equal;
-        pub fn is_ne(self) -> bool = self != .Equal;
-
-        // After (`=>` matches `match` arms and `if cond => a else b`):
-        pub fn is_eq(self) -> bool => self == .Equal;
-        pub fn is_ne(self) -> bool => self != .Equal;
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (reuses `TokenKind.fat_arrow` `=>`; `100%` `LL(1)` unambiguous after `(…)` / `-> ReturnType` / `where …`).
-    -   **Zero-Legacy Migration:** Parser recovery + `MachineApplicable` `SuggestedFix` on legacy `= expr;` function bodies, `corex fmt` normalization, `corex upgrade` AST rule, and `#declarations` TextMate synchronization in `../vscode-ext-corex/syntaxes/corex.tmLanguage.json`.
--   **Real Call-Site Evidence:**
-    -   `309+` single-expression function and method definitions across `stdlib/cx/io.cx` (`46`), `stdlib/cx/fs.cx` (`38`), `stdlib/cx/serde.cx` (`36`), `core/atomic.cx` (`19`), `stdlib/cx/time.cx` (`19`), `stdlib/cx/async.cx` (`17`), `stdlib/cx/http.cx` (`16`), `stdlib/cx/cli.cx` (`14`), `stdlib/cx/math.cx` (`14`), `stdlib/cx/str.cx` (`14`), `stdlib/cx/env.cx` (`14`), `stdlib/cx/mem.cx` (`13`), `stdlib/cx/mod.cx` (`12`), `stdlib/cx/sync.cx` (`11`), `stdlib/cx/path.cx` (`10`), `stdlib/cx/col.cx` (`8`), `stdlib/cx/test.cx` (`3`), `core/panic.cx` (`2`), `stdlib/cx/process.cx` (`2`), and `stdlib/cx/net.cx` (`1`).
 
 ### `SW-015` – Inherent `Option[T].take(&mut self) -> T?` & `Option[T].replace(&mut self, val: own T) -> T?` for Non-`Copy` / `@linear` Slots
 
@@ -416,19 +307,6 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
     -   **`TokenKind` Delta:** `0` (`1` intrinsic catalog entry).
 -   **Real Call-Site Evidence:**
     -   `core/simd.cx:198-204` (`store_u32x4_le`), `stdlib/cx/crypto.cx` (`BLAKE3` / `SHA-256` / `ChaCha20` block writes), `stdlib/cx/serde.cx:4653-4663` (`4` Stage-1 JSON SIMD block loads/classifications), and `stdlib/cx/test.cx:3819, 3837, 4432` (`3` `SanCov` SIMD counter sweeps).
-
-### `SW-019` – Non-`@linear` Rest Pattern (`..`) in `@linear` Struct Destructuring & `with` Struct-Literal Disambiguation
-
--   **Category:** `Syntax Refinement`
--   **Problem & Friction:**
-    -   Destructuring `own self` inside a `@linear` terminal consumer (`let Self { inner, record_buf, .. } = own self;`) currently requires listing every scalar/non-`@linear` field as `field: _` when `..` is rejected on `@linear` structs (`14` scalar wildcard lines repeated twice in `TlsClientStream.{close_notify, close_abort}` at `stdlib/cx/net.cx:8471-8489, 8517-8535`).
-    -   Separately, `with context.slot = Struct { a: 1 } { body }` requires parentheses `(Struct { a: 1 })` (`stdlib/cx/async.cx:1464-1467`, `2` sites) because header struct-literal gating matches `if` / `while` headers even after `=`.
--   **Candidate CoreX Design(s):**
-    -   Permit `..` in `@linear` struct destructuring patterns whenever every omitted field is non-`@linear` (`Copy` or `AutoDrop`, emitting normal `ElaborateDrops` for omitted `AutoDrop` fields while still rejecting `E0304` if any omitted field carries a `@linear` obligation), and allow unparenthesized struct literals on the RHS of `with context.<slot> = …` when followed by `{ body }`.
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (`TypeChecker` pattern rest check + `Parser.parseWithExpr` lookahead).
--   **Real Call-Site Evidence:**
-    -   `stdlib/cx/net.cx:8471-8489, 8517-8535` (`28` wildcard lines across `TlsClientStream.{close_notify, close_abort}`) and `stdlib/cx/async.cx:1464-1467` (`2` `with` sites).
 
 ### `SW-020` – Region-Free Error Provenance on Pointer-Free `Result` Error Types (`E0306` Precision)
 
@@ -556,28 +434,6 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Real Call-Site Evidence:**
     -   `28+` `.Some(…)` attribute sites across `stdlib/cx/cli.cx` (`21`), `stdlib/cx/serde.cx` (`4`), `tests/unit/phase11_std04_gates_test.zig`, and `tests/unit/phase11_std04_lsp_test.zig` (`3`), plus every user CLI/Serde model.
 
-### `SW-026` – Wrapping & Saturating Compound Assignment Operators (`+%=`, `-%=`, `*%=`, `+|=`, `-|=`, `*|=`)
-
--   **Category:** `New Syntax`
--   **Problem & Friction:**
-    -   CoreX provides explicit wrapping (`+%`, `-%`, `*%`) and saturating (`+|`, `-|`, `*|`) binary operators (`DR-03`), but lacks their compound assignment counterparts (`+%=`, `+|=`, etc.), forcing PRNGs, hashers, ring cursors, and saturating counters to repeat the LHS place (`state = state +% delta;`, `count = count +| 1_u8;`).
--   **Candidate CoreX Design(s):**
-    -   Add `+%=`, `-%=`, `*%=`, `+|=`, `-|=`, and `* |=` (`*|=`) compound assignment tokens (`6` `TokenKind` slots within the `7` spare bits of `TokenSet128`, or 2-token sequence lowering with `0` `TokenKind` delta):
-
-        ```cx
-        // Before:
-        self.state = self.state +% 0x9E37_79B9_7F4A_7C15_u64;
-        best_dist = eff_max +| 1_u8;
-
-        // After:
-        self.state +%= 0x9E37_79B9_7F4A_7C15_u64;
-        ```
-
--   **Compiler & Tooling Impact:**
-    -   **`TokenKind` Delta:** `0` (if lexed/parsed via adjacent operator composition) or `6` (`121 -> 127 <= 128` `TokenSet128` budget).
--   **Real Call-Site Evidence:**
-    -   `76` `lhs = lhs op rhs` sites in `STD-04` alone (`stdlib/cx/test.cx` `56`, `stdlib/cx/serde.cx` `15`, `stdlib/cx/bench.cx` `5`), plus `100+` sites across `stdlib/cx/{crypto,col,str,math}.cx`.
-
 ### `SW-027` – `comptime` String Accumulation & `f"…"` `: str` Target-Type Propagation
 
 -   **Category:** `Syntax Refinement` / `Stdlib Ergonomics`
@@ -600,10 +456,136 @@ Canonical dogfooding backlog for **CoreX** (`.cx`) surface syntax proposals, erg
 -   **Real Call-Site Evidence:**
     -   `46` sites across `stdlib/cx/cli.cx:3181-3530` (`render_help_text` and `render_completions` for `Bash`, `Zsh`, `Fish`, and `Pwsh`).
 
+### `SW-028` – `W0404` Unused-Import Tracking Across Inline `test` / `bench` Items When `is_including_tests == false`
+
+-   **Category:** `Syntax Refinement` / `Docstring & IDE UX`
+-   **Problem & Friction:**
+    -   Under `DR-30` (`1 File == 1 Module`, header-only `use` items), top-level `use cx/test.{assert_eq, assert_ne};` imports consumed exclusively by inline `test "…"` or `bench "…"` declarations inside the same `.cx` module trigger false-positive `W0404` (`unused-import`) during normal `corex check` / `corex build` runs where `is_including_tests == false` skips `test_decl` and `bench_decl` bodies.
+-   **Candidate CoreX Design(s):**
+    -   Perform a lightweight token-level identifier scan across skipped `test_decl` / `bench_decl` CST subtrees before emitting `W0404` (preserving `O(1)` `subtree_size` semantic skipping while suppressing `W0404` on test-only header imports), or support `@cfg(test_mode) use cx/test.{assert_eq};`:
+
+        ```cx
+        // Before (`corex check` emits W0404 unless `--test` or `@allow(W0404)` is used):
+        use cx/test.assert_eq;
+
+        pub fn double(val: i32, /): i32 => val * 2;
+
+        test "double scales positive inputs" {
+            assert_eq(&double(21), &42);
+        }
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`check_audit.zig` / `symbol_resolver.zig` skipped-test CST token-reference bitset).
+-   **Real Call-Site Evidence:**
+    -   Affects every `.cx` module combining production exports with inline `SE-16` `test` / `bench` blocks (`39` `stdlib/cx/**/*.cx` modules and all upcoming `Phase 12` `compiler/*.cx` modules).
+
+### `SW-029` – Inline `@cfg` Conditional `type` & `const` Selection (`pub type T = if @cfg(…) => A else B;`)
+
+-   **Category:** `Syntax Refinement`
+-   **Problem & Friction:**
+    -   Platform-dependent scalar aliases and OS constants (`c_long`, `O_CREAT`, `PATH_SEP`, pointer-width capacities) currently require repeating full multi-line `/|` docstrings + `@cfg(…)` + `pub type` / `pub const` declarations once per OS/pointer-width branch (`156` duplicate `@cfg`-gated declarations spanning `481` lines across `core/` and `stdlib/cx/`).
+-   **Candidate CoreX Design(s):**
+    -   Allow `@cfg(…)` boolean predicates inside `comptime` `const` `if @cfg(…) => a else b` expressions and `type` alias RHS selection (`pub type c_long = if @cfg(target.os == "windows" or target.ptr_width == 32) => i32 else i64;`):
+
+        ```cx
+        // Before (repeated `/|` docstring + `@cfg` item per branch in core/ffi.cx:39-61):
+        /| Platform C `long` integer type.
+        @cfg(target.os == "windows" or target.ptr_width == 32)
+        pub type c_long = i32;
+
+        /| Platform C `long` integer type.
+        @cfg(target.os != "windows" and target.ptr_width == 64)
+        pub type c_long = i64;
+
+        // After (single documented declaration, zero duplicate `/|` blocks):
+        /| Platform C `long` integer type.
+        pub type c_long = if @cfg(target.os == "windows" or target.ptr_width == 32) => i32 else i64;
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (reuses `if … => … else …` + `@cfg(…)` in type-alias Pass-1 resolution and `comptime` `const` folding).
+-   **Real Call-Site Evidence:**
+    -   `156` duplicate `@cfg` `type`/`const` items (`~325` savable LOC) across `core/ffi.cx:39-145`, `core/sys/linux.cx:28-210`, `stdlib/cx/col.cx:88-116`, and `stdlib/cx/path.cx:45-76`.
+
+### `SW-030` – Built-In `@no_alloc @no_panic` Inherent ASCII Classification, Case-Folding & `eq_ignore_ascii_case` Methods
+
+-   **Category:** `Stdlib Ergonomics`
+-   **Problem & Friction:**
+    -   Protocol, CLI, JSON/TOML, URL, and lexer modules repeatedly write raw ASCII byte-range comparisons (`ch >= b'0' and ch <= b'9'`, `(ch | 0x20_u8) >= b'a'`) and private `ascii_to_lower` / `eq_ignore_ascii_case` helpers because `u8`, `char`, `[u8]`, and `str` lack built-in `@no_alloc @no_panic` inherent ASCII methods.
+-   **Candidate CoreX Design(s):**
+    -   Provide `@no_alloc @no_panic` inherent methods `is_ascii_digit`, `is_ascii_hexdigit`, `is_ascii_alphabetic`, `is_ascii_alphanumeric`, `is_ascii_whitespace`, `to_ascii_lowercase`, `to_ascii_uppercase` on `u8` / `char`, plus `eq_ignore_ascii_case` on `[u8]` / `str`:
+
+        ```cx
+        // Before (stdlib/cx/http.cx:462-488, stdlib/cx/net.cx:620-646, stdlib/cx/serde/toml.cx:512-548):
+        if (byte >= b'A' and byte <= b'Z') or (byte >= b'a' and byte <= b'z') { … }
+
+        // After:
+        if byte.is_ascii_alphabetic() { … }
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (pure inherent methods in `core/primitives.cx` / `stdlib/cx/str.cx`, tree-shaken when unused).
+-   **Real Call-Site Evidence:**
+    -   `62` raw ASCII range checks + `3` duplicate `ascii_to_lower` / `eq_ignore_ascii_case` helpers across `stdlib/cx/http.cx:462-520`, `stdlib/cx/net.cx:620-710`, `stdlib/cx/cli.cx:1410-1465`, `stdlib/cx/serde/json.cx:380-430`, and `stdlib/cx/serde/toml.cx:512-610`.
+
+### `SW-031` – Top-Level `@compile_assert(cond, "msg");` Item Without `comptime { … }` Wrapper
+
+-   **Category:** `Syntax Refinement`
+-   **Problem & Friction:**
+    -   Verifying ABI sizes, alignments, and niche invariants at module scope currently requires wrapping every assertion inside a 3-line `comptime { @compile_assert(…); }` block (`comptime { @compile_assert(@size_of[String]() == 24_usize, "…"); }`).
+-   **Candidate CoreX Design(s):**
+    -   Accept `@compile_assert(cond, "msg");` directly as a top-level module item alongside `comptime { … }`:
+
+        ```cx
+        // Before:
+        comptime {
+            @compile_assert(@size_of[TapeWord]() == 8_usize, "TapeWord must stay 8 bytes");
+        }
+
+        // After:
+        @compile_assert(@size_of[TapeWord]() == 8_usize, "TapeWord must stay 8 bytes");
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (`Parser.parseTopLevelItem` `@compile_assert` dispatch to `AstTag.comptime_decl` / static assertion).
+-   **Real Call-Site Evidence:**
+    -   `15` module-level `comptime { @compile_assert(…); }` blocks across `stdlib/cx/mem.cx`, `stdlib/cx/async.cx`, `stdlib/cx/http.cx`, `stdlib/cx/cli.cx`, `stdlib/cx/bench.cx`, `stdlib/cx/serde.cx`, `stdlib/cx/serde/json.cx`, and `stdlib/cx/serde/toml.cx`.
+
+### `SW-032` – Inherent `checked_add` / `checked_sub` / `checked_mul` (`: Self?`) and `div_ceil` on Integer Primitives
+
+-   **Category:** `Stdlib Ergonomics`
+-   **Problem & Friction:**
+    -   `cx/math` exposes free-standing `checked_add[T](a, b)`, whereas layout capacity calculators and binary length decoders write manual division guards (`if count > usize.MAX / elem_size { return .Err(.OutOfMemory); }`) or `(len + align - 1) / align` (which risks `len + align` overflow near `usize.MAX`) because integer primitives lack inherent `.checked_mul(rhs)` / `.div_ceil(rhs)` methods chaining naturally with `orelse`.
+-   **Candidate CoreX Design(s):**
+    -   Expose `@no_alloc @no_panic` inherent `.checked_add(rhs): Self?`, `.checked_sub(rhs): Self?`, `.checked_mul(rhs): Self?`, and overflow-free `.div_ceil(rhs): Self` directly on all integer primitives in `core/primitives.cx`:
+
+        ```cx
+        // Before (stdlib/cx/mem.cx:148-156, stdlib/cx/serde/json.cx:1120, stdlib/cx/serde/toml.cx:890):
+        if count > usize.MAX / @size_of[T]() {
+            return .Err(.OutOfMemory);
+        }
+        let total_bytes = count * @size_of[T]();
+
+        // After:
+        let total_bytes = count.checked_mul(@size_of[T]()) orelse return .Err(.OutOfMemory);
+        ```
+
+-   **Compiler & Tooling Impact:**
+    -   **`TokenKind` Delta:** `0` (inherent integer methods lowered to `@llvm.uadd.with.overflow` / `@llvm.umul.with.overflow`).
+-   **Real Call-Site Evidence:**
+    -   `8` manual division-based overflow guards across `stdlib/cx/mem.cx:148-192`, `stdlib/cx/serde/json.cx:1118-1145`, and `stdlib/cx/serde/toml.cx:885-912`, plus slab/page rounding across `core/mem.cx` and `compiler/*.cx`.
+
 ---
 
 ## 3. Decided & Rejected Ledger
 
 | ID | Proposal Summary | Decision | Rationale / Canonical Reference |
 | :--- | :--- | :--- | :--- |
+| `SW-003` | Multi-target `impl` blocks over closed `\|` type unions (`impl [Trait for] T1 \| T2 \| …`) | Approved & Implemented | `DR-26` `ADR-26A.5` (`Phase 11.4a`: `AstArena.getImplDeclView`, per-target coherence & HIR/MIR expansion, `E0442`–`E0443`, `corex fmt` & `corex lsp` multi-target navigation/rename). |
 | `SW-004` | Compact, de-noised hover contract & stack footer (`<sub>` + theme-native CSS variable, dropping `(verified)`) | Approved & Implemented | `stage0/src/lsp_server.zig` (`appendFnHoverContractBullets`) + `../vscode-ext-corex/src/extension.ts` (`toVsDoc` with `supportHtml: true`, `var(--vscode-descriptionForeground)` in Light/Dark themes and un-dimmed High Contrast). |
+| `SW-006` | Statement-terminated braced control flow (`if` / `match` / `loop` / `for` / `while` / `{ … }`) before next-line `(expr)` / `[expr]` | Approved & Implemented | `DR-26` `ADR-26A.2` (`Phase 11.4a`: `Parser` statement-block postfix termination + `E0243` diagnostic recovery). |
+| `SW-011` | `@cfg(key != "value")` inequality predicate support | Approved & Implemented | `DR-26` `ADR-26A.3` (`Phase 11.4a`: `!=` inequality in `@cfg` AST/manifest evaluation + `UR-26-01` `corex upgrade` rewrite). |
+| `SW-014` | Fat-arrow single-expression function bodies (`fn sig: T => expr;`) replacing `= expr;` | Approved & Implemented | `DR-26` `ADR-26A.1` (`Phase 11.4a`: `=> expr;` value-returning single-expression bodies, `E0241`–`E0242`, `W0211` `RuleId 44`, `UR-26-00`). |
+| `SW-019` | Non-`@linear` rest pattern (`..`) in `@linear` struct destructuring & multi-slot `with` struct-literal lookahead | Approved & Implemented | `DR-26` `ADR-26A.4` (`Phase 11.4a`: `TypeChecker` / `MIR` omitted `AutoDrop` field destruction on `@linear` `..` rest patterns + balanced-brace `with` `StructLit` disambiguation). |
+| `SW-026` | Wrapping & saturating compound assignment operators (`+%=`, `-%=`, `*%=`, `+\|=`, `-\|=`, `*\|=`) | Approved & Implemented | `DR-26` `ADR-26B` (`Phase 11.4a`: `TokenKind` `115..120`, 14-tier Pratt lowering, `UR-26-02` `corex upgrade` rewrite). |

@@ -7,7 +7,7 @@
 //!   `LoopContractMeta` `8B`, `MirLoopContractEntry` `16B`, `TargetSpec` `4B`, `NicheSpec` `24B`,
 //!   `ResolvedTypeLayout` `32B`, `AbiParamRecipe` `16B`, `ProvenValueRange` `24B`).
 //! - Phase 7 CLI/driver diagnostics (`E0006`, `E0007`, `E0008`), all 7 canonical target triples,
-//!   `TypeLayoutResolver` native vs `@repr(C)`/`@repr(C, packed: …)`/`@repr(align: .CacheLine)`/`#soa`/niche parity,
+//!   `TypeLayoutResolver` native vs `@repr(C)`/`@repr(C, packed: …)`/`@repr(align: .CacheLine)`/`@soa`/niche parity,
 //!   `AbiClassifier` (`cx_native`, `cx_result_cc` `[CRITICAL-06]`, `SysV`, `Win64`, `AAPCS64`, `wasm32`),
 //!   `@must_vectorize`/`@vectorize_width`, `MirConst.raw_blob`, `computeBodyProvenRanges`, all 17
 //!   Phase 7 intrinsics in `MirVm` oracle mode, and `Prune-02` `atomicWriteOutputFile`.
@@ -129,7 +129,7 @@ test "test_phase7_binary_sizes_target_triples_and_e0006_e0007_e0008_diagnostics"
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(corex.AbiParamRecipe));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(corex.ProvenValueRange));
 
-    // [2] Verify all 7 canonical targets, vendor aliases, and `D-10A` cache-line / SIMD layout rules.
+    // [2] Verify all 7 canonical targets, vendor aliases, and `D-10A` cache-line / SIMD layout rules:
     for (codegen_abi.ALL_CANONICAL_TARGETS) |spec| {
         const parsed = TargetSpec.parseTargetTriple(spec.canonicalName()).?;
         try std.testing.expectEqual(spec.arch, parsed.arch);
@@ -199,14 +199,14 @@ test "test_type_layout_resolver_struct_reordering_repr_c_packed_cache_aligned_so
         \\}
         \\@extern("C")
         \\@link(name: "puts")
-        \\pub fn c_puts(msg: *u8) -> i32;
+        \\pub fn c_puts(msg: *u8): i32;
     ;
 
     var tc_res = try corex.typecheckSource(std.testing.allocator, FileId.fromInt(1), src);
     defer tc_res.deinit();
     try std.testing.expect(!tc_res.diagnostics.hasErrors());
 
-    // Verify `@link(name: …)` extracted on `c_puts`.
+    // Verify `@link(name: …)` extracted on `c_puts`:
     var has_link_name = false;
     for (tc_res.symbol_table.symbols.items) |sym_rec| {
         if (std.mem.eql(u8, sym_rec.name_text, "c_puts")) {
@@ -277,7 +277,7 @@ test "test_type_layout_resolver_struct_reordering_repr_c_packed_cache_aligned_so
     try std.testing.expectEqual(@as(u64, 128), cache_mac.size_bytes);
     try std.testing.expectEqual(@as(u8, 7), cache_mac.align_log2);
 
-    // [3] `#soa [Particle; 5]` aligns column 1 (`flags: u8`) to `16B` (`SSE2`) vs `32B` (`AVX2`):
+    // [3] `@soa [Particle; 5]` aligns column 1 (`flags: u8`) to `16B` (`SSE2`) vs `32B` (`AVX2`):
     const col1_sse = resolver_x64.getSoaColumnOffset(particle_ty, 1, 5).?;
     // `pos_x` = `5 * 4 = 20` bytes -> aligned up to `16B` = `32`:
     try std.testing.expectEqual(@as(u64, 32), col1_sse.byte_offset);
@@ -470,7 +470,7 @@ test "test_abi_classifier_cx_native_cx_result_cc_swifterror_and_7_target_c_abis"
 test "test_phase7_loop_contracts_raw_blob_proven_ranges_and_17_intrinsics_in_vm" {
     // [1] `@must_vectorize` + `@vectorize_width(8)` lower to `MirBody.loop_contracts` and survive `--release` opt:
     const loop_src =
-        \\pub fn sum_lanes(arr: [i32; 8]) -> i32 {
+        \\pub fn sum_lanes(arr: [i32; 8]): i32 {
         \\    var acc: i32 = 0;
         \\    var idx: usize = 0;
         \\    @must_vectorize
@@ -513,7 +513,7 @@ test "test_phase7_loop_contracts_raw_blob_proven_ranges_and_17_intrinsics_in_vm"
 
     // [2] `computeBodyProvenRanges` decodes `SIGN_BIAS_U64` on signed values (`[MAJOR-08]`):
     const range_src =
-        \\pub fn clamp_signed(val: i32) -> i32 {
+        \\pub fn clamp_signed(val: i32): i32 {
         \\    if val >= -5 and val <= 12 {
         \\        return val + 1;
         \\    }
@@ -545,7 +545,7 @@ test "test_phase7_loop_contracts_raw_blob_proven_ranges_and_17_intrinsics_in_vm"
 
     // [3] `materializeModuleEmbedBytes` rewrites `@embed_bytes` into `MirConst.raw_blob` (`[CRITICAL-07]`):
     const embed_src =
-        \\pub fn blob_sum() -> u8 {
+        \\pub fn blob_sum(): u8 {
         \\    let bytes = @embed_bytes("assets/magic.bin");
         \\    return bytes[0] + bytes[3];
         \\}
@@ -580,7 +580,7 @@ test "test_phase7_loop_contracts_raw_blob_proven_ranges_and_17_intrinsics_in_vm"
 
     // [4] Empty-slice non-null niche (`Option[str].Some("") != Option[str].None`) + atomics + SIMD + I/O in `MirVm`:
     const vm_showcase_src =
-        \\pub fn run_phase7_intrinsics() -> i32 {
+        \\pub fn run_phase7_intrinsics(): i32 {
         \\    let some_empty: str? = .Some("");
         \\    let none_str: str? = .None;
         \\    if some_empty == none_str {
@@ -628,7 +628,7 @@ test "test_phase7_loop_contracts_raw_blob_proven_ranges_and_17_intrinsics_in_vm"
 
     // Verify `@sys_exit(7)` halts cleanly with `exited_with_code == 7`:
     const exit_src =
-        \\pub fn do_exit() -> i32 {
+        \\pub fn do_exit(): i32 {
         \\    @sys_exit(7);
         \\}
     ;
@@ -696,7 +696,7 @@ test "test_regression_sysv_eightbyte_span_c_union_abi_and_refined_niche_layout" 
     );
     defer res_linux.deinit();
 
-    // [1] Refined scalar niches (`u32 is 1..=10` and `u32 is 5..=10`) pack `Option` in `4B` at `invalid_first == 0`.
+    // [1] Refined scalar niches (`u32 is 1..=10` and `u32 is 5..=10`) pack `Option` in `4B` at `invalid_first == 0`:
     const opt_1_10 = try tc_res.type_pool.internOptional(pos_1_10_ty);
     const opt_5_10 = try tc_res.type_pool.internOptional(pos_5_10_ty);
     const lay_1_10 = try res_linux.resolveType(opt_1_10);
@@ -708,7 +708,7 @@ test "test_regression_sysv_eightbyte_span_c_union_abi_and_refined_niche_layout" 
     try std.testing.expectEqual(codegen_abi.SumReprKind.niche_single, lay_5_10.sum_repr);
     try std.testing.expectEqual(@as(u64, 0), res_linux.sum_details.get(opt_5_10.toU32()).?.niche.invalid_first);
 
-    // [2] `SysV AMD64` (`x86_64-linux` `extern "C"`): `{ f64, u32? }` (`16B`) classifies as `(xmm_vec, gpr)`.
+    // [2] `SysV AMD64` (`x86_64-linux` `extern "C"`): `{ f64, u32? }` (`16B`) classifies as `(xmm_vec, gpr)`:
     var fn_sysv_span = try AbiClassifier.classifyFn(std.testing.allocator, &res_linux, .{
         .params = &.{ .{ .type_id = float_opt_ty }, .{ .type_id = union_ty } },
         .ret_ty = float_opt_ty,
@@ -722,7 +722,7 @@ test "test_regression_sysv_eightbyte_span_c_union_abi_and_refined_niche_layout" 
     try std.testing.expectEqual(RegBank.xmm_vec, fn_sysv_span.ret_recipe.bank_0);
     try std.testing.expectEqual(RegBank.gpr, fn_sysv_span.ret_recipe.bank_1);
 
-    // [3] C `union { f32, u32 }` merges eightbyte classes (`INTEGER` wins over `SSE`) and is NOT an `AAPCS64` HFA.
+    // [3] C `union { f32, u32 }` merges eightbyte classes (`INTEGER` wins over `SSE`) and is NOT an `AAPCS64` HFA:
     try std.testing.expectEqual(AbiPassMode.direct_scalar, fn_sysv_span.param_recipes[1].pass_mode);
     try std.testing.expectEqual(RegBank.gpr, fn_sysv_span.param_recipes[1].bank_0);
 
@@ -747,7 +747,7 @@ test "test_regression_sysv_eightbyte_span_c_union_abi_and_refined_niche_layout" 
 
 test "test_regression_wasm32_context_recipe_40b_4b_aligned_rv2_crit05" {
     const src =
-        \\pub fn read_seed() -> u64 {
+        \\pub fn read_seed(): u64 {
         \\    return context.rng_seed;
         \\}
     ;
@@ -775,8 +775,8 @@ test "test_regression_wasm32_context_recipe_40b_4b_aligned_rv2_crit05" {
 
 test "test_phase76_dr22_opaque_ptr_source_loc_fmt_bencher_layouts_and_c_variadic" {
     const src =
-        \\extern "C" fn c_snprintf(dst: *mut u8, cap: usize, fmt_str: *u8, ...) -> i32;
-        \\pub fn use_opaque(ctx: *mut opaque, ro: *opaque) -> bool {
+        \\extern "C" fn c_snprintf(dst: *mut u8, cap: usize, fmt_str: *u8, ...): i32;
+        \\pub fn use_opaque(ctx: *mut opaque, ro: *opaque): bool {
         \\    return unsafe { ctx != (0 as *mut opaque) and ro != (0 as *opaque) };
         \\}
     ;
@@ -832,14 +832,14 @@ test "test_dr24_codegen_abi_transparent_packed_cap_inline_fmt_and_inline_if" {
         \\    pub tail: u16,
         \\}
         \\@inline(always)
-        \\pub fn fast_add(lhs_val: i32, rhs_val: i32) -> i32 {
+        \\pub fn fast_add(lhs_val: i32, rhs_val: i32): i32 {
         \\    return lhs_val + rhs_val;
         \\}
         \\@inline(never)
-        \\pub fn cold_pick(seed: i32, maybe_bonus: i32?) -> i32 {
+        \\pub fn cold_pick(seed: i32, maybe_bonus: i32?): i32 {
         \\    return if (scaled := seed * 2) > 4 and maybe_bonus is .Some(bonus_val) => fast_add(scaled, bonus_val) else 0;
         \\}
-        \\pub fn probe_dr24_vm() -> i32 {
+        \\pub fn probe_dr24_vm(): i32 {
         \\    let cell_val: i32 = 9;
         \\    let wrapped = RefHandle { ptr: &cell_val, tag_zst: () };
         \\    let hdr = PackedCapAligned { head: 3, word: 0x0102_0304, tail: 5 };

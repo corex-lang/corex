@@ -95,37 +95,37 @@ const SYNTHETIC_PHASE7_PREAMBLE =
     "pub struct AlignedCounter {\n" ++
     "    pub ticks: u64,\n" ++
     "}\n\n" ++
-    "pub fn mix_scalar(lhs_v: i64, rhs_v: i64) -> i64 {\n" ++
+    "pub fn mix_scalar(lhs_v: i64, rhs_v: i64): i64 {\n" ++
     "    return (lhs_v ^ (rhs_v << 3)) +% 17;\n" ++
     "}\n\n" ++
-    "pub fn validate_frame(frame_in: BenchFrame) -> i64!i32 {\n" ++
+    "pub fn validate_frame(frame_in: BenchFrame): i64!i32 {\n" ++
     "    if frame_in.opcode == 0 {\n" ++
     "        return .Err(0);\n" ++
     "    }\n" ++
     "    return .Ok((frame_in.payload as i64) +% (frame_in.seq_id as i64));\n" ++
     "}\n\n" ++
-    "pub fn unwrap_opt_delta(maybe_delta: i32?) -> i32 {\n" ++
+    "pub fn unwrap_opt_delta(maybe_delta: i32?): i32 {\n" ++
     "    return match maybe_delta {\n" ++
     "        .Some(delta_v) => delta_v,\n" ++
     "        .None => 5,\n" ++
     "    };\n" ++
     "}\n\n" ++
-    "pub fn bump_counter(slot_ref: &mut AlignedCounter, step: u64) -> u64 {\n" ++
-    "    slot_ref.ticks = slot_ref.ticks +% step;\n" ++
+    "pub fn bump_counter(slot_ref: &mut AlignedCounter, step: u64): u64 {\n" ++
+    "    slot_ref.ticks +%= step;\n" ++
     "    return slot_ref.ticks;\n" ++
     "}\n\n";
 
 /// Minimal CoreX cold-start program for Case 4.
 const COLD_START_CX_SOURCE =
     "/# Minimal Cold-Start Benchmark Program\n\n" ++
-    "pub fn main() -> i32 {\n" ++
+    "pub fn main(): i32 {\n" ++
     "    return 0;\n" ++
     "}\n";
 
 /// Compute-intensive numeric mixing loop (`4,000,000` rounds) in CoreX for Case 5.
 const COMPUTE_KERNEL_CX_SOURCE =
     "/# Phase 7 Runtime Compute Kernel (CoreX vs C `-O3` Parity)\n\n" ++
-    "pub fn run_mix_rounds(round_count: u64, init_seed: u64) -> u64 {\n" ++
+    "pub fn run_mix_rounds(round_count: u64, init_seed: u64): u64 {\n" ++
     "    var state_a: u64 = init_seed;\n" ++
     "    var state_b: u64 = 0x9E37_79B9_7F4A_7C15;\n" ++
     "    var iter_i: u64 = 0;\n" ++
@@ -136,7 +136,7 @@ const COMPUTE_KERNEL_CX_SOURCE =
     "    }\n" ++
     "    return state_a ^ state_b;\n" ++
     "}\n\n" ++
-    "pub fn main() -> i32 {\n" ++
+    "pub fn main(): i32 {\n" ++
     "    let digest: u64 = run_mix_rounds(4_000_000, 0x1234_5678_9ABC_DEF0);\n" ++
     "    return ((digest ^ (digest >> 32)) & 127) as i32;\n" ++
     "}\n";
@@ -178,7 +178,7 @@ fn buildSyntheticPhase7Source(allocator: std.mem.Allocator) ![]u8 {
     while (fn_idx < SYNTHETIC_WORKER_COUNT) : (fn_idx += 1) {
         const worker_text = try std.fmt.bufPrint(
             &worker_buf,
-            "pub fn codegen_worker_{d:0>3}(seed_val: i32, seq_in: u64) -> i64!i32 {{\n" ++
+            "pub fn codegen_worker_{d:0>3}(seed_val: i32, seq_in: u64): i64!i32 {{\n" ++
                 "    let frame_item = BenchFrame {{ opcode: 1, payload: seed_val +% {d}, seq_id: seq_in }};\n" ++
                 "    let checked_sum: i64 = validate_frame(frame_item)?;\n" ++
                 "    var local_cnt = AlignedCounter {{ ticks: seq_in }};\n" ++

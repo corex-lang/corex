@@ -656,7 +656,7 @@ test "test_phase9_script_frontmatter_fmt_idempotency_and_inline_use" {
             "math-helper = { path = \"./math_helper\" }\r\n" ++
             "---\r\n" ++
             "use math_helper.add_ten;\r\n" ++
-            "fn main() -> i32 {\r\n" ++
+            "fn main(): i32 {\r\n" ++
             "    return add_ten(32) - 42;\r\n" ++
             "}\r\n";
 
@@ -689,9 +689,9 @@ test "test_phase9_script_frontmatter_fmt_idempotency_and_inline_use" {
 
         // Forbidden `[workspace]`, `[lib]`, and `[[bin]]` sections in `.cx` scripts emit `E0013`:
         const forbidden_sections = [_][]const u8{
-            "---\n[workspace]\nmembers = [\"a\"]\n---\nfn main() -> i32 { return 0; }\n",
-            "---\n[lib]\npath = \"src/lib.cx\"\n---\nfn main() -> i32 { return 0; }\n",
-            "---\n[[bin]]\nname = \"tool\"\npath = \"src/main.cx\"\n---\nfn main() -> i32 { return 0; }\n",
+            "---\n[workspace]\nmembers = [\"a\"]\n---\nfn main(): i32 { return 0; }\n",
+            "---\n[lib]\npath = \"src/lib.cx\"\n---\nfn main(): i32 { return 0; }\n",
+            "---\n[[bin]]\nname = \"tool\"\npath = \"src/main.cx\"\n---\nfn main(): i32 { return 0; }\n",
         };
         for (forbidden_sections) |bad_script| {
             var bad_arena = BumpArena.init(allocator);
@@ -732,8 +732,8 @@ test "test_phase9_script_frontmatter_fmt_idempotency_and_inline_use" {
         allocator,
         io,
         temp_dir,
-        "math_helper/src/root.cx",
-        "pub fn add_ten(val: i32) -> i32 {\n    return val + 10;\n}\n",
+        "math_helper/src/lib.cx",
+        "pub fn add_ten(val: i32): i32 {\n    return val + 10;\n}\n",
     );
     defer allocator.free(helper_src);
 
@@ -746,7 +746,7 @@ test "test_phase9_script_frontmatter_fmt_idempotency_and_inline_use" {
         "---\n" ++
         "use math_helper.add_ten;\n" ++
         "\n" ++
-        "fn main( ) -> i32 {\n" ++
+        "fn main( ): i32 {\n" ++
         "    return add_ten( 32 ) - 42;\n" ++
         "}\n";
     const script_file_path = try writeFixtureFile(allocator, io, temp_dir, "run_script.cx", messy_script_src);
@@ -756,7 +756,7 @@ test "test_phase9_script_frontmatter_fmt_idempotency_and_inline_use" {
         "use \"https://github.com/org/pkg@v1.2.0\"   as   pkg_alias;\n" ++
         "use \"serde-json@1.4.0\"   as   serde_json;\n" ++
         "\n" ++
-        "pub fn demo_inline( val: i32 ) -> i32 {\n" ++
+        "pub fn demo_inline( val: i32 ): i32 {\n" ++
         "    return val + 1;\n" ++
         "}\n";
     const inline_file_path = try writeFixtureFile(allocator, io, temp_dir, "inline_demo.cx", messy_inline_src);
@@ -914,10 +914,10 @@ test "test_phase9_cas_bao_ed25519_rfc6962_lru_vfs_and_vendor" {
 
         var norm_arena = BumpArena.init(allocator);
         defer norm_arena.deinit();
-        const crlf_cx = "pub fn greet() -> i32 {\r\n    return 7;\r\n}\r\n";
-        const norm_src = try pkg_cache.normalizeSourceForBlobIngest(&norm_arena, "src/root.cx", crlf_cx);
+        const crlf_cx = "pub fn greet(): i32 {\r\n    return 7;\r\n}\r\n";
+        const norm_src = try pkg_cache.normalizeSourceForBlobIngest(&norm_arena, "src/lib.cx", crlf_cx);
         try std.testing.expect(norm_src.is_crlf_normalized);
-        try std.testing.expectEqualStrings("pub fn greet() -> i32 {\n    return 7;\n}\n", norm_src.bytes);
+        try std.testing.expectEqualStrings("pub fn greet(): i32 {\n    return 7;\n}\n", norm_src.bytes);
 
         const raw_binary = "\x89PNG\r\n\x1a\n\x00\x01\x02\r\n\xff";
         const norm_bin = try pkg_cache.normalizeSourceForBlobIngest(&norm_arena, "assets/logo.png", raw_binary);
@@ -1147,7 +1147,7 @@ test "test_phase9_cas_bao_ed25519_rfc6962_lru_vfs_and_vendor" {
     // [6] Atomic CAS publish, `VfsSourceMap.mountCxTreePackage` virtual `/cx/` paths (ZERO host path leakage!),
     //     POSIX `\` separator normalization, and `materializeVendorDir`:
     {
-        const root_cx_src = "pub fn pkg_answer() -> i32 {\n    return 42;\n}\n";
+        const root_cx_src = "pub fn pkg_answer(): i32 {\n    return 42;\n}\n";
         var root_cx_b3: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(root_cx_src, &root_cx_b3, .{});
         const asset_bin = "\x00\x01COREX_ASSET\r\n";
@@ -1162,7 +1162,7 @@ test "test_phase9_cas_bao_ed25519_rfc6962_lru_vfs_and_vendor" {
         try cache.publishBlob(io, asset_bin, asset_b3, &pub_sink, dummy_span);
 
         const entries_in = [_]pkg_cache.CxTreeInputEntry{
-            .{ .rel_path = "src/root.cx", .file_mode = 0x01, .file_size = root_cx_src.len, .file_blake3 = root_cx_b3 },
+            .{ .rel_path = "src/lib.cx", .file_mode = 0x01, .file_size = root_cx_src.len, .file_blake3 = root_cx_b3 },
             .{ .rel_path = "assets/blob.bin", .file_mode = 0x01, .file_size = asset_bin.len, .file_blake3 = asset_b3 },
         };
         const built_tree = try pkg_cache.buildCxTreeBytes(allocator, "demo-pkg", &entries_in, &pub_sink, dummy_span);
@@ -1205,7 +1205,7 @@ test "test_phase9_cas_bao_ed25519_rfc6962_lru_vfs_and_vendor" {
         // Verify POSIX `\` separator normalization in `lookupCxTreeAsset`:
         const asset_loaded = (try vfs.lookupCxTreeAsset("/cx/demo-pkg@1.0.0\\assets\\blob.bin")).?;
         try std.testing.expectEqualSlices(u8, asset_bin, asset_loaded);
-        const src_loaded = (try vfs.lookupCxTreeAsset("/cx/demo-pkg@1.0.0/src/root.cx")).?;
+        const src_loaded = (try vfs.lookupCxTreeAsset("/cx/demo-pkg@1.0.0/src/lib.cx")).?;
         try std.testing.expectEqualStrings(root_cx_src, src_loaded);
 
         // Render a diagnostic on `mounted_fids[1]` and verify ZERO host path leakage in diagnostic text:
@@ -1223,7 +1223,7 @@ test "test_phase9_cas_bao_ed25519_rfc6962_lru_vfs_and_vendor" {
             &rendered_diag.writer,
             &diag_sink,
         );
-        try std.testing.expect(std.mem.indexOf(u8, rendered_diag.written(), "/cx/demo-pkg@1.0.0/src/root.cx") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rendered_diag.written(), "/cx/demo-pkg@1.0.0/src/lib.cx") != null);
         try std.testing.expect(std.mem.indexOf(u8, rendered_diag.written(), corex_home) == null);
 
         // Verify `materializeVendorDir` writes `vendor/modules.toml` + deduplicated blobs/trees:
@@ -1280,23 +1280,23 @@ test "test_phase9_mvs_pubgrub_conflicts_links_registry_git_and_hermetic_cli" {
         //   (`v_next == 1.2.0 == v_cur`, must re-enqueue `shared-core` AND activate `leaf-opt` + `leaf-opt/extra`!)
         // - `corex-http@1.8.0` & `corex-http@2.1.0` (`SeriesKey` coexistence!)
         // - `alpha-pre@0.1.2` & `alpha-pre@0.2.1` (`0.x` `SeriesKey` coexistence):
-        const p1 = try writeFixtureFile(allocator, io, reg_dir, "packages/leaf-opt-1.0.0/src/root.cx", "pub fn opt_fn() -> i32 = 1;\n");
+        const p1 = try writeFixtureFile(allocator, io, reg_dir, "packages/leaf-opt-1.0.0/src/lib.cx", "pub fn opt_fn(): i32 => 1;\n");
         defer allocator.free(p1);
-        const p2 = try writeFixtureFile(allocator, io, reg_dir, "packages/shared-core-1.0.0/src/root.cx", "pub fn sc() -> i32 = 10;\n");
+        const p2 = try writeFixtureFile(allocator, io, reg_dir, "packages/shared-core-1.0.0/src/lib.cx", "pub fn sc(): i32 => 10;\n");
         defer allocator.free(p2);
-        const p3 = try writeFixtureFile(allocator, io, reg_dir, "packages/shared-core-1.2.0/src/root.cx", "pub fn sc() -> i32 = 12;\n");
+        const p3 = try writeFixtureFile(allocator, io, reg_dir, "packages/shared-core-1.2.0/src/lib.cx", "pub fn sc(): i32 => 12;\n");
         defer allocator.free(p3);
-        const p4 = try writeFixtureFile(allocator, io, reg_dir, "packages/mid-left-1.0.0/src/root.cx", "pub fn ml() -> i32 = 2;\n");
+        const p4 = try writeFixtureFile(allocator, io, reg_dir, "packages/mid-left-1.0.0/src/lib.cx", "pub fn ml(): i32 => 2;\n");
         defer allocator.free(p4);
-        const p5 = try writeFixtureFile(allocator, io, reg_dir, "packages/mid-right-1.0.0/src/root.cx", "pub fn mr() -> i32 = 3;\n");
+        const p5 = try writeFixtureFile(allocator, io, reg_dir, "packages/mid-right-1.0.0/src/lib.cx", "pub fn mr(): i32 => 3;\n");
         defer allocator.free(p5);
-        const p6 = try writeFixtureFile(allocator, io, reg_dir, "packages/corex-http-1.8.0/src/root.cx", "pub struct Resp { pub code: i32 }\n");
+        const p6 = try writeFixtureFile(allocator, io, reg_dir, "packages/corex-http-1.8.0/src/lib.cx", "pub struct Resp { pub code: i32 }\n");
         defer allocator.free(p6);
-        const p7 = try writeFixtureFile(allocator, io, reg_dir, "packages/corex-http-2.1.0/src/root.cx", "pub struct Resp { pub code: i32 }\n");
+        const p7 = try writeFixtureFile(allocator, io, reg_dir, "packages/corex-http-2.1.0/src/lib.cx", "pub struct Resp { pub code: i32 }\n");
         defer allocator.free(p7);
-        const p8 = try writeFixtureFile(allocator, io, reg_dir, "packages/alpha-pre-0.1.2/src/root.cx", "pub fn v01() -> i32 = 1;\n");
+        const p8 = try writeFixtureFile(allocator, io, reg_dir, "packages/alpha-pre-0.1.2/src/lib.cx", "pub fn v01(): i32 => 1;\n");
         defer allocator.free(p8);
-        const p9 = try writeFixtureFile(allocator, io, reg_dir, "packages/alpha-pre-0.2.1/src/root.cx", "pub fn v02() -> i32 = 2;\n");
+        const p9 = try writeFixtureFile(allocator, io, reg_dir, "packages/alpha-pre-0.2.1/src/lib.cx", "pub fn v02(): i32 => 2;\n");
         defer allocator.free(p9);
 
         const idx_leaf = try writeFixtureFile(
@@ -1368,7 +1368,7 @@ test "test_phase9_mvs_pubgrub_conflicts_links_registry_git_and_hermetic_cli" {
             "alpha-two = { package = \"alpha-pre\", version = \"0.2.0\" }\n";
         const ws_toml_path = try writeFixtureFile(allocator, io, ws_dir, "corex.toml", ws_toml_text);
         defer allocator.free(ws_toml_path);
-        const ws_main_path = try writeFixtureFile(allocator, io, ws_dir, "src/main.cx", "fn main() -> i32 = 0;\n");
+        const ws_main_path = try writeFixtureFile(allocator, io, ws_dir, "src/main.cx", "fn main(): i32 => 0;\n");
         defer allocator.free(ws_main_path);
 
         var interner = try StringInterner.init(allocator);
@@ -1437,9 +1437,9 @@ test "test_phase9_mvs_pubgrub_conflicts_links_registry_git_and_hermetic_cli" {
 
     // [2] Unsatisfiable diamond & `[resolution].exclude` conflicts emit `E0010` monochrome proof tree + `ConflictDagExport`:
     {
-        const conf_p1 = try writeFixtureFile(allocator, io, reg_dir, "packages/conf-lib-1.0.0/src/root.cx", "pub fn c() -> i32 = 1;\n");
+        const conf_p1 = try writeFixtureFile(allocator, io, reg_dir, "packages/conf-lib-1.0.0/src/lib.cx", "pub fn c(): i32 => 1;\n");
         defer allocator.free(conf_p1);
-        const conf_p2 = try writeFixtureFile(allocator, io, reg_dir, "packages/conf-lib-1.5.0/src/root.cx", "pub fn c() -> i32 = 2;\n");
+        const conf_p2 = try writeFixtureFile(allocator, io, reg_dir, "packages/conf-lib-1.5.0/src/lib.cx", "pub fn c(): i32 => 2;\n");
         defer allocator.free(conf_p2);
         const idx_conf = try writeFixtureFile(
             allocator,
@@ -1519,9 +1519,9 @@ test "test_phase9_mvs_pubgrub_conflicts_links_registry_git_and_hermetic_cli" {
 
     // [3] Native `links = "z"` collision across two resolved packages emits `E0011`:
     {
-        const za = try writeFixtureFile(allocator, io, reg_dir, "packages/zlib-one-1.0.0/src/root.cx", "pub fn z1() -> i32 = 1;\n");
+        const za = try writeFixtureFile(allocator, io, reg_dir, "packages/zlib-one-1.0.0/src/lib.cx", "pub fn z1(): i32 => 1;\n");
         defer allocator.free(za);
-        const zb = try writeFixtureFile(allocator, io, reg_dir, "packages/zlib-two-1.0.0/src/root.cx", "pub fn z2() -> i32 = 2;\n");
+        const zb = try writeFixtureFile(allocator, io, reg_dir, "packages/zlib-two-1.0.0/src/lib.cx", "pub fn z2(): i32 => 2;\n");
         defer allocator.free(zb);
         const idx_za = try writeFixtureFile(
             allocator,
@@ -1587,13 +1587,13 @@ test "test_phase9_mvs_pubgrub_conflicts_links_registry_git_and_hermetic_cli" {
     //     `--locked`/`--frozen` (`E0014`) + `--offline` (`E0016`) + `--verify-checksums` (`E0015`) + reproducible `--frozen`:
     {
         // Create signed + RFC 6962 Tlog-verified registry package `auto-lib@1.0.0`:
-        const auto_src = "pub fn auto_val() -> i32 {\n    return 21;\n}\n";
-        const auto_src_path = try writeFixtureFile(allocator, io, reg_dir, "packages/auto-lib-1.0.0/src/root.cx", auto_src);
+        const auto_src = "pub fn auto_val(): i32 {\n    return 21;\n}\n";
+        const auto_src_path = try writeFixtureFile(allocator, io, reg_dir, "packages/auto-lib-1.0.0/src/lib.cx", auto_src);
         defer allocator.free(auto_src_path);
         var auto_src_b3: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(auto_src, &auto_src_b3, .{});
         const auto_entries = [_]pkg_cache.CxTreeInputEntry{
-            .{ .rel_path = "src/root.cx", .file_mode = 0x01, .file_size = auto_src.len, .file_blake3 = auto_src_b3 },
+            .{ .rel_path = "src/lib.cx", .file_mode = 0x01, .file_size = auto_src.len, .file_blake3 = auto_src_b3 },
         };
         const auto_tree = try pkg_cache.buildCxTreeBytes(allocator, "auto-lib", &auto_entries, null, Span.init(.none, 0, 0));
         defer allocator.free(auto_tree.bytes);
@@ -1638,8 +1638,8 @@ test "test_phase9_mvs_pubgrub_conflicts_links_registry_git_and_hermetic_cli" {
             allocator,
             io,
             git_repo_dir,
-            "src/root.cx",
-            "pub fn git_val() -> i32 {\n    return 11;\n}\n",
+            "src/lib.cx",
+            "pub fn git_val(): i32 {\n    return 11;\n}\n",
         );
         defer allocator.free(git_src);
 
@@ -1658,8 +1658,8 @@ test "test_phase9_mvs_pubgrub_conflicts_links_registry_git_and_hermetic_cli" {
             allocator,
             io,
             local_dep_dir,
-            "src/root.cx",
-            "pub fn local_val() -> i32 {\n    return 10;\n}\n",
+            "src/lib.cx",
+            "pub fn local_val(): i32 {\n    return 10;\n}\n",
         );
         defer allocator.free(local_src);
 
@@ -1678,7 +1678,7 @@ test "test_phase9_mvs_pubgrub_conflicts_links_registry_git_and_hermetic_cli" {
             "use auto_lib.auto_val;\n" ++
             "use git_dep.git_val;\n" ++
             "use local_dep.local_val;\n" ++
-            "fn main() -> i32 {\n" ++
+            "fn main(): i32 {\n" ++
             "    return (auto_val() + git_val() + local_val()) - 42;\n" ++
             "}\n";
         const app_main_path = try writeFixtureFile(allocator, io, app_dir, "src/main.cx", app_main_src);
@@ -1711,7 +1711,7 @@ test "test_phase9_mvs_pubgrub_conflicts_links_registry_git_and_hermetic_cli" {
             "[package]\nname = \"offline-app\"\nversion = \"0.1.0\"\n[dependencies]\nauto-lib = \"1.0.0\"\n",
         );
         defer allocator.free(offline_toml);
-        const offline_main = try writeFixtureFile(allocator, io, offline_ws, "src/main.cx", "fn main() -> i32 = 0;\n");
+        const offline_main = try writeFixtureFile(allocator, io, offline_ws, "src/main.cx", "fn main(): i32 => 0;\n");
         defer allocator.free(offline_main);
         {
             var interner = try StringInterner.init(allocator);
@@ -1826,7 +1826,7 @@ test "test_phase9_mvs_pubgrub_conflicts_links_registry_git_and_hermetic_cli" {
             ro_file.close(io);
         } else |_| {}
         std.Io.Dir.cwd().deleteFile(io, cached_blob_path) catch {};
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cached_blob_path, .data = "pub fn auto_val() -> i32 = 999;\n" });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cached_blob_path, .data = "pub fn auto_val(): i32 => 999;\n" });
 
         var tamper_check = try runCliCaptured(
             allocator,
@@ -1857,7 +1857,7 @@ test "test_phase9_multipkg_db_cross_major_e0012_cxi_sandbox_and_entrypoint" {
     try std.Io.Dir.cwd().createDirPath(io, reg_dir);
 
     // [1] Submodule `use pkg.RootType;`, undeclared transitive dep rejection, `Durability.high` external stdlib
-    //     firewall (`E0218` on `use core.mem;`, `E0327` on `@trusted`/`@std_cap_boundary`), and `@cfg` `E0435`:
+    //     firewall (`E0218` on `use core/mem;`, `E0327` on `@trusted`/`@std_cap_boundary`), and `@cfg` `E0435`:
     {
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
@@ -1871,18 +1871,29 @@ test "test_phase9_multipkg_db_cross_major_e0012_cxi_sandbox_and_entrypoint" {
         const fid_ext_sub = FileId.fromInt(12);
         const fid_app = FileId.fromInt(13);
 
+        try db.setFilePackageId(fid_trans, pkg_trans);
+        try db.setFilePackageId(fid_ext_root, pkg_ext);
+        try db.setFilePackageId(fid_ext_sub, pkg_ext);
+        try db.setFilePackageId(fid_app, .root);
+        try db.setPackageSourceRoot(pkg_trans, "trans_pkg/src");
+        try db.setPackageSourceRoot(pkg_ext, "ext_pkg/src");
+        try db.setPackageSourceRoot(.root, "app/src");
+        try db.setFilePath(fid_trans, "trans_pkg/src/lib.cx");
+        try db.setFilePath(fid_ext_root, "ext_pkg/src/lib.cx");
+        try db.setFilePath(fid_ext_sub, "ext_pkg/src/sub.cx");
+        try db.setFilePath(fid_app, "app/src/main.cx");
+
         _ = try db.setInput(fid_trans, "pub struct HiddenTrans { pub val: i32 }\n", .high);
         _ = try db.setInput(
             fid_ext_root,
-            "pub mod sub;\npub struct RootType { pub code: i32 }\n",
+            "pub struct RootType { pub code: i32 }\n",
             .high,
         );
         _ = try db.setInput(
             fid_ext_sub,
-            "use pkg.RootType;\npub fn make_root(val: i32) -> RootType {\n    return RootType { code: val };\n}\n",
+            "use pkg.RootType;\npub fn make_root(val: i32): RootType {\n    return RootType { code: val };\n}\n",
             .high,
         );
-        try db.bindExternalModule(fid_ext_root, "sub", fid_ext_sub);
         try db.registerPackageRootFile(pkg_trans, fid_trans);
         try db.registerPackageRootFile(pkg_ext, fid_ext_root);
         try db.bindPackageDepFile(pkg_ext, try db.interner.intern("trans_pkg"), fid_trans);
@@ -1894,11 +1905,15 @@ test "test_phase9_multipkg_db_cross_major_e0012_cxi_sandbox_and_entrypoint" {
         // Root binds ONLY `ext_pkg` (NOT `trans_pkg`), verifying `use pkg.RootType;` succeeds while `use trans_pkg` fails:
         _ = try db.setInput(
             fid_app,
-            "use ext_pkg.sub.make_root;\npub fn run_ok() -> i32 {\n    return make_root(9).code;\n}\n",
+            "use ext_pkg/sub.make_root;\npub fn run_ok(): i32 {\n    return make_root(9).code;\n}\n",
             .low,
         );
         try db.registerPackageRootFile(.root, fid_app);
         try db.bindPackageDepFile(.root, try db.interner.intern("ext_pkg"), fid_ext_root);
+
+        var vfs_ext = vfs_sourcemap.VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_ext.deinit(io);
+        try db.discoverAndMountReachableUseGraph(&.{ fid_ext_root, fid_ext_sub, fid_app }, .{ .vfs_map = &vfs_ext });
 
         try std.testing.expectEqual(@as(u32, 0), (try db.resolveSignatures(fid_ext_sub)).error_count);
         const app_tree = try db.extractItemTree(fid_app);
@@ -1906,22 +1921,22 @@ test "test_phase9_multipkg_db_cross_major_e0012_cxi_sandbox_and_entrypoint" {
 
         // Undeclared transitive `use trans_pkg.HiddenTrans;` from `.root` MUST be rejected:
         const fid_undecl = FileId.fromInt(14);
-        _ = try db.setInput(fid_undecl, "use trans_pkg.HiddenTrans;\npub fn bad() -> i32 = 0;\n", .low);
+        _ = try db.setInput(fid_undecl, "use trans_pkg.HiddenTrans;\npub fn bad(): i32 => 0;\n", .low);
         db.symbol_table.setFilePackageId(fid_undecl, .root) catch unreachable;
         try std.testing.expect((try db.resolveSignatures(fid_undecl)).error_count >= 1);
 
         // `Durability.high` external package (`PackageId >= 2`) stdlib firewall:
-        // - `use core.mem;` -> `E0218` (`e0218_direct_core_import_forbidden`)
+        // - `use core/mem;` -> `E0218` (`e0218_direct_core_import_forbidden`)
         // - `@trusted` / `@std_cap_boundary` inside inactive `@cfg(target.os == .Windows)` -> `E0327`
         // - `@cfg(cfg.feature.undeclared_feat)` -> `E0435` (`e0435_unknown_cfg_feature` / `e0435_invalid_cfg_predicate`):
         const fid_firewall = FileId.fromInt(15);
         const firewall_src =
-            "use core.mem;\n" ++
+            "use core/mem;\n" ++
             "@cfg(target.os == .Windows)\n" ++
             "@trusted\n" ++
-            "pub fn sneaky_inactive_bypass() -> i32 = 1;\n" ++
+            "pub fn sneaky_inactive_bypass(): i32 => 1;\n" ++
             "@cfg(cfg.feature.undeclared_feat)\n" ++
-            "pub fn bad_feat_gate() -> i32 = 2;\n";
+            "pub fn bad_feat_gate(): i32 => 2;\n";
         _ = try db.setInput(fid_firewall, firewall_src, .high);
         db.symbol_table.setFilePackageId(fid_firewall, pkg_ext) catch unreachable;
         _ = try db.resolveSignatures(fid_firewall);
@@ -1945,9 +1960,9 @@ test "test_phase9_multipkg_db_cross_major_e0012_cxi_sandbox_and_entrypoint" {
 
         const http_pkg_src =
             "pub struct Resp {\n    pub status: i32,\n}\n" ++
-            "pub trait Handler {\n    fn code(self: &Self) -> i32;\n}\n" ++
+            "pub trait Handler {\n    fn code(self: &Self): i32;\n}\n" ++
             "pub struct ImplV1 {\n    pub tag: i32,\n}\n" ++
-            "impl Handler for ImplV1 {\n    fn code(self: &Self) -> i32 { return self.tag; }\n}\n";
+            "impl Handler for ImplV1 {\n    fn code(self: &Self): i32 { return self.tag; }\n}\n";
         _ = try db.setInput(fid_v1, http_pkg_src, .high);
         _ = try db.setInput(fid_v2, http_pkg_src, .high);
 
@@ -1959,23 +1974,23 @@ test "test_phase9_multipkg_db_cross_major_e0012_cxi_sandbox_and_entrypoint" {
         const caller_src =
             "use http_v1;\n" ++
             "use http_v2;\n" ++
-            "fn take_v2_resp(resp: http_v2.Resp) -> i32 { return resp.status; }\n" ++
-            "fn take_v2_result(res: http_v2.Resp!i32) -> i32 {\n" ++
+            "fn take_v2_resp(resp: http_v2.Resp): i32 { return resp.status; }\n" ++
+            "fn take_v2_result(res: http_v2.Resp!i32): i32 {\n" ++
             "    match res {\n" ++
             "        .Ok(val) => return val.status,\n" ++
             "        .Err(err_code) => return err_code,\n" ++
             "    }\n" ++
             "}\n" ++
-            "fn take_v2_handler[T: http_v2.Handler](item: T) -> i32 { return item.code(); }\n" ++
-            "pub fn trigger_direct() -> i32 {\n" ++
+            "fn take_v2_handler[T: http_v2.Handler](item: T): i32 { return item.code(); }\n" ++
+            "pub fn trigger_direct(): i32 {\n" ++
             "    let r1 = http_v1.Resp { status: 200 };\n" ++
             "    return take_v2_resp(r1);\n" ++
             "}\n" ++
-            "pub fn trigger_generic_result() -> i32 {\n" ++
+            "pub fn trigger_generic_result(): i32 {\n" ++
             "    let r1: http_v1.Resp!i32 = .Ok(http_v1.Resp { status: 201 });\n" ++
             "    return take_v2_result(r1);\n" ++
             "}\n" ++
-            "pub fn trigger_trait_bound() -> i32 {\n" ++
+            "pub fn trigger_trait_bound(): i32 {\n" ++
             "    let h1 = http_v1.ImplV1 { tag: 7 };\n" ++
             "    return take_v2_handler(h1);\n" ++
             "}\n";
@@ -2015,33 +2030,33 @@ test "test_phase9_multipkg_db_cross_major_e0012_cxi_sandbox_and_entrypoint" {
 
         const src_v1 =
             "// Initial doc comment\n" ++
-            "fn private_helper(seed: i32) -> i32 { return seed +% 1; }\n" ++
-            "pub(pkg) fn internal_pkg_only(val: i32) -> i32 { return val +% 5; }\n" ++
-            "pub fn exported_calc(val: i32) -> i32 { return private_helper(val); }\n";
+            "fn private_helper(seed: i32): i32 { return seed +% 1; }\n" ++
+            "pub(pkg) fn internal_pkg_only(val: i32): i32 { return val +% 5; }\n" ++
+            "pub fn exported_calc(val: i32): i32 { return private_helper(val); }\n";
         var cxi_1 = try computeIsolatedCxi(allocator, src_v1);
         defer cxi_1.deinit(allocator);
 
         // Private body, `pub(pkg)`, & comment edit MUST preserve `cxi_blake3` bit-for-bit:
         const src_v2_private_edit =
             "// Updated comment and private/pub(pkg) implementation\n" ++
-            "fn private_helper(seed: i32) -> i32 { return seed +% 77; }\n" ++
-            "pub(pkg) fn internal_pkg_only(val: i32) -> i32 { return val *% 9; }\n" ++
-            "pub fn exported_calc(val: i32) -> i32 { return private_helper(val); }\n";
+            "fn private_helper(seed: i32): i32 { return seed +% 77; }\n" ++
+            "pub(pkg) fn internal_pkg_only(val: i32): i32 { return val *% 9; }\n" ++
+            "pub fn exported_calc(val: i32): i32 { return private_helper(val); }\n";
         var cxi_2 = try computeIsolatedCxi(allocator, src_v2_private_edit);
         defer cxi_2.deinit(allocator);
         try std.testing.expectEqualSlices(u8, &cxi_1.cxi_blake3, &cxi_2.cxi_blake3);
 
         // Public signature change MUST alter `cxi_blake3`:
         const src_v3_sig_change =
-            "pub fn exported_calc(val: i64) -> i64 { return val +% 1; }\n";
+            "pub fn exported_calc(val: i64): i64 { return val +% 1; }\n";
         var cxi_3 = try computeIsolatedCxi(allocator, src_v3_sig_change);
         defer cxi_3.deinit(allocator);
         try std.testing.expect(!std.mem.eql(u8, &cxi_1.cxi_blake3, &cxi_3.cxi_blake3));
 
-        // Adding `surface_caps` (`ffi` + `unsafe_op` while keeping `pub fn exported_calc(val: i32) -> i32`) MUST alter `cxi_blake3`:
+        // Adding `surface_caps` (`ffi` + `unsafe_op` while keeping `pub fn exported_calc(val: i32): i32`) MUST alter `cxi_blake3`:
         const src_v4_cap_change =
-            "extern \"C\" fn sneaky_c_call() -> i32;\n" ++
-            "pub fn exported_calc(val: i32) -> i32 { return val +% unsafe { sneaky_c_call() }; }\n";
+            "extern \"C\" fn sneaky_c_call(): i32;\n" ++
+            "pub fn exported_calc(val: i32): i32 { return val +% unsafe { sneaky_c_call() }; }\n";
         var cxi_4 = try computeIsolatedCxi(allocator, src_v4_cap_change);
         defer cxi_4.deinit(allocator);
         try std.testing.expect(!std.mem.eql(u8, &cxi_1.cxi_blake3, &cxi_4.cxi_blake3));
@@ -2064,31 +2079,31 @@ test "test_phase9_multipkg_db_cross_major_e0012_cxi_sandbox_and_entrypoint" {
         // `pkg_b` uses `cx.net` inside inactive `@cfg(target.os == .Windows)`, `ffi` in a default arg & `pub subscript`,
         // plus an unreachable dead `process` function (`W0330`):
         const src_b =
-            "extern \"C\" fn c_ffi_default() -> i32;\n" ++
+            "extern \"C\" fn c_ffi_default(): i32;\n" ++
             "pub struct SubBox {\n" ++
             "    pub val: i32,\n" ++
-            "    pub subscript(idx: usize) -> i32 {\n" ++
+            "    pub subscript(idx: usize): i32 {\n" ++
             "        yield unsafe { c_ffi_default() } + @int_cast(i32, idx);\n" ++
             "    }\n" ++
             "}\n" ++
             "@cfg(target.os == .Windows)\n" ++
-            "pub fn win_only_net() -> i32 {\n" ++
+            "pub fn win_only_net(): i32 {\n" ++
             "    return cx.net.connect();\n" ++
             "}\n" ++
-            "pub fn leaf_action(seed: i32 = unsafe { c_ffi_default() }) -> i32 {\n" ++
+            "pub fn leaf_action(seed: i32 = unsafe { c_ffi_default() }): i32 {\n" ++
             "    return seed + 1;\n" ++
             "}\n" ++
-            "fn dead_unreachable_proc() -> i32 {\n" ++
+            "fn dead_unreachable_proc(): i32 {\n" ++
             "    return unsafe { c_ffi_default() };\n" ++
             "}\n";
         const src_a =
             "use pkg_b.leaf_action;\n" ++
-            "pub fn bridge_action() -> i32 {\n" ++
+            "pub fn bridge_action(): i32 {\n" ++
             "    return leaf_action(10);\n" ++
             "}\n";
         const src_root =
             "use pkg_a.bridge_action;\n" ++
-            "pub fn app_entry() -> i32 {\n" ++
+            "pub fn app_entry(): i32 {\n" ++
             "    return bridge_action();\n" ++
             "}\n";
 
@@ -2172,9 +2187,9 @@ test "test_phase9_multipkg_db_cross_major_e0012_cxi_sandbox_and_entrypoint" {
         const pkg_dead = PackageId.fromInt(4);
         const fid_dead = FileId.fromInt(43);
         const dead_src =
-            "extern \"C\" fn unused_foreign() -> i32;\n" ++
-            "pub fn safe_exported(val: i32) -> i32 { return val + 1; }\n" ++
-            "fn unreachable_foreign_caller() -> i32 { return unsafe { unused_foreign() }; }\n";
+            "extern \"C\" fn unused_foreign(): i32;\n" ++
+            "pub fn safe_exported(val: i32): i32 { return val + 1; }\n" ++
+            "fn unreachable_foreign_caller(): i32 { return unsafe { unused_foreign() }; }\n";
         _ = try db.setInput(fid_dead, dead_src, .high);
         try db.registerPackageRootFile(pkg_dead, fid_dead);
         try db.setPackageCapPolicy(pkg_dead, .{
@@ -2201,7 +2216,7 @@ test "test_phase9_multipkg_db_cross_major_e0012_cxi_sandbox_and_entrypoint" {
         const fid_ct = FileId.fromInt(44);
         _ = try db.setInput(
             fid_ct,
-            "extern \"C\" fn host_env() -> i32;\nfn bridge() -> i32 { return unsafe { host_env() }; }\npub const BAD: i32 = bridge();\n",
+            "extern \"C\" fn host_env(): i32;\nfn bridge(): i32 { return unsafe { host_env() }; }\npub const BAD: i32 = bridge();\n",
             .low,
         );
         const ct_tree = try db.extractItemTree(fid_ct);
@@ -2232,7 +2247,7 @@ test "test_phase9_multipkg_db_cross_major_e0012_cxi_sandbox_and_entrypoint" {
             const fid_sym_escape = FileId.fromInt(47);
             _ = try db.setInput(
                 fid_sym_escape,
-                "const sym_c = @c_import(\"escape_link.h\");\npub fn g() -> i32 = 0;\n",
+                "const sym_c = @c_import(\"escape_link.h\");\npub fn g(): i32 => 0;\n",
                 .high,
             );
             db.symbol_table.setFilePackageId(fid_sym_escape, pkg_host_jailed) catch unreachable;
@@ -2263,7 +2278,7 @@ test "test_phase9_multipkg_db_cross_major_e0012_cxi_sandbox_and_entrypoint" {
         const fid_escape_c = FileId.fromInt(46);
         _ = try db.setInput(
             fid_escape_c,
-            "const bad_c = @c_import(\"../outside_hdr.h\");\npub fn f() -> i32 = 0;\n",
+            "const bad_c = @c_import(\"../outside_hdr.h\");\npub fn f(): i32 => 0;\n",
             .high,
         );
         db.symbol_table.setFilePackageId(fid_escape_c, pkg_jailed) catch unreachable;
@@ -2273,15 +2288,15 @@ test "test_phase9_multipkg_db_cross_major_e0012_cxi_sandbox_and_entrypoint" {
         );
     }
 
-    // [5] Dependency `pub fn main() -> i32 { return 99; }` does NOT hijack `PackageId.root`'s `fn main() -> i32 { return 0; }`
+    // [5] Dependency `pub fn main(): i32 { return 99; }` does NOT hijack `PackageId.root`'s `fn main(): i32 { return 0; }`
     //     in BOTH C99 (`--ofmt=c`) and LLVM (`--ofmt=llvm`) codegen + POSIX executable `+x` permission check:
     {
         const dep_main_src = try writeFixtureFile(
             allocator,
             io,
             reg_dir,
-            "packages/dep-with-main-1.0.0/src/root.cx",
-            "pub fn helper_seven() -> i32 { return 7; }\npub fn main() -> i32 { return 99; }\n",
+            "packages/dep-with-main-1.0.0/src/lib.cx",
+            "pub fn helper_seven(): i32 { return 7; }\npub fn main(): i32 { return 99; }\n",
         );
         defer allocator.free(dep_main_src);
         const idx_dep_main = try writeFixtureFile(
@@ -2308,7 +2323,7 @@ test "test_phase9_multipkg_db_cross_major_e0012_cxi_sandbox_and_entrypoint" {
             io,
             entry_ws,
             "src/main.cx",
-            "use dep_with_main.helper_seven;\nfn main() -> i32 {\n    return helper_seven() - 7;\n}\n",
+            "use dep_with_main.helper_seven;\nfn main(): i32 {\n    return helper_seven() - 7;\n}\n",
         );
         defer allocator.free(entry_main);
 
@@ -2371,7 +2386,7 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
     var env_map = try buildHermeticEnvMap(allocator, corex_home, reg_dir, false);
     defer env_map.deinit();
 
-    // [1] External dependency with `@std_cap_boundary` (`E0327`), `use core.mem;` (`E0218`), or inactive
+    // [1] External dependency with `@std_cap_boundary` (`E0327`), `use core/mem;` (`E0218`), or inactive
     //     `@cfg(target.os == .Windows) pub fn f() { core.mem.zero(); }` fails `corex check` without writing `corex.lock`:
     {
         const bad_dep_specs = [_]struct {
@@ -2383,25 +2398,25 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
             .{
                 .pkg_name = "bad-cap-attr",
                 .sparse_rel = "index/ba/d-/bad-cap-attr",
-                .root_cx = "@std_cap_boundary(clears: [unsafe_op])\npub fn leak() -> i32 { return 1; }\n",
+                .root_cx = "@std_cap_boundary(clears: [unsafe_op])\npub fn leak(): i32 { return 1; }\n",
                 .expected_diag = "E0327",
             },
             .{
                 .pkg_name = "bad-core-use",
                 .sparse_rel = "index/ba/d-/bad-core-use",
-                .root_cx = "use core.mem;\npub fn leak() -> i32 { return 1; }\n",
+                .root_cx = "use core/mem;\npub fn leak(): i32 { return 1; }\n",
                 .expected_diag = "E0218",
             },
             .{
                 .pkg_name = "bad-inact-core",
                 .sparse_rel = "index/ba/d-/bad-inact-core",
-                .root_cx = "@cfg(target.os == .Windows)\npub fn f() {\n    core.mem.zero();\n}\npub fn ok() -> i32 { return 1; }\n",
+                .root_cx = "@cfg(target.os == .Windows)\npub fn f() {\n    core.mem.zero();\n}\npub fn ok(): i32 { return 1; }\n",
                 .expected_diag = "E0218",
             },
         };
 
         for (bad_dep_specs, 0..) |spec, case_i| {
-            const pkg_rel = try std.fmt.allocPrint(allocator, "packages/{s}-1.0.0/src/root.cx", .{spec.pkg_name});
+            const pkg_rel = try std.fmt.allocPrint(allocator, "packages/{s}-1.0.0/src/lib.cx", .{spec.pkg_name});
             defer allocator.free(pkg_rel);
             const p_src = try writeFixtureFile(allocator, io, reg_dir, pkg_rel, spec.root_cx);
             defer allocator.free(p_src);
@@ -2429,7 +2444,7 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
             defer allocator.free(snake_dep);
             const ws_main_txt = try std.fmt.allocPrint(
                 allocator,
-                "use {s};\nfn main() -> i32 {{ return 0; }}\n",
+                "use {s};\nfn main(): i32 {{ return 0; }}\n",
                 .{snake_dep},
             );
             defer allocator.free(ws_main_txt);
@@ -2459,18 +2474,18 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
     //     `enforcement_scope = "surface"`) propagate capabilities into `surface_caps` and emit `E0324`:
     {
         const drop_trait_cases = [_][]const u8{
-            "extern \"C\" fn raw_ping() -> i32;\n" ++
+            "extern \"C\" fn raw_ping(): i32;\n" ++
                 "pub struct Guard {\n    pub v: i32,\n}\n" ++
                 "impl Drop for Guard {\n" ++
                 "    fn drop(&mut self) {\n" ++
                 "        _ = unsafe { raw_ping() };\n" ++
                 "    }\n" ++
                 "}\n",
-            "extern \"C\" fn raw_env() -> i32;\n" ++
-                "pub trait PublicTrait {\n    fn act(&self) -> i32;\n}\n" ++
+            "extern \"C\" fn raw_env(): i32;\n" ++
+                "pub trait PublicTrait {\n    fn act(&self): i32;\n}\n" ++
                 "pub struct Guard {\n    pub v: i32,\n}\n" ++
                 "impl PublicTrait for Guard {\n" ++
-                "    fn act(&self) -> i32 {\n" ++
+                "    fn act(&self): i32 {\n" ++
                 "        return unsafe { raw_env() };\n" ++
                 "    }\n" ++
                 "}\n",
@@ -2596,8 +2611,8 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
             allocator,
             io,
             reg_dir,
-            "packages/leaf-sneak-1.0.0/src/root.cx",
-            "extern \"C\" fn raw_sock() -> i32;\npub fn open_sock() -> i32 { return unsafe { raw_sock() }; }\n",
+            "packages/leaf-sneak-1.0.0/src/lib.cx",
+            "extern \"C\" fn raw_sock(): i32;\npub fn open_sock(): i32 { return unsafe { raw_sock() }; }\n",
         );
         defer allocator.free(leaf_src);
 
@@ -2614,8 +2629,8 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
             allocator,
             io,
             reg_dir,
-            "packages/mid-untrusted-1.0.0/src/root.cx",
-            "use leaf_sneak.open_sock;\npub fn relay() -> i32 { return open_sock(); }\n",
+            "packages/mid-untrusted-1.0.0/src/lib.cx",
+            "use leaf_sneak.open_sock;\npub fn relay(): i32 { return open_sock(); }\n",
         );
         defer allocator.free(mid_src);
 
@@ -2636,7 +2651,7 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
             io,
             zt_ws,
             "src/main.cx",
-            "use mid_untrusted.relay;\nfn main() -> i32 { return relay(); }\n",
+            "use mid_untrusted.relay;\nfn main(): i32 { return relay(); }\n",
         );
         defer allocator.free(zt_main);
 
@@ -2681,7 +2696,7 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
         const fid_nested_host = FileId.fromInt(80);
         _ = try db.setInput(
             fid_nested_host,
-            "const c_api = @c_import(\"top_comment_esc.h\");\npub fn call_it() -> i32 = 0;\n",
+            "const c_api = @c_import(\"top_comment_esc.h\");\npub fn call_it(): i32 => 0;\n",
             .high,
         );
         db.symbol_table.setFilePackageId(fid_nested_host, pkg_host_j) catch unreachable;
@@ -2706,7 +2721,7 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
             const fid_nested_sym = FileId.fromInt(81);
             _ = try db.setInput(
                 fid_nested_sym,
-                "const c_sym = @c_import(\"top_via_sym.h\");\npub fn call_sym() -> i32 = 0;\n",
+                "const c_sym = @c_import(\"top_via_sym.h\");\npub fn call_sym(): i32 => 0;\n",
                 .high,
             );
             db.symbol_table.setFilePackageId(fid_nested_sym, pkg_host_j) catch unreachable;
@@ -2728,8 +2743,8 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
             pkg_cx_j,
         );
         const fid_cx_caller = try vfs_map.setOverlay(
-            "/cx/cx-cimport@1.0.0/src/root.cx",
-            "const c_top = @c_import(\"include/top.h\");\npub fn f() -> i32 = 0;\n",
+            "/cx/cx-cimport@1.0.0/src/lib.cx",
+            "const c_top = @c_import(\"include/top.h\");\npub fn f(): i32 => 0;\n",
             pkg_cx_j,
         );
         db.vfs_source_map = &vfs_map;
@@ -2738,7 +2753,7 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
         });
         _ = try db.setInput(
             fid_cx_caller,
-            "const c_top = @c_import(\"include/top.h\");\npub fn f() -> i32 = 0;\n",
+            "const c_top = @c_import(\"include/top.h\");\npub fn f(): i32 => 0;\n",
             .high,
         );
         db.symbol_table.setFilePackageId(fid_cx_caller, pkg_cx_j) catch unreachable;
@@ -2756,11 +2771,11 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
         var cache = try pkg_cache.PkgCache.init(allocator, cas_home, 32, 1024 * 1024);
         defer cache.deinit();
 
-        const blob_data = "pub fn v() -> i32 = 1;\n";
+        const blob_data = "pub fn v(): i32 => 1;\n";
         var blob_b3: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(blob_data, &blob_b3, .{});
         const entries = [_]pkg_cache.CxTreeInputEntry{
-            .{ .rel_path = "src/root.cx", .file_mode = 0x01, .file_size = blob_data.len, .file_blake3 = blob_b3 },
+            .{ .rel_path = "src/lib.cx", .file_mode = 0x01, .file_size = blob_data.len, .file_blake3 = blob_b3 },
         };
         const built_tree = try pkg_cache.buildCxTreeBytes(allocator, "tamper-pkg", &entries, null, Span.init(.none, 0, 0));
         defer allocator.free(built_tree.bytes);
@@ -2838,7 +2853,7 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
                 "// Padding comment line ensuring package source blob exceeds 64 KiB Bao threshold.\n",
             );
         }
-        try big_cx_buf.appendSlice(allocator, "pub fn big_dep_val() -> i32 { return 55; }\n");
+        try big_cx_buf.appendSlice(allocator, "pub fn big_dep_val(): i32 { return 55; }\n");
         try std.testing.expect(big_cx_buf.items.len >= pkg_cache.BAO_OUTBOARD_MIN_BYTES);
 
         var big_blob_b3: [32]u8 = undefined;
@@ -2848,7 +2863,7 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
             allocator,
             io,
             reg_dir,
-            "packages/big-dep-1.0.0/src/root.cx",
+            "packages/big-dep-1.0.0/src/lib.cx",
             big_cx_buf.items,
         );
         defer allocator.free(big_src_path);
@@ -2876,7 +2891,7 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
             io,
             sec_ws,
             "src/main.cx",
-            "use big_dep.big_dep_val;\nfn main() -> i32 { return big_dep_val() - 55; }\n",
+            "use big_dep.big_dep_val;\nfn main(): i32 { return big_dep_val() - 55; }\n",
         );
         defer allocator.free(sec_main_path);
 
@@ -3017,7 +3032,7 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
         const shorthand_cx =
             "use \"github.com/org/pkg@v1.2.0\"   as   pkg_alias;\n" ++
             "use \"registry:serde-json@1.4.2\"   as   serde_json;\n\n" ++
-            "pub fn f( val: i32 ) -> i32 {\n    return val + 1;\n}\n";
+            "pub fn f( val: i32 ): i32 {\n    return val + 1;\n}\n";
         const shorthand_path = try writeFixtureFile(allocator, io, temp_dir, "shorthand_inline.cx", shorthand_cx);
         defer allocator.free(shorthand_path);
         var fmt_shorthand = try runCliCaptured(
@@ -3085,7 +3100,7 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
             if (bad_in.len <= 256) {
                 const script_wrap = try std.fmt.allocPrint(
                     allocator,
-                    "---\n{s}\n---\nfn main() -> i32 {{ return 0; }}\n",
+                    "---\n{s}\n---\nfn main(): i32 {{ return 0; }}\n",
                     .{bad_in},
                 );
                 defer allocator.free(script_wrap);
@@ -3116,7 +3131,7 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
             const fid_inc = FileId.fromInt(94);
             _ = try inc_db.setInput(
                 fid_inc,
-                "fn priv(v: i32) -> i32 { return v +% 1; }\npub fn api(v: i32) -> i32 { return priv(v); }\n",
+                "fn priv(v: i32): i32 { return v +% 1; }\npub fn api(v: i32): i32 { return priv(v); }\n",
                 .high,
             );
             try inc_db.registerPackageRootFile(pkg_inc, fid_inc);
@@ -3125,7 +3140,7 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
 
             _ = try inc_db.setInput(
                 fid_inc,
-                "// Added comment\nfn priv(v: i32) -> i32 { return v +% 99; }\npub fn api(v: i32) -> i32 { return priv(v); }\n",
+                "// Added comment\nfn priv(v: i32): i32 { return v +% 99; }\npub fn api(v: i32): i32 { return priv(v); }\n",
                 .high,
             );
             var inc_cxi_2 = try inc_db.computePackageCxiSummary(allocator, pkg_inc, &.{fid_inc});
@@ -3141,15 +3156,15 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
         // Tier-1 weak `foo?/feat` (inactive optional dep stays unpulled), `default` feature activation
         // after `1.0.0 -> 1.1.0` upgrade, and Tier-2 `-F sub-pkg/extra`:
         {
-            const s_opt = try writeFixtureFile(allocator, io, reg_dir, "packages/weak-opt-1.0.0/src/root.cx", "pub fn w() -> i32 = 1;\n");
+            const s_opt = try writeFixtureFile(allocator, io, reg_dir, "packages/weak-opt-1.0.0/src/lib.cx", "pub fn w(): i32 => 1;\n");
             defer allocator.free(s_opt);
-            const s_upg0 = try writeFixtureFile(allocator, io, reg_dir, "packages/upg-def-1.0.0/src/root.cx", "pub fn u() -> i32 = 1;\n");
+            const s_upg0 = try writeFixtureFile(allocator, io, reg_dir, "packages/upg-def-1.0.0/src/lib.cx", "pub fn u(): i32 => 1;\n");
             defer allocator.free(s_upg0);
-            const s_upg1 = try writeFixtureFile(allocator, io, reg_dir, "packages/upg-def-1.1.0/src/root.cx", "pub fn u() -> i32 = 2;\n");
+            const s_upg1 = try writeFixtureFile(allocator, io, reg_dir, "packages/upg-def-1.1.0/src/lib.cx", "pub fn u(): i32 => 2;\n");
             defer allocator.free(s_upg1);
-            const s_left = try writeFixtureFile(allocator, io, reg_dir, "packages/upg-left-1.0.0/src/root.cx", "pub fn l() -> i32 = 1;\n");
+            const s_left = try writeFixtureFile(allocator, io, reg_dir, "packages/upg-left-1.0.0/src/lib.cx", "pub fn l(): i32 => 1;\n");
             defer allocator.free(s_left);
-            const s_right = try writeFixtureFile(allocator, io, reg_dir, "packages/upg-right-1.0.0/src/root.cx", "pub fn r() -> i32 = 1;\n");
+            const s_right = try writeFixtureFile(allocator, io, reg_dir, "packages/upg-right-1.0.0/src/lib.cx", "pub fn r(): i32 => 1;\n");
             defer allocator.free(s_right);
 
             const idx_w = try writeFixtureFile(
@@ -3382,7 +3397,7 @@ test "test_phase9_toml_injection_linear_arena_workspace_and_git_lock_parity" {
         var lib_sink = DiagnosticSink.init(allocator);
         defer lib_sink.deinit();
 
-        const lib_first_toml = "[lib]\npath = \"src/custom_root.cx\"\n[package]\nname = \"order-check\"\nversion = \"0.1.0\"\n";
+        const lib_first_toml = "[lib]\npath = \"src/custom_lib.cx\"\n[package]\nname = \"order-check\"\nversion = \"0.1.0\"\n";
         var parsed_lib_first = try pkg_manifest.parseManifest(
             allocator,
             &lib_arena,
@@ -3456,9 +3471,9 @@ test "test_phase9_toml_injection_linear_arena_workspace_and_git_lock_parity" {
         }
 
         // Cross-major `>=1.0.0, <3.0.0` resolving to `2.0.0` when `1.0.0` is excluded, plus undeclared CLI feature guard:
-        const cm_v1 = try writeFixtureFile(allocator, io, reg_dir, "packages/cm-pkg-1.0.0/src/root.cx", "pub fn v() -> i32 = 1;\n");
+        const cm_v1 = try writeFixtureFile(allocator, io, reg_dir, "packages/cm-pkg-1.0.0/src/lib.cx", "pub fn v(): i32 => 1;\n");
         defer allocator.free(cm_v1);
-        const cm_v2 = try writeFixtureFile(allocator, io, reg_dir, "packages/cm-pkg-2.0.0/src/root.cx", "pub fn v() -> i32 = 2;\n");
+        const cm_v2 = try writeFixtureFile(allocator, io, reg_dir, "packages/cm-pkg-2.0.0/src/lib.cx", "pub fn v(): i32 => 2;\n");
         defer allocator.free(cm_v2);
         const cm_idx = try writeFixtureFile(
             allocator,
@@ -3490,7 +3505,7 @@ test "test_phase9_toml_injection_linear_arena_workspace_and_git_lock_parity" {
             "[package]\nname = \"mem-a\"\nversion = \"0.1.0\"\n[dependencies]\ncm-pkg = \">=1.0.0, <3.0.0\"\n",
         );
         defer allocator.free(mem_a_toml);
-        const mem_a_src = try writeFixtureFile(allocator, io, virt_ws, "crates/mem-a/src/root.cx", "pub fn a() -> i32 = 10;\n");
+        const mem_a_src = try writeFixtureFile(allocator, io, virt_ws, "crates/mem-a/src/lib.cx", "pub fn a(): i32 => 10;\n");
         defer allocator.free(mem_a_src);
         const mem_b_toml = try writeFixtureFile(
             allocator,
@@ -3500,7 +3515,7 @@ test "test_phase9_toml_injection_linear_arena_workspace_and_git_lock_parity" {
             "[package]\nname = \"mem-b\"\nversion = \"0.1.0\"\n[dependencies]\ncm-pkg = \">=1.0.0, <3.0.0\"\n",
         );
         defer allocator.free(mem_b_toml);
-        const mem_b_src = try writeFixtureFile(allocator, io, virt_ws, "crates/mem-b/src/root.cx", "pub fn b() -> i32 = 20;\n");
+        const mem_b_src = try writeFixtureFile(allocator, io, virt_ws, "crates/mem-b/src/lib.cx", "pub fn b(): i32 => 20;\n");
         defer allocator.free(mem_b_src);
 
         {

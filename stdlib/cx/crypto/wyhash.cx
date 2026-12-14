@@ -1,0 +1,128 @@
+/# Wyhash v4.3 Hashing, `Fingerprint128`, and `WyRand` PRNG (`cx.crypto.wyhash`)
+/#
+/# Implements 64-bit and 128-bit Wyhash v4.3 hashing (`CompilerDb` `Fingerprint128` parity)
+/# alongside the fast non-cryptographic 64-bit `WyRand` PRNG (`STD-03` §2.1.5).
+
+use ../col.wyhash_bytes;
+use ../math.widening_mul_u64;
+
+// ---------------------------------------- TYPES ----------------------------------------
+/| 128-bit dual-seeded Wyhash v4.3 digest matching `stage0/src/query_db.zig` `Fingerprint128`.
+@repr(C) @derive(Copy, Equatable, Hash, Debug)
+pub struct Fingerprint128 {
+    /| Lower 64-bit Wyhash lane (`seed = 0`).
+    pub low: u64,
+    /| Upper 64-bit Wyhash lane (`seed = SEED_HIGH`).
+    pub high: u64,
+}
+
+/| Fast non-cryptographic 64-bit `WyRand` PRNG (`STD-03` §2.1.5).
+@repr(C) @derive(Copy)
+pub struct WyRand {
+    /| Running 64-bit additive Weyl state.
+    state: u64,
+}
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| Golden-ratio upper-lane seed shared with `CompilerDb` `Fingerprint128` (`0x9E37_79B9_7F4A_7C15`).
+pub const SEED_HIGH: u64 = 0x9E37_79B9_7F4A_7C15_u64;
+
+/| Wyhash v4.3 `P0` additive increment for `WyRand`.
+const WYRAND_P0: u64 = 0x2D35_8DCC_AA6C_78A5_u64;
+/| Wyhash v4.3 `P1` XOR mixer constant for `WyRand`.
+const WYRAND_P1: u64 = 0x8BB8_4B93_962E_ACC9_u64;
+
+// ------------------------------------- PUBLIC API --------------------------------------
+impl Fingerprint128 {
+    /| All-zero 128-bit fingerprint constant.
+    pub const ZERO: Fingerprint128 = Fingerprint128 { low: 0, high: 0 };
+}
+
+/| Computes the 64-bit Wyhash v4.3 digest of `bytes` seeded with `seed` (delegating to `cx.col.wyhash_bytes`).
+@inline @no_alloc @no_panic @no_block
+pub fn hash(bytes: &[u8], seed: u64 = 0_u64, /): u64 {
+    wyhash_bytes(bytes, seed)
+}
+
+/| Computes the 128-bit dual-lane Wyhash v4.3 `Fingerprint128` (`seed 0` and `SEED_HIGH`).
+@inline @no_alloc @no_panic @no_block
+pub fn hash128(bytes: &[u8], /): Fingerprint128 {
+    Fingerprint128 {
+        low: hash(bytes, 0_u64),
+        high: hash(bytes, SEED_HIGH),
+    }
+}
+
+impl WyRand {
+    /| Constructs a `WyRand` PRNG initialized with `seed`.
+    @inline @no_alloc @no_panic @no_block
+    pub fn new(seed: u64, /): Self {
+        Self { state: seed }
+    }
+
+    /| Constructs a `WyRand` PRNG seeded deterministically from `context.rng_seed` (`Fix-18A`).
+    @inline @no_alloc @no_panic @no_block
+    pub fn from_context(): Self {
+        Self { state: @ctx_next_rng_seed() }
+    }
+
+    /| Advances `self` and returns the next 64-bit pseudo-random integer.
+    @inline @no_alloc @no_panic @no_block
+    pub fn next_u64(&mut self): u64 {
+        self.state +%= WYRAND_P0;
+        let (mul_lo, mul_hi) = widening_mul_u64(self.state, self.state ^ WYRAND_P1);
+        mul_lo ^ mul_hi
+    }
+
+    /| Advances `self` and returns a 32-bit pseudo-random integer from the upper half.
+    @inline @no_alloc @no_panic @no_block
+    pub fn next_u32(&mut self): u32 {
+        (self.next_u64() >> 32_u64) as u32
+    }
+
+    /| Returns an unbiased uniform `u64` in `0..bound` (`0` when `bound <= 1`) via Lemire's method.
+    @no_alloc @no_panic @no_block
+    pub fn bounded_u64(&mut self, bound: u64, /): u64 {
+        if bound <= 1_u64 {
+            return 0_u64;
+        }
+        let threshold: u64 = (0_u64 -% bound) % bound;
+        loop {
+            let sample: u64 = self.next_u64();
+            let (mul_lo, mul_hi) = widening_mul_u64(sample, bound);
+            if mul_lo >= threshold {
+                return mul_hi;
+            }
+        }
+    }
+
+    /| Fills `out` with pseudo-random bytes from `next_u64()` in little-endian order.
+    @no_alloc @no_panic @no_block
+    pub fn fill_bytes(&mut self, out: &mut [u8], /) {
+        var offset: usize = 0;
+        while offset <= out.len() and out.len() -% offset >= 8 {
+            let word_le: [u8; 8] = @to_le_bytes(self.next_u64());
+            var b_i: usize = 0;
+            while b_i < 8 {
+                let dst_idx: usize = offset +% b_i;
+                if dst_idx < out.len() {
+                    out[dst_idx] = word_le[b_i];
+                }
+                b_i +%= 1;
+            }
+            offset +%= 8;
+        }
+        if offset < out.len() {
+            let tail_le: [u8; 8] = @to_le_bytes(self.next_u64());
+            let rem: usize = out.len() -% offset;
+            var t_i: usize = 0;
+            while t_i < rem and t_i < 8 {
+                let dst_idx: usize = offset +% t_i;
+                if dst_idx < out.len() {
+                    out[dst_idx] = tail_le[t_i];
+                }
+                t_i +%= 1;
+            }
+        }
+    }
+}

@@ -118,7 +118,7 @@ test "test_vfs_sourcemap_overlay_lifecycle_and_invalid_ids" {
     try std.testing.expectError(error.InvalidFileId, source_map.getLineIndex(.none));
 
     // [2] Register overlay with Windows path separators and verify normalization + NUL sentinel:
-    const file_id = try source_map.setOverlay("src\\core\\math.cx", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n", .root);
+    const file_id = try source_map.setOverlay("src\\core\\math.cx", "pub fn add(a: i32, b: i32): i32 { a + b }\n", .root);
     try std.testing.expectEqual(@as(usize, 1), source_map.countFiles());
     try std.testing.expectEqualStrings("src/core/math.cx", source_map.getFilePath(file_id));
 

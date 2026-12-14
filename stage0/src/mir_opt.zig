@@ -11117,11 +11117,11 @@ test "test_mir_opt_dev_pipeline_inline_always_div_zero_safety_ghost_strip_and_co
 
     const source =
         \\@inline(always)
-        \\pub fn step_add(val: i64) -> i64 {
+        \\pub fn step_add(val: i64): i64 {
         \\    return val + 10;
         \\}
         \\
-        \\pub fn safe_branch(input: i64) -> i64 {
+        \\pub fn safe_branch(input: i64): i64 {
         \\    if false {
         \\        return 1 / 0;
         \\    }
@@ -11207,24 +11207,24 @@ test "test_mir_opt_release_pipeline_w0501_budget_sroa_sccp_gvn_dce_and_wyhash_ic
         \\}
         \\
         \\@inline
-        \\pub fn rec_fib(num: i64) -> i64 {
+        \\pub fn rec_fib(num: i64): i64 {
         \\    if num <= 1 {
         \\        return num;
         \\    }
         \\    return rec_fib(num - 1) + rec_fib(num - 2);
         \\}
         \\
-        \\pub fn dup_alpha(val: i64) -> i64 {
+        \\pub fn dup_alpha(val: i64): i64 {
         \\    let pt_a = Point { px: val + 1, py: val + 1 };
         \\    return pt_a.px + pt_a.py;
         \\}
         \\
-        \\pub fn dup_beta(item: i64) -> i64 {
+        \\pub fn dup_beta(item: i64): i64 {
         \\    let pt_b = Point { px: item + 1, py: item + 1 };
         \\    return pt_b.px + pt_b.py;
         \\}
         \\
-        \\pub fn entry_calc(seed: i64) -> i64 {
+        \\pub fn entry_calc(seed: i64): i64 {
         \\    return dup_alpha(seed) + dup_beta(seed) + rec_fib(4);
         \\}
     ;
@@ -11323,7 +11323,7 @@ test "test_mir_opt_r2_sroa_loop_header_unsealing_accumulates_sum_ten_45" {
         \\    pub count: i64,
         \\}
         \\
-        \\pub fn sum_ten() -> i64 {
+        \\pub fn sum_ten(): i64 {
         \\    var acc = Acc { total: 0, count: 0 };
         \\    var idx: i64 = 0;
         \\    while idx < 10 {
@@ -11399,35 +11399,35 @@ test "test_mir_opt_r6_icf_never_folds_distinct_aggregates_indices_or_struct_fiel
         \\    pub wide: u32,
         \\}
         \\
-        \\pub fn make_pair_alpha(first: i64, second: i64, shared: i64) -> [i64; 2] {
+        \\pub fn make_pair_alpha(first: i64, second: i64, shared: i64): [i64; 2] {
         \\    _ = second;
         \\    return [first, shared];
         \\}
         \\
-        \\pub fn make_pair_beta(first: i64, second: i64, shared: i64) -> [i64; 2] {
+        \\pub fn make_pair_beta(first: i64, second: i64, shared: i64): [i64; 2] {
         \\    _ = first;
         \\    return [second, shared];
         \\}
         \\
-        \\pub fn load_idx_alpha(arr: &[i64; 4], idx_a: usize, idx_b: usize) -> i64 {
+        \\pub fn load_idx_alpha(arr: &[i64; 4], idx_a: usize, idx_b: usize): i64 {
         \\    _ = idx_b;
         \\    return arr[idx_a];
         \\}
         \\
-        \\pub fn load_idx_beta(arr: &[i64; 4], idx_a: usize, idx_b: usize) -> i64 {
+        \\pub fn load_idx_beta(arr: &[i64; 4], idx_a: usize, idx_b: usize): i64 {
         \\    _ = idx_a;
         \\    return arr[idx_b];
         \\}
         \\
-        \\pub fn pack_shape_one(part_a: u32, part_b: u16, part_c: u16) -> ShapeOne {
+        \\pub fn pack_shape_one(part_a: u32, part_b: u16, part_c: u16): ShapeOne {
         \\    return ShapeOne { wide: part_a, mid: part_b, low: part_c };
         \\}
         \\
-        \\pub fn pack_shape_two(part_a: u16, part_b: u16, part_c: u32) -> ShapeTwo {
+        \\pub fn pack_shape_two(part_a: u16, part_b: u16, part_c: u32): ShapeTwo {
         \\    return ShapeTwo { low: part_a, mid: part_b, wide: part_c };
         \\}
         \\
-        \\pub fn verify_distinct_calls() -> i64 {
+        \\pub fn verify_distinct_calls(): i64 {
         \\    let pair_a = make_pair_alpha(10, 20, 99);
         \\    let pair_b = make_pair_beta(10, 20, 99);
         \\    let table: [i64; 4] = [100, 200, 300, 400];
@@ -11492,26 +11492,26 @@ test "test_mir_opt_d5_monomorphize_preserves_type_name_and_interior_field_signed
     const mir_vm = @import("mir_vm.zig");
 
     const source =
-        \\pub fn type_label[T](val: T) -> str {
+        \\pub fn type_label[T](val: T): str {
         \\    _ = val;
         \\    return @type_name[T]();
         \\}
         \\
-        \\pub fn is_first_less[T: Integer](pair: (T, i32), rhs: T) -> bool {
+        \\pub fn is_first_less[T: Integer](pair: (T, i32), rhs: T): bool {
         \\    return pair.0 < rhs;
         \\}
         \\
-        \\pub fn get_signed_label() -> str {
+        \\pub fn get_signed_label(): str {
         \\    let signed_val: i32 = 7;
         \\    return type_label(signed_val);
         \\}
         \\
-        \\pub fn get_unsigned_label() -> str {
+        \\pub fn get_unsigned_label(): str {
         \\    let unsigned_val: u32 = 7;
         \\    return type_label(unsigned_val);
         \\}
         \\
-        \\pub fn check_interior_signedness() -> i32 {
+        \\pub fn check_interior_signedness(): i32 {
         \\    let neg_val: i32 = -5;
         \\    let one_i32: i32 = 1;
         \\    let neg_pair: (i32, i32) = (neg_val, 0);
@@ -11593,7 +11593,7 @@ test "test_mir_opt_r3_u128_top_bit_vrp_and_d2_shift_rhs_type_e0502_without_casca
 
     // [1] `u128` value `>= 2^127` MUST NOT misfold `wide_val < 10` to `true` in `R3` VRP:
     const u128_src =
-        \\pub fn check_high_u128(is_top_bit: bool) -> bool {
+        \\pub fn check_high_u128(is_top_bit: bool): bool {
         \\    var wide_val: u128 = 170141183460469231731687303715884105728;
         \\    if not is_top_bit {
         \\        wide_val = 20;
@@ -11674,7 +11674,7 @@ test "test_mir_opt_r3_u128_top_bit_vrp_and_d2_shift_rhs_type_e0502_without_casca
 
     // [3] `10_i8 / (127_i8 + 1_i8)` emits `E0502` once without cascading bogus `E0507`:
     const cascade_src =
-        \\pub fn overflow_then_div() -> i8 {
+        \\pub fn overflow_then_div(): i8 {
         \\    let max_byte: i8 = 127;
         \\    return 10 / (max_byte + 1);
         \\}
@@ -11872,7 +11872,7 @@ test "test_phase6_mir_opt_place_intrinsics_d3_strip_sroa_dce_icf_and_vrp" {
         \\    pub flag: u8,
         \\    pub word: u32,
         \\}
-        \\pub fn vrp_elide_checks(in_val: i32) -> u8 {
+        \\pub fn vrp_elide_checks(in_val: i32): u8 {
         \\    let fixed: [i32; 4] = [11, 22, 33, 44];
         \\    let dyn_idx: usize = 2;
         \\    let picked: i32 = fixed[dyn_idx];
@@ -11883,11 +11883,11 @@ test "test_phase6_mir_opt_place_intrinsics_d3_strip_sroa_dce_icf_and_vrp" {
         \\    }
         \\    return 0;
         \\}
-        \\pub fn pad_helper_a(flag_v: u8) -> u64 {
+        \\pub fn pad_helper_a(flag_v: u8): u64 {
         \\    let item = PadItem { flag: flag_v, word: 9 };
         \\    return @bit_cast[u64](item);
         \\}
-        \\pub fn pad_helper_b(flag_v: u8) -> u64 {
+        \\pub fn pad_helper_b(flag_v: u8): u64 {
         \\    let item = PadItem { flag: flag_v, word: 9 };
         \\    return @bit_cast[u64](item);
         \\}
@@ -12056,7 +12056,7 @@ test "test_phase6_pass_d0_sast_elaborate_drops_bce_and_d3_ghost_strip_e2e" {
         \\}
         \\pub fn take_vec(buf: own Vec[i64]) {}
         \\@no_panic
-        \\pub fn d0_pipeline_entry(cond: bool, val: i32) -> i64 {
+        \\pub fn d0_pipeline_entry(cond: bool, val: i32): i64 {
         \\    let buf = Vec { len: 3 };
         \\    if cond {
         \\        take_vec(own buf);
@@ -12142,18 +12142,18 @@ test "test_phase76_stage4_mir_opt_layout_ptr_masks_and_union_bound_casts" {
     const mir_vm = @import("mir_vm.zig");
 
     const source =
-        \\pub fn widen_to_i64[T: i8 | u8](val: T) -> i64 {
+        \\pub fn widen_to_i64[T: i8 | u8](val: T): i64 {
         \\    return (val as i32) as i64;
         \\}
-        \\pub fn shift_and_sat_i64[T: i8 | u8](val: T, amt: T, delta: T) -> i64 {
+        \\pub fn shift_and_sat_i64[T: i8 | u8](val: T, amt: T, delta: T): i64 {
         \\    let shifted: T = val >> amt;
         \\    let saturated: T = val +| delta;
         \\    return (shifted as i64) * 1000 + (saturated as i64);
         \\}
-        \\pub fn cast_num[T: i64 | f64](val: i32) -> T {
+        \\pub fn cast_num[T: i64 | f64](val: i32): T {
         \\    return val as T;
         \\}
-        \\pub fn run_union_mono() -> i64 {
+        \\pub fn run_union_mono(): i64 {
         \\    let neg_wide: i64 = widen_to_i64[i8](-1_i8);
         \\    let pos_wide: i64 = widen_to_i64[u8](255_u8);
         \\    let signed_ops: i64 = shift_and_sat_i64[i8](-8_i8, 1_i8, -125_i8);
@@ -12258,21 +12258,20 @@ test "test_mir_opt_d5_asyncmono_specializes_sync_callees_size_of_and_rejects_pol
 
     // [1] Generic `async fn` calling generic sync `fn` + `@size_of[T]()`, instantiated across multiple `T`s:
     const pos_src =
-        \\use cx.async.block_on;
-        \\use cx.async.yield_now;
+        \\use cx/async.{block_on, yield_now};
         \\
-        \\fn sync_id[T](item: T) -> T {
+        \\fn sync_id[T](item: T): T {
         \\    return item;
         \\}
         \\
-        \\async fn generic_async[T](val: T) -> usize {
+        \\async fn generic_async[T](val: T): usize {
         \\    let echoed = sync_id(val);
         \\    _ = echoed;
         \\    yield_now().await;
         \\    return @size_of[T]();
         \\}
         \\
-        \\pub fn run_async_mono() -> usize {
+        \\pub fn run_async_mono(): usize {
         \\    let val_a = block_on(generic_async(7_u16));
         \\    let val_b = block_on(generic_async(7_u16));
         \\    let val_c = block_on(generic_async(99_u64));
@@ -12321,7 +12320,7 @@ test "test_mir_opt_d5_asyncmono_specializes_sync_callees_size_of_and_rejects_pol
 
     // [2] Polymorphic `async` recursion (`boom((val, val)).await`) MUST emit `E0508` at `MAX_MONOMORPH_DEPTH`:
     const rec_src =
-        \\use cx.async.block_on;
+        \\use cx/async.block_on;
         \\
         \\async fn boom[T](val: T) {
         \\    boom((val, val)).await;
@@ -12360,13 +12359,12 @@ test "test_mir_opt_r1_async_caller_preserves_16kib_cap_and_const_array_repeat" {
     const mir_vm = @import("mir_vm.zig");
 
     const src =
-        \\use cx.async.block_on;
-        \\use cx.async.yield_now;
+        \\use cx/async.{block_on, yield_now};
         \\
         \\pub const ZERO_WORDS: [u16; 8] = [0; 8];
         \\
         \\@inline
-        \\fn sync_branch_helper(seed: u64) -> u64 {
+        \\fn sync_branch_helper(seed: u64): u64 {
         \\    var scratch: [u8; 4096] = [7; 4096];
         \\    if seed > 0 {
         \\        scratch[0] = 9;
@@ -12374,20 +12372,20 @@ test "test_mir_opt_r1_async_caller_preserves_16kib_cap_and_const_array_repeat" {
         \\    return (scratch[0] as u64) + (ZERO_WORDS[1] as u64);
         \\}
         \\
-        \\async fn child_step(seed: u64) -> u64 {
+        \\async fn child_step(seed: u64): u64 {
         \\    let keep: [u8; 14000] = [1; 14000];
         \\    let step_val: u64 = sync_branch_helper(seed);
         \\    yield_now().await;
         \\    return (keep[0] as u64) + step_val;
         \\}
         \\
-        \\async fn parent_step(seed: u64) -> u64 {
+        \\async fn parent_step(seed: u64): u64 {
         \\    let local_pad: [u8; 1500] = [2; 1500];
         \\    let res: u64 = child_step(seed).await;
         \\    return res + (local_pad[0] as u64);
         \\}
         \\
-        \\pub fn run_entry() -> u64 {
+        \\pub fn run_entry(): u64 {
         \\    return block_on(parent_step(1));
         \\}
     ;
@@ -12448,7 +12446,7 @@ test "test_renamed_struct_pat_autodrop_binding_and_unknown_field_diag" {
         \\    pub raw_buf: Payload,
         \\    pub status: i64,
         \\}
-        \\pub fn unpack_envelope(env: own Envelope) -> i64 {
+        \\pub fn unpack_envelope(env: own Envelope): i64 {
         \\    let Envelope { raw_buf: _dropped, status } = env;
         \\    return status;
         \\}
@@ -12488,7 +12486,7 @@ test "test_renamed_struct_pat_autodrop_binding_and_unknown_field_diag" {
     // [2] Unknown `.struct_pat` field (`typo_field: _x`) MUST emit an unresolved-symbol diagnostic:
     const bad_src =
         \\pub struct Point { pub x_coord: i64 }
-        \\pub fn bad_unpack(pt: Point) -> i64 {
+        \\pub fn bad_unpack(pt: Point): i64 {
         \\    let Point { typo_field: _val } = pt;
         \\    return 0;
         \\}

@@ -41,11 +41,11 @@ pub enum AllocTag: u8 {
 /| Low-level dynamic memory allocator contract (`STD-01` §1.2).
 pub trait Allocator {
     /| Allocates at least `layout.size` bytes aligned to `layout.alignment`.
-    fn alloc(&mut self, layout: Layout, /) -> *mut u8!AllocError;
+    fn alloc(&mut self, layout: Layout, /): *mut u8!AllocError;
 
     /| Attempts to grow or shrink `ptr` to `new_size` in place without moving bytes.
     @no_alloc @no_panic
-    fn resize(&mut self, ptr: *mut u8, old_layout: Layout, new_size: usize, /) -> bool;
+    fn resize(&mut self, ptr: *mut u8, old_layout: Layout, new_size: usize, /): bool;
 
     /| Grows or shrinks `ptr` to `new_size`, relocating and copying bytes when required.
     fn realloc(
@@ -54,7 +54,7 @@ pub trait Allocator {
         old_layout: Layout,
         new_size: usize,
         /,
-    ) -> *mut u8!AllocError;
+    ): *mut u8!AllocError;
 
     /| Releases `ptr` previously allocated with `layout`.
     @no_alloc @no_panic
@@ -65,11 +65,11 @@ pub trait Allocator {
 @repr(C, align: 8) @derive(Copy)
 pub struct AllocatorHeader {
     /| Type-erased allocation callback receiving allocator state pointer at offset `0`.
-    pub alloc_fn: fn(*mut opaque, Layout) -> *mut u8!AllocError,
+    pub alloc_fn: fn(*mut opaque, Layout): *mut u8!AllocError,
     /| Type-erased `@no_alloc @no_panic` in-place resize callback.
-    pub resize_fn: @no_alloc @no_panic fn(*mut opaque, *mut u8, Layout, usize) -> bool,
+    pub resize_fn: @no_alloc @no_panic fn(*mut opaque, *mut u8, Layout, usize): bool,
     /| Type-erased reallocation callback.
-    pub realloc_fn: fn(*mut opaque, *mut u8, Layout, usize) -> *mut u8!AllocError,
+    pub realloc_fn: fn(*mut opaque, *mut u8, Layout, usize): *mut u8!AllocError,
     /| Type-erased `@no_alloc @no_panic` deallocation callback.
     pub dealloc_fn: @no_alloc @no_panic fn(*mut opaque, *mut u8, Layout),
 }
@@ -146,7 +146,7 @@ struct ArenaFmtSink {
 }
 
 // -------------- Owned Pointers, Pools & Buffers ---------------
-/| `@linear` non-null unique heap/pool pointer (`0x0` niche -> `sizeof(OwnPtr[T]?) == sizeof(*mut T)`).
+/| `@linear` non-null unique heap/pool pointer (`0x0` niche → `sizeof(OwnPtr[T]?) == sizeof(*mut T)`).
 @repr(C) @linear
 pub struct OwnPtr[T] {
     /| Non-null unique allocation pointer.
@@ -258,8 +258,8 @@ pub struct AllocTelemetryTls {
     pub peak_live_bytes: u64 = 0,
     /| Opaque context pointer forwarded to `on_alloc_event` (`328..336` on 64-bit).
     pub hook_ctx: *mut opaque,
-    /| Optional pre-allocation hook `(ctx, source_kind, alloc_seq, byte_len) -> allow_alloc`.
-    pub on_alloc_event: (fn(*mut opaque, u8, u64, usize) -> bool)? = .None,
+    /| Optional pre-allocation hook `(ctx, source_kind, alloc_seq, byte_len) → allow_alloc`.
+    pub on_alloc_event: (fn(*mut opaque, u8, u64, usize): bool)? = .None,
 }
 
 /| Copyable snapshot of thread-local `AllocTelemetryTls` counters (`STD-04` §3.2, §3.4, §4).
@@ -375,10 +375,10 @@ pub const ALLOC_SOURCE_ARENA_SLAB: u8 = 1_u8;
 // ---------------- Allocator Telemetry Helpers -----------------
 impl AllocTelemetryTls {
     /| Returns a pointer to thread-local `AllocTelemetryTls` at `@tls_alloc_state() + 256` (`null` if uninitialized).
-    @cfg(not (target.os == .Freestanding))
+    @cfg(target.os != .Freestanding)
     @std_cap_boundary(clears: [unsafe_op])
     @inline @no_alloc @no_panic
-    fn tls_ptr() -> *mut Self {
+    fn tls_ptr(): *mut Self {
         let base_raw = @tls_alloc_state() as *mut u8;
         if base_raw.is_null() {
             return @default_init[*mut Self]();
@@ -390,13 +390,13 @@ impl AllocTelemetryTls {
 
     /| Returns `null` on `wasm32-unknown-freestanding` where host telemetry TLS is inactive.
     @cfg(target.os == .Freestanding) @inline(always)
-    fn tls_ptr() -> *mut Self = @default_init[*mut Self]();
+    fn tls_ptr(): *mut Self => @default_init[*mut Self]();
 
     /| Returns `true` when `arena_ptr` aliases `Context` ping-pong scratch slot `0` or `1` in `@tls_scratch_ptr()`.
-    @cfg(not (target.os == .Freestanding))
+    @cfg(target.os != .Freestanding)
     @std_cap_boundary(clears: [unsafe_op])
     @inline @no_alloc @no_panic
-    fn is_tls_scratch_arena(arena_ptr: *Arena, /) -> bool {
+    fn is_tls_scratch_arena(arena_ptr: *Arena, /): bool {
         let pair_raw = @tls_scratch_ptr() as *Arena;
         if pair_raw.is_null() or arena_ptr.is_null() {
             return false;
@@ -410,19 +410,19 @@ impl AllocTelemetryTls {
     }
 
     /| Returns `true` on hosted OS/WASI targets where `AllocTelemetryTls` hooks are active.
-    @cfg(not (target.os == .Freestanding)) @inline(always)
-    fn has_hosted_telemetry() -> bool = true;
+    @cfg(target.os != .Freestanding) @inline(always)
+    fn has_hosted_telemetry(): bool => true;
 
     /| Returns `false` on `wasm32-unknown-freestanding`, folding out hosted telemetry branches in `Pass D4`.
     @cfg(target.os == .Freestanding) @inline(always)
-    fn has_hosted_telemetry() -> bool = false;
+    fn has_hosted_telemetry(): bool => false;
 
     /| Freestanding no-op scratch check (`0` host test/bench TLS overhead).
     @cfg(target.os == .Freestanding) @inline(always)
-    fn is_tls_scratch_arena(_arena_ptr: *Arena, /) -> bool = false;
+    fn is_tls_scratch_arena(_arena_ptr: *Arena, /): bool => false;
 
     /| Increments thread-local `AllocTelemetryTls.exempt_depth` (saturating at `u8.MAX`).
-    @cfg(not (target.os == .Freestanding))
+    @cfg(target.os != .Freestanding)
     @std_cap_boundary(clears: [unsafe_op])
     @inline @no_alloc @no_panic
     fn enter_exempt() {
@@ -434,7 +434,7 @@ impl AllocTelemetryTls {
             &mut ptr.*
         };
         if tls.exempt_depth < u8.MAX {
-            tls.exempt_depth = tls.exempt_depth +% 1_u8;
+            tls.exempt_depth +%= 1_u8;
         }
     }
 
@@ -443,7 +443,7 @@ impl AllocTelemetryTls {
     fn enter_exempt() {}
 
     /| Decrements thread-local `AllocTelemetryTls.exempt_depth` (saturating at `0`).
-    @cfg(not (target.os == .Freestanding))
+    @cfg(target.os != .Freestanding)
     @std_cap_boundary(clears: [unsafe_op])
     @inline @no_alloc @no_panic
     fn exit_exempt() {
@@ -455,7 +455,7 @@ impl AllocTelemetryTls {
             &mut ptr.*
         };
         if tls.exempt_depth > 0_u8 {
-            tls.exempt_depth = tls.exempt_depth -% 1_u8;
+            tls.exempt_depth -%= 1_u8;
         }
     }
 
@@ -464,10 +464,10 @@ impl AllocTelemetryTls {
     fn exit_exempt() {}
 
     /| Evaluates single-load fast path, increments `alloc_seq`, invokes `on_alloc_event`, and injects `SimFault` OOM.
-    @cfg(not (target.os == .Freestanding))
+    @cfg(target.os != .Freestanding)
     @std_cap_boundary(clears: [unsafe_op, alloc, may_panic, indirect_opaque, blocking_sync])
     @inline @no_alloc @no_panic
-    fn pre_alloc(source_kind: u8, byte_len: usize, /) -> bool!AllocError {
+    fn pre_alloc(source_kind: u8, byte_len: usize, /): bool!AllocError {
         let ptr: *mut Self = Self.tls_ptr();
         if ptr.is_null() {
             return .Ok(false);
@@ -483,7 +483,7 @@ impl AllocTelemetryTls {
         var allow_alloc = true;
         if tls.on_alloc_event is .Some(event_cb) {
             if tls.exempt_depth < u8.MAX {
-                tls.exempt_depth = tls.exempt_depth +% 1_u8;
+                tls.exempt_depth +%= 1_u8;
             }
             let ctx_ptr: *mut opaque = tls.hook_ctx;
             allow_alloc = event_cb(ctx_ptr, source_kind, cur_seq, byte_len);
@@ -493,7 +493,7 @@ impl AllocTelemetryTls {
                     &mut after_ptr.*
                 };
                 if tls_after.exempt_depth > 0_u8 {
-                    tls_after.exempt_depth = tls_after.exempt_depth -% 1_u8;
+                    tls_after.exempt_depth -%= 1_u8;
                 }
                 if (tls_after.mode == 2_u8 and cur_seq == tls_after.fail_alloc_idx)
                     or not allow_alloc {
@@ -510,10 +510,10 @@ impl AllocTelemetryTls {
 
     /| Freestanding zero-code-size telemetry pre-hook (`wasm32-unknown-freestanding`).
     @cfg(target.os == .Freestanding) @inline(always)
-    fn pre_alloc(_source_kind: u8, _byte_len: usize, /) -> bool!AllocError = .Ok(false);
+    fn pre_alloc(_source_kind: u8, _byte_len: usize, /): bool!AllocError => .Ok(false);
 
     /| Records a completed metered allocation into cumulative, live, and peak `AllocTelemetryTls` counters.
-    @cfg(not (target.os == .Freestanding))
+    @cfg(target.os != .Freestanding)
     @std_cap_boundary(clears: [unsafe_op])
     @inline @no_alloc @no_panic
     fn record_alloc_success(source_kind: u8, byte_len: usize, /) {
@@ -525,14 +525,14 @@ impl AllocTelemetryTls {
             &mut ptr.*
         };
         let delta_u64 = byte_len as u64;
-        tls.cumulative_allocs = tls.cumulative_allocs +% 1_u64;
-        tls.cumulative_bytes = tls.cumulative_bytes +% delta_u64;
+        tls.cumulative_allocs +%= 1_u64;
+        tls.cumulative_bytes +%= delta_u64;
         if source_kind == 0_u8 {
-            tls.live_system_blocks = tls.live_system_blocks +% 1_u64;
+            tls.live_system_blocks +%= 1_u64;
         } else {
-            tls.live_arena_slabs = tls.live_arena_slabs +% 1_u64;
+            tls.live_arena_slabs +%= 1_u64;
         }
-        tls.live_bytes = tls.live_bytes +% delta_u64;
+        tls.live_bytes +%= delta_u64;
         if tls.live_bytes > tls.peak_live_bytes {
             tls.peak_live_bytes = tls.live_bytes;
         }
@@ -543,7 +543,7 @@ impl AllocTelemetryTls {
     fn record_alloc_success(_source_kind: u8, _byte_len: usize, /) {}
 
     /| Records an in-place `System` `realloc` / `resize` byte growth without changing `live_system_blocks`.
-    @cfg(not (target.os == .Freestanding))
+    @cfg(target.os != .Freestanding)
     @std_cap_boundary(clears: [unsafe_op])
     @inline @no_alloc @no_panic
     fn record_in_place_grow(delta_bytes: usize, /) {
@@ -555,9 +555,9 @@ impl AllocTelemetryTls {
             &mut ptr.*
         };
         let delta_u64 = delta_bytes as u64;
-        tls.cumulative_allocs = tls.cumulative_allocs +% 1_u64;
-        tls.cumulative_bytes = tls.cumulative_bytes +% delta_u64;
-        tls.live_bytes = tls.live_bytes +% delta_u64;
+        tls.cumulative_allocs +%= 1_u64;
+        tls.cumulative_bytes +%= delta_u64;
+        tls.live_bytes +%= delta_u64;
         if tls.live_bytes > tls.peak_live_bytes {
             tls.peak_live_bytes = tls.live_bytes;
         }
@@ -568,7 +568,7 @@ impl AllocTelemetryTls {
     fn record_in_place_grow(_delta_bytes: usize, /) {}
 
     /| Records an in-place `System` `realloc` / `resize` byte shrink when telemetry is active.
-    @cfg(not (target.os == .Freestanding))
+    @cfg(target.os != .Freestanding)
     @std_cap_boundary(clears: [unsafe_op])
     @inline @no_alloc @no_panic
     fn record_in_place_shrink(delta_bytes: usize, /) {
@@ -582,7 +582,7 @@ impl AllocTelemetryTls {
         if tls.mode == 0_u8 or tls.exempt_depth != 0_u8 {
             return;
         }
-        tls.live_bytes = tls.live_bytes -| (delta_bytes as u64);
+        tls.live_bytes -|= (delta_bytes as u64);
     }
 
     /| Freestanding zero-code-size in-place shrink hook.
@@ -590,7 +590,7 @@ impl AllocTelemetryTls {
     fn record_in_place_shrink(_delta_bytes: usize, /) {}
 
     /| Decrements live block/slab and `live_bytes` counters when telemetry is active and unexempted.
-    @cfg(not (target.os == .Freestanding))
+    @cfg(target.os != .Freestanding)
     @std_cap_boundary(clears: [unsafe_op])
     @inline @no_alloc @no_panic
     fn record_dealloc(source_kind: u8, byte_len: usize, /) {
@@ -605,11 +605,11 @@ impl AllocTelemetryTls {
             return;
         }
         if source_kind == 0_u8 {
-            tls.live_system_blocks = tls.live_system_blocks -| 1_u64;
+            tls.live_system_blocks -|= 1_u64;
         } else {
-            tls.live_arena_slabs = tls.live_arena_slabs -| 1_u64;
+            tls.live_arena_slabs -|= 1_u64;
         }
-        tls.live_bytes = tls.live_bytes -| (byte_len as u64);
+        tls.live_bytes -|= (byte_len as u64);
     }
 
     /| Freestanding zero-code-size deallocation counter hook.
@@ -617,15 +617,13 @@ impl AllocTelemetryTls {
     fn record_dealloc(_source_kind: u8, _byte_len: usize, /) {}
 
     /| Maps an `Arena` slab on hosted targets, encoding `is_metered` into bit `0` of the `64 KiB`-aligned pointer.
-    @cfg(not (target.os == .Freestanding))
-    @std_cap_boundary(clears: [unsafe_op, may_panic])
-    @no_panic
+    @cfg(target.os != .Freestanding) @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_panic
     fn alloc_arena_pages(
         arena_ptr: *Arena,
         is_first_slab: bool,
         byte_len: usize,
         /,
-    ) -> *mut u8!AllocError {
+    ): *mut u8!AllocError {
         let is_scratch_singleton: bool = is_first_slab and Self.is_tls_scratch_arena(arena_ptr);
         if is_scratch_singleton {
             Self.enter_exempt();
@@ -662,29 +660,27 @@ impl AllocTelemetryTls {
         _is_first_slab: bool,
         byte_len: usize,
         /,
-    ) -> *mut u8!AllocError = os_alloc_pages(byte_len);
+    ): *mut u8!AllocError => os_alloc_pages(byte_len);
 
     /| Clears bit `0` (`is_metered`) from a hosted `alloc_arena_pages` pointer.
-    @cfg(not (target.os == .Freestanding)) @inline(always)
-    fn untag_arena_ptr(tagged_ptr: *mut u8, /) -> *mut u8 =
+    @cfg(target.os != .Freestanding) @inline(always)
+    fn untag_arena_ptr(tagged_ptr: *mut u8, /): *mut u8 =>
         ((tagged_ptr as usize) & (usize.MAX -% 1_usize)) as *mut u8;
 
     /| Identity pointer pass-through on `wasm32-unknown-freestanding`.
     @cfg(target.os == .Freestanding) @inline(always)
-    fn untag_arena_ptr(tagged_ptr: *mut u8, /) -> *mut u8 = tagged_ptr;
+    fn untag_arena_ptr(tagged_ptr: *mut u8, /): *mut u8 => tagged_ptr;
 
     /| Extracts bit `0` (`is_metered`) from a hosted `alloc_arena_pages` pointer.
-    @cfg(not (target.os == .Freestanding)) @inline(always)
-    fn arena_metered_u32(tagged_ptr: *mut u8, /) -> u32 = ((tagged_ptr as usize) & 1_usize) as u32;
+    @cfg(target.os != .Freestanding) @inline(always)
+    fn arena_metered_u32(tagged_ptr: *mut u8, /): u32 => ((tagged_ptr as usize) & 1_usize) as u32;
 
     /| Constant `0` metered flag on `wasm32-unknown-freestanding`.
     @cfg(target.os == .Freestanding) @inline(always)
-    fn arena_metered_u32(_tagged_ptr: *mut u8, /) -> u32 = 0_u32;
+    fn arena_metered_u32(_tagged_ptr: *mut u8, /): u32 => 0_u32;
 
     /| Releases `Arena` bypass and slab chains with hosted telemetry accounting.
-    @cfg(not (target.os == .Freestanding))
-    @std_cap_boundary(clears: [unsafe_op, may_panic])
-    @no_panic
+    @cfg(target.os != .Freestanding) @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_panic
     fn release_arena_chains(first_slab: *mut SlabHeader, bypass_head: *mut BypassHeader, /) {
         var cur_bypass: *mut BypassHeader = bypass_head;
         while not cur_bypass.is_null() {
@@ -757,7 +753,7 @@ impl AllocTelemetryTls {
 
 // --------------- System Size-Class & Page Heap ----------------
 /| Computes `ceil(log2(val))` for `val >= 2`, or `0` when `val <= 1`.
-fn ceil_log2_usize(val: usize, /) -> u32 {
+fn ceil_log2_usize(val: usize, /): u32 {
     if val <= 1_usize {
         return 0_u32;
     }
@@ -765,8 +761,8 @@ fn ceil_log2_usize(val: usize, /) -> u32 {
 }
 
 /| Allocates zero-filled `64 KiB`-granularity OS virtual pages on native / WASI targets.
-@cfg(not (target.arch == "wasm32")) @std_cap_boundary(clears: [unsafe_op]) @no_panic
-fn os_alloc_pages(byte_len: usize, /) -> *mut u8!AllocError {
+@cfg(target.arch != "wasm32") @std_cap_boundary(clears: [unsafe_op]) @no_panic
+fn os_alloc_pages(byte_len: usize, /): *mut u8!AllocError {
     if byte_len == 0_usize or byte_len > (isize.MAX as usize) {
         return .Err(.InvalidLayout);
     }
@@ -779,7 +775,7 @@ fn os_alloc_pages(byte_len: usize, /) -> *mut u8!AllocError {
 }
 
 /| Releases `64 KiB`-granularity OS virtual pages on native / WASI targets.
-@cfg(not (target.arch == "wasm32")) @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+@cfg(target.arch != "wasm32") @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
 fn os_free_pages(ptr: *mut u8, byte_len: usize, /) {
     if ptr.is_null() or byte_len == 0_usize {
         return;
@@ -791,7 +787,7 @@ fn os_free_pages(ptr: *mut u8, byte_len: usize, /) {
 
 /| Allocates zero-filled `64 KiB` linear-memory bigpages on `wasm32` (`@wasm_memory_grow` + freelist).
 @cfg(target.arch == "wasm32") @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_panic
-fn os_alloc_pages(byte_len: usize, /) -> *mut u8!AllocError {
+fn os_alloc_pages(byte_len: usize, /): *mut u8!AllocError {
     if byte_len == 0_usize or byte_len > (isize.MAX as usize) {
         return .Err(.InvalidLayout);
     }
@@ -916,7 +912,7 @@ fn tls_unregister_pool_slab(slab_hdr: *mut PoolSlabHeader, /) {
 
 /| Returns `true` if `addr` lies inside any active `Pool` slab mapped on the current thread.
 @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-fn is_in_any_tls_pool_slab(addr: usize, /) -> bool {
+fn is_in_any_tls_pool_slab(addr: usize, /): bool {
     let state_ptr = @tls_alloc_state() as *mut SystemTlsState;
     if state_ptr.is_null() {
         return false;
@@ -940,7 +936,7 @@ fn is_in_any_tls_pool_slab(addr: usize, /) -> bool {
 }
 
 /| Computes `(slot_align, slot_stride)` for non-ZST `Pool[T]` slots.
-fn pool_slot_geometry[T]() -> (usize, usize)? {
+fn pool_slot_geometry[T](): (usize, usize)? {
     let min_align: usize = @align_of[*mut PoolFreeNode]();
     let slot_align: usize = if @align_of[T]() > min_align => @align_of[T]() else min_align;
     let min_sz: usize = @size_of[*mut PoolFreeNode]();
@@ -960,7 +956,7 @@ fn arena_resize_in_place(
     old_layout: Layout,
     new_size: usize,
     /,
-) -> bool {
+): bool {
     if ptr.is_null() {
         return false;
     }
@@ -986,7 +982,7 @@ fn arena_resize_in_place(
 
 /| Appends formatted `chunk` bytes into an `ArenaFmtSink`, growing in place at the slab tip when possible.
 @std_cap_boundary(clears: [unsafe_op, may_panic])
-fn arena_fmt_write_cb(ctx: *mut opaque, chunk: &[u8]) -> unit!FmtError {
+fn arena_fmt_write_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {
     if chunk.is_empty() {
         return .Ok(());
     }
@@ -1045,7 +1041,7 @@ fn arena_fmt_write_cb(ctx: *mut opaque, chunk: &[u8]) -> unit!FmtError {
 
 /| Validates `bytes` as well-formed UTF-8 without depending on `cx.str` (8-byte SWAR + scalar).
 @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
-fn is_valid_utf8_bytes(bytes: &[u8], /) -> bool {
+fn is_valid_utf8_bytes(bytes: &[u8], /): bool {
     let n: usize = bytes.len();
     let ptr: *u8 = bytes.as_ptr();
     var i = 0_usize;
@@ -1103,7 +1099,7 @@ fn is_valid_utf8_bytes(bytes: &[u8], /) -> bool {
 
 /| Type-erased `AllocatorHeader.alloc_fn` shim for `FixedBuffer`.
 @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-fn fixed_buffer_alloc_cb(ctx: *mut opaque, layout: Layout) -> *mut u8!AllocError {
+fn fixed_buffer_alloc_cb(ctx: *mut opaque, layout: Layout): *mut u8!AllocError {
     let fb_ptr = ctx as *mut FixedBuffer;
     if fb_ptr.is_null() {
         return .Err(.OutOfMemory);
@@ -1121,7 +1117,7 @@ fn fixed_buffer_resize_cb(
     ptr: *mut u8,
     old_layout: Layout,
     new_size: usize,
-) -> bool {
+): bool {
     let fb_ptr = ctx as *mut FixedBuffer;
     if fb_ptr.is_null() {
         return false;
@@ -1139,7 +1135,7 @@ fn fixed_buffer_realloc_cb(
     ptr: *mut u8,
     old_layout: Layout,
     new_size: usize,
-) -> *mut u8!AllocError {
+): *mut u8!AllocError {
     let fb_ptr = ctx as *mut FixedBuffer;
     if fb_ptr.is_null() {
         return .Err(.OutOfMemory);
@@ -1165,7 +1161,7 @@ fn fixed_buffer_dealloc_cb(ctx: *mut opaque, ptr: *mut u8, layout: Layout) {
 
 /| Loads the vtable `*AllocatorHeader` from a custom `GeneralAllocator` `raw_tagged_ptr` (`null` if invalid).
 @inline(always) @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-fn read_custom_allocator_header(raw_tagged_ptr: usize, /) -> *AllocatorHeader {
+fn read_custom_allocator_header(raw_tagged_ptr: usize, /): *AllocatorHeader {
     let hdr_slot = raw_tagged_ptr as **AllocatorHeader;
     if hdr_slot.is_null() {
         return @default_init[*AllocatorHeader]();
@@ -1180,7 +1176,7 @@ fn read_custom_allocator_header(raw_tagged_ptr: usize, /) -> *AllocatorHeader {
 impl Layout {
     /| Validates `size <= isize.MAX` (including alignment rounding) and non-zero power-of-two `alignment`.
     @inline @no_alloc @no_panic
-    pub fn new(size: usize, alignment: usize, /) -> Layout!AllocError {
+    pub fn new(size: usize, alignment: usize, /): Layout!AllocError {
         if alignment == 0_usize or (alignment & (alignment -% 1_usize)) != 0_usize {
             return .Err(.InvalidLayout);
         }
@@ -1193,7 +1189,7 @@ impl Layout {
 
     /| Returns the exact compile-time/runtime `Layout` of `T`.
     @no_alloc @no_panic
-    pub fn of[T]() -> Layout {
+    pub fn of[T](): Layout {
         Layout {
             size: @size_of[T](),
             alignment: @align_of[T](),
@@ -1202,7 +1198,7 @@ impl Layout {
 
     /| Computes the contiguous `Layout` for `[T; count]`, guarding `count * @size_of[T]()` overflow.
     @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-    pub fn array[T](count: usize, /) -> Layout!AllocError {
+    pub fn array[T](count: usize, /): Layout!AllocError {
         let elem_sz: usize = @size_of[T]();
         let align_val: usize = @align_of[T]();
         let max_bytes = isize.MAX as usize;
@@ -1219,7 +1215,7 @@ impl Layout {
 
     /| Rounds `self.size` upward to the nearest multiple of `self.alignment`.
     @inline @no_alloc @no_panic
-    pub fn pad_to_align(self) -> Layout {
+    pub fn pad_to_align(self): Layout {
         let mask: usize = self.alignment -% 1_usize;
         Layout {
             size: (self.size +% mask) & ~mask,
@@ -1237,7 +1233,7 @@ impl AllocatorHandle {
 
     /| Extracts the 3-bit `AllocTag` encoded in `self.raw_tagged_ptr`.
     @inline @no_alloc @no_panic
-    pub fn tag(self) -> AllocTag {
+    pub fn tag(self): AllocTag {
         match self.raw_tagged_ptr & 0x7_usize {
             1_usize => .BumpArenaNoFree,
             2_usize => .StaticRoData,
@@ -1247,11 +1243,11 @@ impl AllocatorHandle {
 
     /| Returns `true` when individual `dealloc` calls are no-ops (`BumpArenaNoFree` or `StaticRoData`).
     @no_alloc @no_panic
-    pub fn is_arena_or_static(self) -> bool = (self.raw_tagged_ptr & 0x7_usize) != 0_usize;
+    pub fn is_arena_or_static(self): bool => (self.raw_tagged_ptr & 0x7_usize) != 0_usize;
 
     /| Allocates `layout` from the tagged `System`, `Arena`, or custom `AllocatorHeader` target.
     @std_cap_boundary(clears: [unsafe_op, may_panic, blocking_sync])
-    pub fn alloc(self, layout: Layout, /) -> *mut u8!AllocError {
+    pub fn alloc(self, layout: Layout, /): *mut u8!AllocError {
         let valid_layout: Layout = Layout.new(layout.size, layout.alignment)?;
         if valid_layout.size == 0_usize {
             return .Ok(valid_layout.alignment as *mut u8);
@@ -1290,7 +1286,7 @@ impl AllocatorHandle {
         old_layout: Layout,
         new_size: usize,
         /,
-    ) -> bool {
+    ): bool {
         if Layout.new(new_size, old_layout.alignment) is .Err(_) {
             return false;
         }
@@ -1338,7 +1334,7 @@ impl AllocatorHandle {
         old_layout: Layout,
         new_size: usize,
         /,
-    ) -> *mut u8!AllocError {
+    ): *mut u8!AllocError {
         let new_layout: Layout = Layout.new(new_size, old_layout.alignment)?;
         if new_size == 0_usize {
             self.dealloc(ptr, old_layout);
@@ -1423,7 +1419,7 @@ impl Arena {
 
     /| Constructs a lazy `@linear Arena` mapping `slab_bytes` slabs on first allocation (`0` syscalls upfront).
     @inline @no_alloc @no_panic
-    pub fn new(*, slab_bytes: usize = 65_536_usize) -> Self {
+    pub fn new(*, slab_bytes: usize = 65_536_usize): Self {
         let aligned_cap: usize = match align_up(
             (if slab_bytes < 4_096_usize => 4_096_usize else slab_bytes),
             PAGE_GRANULARITY,
@@ -1442,7 +1438,7 @@ impl Arena {
 
     /| Constructs an `Arena` with an eagerly mapped initial slab holding at least `min_bytes`.
     @std_cap_boundary(clears: [unsafe_op, may_panic])
-    pub fn with_capacity(min_bytes: usize, /) -> Self!AllocError {
+    pub fn with_capacity(min_bytes: usize, /): Self!AllocError {
         if min_bytes > 0x3FFF_0000_usize {
             return .Err(.InvalidLayout);
         }
@@ -1483,13 +1479,13 @@ impl Arena {
 
     /| Returns a bit-0 tagged `AllocatorHandle` (`AllocTag.BumpArenaNoFree`).
     @inline @no_alloc @no_panic
-    pub fn as_handle(&mut self) -> AllocatorHandle {
+    pub fn as_handle(&mut self): AllocatorHandle {
         AllocatorHandle { raw_tagged_ptr: (self as usize) | 0x1_usize }
     }
 
     /| Fast-path 4-instruction bump allocation inside `current_slab` with cold slab/bypass fallback.
     @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_panic
-    pub fn alloc_raw(&mut self, layout: Layout, /) -> *mut u8!AllocError {
+    pub fn alloc_raw(&mut self, layout: Layout, /): *mut u8!AllocError {
         let valid: Layout = Layout.new(layout.size, layout.alignment)?;
         if valid.size == 0_usize {
             return .Ok(valid.alignment as *mut u8);
@@ -1519,7 +1515,7 @@ impl Arena {
 
     /| Cold-path slab growth, cached-slab reuse, or dedicated `BypassHeader` mapping.
     @std_cap_boundary(clears: [unsafe_op, may_panic]) @noinline @cold @no_panic
-    fn alloc_slow(&mut self, layout: Layout, eff_cap: usize, /) -> *mut u8!AllocError {
+    fn alloc_slow(&mut self, layout: Layout, eff_cap: usize, /): *mut u8!AllocError {
         if self.default_cap == 0_u32 {
             self.default_cap = eff_cap as u32;
         }
@@ -1626,7 +1622,7 @@ impl Arena {
 
     /| Captures an `O(1)` `ArenaCheckpoint` snapshot of the current bump and bypass state.
     @inline @no_alloc @no_panic
-    pub fn checkpoint(&self) -> ArenaCheckpoint {
+    pub fn checkpoint(&self): ArenaCheckpoint {
         ArenaCheckpoint {
             slab_ptr: self.current_slab,
             bypass_head: self.bypass_head,
@@ -1718,7 +1714,7 @@ impl Arena {
 
     /| Fallibly allocates a single `T` inside `self` and initializes it with `value`.
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn try_create[T](&mut self, value: own T, /) -> (&mut T)!AllocError {
+    pub fn try_create[T](&mut self, value: own T, /): (&mut T)!AllocError {
         if @size_of[T]() == 0_usize {
             @forget(own value);
             let zst_ptr: *mut T = @align_of[T]() as *mut T;
@@ -1742,7 +1738,7 @@ impl Arena {
     }
 
     /| Allocates a single `T` inside `self`, aborting via `panic` on out-of-memory.
-    pub fn create[T](&mut self, value: own T, /) -> &mut T {
+    pub fn create[T](&mut self, value: own T, /): &mut T {
         self.try_create[T](own value) catch {
             return panic("Arena.create: out of memory");
         }
@@ -1756,7 +1752,7 @@ impl Arena {
         /,
         *,
         zeroed: bool = true,
-    ) -> (&mut [T])!AllocError {
+    ): (&mut [T])!AllocError {
         let arr_layout: Layout = Layout.array[T](count)?;
         if arr_layout.size == 0_usize {
             return .Ok(
@@ -1779,7 +1775,7 @@ impl Arena {
     }
 
     /| Allocates `&mut [T]` of length `count` inside `self`, aborting via `panic` on out-of-memory.
-    pub fn alloc_slice[T: Copy](&mut self, count: usize, /, *, zeroed: bool = true) -> &mut [T] {
+    pub fn alloc_slice[T: Copy](&mut self, count: usize, /, *, zeroed: bool = true): &mut [T] {
         self.try_alloc_slice[T](count, zeroed: zeroed) catch {
             return panic("Arena.alloc_slice: out of memory");
         }
@@ -1787,7 +1783,7 @@ impl Arena {
 
     /| Duplicates `src` into newly bumped `self` slab storage.
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn dupe[T: Copy](&mut self, src: &[T], /) -> &mut [T] {
+    pub fn dupe[T: Copy](&mut self, src: &[T], /): &mut [T] {
         let count: usize = src.len();
         let byte_len: usize = count *% @size_of[T]();
         if byte_len == 0_usize {
@@ -1802,7 +1798,7 @@ impl Arena {
 
     /| Duplicates UTF-8 `text` into `self` and returns the arena-backed `str` view.
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn dupe_str(&mut self, text: str, /) -> str {
+    pub fn dupe_str(&mut self, text: str, /): str {
         if text.is_empty() {
             return "";
         }
@@ -1813,7 +1809,7 @@ impl Arena {
 
     /| Formats `args` directly at `self`'s active slab tip and returns the resulting `str`.
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn fmt(&mut self, args: FmtArgs, /) -> str {
+    pub fn fmt(&mut self, args: FmtArgs, /): str {
         var sink = ArenaFmtSink {
             arena: &raw mut self.*,
             ptr: @default_init[*mut u8](),
@@ -1856,13 +1852,13 @@ impl Arena {
 
 /| Executes `body` on slot `0` of the thread-local ping-pong scratch ring (`DR-20` `D-04`, `E0328`).
 @overload
-pub fn with_scratch[R](body: |&mut Arena| -> R, /) -> R {
+pub fn with_scratch[R](body: |&mut Arena|: R, /): R {
     with_scratch[R](HANDLE_STATIC_RODATA, body)
 }
 
 /| Executes `body` with a temporary ping-pong scratch `Arena` disjoint from `conflict` (`DR-20` `D-04`, `E0328`).
 @overload @std_cap_boundary(clears: [unsafe_op])
-pub fn with_scratch[R](conflict: AllocatorHandle, body: |&mut Arena| -> R, /) -> R {
+pub fn with_scratch[R](conflict: AllocatorHandle, body: |&mut Arena|: R, /): R {
     let pair_ptr = @tls_scratch_ptr() as *mut [Arena; 2];
     if pair_ptr.is_null() {
         return panic("with_scratch: uninitialized TLS");
@@ -1881,7 +1877,7 @@ pub fn with_scratch[R](conflict: AllocatorHandle, body: |&mut Arena| -> R, /) ->
 impl[T] OwnPtr[T] {
     /| Fallibly allocates `value` exclusively on the `System` heap and returns an `@linear OwnPtr[T]`.
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn try_new(value: own T, /) -> Self!AllocError {
+    pub fn try_new(value: own T, /): Self!AllocError {
         if @size_of[T]() == 0_usize {
             @forget(own value);
             return .Ok(Self { ptr: @align_of[T]() as *mut T });
@@ -1894,7 +1890,7 @@ impl[T] OwnPtr[T] {
     }
 
     /| Allocates `value` on the `System` heap, aborting via `panic` on out-of-memory.
-    pub fn new(value: own T, /) -> Self {
+    pub fn new(value: own T, /): Self {
         Self.try_new(own value) catch {
             return panic("OwnPtr.new: out of memory");
         }
@@ -1902,7 +1898,7 @@ impl[T] OwnPtr[T] {
 
     /| Borrows the owned `T` immutably in `O(1)`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn as_ref(&self) -> &T {
+    pub fn as_ref(&self): &T {
         unsafe {
             &self.ptr.*
         }
@@ -1910,7 +1906,7 @@ impl[T] OwnPtr[T] {
 
     /| Borrows the owned `T` mutably in `O(1)`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn as_mut(&mut self) -> &mut T {
+    pub fn as_mut(&mut self): &mut T {
         unsafe {
             &mut self.ptr.*
         }
@@ -1918,15 +1914,15 @@ impl[T] OwnPtr[T] {
 
     /| Returns the underlying non-null read-only `*T` pointer without consuming `self`.
     @no_alloc @no_panic
-    pub fn as_ptr(&self) -> *T = self.ptr as *T;
+    pub fn as_ptr(&self): *T => self.ptr as *T;
 
     /| Returns the underlying non-null mutable `*mut T` pointer without consuming `self`.
     @no_alloc @no_panic
-    pub fn as_mut_ptr(&mut self) -> *mut T = self.ptr;
+    pub fn as_mut_ptr(&mut self): *mut T => self.ptr;
 
     /| Moves the inner `T` out onto the caller stack and deallocates the backing `System` allocation.
     @std_cap_boundary(clears: [unsafe_op])
-    pub fn into_inner(own self) -> T {
+    pub fn into_inner(own self): T {
         let OwnPtr { ptr } = self;
         if @size_of[T]() != 0_usize and is_in_any_tls_pool_slab(ptr as usize) {
             return panic(
@@ -1944,14 +1940,14 @@ impl[T] OwnPtr[T] {
 
     /| Consumes `self` and leaks ownership into a raw non-null `*mut T` pointer.
     @no_alloc @no_panic
-    pub fn into_raw(own self) -> *mut T {
+    pub fn into_raw(own self): *mut T {
         let OwnPtr { ptr } = self;
         ptr
     }
 
     /| Reconstructs an `OwnPtr[T]` from a caller-proven non-null, uniquely owned `raw_ptr`.
     @no_alloc @no_panic
-    pub unsafe fn from_raw(raw_ptr: *mut T, /) -> Self {
+    pub unsafe fn from_raw(raw_ptr: *mut T, /): Self {
         Self { ptr: raw_ptr }
     }
 
@@ -1974,7 +1970,7 @@ impl[T] OwnPtr[T] {
 impl[T] Pool[T] {
     /| Constructs an empty `@linear Pool[T]` (`0` OS page mappings until first `alloc`/`try_alloc`).
     @no_alloc @no_panic
-    pub fn new(*, items_per_slab: u32 = 1_024_u32) -> Self {
+    pub fn new(*, items_per_slab: u32 = 1_024_u32): Self {
         Self {
             slab_head: @default_init[*mut PoolSlabHeader](),
             free_head: @default_init[*mut PoolFreeNode](),
@@ -1985,10 +1981,10 @@ impl[T] Pool[T] {
 
     /| Fallibly allocates an `O(1)` slot from `self` initialized with `value`.
     @std_cap_boundary(clears: [unsafe_op, may_panic])
-    pub fn try_alloc(&mut self, value: own T, /) -> OwnPtr[T]!AllocError {
+    pub fn try_alloc(&mut self, value: own T, /): OwnPtr[T]!AllocError {
         if @size_of[T]() == 0_usize {
             @forget(own value);
-            self.live_count = self.live_count +% 1_u32;
+            self.live_count +%= 1_u32;
             return .Ok(OwnPtr[T] { ptr: @align_of[T]() as *mut T });
         }
         let slot_node: *mut PoolFreeNode = self.free_head;
@@ -2000,7 +1996,7 @@ impl[T] Pool[T] {
             unsafe {
                 @ptr_write(typed_ptr, own value);
             }
-            self.live_count = self.live_count +% 1_u32;
+            self.live_count +%= 1_u32;
             return .Ok(OwnPtr[T] { ptr: typed_ptr });
         }
 
@@ -2061,12 +2057,12 @@ impl[T] Pool[T] {
         unsafe {
             @ptr_write(out_ptr, own value);
         }
-        self.live_count = self.live_count +% 1_u32;
+        self.live_count +%= 1_u32;
         .Ok(OwnPtr[T] { ptr: out_ptr })
     }
 
     /| Allocates an `O(1)` slot from `self`, aborting via `panic` on out-of-memory.
-    pub fn alloc(&mut self, value: own T, /) -> OwnPtr[T] {
+    pub fn alloc(&mut self, value: own T, /): OwnPtr[T] {
         self.try_alloc(own value) catch {
             return panic("Pool.alloc: out of memory");
         }
@@ -2082,7 +2078,7 @@ impl[T] Pool[T] {
                 @drop_in_place(raw_ptr);
             }
             if self.live_count > 0_u32 {
-                self.live_count = self.live_count -% 1_u32;
+                self.live_count -%= 1_u32;
             }
             return;
         }
@@ -2125,12 +2121,12 @@ impl[T] Pool[T] {
             verified_slot.* = PoolFreeNode { next: self.free_head };
         }
         self.free_head = verified_slot;
-        self.live_count = self.live_count -% 1_u32;
+        self.live_count -%= 1_u32;
     }
 
     /| Returns the number of currently live checked-out `OwnPtr[T]` items.
     @no_alloc @no_panic
-    pub fn live_len(&self) -> usize = self.live_count as usize;
+    pub fn live_len(&self): usize => self.live_count as usize;
 
     /| Consumes `self`, unlinks all slabs from TLS, and unmaps backing OS pages.
     @std_cap_boundary(clears: [unsafe_op]) @no_panic
@@ -2161,7 +2157,7 @@ impl[T] Pool[T] {
 impl FixedBuffer {
     /| Wraps `backing` in a stack/static bump allocator publishing its `AllocatorHeader` at `@tls_alloc_state() + 352`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn init(backing: &mut [u8], /) -> Self {
+    pub fn init(backing: &mut [u8], /): Self {
         @compile_assert(
             ALLOC_TELEMETRY_TLS_OFFSET + @size_of[AllocTelemetryTls]()
                 <= FIXED_BUFFER_TLS_VTABLE_OFFSET
@@ -2195,7 +2191,7 @@ impl FixedBuffer {
 
     /| Returns a `GeneralAllocator` `AllocatorHandle` pointing to `self`.
     @inline @no_alloc @no_panic
-    pub fn as_handle(&mut self) -> AllocatorHandle {
+    pub fn as_handle(&mut self): AllocatorHandle {
         AllocatorHandle { raw_tagged_ptr: self as usize }
     }
 
@@ -2207,13 +2203,13 @@ impl FixedBuffer {
 
     /| Returns the unallocated byte count remaining in `self`.
     @no_alloc @no_panic
-    pub fn remaining(&self) -> usize = self.cap -| self.used;
+    pub fn remaining(&self): usize => self.cap -| self.used;
 }
 
 impl Allocator for FixedBuffer {
     /| Bumps `self.used` to satisfy `layout` inside `self.buf` (`@no_alloc @no_panic`).
     @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
-    pub fn alloc(&mut self, layout: Layout, /) -> *mut u8!AllocError {
+    pub fn alloc(&mut self, layout: Layout, /): *mut u8!AllocError {
         let valid: Layout = Layout.new(layout.size, layout.alignment)?;
         if valid.size == 0_usize {
             return .Ok(valid.alignment as *mut u8);
@@ -2231,7 +2227,7 @@ impl Allocator for FixedBuffer {
 
     /| Resizes the most recent allocation in place in `O(1)` when `ptr` sits at `self.buf + self.used`.
     @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
-    pub fn resize(&mut self, ptr: *mut u8, old_layout: Layout, new_size: usize, /) -> bool {
+    pub fn resize(&mut self, ptr: *mut u8, old_layout: Layout, new_size: usize, /): bool {
         if ptr.is_null() {
             return false;
         }
@@ -2256,7 +2252,7 @@ impl Allocator for FixedBuffer {
         old_layout: Layout,
         new_size: usize,
         /,
-    ) -> *mut u8!AllocError {
+    ): *mut u8!AllocError {
         let new_layout: Layout = Layout.new(new_size, old_layout.alignment)?;
         if new_size == 0_usize {
             self.dealloc(ptr, old_layout);
@@ -2295,14 +2291,14 @@ impl Allocator for FixedBuffer {
 impl System {
     /| Computes the `0..11` `System` size-class index for `needed in 1..=32_768`.
     @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-    fn bin_index(needed: usize, /) -> usize {
+    fn bin_index(needed: usize, /): usize {
         let clamped: usize = if needed <= 16_usize => 16_usize else needed;
         (ceil_log2_usize(clamped) -% SYS_MIN_BIN_LOG2) as usize
     }
 
     /| Allocates `layout` from `System`'s 12 thread-local power-of-two bins (`16 B .. 32 KiB`) or OS pages (unmetered).
     @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_panic
-    fn alloc_unmetered(layout: Layout, /) -> *mut u8!AllocError {
+    fn alloc_unmetered(layout: Layout, /): *mut u8!AllocError {
         if layout.alignment > SYS_OS_MIN_PAGE_ALIGN {
             let hdr_sz: usize = @size_of[OverAlignedHeader]();
             let overhead: usize = hdr_sz +% (layout.alignment -% 1_usize);
@@ -2355,7 +2351,7 @@ impl System {
                 state.bump_cur[cls] = unsafe {
                     out_ptr.add(slot_sz)
                 };
-                state.bump_rem[cls] = state.bump_rem[cls] -% (slot_sz as u16);
+                state.bump_rem[cls] -%= slot_sz as u16;
                 return .Ok(out_ptr);
             }
             let page_ptr: *mut u8 = os_alloc_pages(PAGE_GRANULARITY)?;
@@ -2369,8 +2365,8 @@ impl System {
     }
 
     /| Allocates `layout` from `System` with `AllocTelemetryTls` metering and `SimFault` countdown support.
-    @cfg(not (target.os == .Freestanding)) @inline(always)
-    fn alloc_metered(layout: Layout, /) -> *mut u8!AllocError {
+    @cfg(target.os != .Freestanding) @inline(always)
+    fn alloc_metered(layout: Layout, /): *mut u8!AllocError {
         if layout.alignment > SYS_OS_MIN_PAGE_ALIGN {
             let hdr_sz: usize = @size_of[OverAlignedHeader]();
             let overhead: usize = hdr_sz +% (layout.alignment -% 1_usize);
@@ -2388,11 +2384,11 @@ impl System {
 
     /| Allocates `layout` directly via `Self.alloc_unmetered` on `wasm32-unknown-freestanding`.
     @cfg(target.os == .Freestanding) @inline(always)
-    fn alloc_metered(layout: Layout, /) -> *mut u8!AllocError = Self.alloc_unmetered(layout);
+    fn alloc_metered(layout: Layout, /): *mut u8!AllocError => Self.alloc_unmetered(layout);
 
     /| Pure geometry check testing whether `ptr` in `System` fits `new_size` in its existing bin or page mapping.
     @std_cap_boundary(clears: [unsafe_op, may_panic]) @inline @no_alloc @no_panic
-    fn can_resize_in_place(ptr: *mut u8, old_layout: Layout, new_size: usize, /) -> bool {
+    fn can_resize_in_place(ptr: *mut u8, old_layout: Layout, new_size: usize, /): bool {
         if ptr.is_null() or new_size == 0_usize {
             return false;
         }
@@ -2424,8 +2420,8 @@ impl System {
     }
 
     /| Checks whether `ptr` in `System` can resize in place from `old_layout` to `new_size`, updating telemetry.
-    @cfg(not (target.os == .Freestanding)) @inline(always)
-    fn resize_metered(ptr: *mut u8, old_layout: Layout, new_size: usize, /) -> bool {
+    @cfg(target.os != .Freestanding) @inline(always)
+    fn resize_metered(ptr: *mut u8, old_layout: Layout, new_size: usize, /): bool {
         if not Self.can_resize_in_place(ptr, old_layout, new_size) {
             return false;
         }
@@ -2445,7 +2441,7 @@ impl System {
 
     /| Checks whether `ptr` in `System` can resize in place directly on `wasm32-unknown-freestanding`.
     @cfg(target.os == .Freestanding) @inline(always)
-    fn resize_metered(ptr: *mut u8, old_layout: Layout, new_size: usize, /) -> bool =
+    fn resize_metered(ptr: *mut u8, old_layout: Layout, new_size: usize, /): bool =>
         Self.can_resize_in_place(ptr, old_layout, new_size);
 
     /| Returns `ptr` to `System`'s `16 B .. 32 KiB` thread-local bin or unmaps OS pages.
@@ -2493,11 +2489,11 @@ impl System {
 
     /| Returns the canonical zero-overhead `AllocatorHandle` for `System` (`AllocatorHandle.SYSTEM`).
     @no_alloc @no_panic
-    pub fn handle() -> AllocatorHandle = HANDLE_SYSTEM;
+    pub fn handle(): AllocatorHandle => HANDLE_SYSTEM;
 
     /| Maps zero-initialized `64 KiB`-granularity virtual memory pages directly from the OS / Wasm host.
     @std_cap_boundary(clears: [may_panic]) @no_panic
-    pub fn alloc_pages(byte_len: usize, /) -> *mut u8!AllocError {
+    pub fn alloc_pages(byte_len: usize, /): *mut u8!AllocError {
         if not AllocTelemetryTls.has_hosted_telemetry() {
             return os_alloc_pages(byte_len);
         }
@@ -2596,7 +2592,7 @@ pub fn reset_alloc_telemetry() {
 
 /| Reads a copyable `AllocStats` snapshot of the current thread's `AllocTelemetryTls` counters.
 @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-pub fn snapshot_alloc_telemetry() -> AllocStats {
+pub fn snapshot_alloc_telemetry(): AllocStats {
     let tls_ptr: *mut AllocTelemetryTls = AllocTelemetryTls.tls_ptr();
     if tls_ptr.is_null() {
         return AllocStats { .. };
@@ -2626,7 +2622,7 @@ pub fn configure_sim_fault_allocator(
     /,
     *,
     hook_ctx: *mut opaque = @default_init[*mut opaque](),
-    on_alloc_event: (fn(*mut opaque, u8, u64, usize) -> bool)? = .None,
+    on_alloc_event: (fn(*mut opaque, u8, u64, usize): bool)? = .None,
 ) {
     let tls_ptr: *mut AllocTelemetryTls = AllocTelemetryTls.tls_ptr();
     if tls_ptr.is_null() {
@@ -2668,7 +2664,7 @@ impl Span16 {
 
     /| Projects `self` onto `buf`, returning `.None` if `off + len > buf.len()`.
     @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-    pub fn slice(self, buf: &[u8], /) -> &[u8]? {
+    pub fn slice(self, buf: &[u8], /): &[u8]? {
         if (end_idx := (self.off as usize) +% (self.len as usize)) <= buf.len()
             and (self.off as usize) <= end_idx {
             return .Some(buf[(self.off as usize)..end_idx]);
@@ -2679,7 +2675,7 @@ impl Span16 {
 
 /| Rounds `addr` upward to power-of-two `alignment`, returning `.None` on invalid alignment or `usize` overflow.
 @inline @no_alloc @no_panic
-pub fn align_up(addr: usize, alignment: usize, /) -> usize? {
+pub fn align_up(addr: usize, alignment: usize, /): usize? {
     if alignment == 0_usize or (alignment & (alignment -% 1_usize)) != 0_usize {
         return .None;
     }
@@ -2698,7 +2694,7 @@ pub fn swap[T](lhs: &mut T, rhs: &mut T, /) {
 
 /| Replaces `*dest` with `src` and returns the previous `*dest` value without extra copies.
 @no_alloc @no_panic
-pub fn replace[T](dest: &mut T, src: own T, /) -> T {
+pub fn replace[T](dest: &mut T, src: own T, /): T {
     var prev: T = own src;
     swap(dest, &mut prev);
     own prev
@@ -2706,7 +2702,7 @@ pub fn replace[T](dest: &mut T, src: own T, /) -> T {
 
 /| Reinterprets the prefix of `buf` as `&T` (`T: FromBytes`) after verifying size and alignment (`D-01`).
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-pub fn view_bytes[T: FromBytes](buf: &[u8], /) -> (&T)!WireError {
+pub fn view_bytes[T: FromBytes](buf: &[u8], /): (&T)!WireError {
     let elem_size: usize = @size_of[T]();
     if buf.len() < elem_size {
         return .Err(.UnexpectedEof);
@@ -2722,7 +2718,7 @@ pub fn view_bytes[T: FromBytes](buf: &[u8], /) -> (&T)!WireError {
 
 /| Reinterprets `buf` prefix as `&[T]` of length `count` (`T: FromBytes`), guarding `count * sizeof(T)` overflow.
 @std_cap_boundary(clears: [unsafe_op, may_panic]) @inline @no_alloc @no_panic
-pub fn view_slice_bytes[T: FromBytes](buf: &[u8], count: usize, /) -> (&[T])!WireError {
+pub fn view_slice_bytes[T: FromBytes](buf: &[u8], count: usize, /): (&[T])!WireError {
     let elem_size: usize = @size_of[T]();
     if elem_size != 0_usize and count > usize.MAX / elem_size {
         return .Err(.SizeMismatch);
@@ -2750,13 +2746,13 @@ pub fn view_slice_bytes[T: FromBytes](buf: &[u8], count: usize, /) -> (&[T])!Wir
 
 /| Projects `&value` (`T: IntoBytes`, padding-free or `@zero_pad`) as `&[u8]` in `O(1)` (`D-01`).
 @no_alloc @no_panic
-pub fn as_bytes[T: IntoBytes](value: &T, /) -> &[u8] {
+pub fn as_bytes[T: IntoBytes](value: &T, /): &[u8] {
     @as_bytes(value)
 }
 
 /| Projects `&mut value` (`T: FromBytes + IntoBytes`) as `&mut [u8]` in `O(1)` (`D-01`).
 @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-pub fn as_bytes_mut[T: FromBytes + IntoBytes](value: &mut T, /) -> &mut [u8] {
+pub fn as_bytes_mut[T: FromBytes + IntoBytes](value: &mut T, /): &mut [u8] {
     unsafe {
         @slice_from_raw_parts_mut((value as *mut T) as *mut u8, @size_of[T]())
     }
@@ -2764,7 +2760,7 @@ pub fn as_bytes_mut[T: FromBytes + IntoBytes](value: &mut T, /) -> &mut [u8] {
 
 /| Reads an unaligned Little-Endian scalar `T` from `buf` at `offset` (`default = 0`).
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-pub fn read_le[T: Integer | Float](buf: &[u8], offset: usize = 0_usize, /) -> T!WireError {
+pub fn read_le[T: Integer | Float](buf: &[u8], offset: usize = 0_usize, /): T!WireError {
     let elem_size: usize = @size_of[T]();
     if offset > buf.len() or buf.len() -% offset < elem_size {
         return .Err(.UnexpectedEof);
@@ -2774,7 +2770,7 @@ pub fn read_le[T: Integer | Float](buf: &[u8], offset: usize = 0_usize, /) -> T!
 
 /| Reads an unaligned Big-Endian scalar `T` from `buf` at `offset` (`default = 0`).
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-pub fn read_be[T: Integer | Float](buf: &[u8], offset: usize = 0_usize, /) -> T!WireError {
+pub fn read_be[T: Integer | Float](buf: &[u8], offset: usize = 0_usize, /): T!WireError {
     let elem_size: usize = @size_of[T]();
     if offset > buf.len() or buf.len() -% offset < elem_size {
         return .Err(.UnexpectedEof);
@@ -2789,7 +2785,7 @@ pub fn write_le[T: Integer | Float](
     offset: usize,
     value: T,
     /,
-) -> unit!WireError {
+): unit!WireError {
     let elem_size: usize = @size_of[T]();
     if offset > buf.len() or buf.len() -% offset < elem_size {
         return .Err(.UnexpectedEof);
@@ -2808,7 +2804,7 @@ pub fn write_be[T: Integer | Float](
     offset: usize,
     value: T,
     /,
-) -> unit!WireError {
+): unit!WireError {
     let elem_size: usize = @size_of[T]();
     if offset > buf.len() or buf.len() -% offset < elem_size {
         return .Err(.UnexpectedEof);
@@ -2823,21 +2819,21 @@ pub fn write_be[T: Integer | Float](
 impl ByteCursor {
     /| Constructs a `ByteCursor` positioned at byte `0` of `buf`.
     @inline @no_alloc @no_panic
-    pub fn new(buf: &[u8], /) -> Self {
+    pub fn new(buf: &[u8], /): Self {
         Self { buf, pos: 0_usize }
     }
 
     /| Returns the unread byte count remaining in `self.buf`.
     @no_alloc @no_panic
-    pub fn remaining(&self) -> usize = self.buf.len() -| self.pos;
+    pub fn remaining(&self): usize => self.buf.len() -| self.pos;
 
     /| Returns `true` when `self` has reached the end of `self.buf`.
     @no_alloc @no_panic
-    pub fn is_empty(&self) -> bool = self.pos >= self.buf.len();
+    pub fn is_empty(&self): bool => self.pos >= self.buf.len();
 
     /| Advances `self.pos` by `n` bytes and returns the consumed sub-slice.
     @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-    pub fn take(&mut self, n: usize, /) -> (&[u8])!WireError {
+    pub fn take(&mut self, n: usize, /): (&[u8])!WireError {
         if n > self.remaining() {
             return .Err(.UnexpectedEof);
         }
@@ -2848,7 +2844,7 @@ impl ByteCursor {
 
     /| Reads a Little-Endian `T` (`Integer | Float`) and advances `self.pos` on success.
     @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-    pub fn read_le[T: Integer | Float](&mut self) -> T!WireError {
+    pub fn read_le[T: Integer | Float](&mut self): T!WireError {
         let elem_size: usize = @size_of[T]();
         if elem_size > self.remaining() {
             return .Err(.UnexpectedEof);
@@ -2860,7 +2856,7 @@ impl ByteCursor {
 
     /| Reads a Big-Endian `T` (`Integer | Float`) and advances `self.pos` on success.
     @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-    pub fn read_be[T: Integer | Float](&mut self) -> T!WireError {
+    pub fn read_be[T: Integer | Float](&mut self): T!WireError {
         let elem_size: usize = @size_of[T]();
         if elem_size > self.remaining() {
             return .Err(.UnexpectedEof);
@@ -2872,7 +2868,7 @@ impl ByteCursor {
 
     /| Views an aligned `&T` (`T: FromBytes`) at `self.pos` and advances `self.pos` on success.
     @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-    pub fn view[T: FromBytes](&mut self) -> (&T)!WireError {
+    pub fn view[T: FromBytes](&mut self): (&T)!WireError {
         let elem_size: usize = @size_of[T]();
         if elem_size > self.remaining() {
             return .Err(.UnexpectedEof);
@@ -2882,7 +2878,7 @@ impl ByteCursor {
             return .Err(.MisalignedPtr);
         }
         if @view_bytes[T](sub_slice) is .Some(typed_ref) {
-            self.pos = self.pos +% elem_size;
+            self.pos +%= elem_size;
             return .Ok(typed_ref);
         }
         .Err(.MisalignedPtr)

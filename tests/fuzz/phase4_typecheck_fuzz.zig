@@ -1,11 +1,11 @@
 //! Phase 4, Phase 7.5 & Phase 7.6 Deterministic Name Resolution, Type System & `DR-22` Fuzzing Suite (`tests/fuzz/phase4_typecheck_fuzz.zig`)
 //!
 //! Exercises structure-aware and mutated `.cx` programs combining Phase 4 (`Number`, `any Signed`,
-//! `~Unsigned`, `distinct`, `is` range refinements, `bit_field`, `#soa`, `T!E` / `T?` `?`,
-//! `catch |err|`, `let … else`, `match` exhaustiveness, and recovery holes) with Phase 7.5 (`DR-21`)
-//! and Phase 7.6 (`DR-22` inline union bounds, generic defaults, `@derive(From)`, `/` & `*` zones,
-//! `FmtArgs` / `{x=}` / `"""…"""`, `b'x'` / `b"…"`, `_u64` suffixes, `..base`, `(a, b) = (b, a)`,
-//! `&out` / `own T` / `&raw` / `ptr.*`, `@caller_location()`, `@cfg`, `fsm: match`, `subscript`)
+//! `~Unsigned`, `distinct`, `is` range refinements, `bit_field`, `@soa`, `T!E` / `T?` `?`,
+//! `catch |err|`, `orelse`, `match` exhaustiveness, and recovery holes) with `DR-21`..`DR-32`
+//! (inline union bounds, generic defaults, `@derive(From)`, `/` & `*` zones, `FmtArgs` / `{x=}` /
+//! dedented multiline strings, `b'x'` / `b"…"`, `_u64` suffixes, `..base`, `(a, b) = (b, a)`,
+//! `&out` / `own T` / `&raw` / `ptr.*`, `@caller_location()`, `@cfg`, `^fsm match`, `subscript`)
 //! through `symbol_resolver` and `type_system`.
 //!
 //! - Asserts zero crashes, zero leaks, and poison-type (`TypeId.err_ty`) soundness across mutated ASTs.
@@ -28,21 +28,21 @@ const TYPECHECK_FUZZ_ITERATIONS: usize = 600;
 /// Number of incremental `CompilerDb` revision steps verified in `test_fuzz_phase4_incremental_typecheck_parity`.
 const INCREMENTAL_TYPECHECK_ITERATIONS: usize = 250;
 
-/// Stub `core` / `cx` root module registered for `use cx.*` vs `use core.*` (`E0218`) incremental parity.
-const CORE_STUB_SOURCE =
-    "pub mod mem {\n" ++
-    "    pub fn word_bytes() -> i32 = 8;\n" ++
-    "}\n";
+/// Stub `stdlib/cx/lib.cx` root module registered for `use cx/*` vs `use core/*` (`E0218`) incremental parity.
+const CX_LIB_STUB_SOURCE = "pub use ./mem;\n";
 
-/// Module-header import variants exercising `use cx.*` (`ADR-21B`) vs forbidden direct `use core.*` (`E0218`).
+/// Stub `stdlib/cx/mem.cx` leaf module registered in `VfsSourceMap` for `use cx/mem` incremental parity.
+const CX_MEM_STUB_SOURCE = "pub fn word_bytes(): i32 => 8;\n";
+
+/// Module-header import variants exercising `use cx/*` (`ADR-30A`) vs forbidden direct `use core/*` (`E0218`).
 const PHASE4_IMPORT_VARIANTS = [_][]const u8{
-    "use cx.mem;\n\n",
-    "use cx.{mem};\n\n",
-    "use core.mem;\n\n",
+    "use cx/mem;\n\n",
+    "use cx/mem.word_bytes;\n\n",
+    "use core/mem;\n\n",
     "",
 };
 
-/// Type-level and declaration seed items for Phase 4, Phase 7.5 (`DR-21`), & Phase 7.6 (`DR-22`) fuzzing.
+/// Type-level and declaration seed items for Phase 4 & `Phase 11.4a` (`DR-21`..`DR-32`) fuzzing.
 const PHASE4_SEED_ITEMS = [_][]const u8{
     "pub type UserId = distinct u64;\n",
     "pub type PortNum = u16 is 1..=1024;\n",
@@ -56,7 +56,7 @@ const PHASE4_SEED_ITEMS = [_][]const u8{
         "pub(pkg) fn take_owned_box(item: own OwnedBox, out_slot: &out i32, /) {\n" ++
         "    out_slot.* = item.payload;\n" ++
         "}\n" ++
-        "pub fn move_and_out_probe() -> i32 {\n" ++
+        "pub fn move_and_out_probe(): i32 {\n" ++
         "    let boxed = OwnedBox { payload: 42_i32 };\n" ++
         "    var result_slot: i32;\n" ++
         "    take_owned_box(own boxed, &out result_slot);\n" ++
@@ -66,22 +66,22 @@ const PHASE4_SEED_ITEMS = [_][]const u8{
     "pub struct PairCounter { pub count: i32 }\n" ++
         "impl PairCounter {\n" ++
         "    pub const DEFAULT_SEED: i32 = 4;\n" ++
-        "    pub fn with_seed(seed_val: i32) -> PairCounter = PairCounter { count: seed_val };\n" ++
-        "    pub subscript(offset: i32, /) -> i32 {\n" ++
+        "    pub fn with_seed(seed_val: i32): PairCounter => PairCounter { count: seed_val };\n" ++
+        "    pub subscript(offset: i32, /): i32 {\n" ++
         "        let { yield self.count + offset; }\n" ++
         "    }\n" ++
         "}\n",
-    "pub fn add_numbers(lhs: Number, rhs: Number) -> Number = lhs + rhs;\n",
-    "pub fn compare_any(lhs: any Signed, rhs: any Signed) -> bool { let _lhs = lhs; let _rhs = rhs; return true; }\n",
-    "pub fn unwrap_id(uid: ~u64) -> ~u64 = uid;\n",
-    "pub fn strip_head[Data: str | &[u8]](data: Data, /, *, skip_space: bool = true) -> usize {\n" ++
+    "pub fn add_numbers(lhs: Number, rhs: Number): Number => lhs + rhs;\n",
+    "pub fn compare_any(lhs: any Signed, rhs: any Signed): bool { let _lhs = lhs; let _rhs = rhs; return true; }\n",
+    "pub fn unwrap_id(uid: ~u64): ~u64 => uid;\n",
+    "pub fn strip_head[Data: str | &[u8]](data: Data, /, *, skip_space: bool = true): usize {\n" ++
         "    let raw_bytes = data.as_bytes();\n" ++
         "    if skip_space and raw_bytes.len() > 0 and raw_bytes[0] == b' ' {\n" ++
         "        return raw_bytes.len() - 1_usize;\n" ++
         "    }\n" ++
         "    return b\"ok\".len() + raw_bytes.len();\n" ++
         "}\n",
-    "pub fn spread_swap_and_fsm(flag: bool, *, loc: SourceLoc = @caller_location()) -> i32 {\n" ++
+    "pub fn spread_swap_and_fsm(flag: bool, *, loc: SourceLoc = @caller_location()): i32 {\n" ++
         "    let base_v = Vec2 { .. };\n" ++
         "    let next_v = Vec2 { x: 2.5_f32, ..base_v };\n" ++
         "    var left_n: i32 = (next_v.x as i32) + (loc.line as i32);\n" ++
@@ -91,8 +91,8 @@ const PHASE4_SEED_ITEMS = [_][]const u8{
         "        {{hdr}} {left_n=} hex={right_n:#06x}\n" ++
         "        \";\n" ++
         "    _ = msg;\n" ++
-        "    return fsm: match WireOrder.Relaxed {\n" ++
-        "        .Relaxed => continue :fsm .SeqCst,\n" ++
+        "    return ^fsm match WireOrder.Relaxed {\n" ++
+        "        .Relaxed => continue ^fsm .SeqCst,\n" ++
         "        .Acquire => left_n,\n" ++
         "        .SeqCst => left_n + right_n,\n" ++
         "    };\n" ++
@@ -100,8 +100,8 @@ const PHASE4_SEED_ITEMS = [_][]const u8{
     "@repr(C, align: .CacheLine, zero_pad: true)\n@derive(Copy, Equatable)\n" ++
         "pub struct AlignedPacket { pub seq_id: u64, pub tag_id: u32 }\n",
     "@repr(C, packed: true, align: 8)\npub struct PackedWireHdr { pub tag_b: u8, pub body_len: u32 }\n",
-    "@link(name: \"cx_ext_probe\", section: \".text\")\nextern \"C\" fn ext_probe(val_in: i32) -> i32;\n",
-    "pub fn dr24_inline_if_and_strings(opt_v: i32?, flag_b: bool) -> str {\n" ++
+    "@link(name: \"cx_ext_probe\", section: \".text\")\nextern \"C\" fn ext_probe(val_in: i32): i32;\n",
+    "pub fn dr24_inline_if_and_strings(opt_v: i32?, flag_b: bool): str {\n" ++
         "    let picked: i32 = if (cand_v := opt_v) is .Some(num_v) and (doubled := num_v * 2) > 4 => doubled\n" ++
         "        else if flag_b => 1\n" ++
         "        else 0;\n" ++
@@ -109,33 +109,33 @@ const PHASE4_SEED_ITEMS = [_][]const u8{
         "    return if picked > 0 => \"{\\\"ok\\\": true}\" else \"meta != '{}'\";\n" ++
         "}\n",
     "@cfg(target.ptr_width == 64 or target.ptr_width == 32)\n" ++
-        "pub fn cfg_guarded_helper() -> i32 = ~0_i32;\n",
+        "pub fn cfg_guarded_helper(): i32 => ~0_i32;\n",
     "test \"typecheck prose test\" (raw_in: &[u8]) { _ = raw_in.len(); }\n",
-    "pub fn affine_calc(base: i32, scale: i32 = 2, bias: i32 = base + 1) -> i32 = base * scale + bias;\n",
-    "pub fn read_assoc_and_tuple(nested: ((i32, i32), i32)) -> i32 =\n" ++
+    "pub fn affine_calc(base: i32, scale: i32 = 2, bias: i32 = base + 1): i32 => base * scale + bias;\n",
+    "pub fn read_assoc_and_tuple(nested: ((i32, i32), i32)): i32 =>\n" ++
         "    PairCounter.with_seed(PairCounter.DEFAULT_SEED).count + nested.0.1 + nested.1;\n",
-    "pub fn call_named_and_defaults(val_in: i32) -> i32 =\n" ++
+    "pub fn call_named_and_defaults(val_in: i32): i32 =>\n" ++
         "    affine_calc(val_in) + affine_calc(bias: 5, base: val_in) + affine_calc(val_in, scale: 3);\n",
-    "pub fn read_port(raw: u16) -> PortNum!IoError {\n" ++
+    "pub fn read_port(raw: u16): PortNum!IoError {\n" ++
         "    if raw == 80 { return .Ok(80); }\n" ++
         "    return .Err(IoError { code: 404 });\n" ++
         "}\n",
-    "pub fn handle_request(raw: u16) -> u16!AppError {\n" ++
+    "pub fn handle_request(raw: u16): u16!AppError {\n" ++
         "    let port = read_port(raw)?;\n" ++
         "    let safe_val: u16 = port;\n" ++
         "    return .Ok(safe_val);\n" ++
         "}\n",
-    "pub fn match_byte(val: u8) -> i32 {\n" ++
+    "pub fn match_byte(val: u8): i32 {\n" ++
         "    return match val {\n" ++
         "        0..=127 => 1,\n" ++
         "        128..=255 => 2,\n" ++
         "    };\n" ++
         "}\n",
-    "pub fn guard_optional(opt_val: i32?) -> i32 {\n" ++
-        "    let .Some(inner_val) = opt_val else { return 0; };\n" ++
+    "pub fn guard_optional(opt_val: i32?): i32 {\n" ++
+        "    let inner_val = opt_val orelse return 0;\n" ++
         "    return inner_val + 1;\n" ++
         "}\n",
-    "pub fn narrow_is_walrus_and_orelse(opt_in: i32?, backup_opt: i32?) -> i32 {\n" ++
+    "pub fn narrow_is_walrus_and_orelse(opt_in: i32?, backup_opt: i32?): i32 {\n" ++
         "    if (cand_opt := opt_in) is .Some(inner_val) and (shifted := inner_val + 2) > 4 {\n" ++
         "        let _keep = cand_opt;\n" ++
         "        return shifted;\n" ++
@@ -144,7 +144,7 @@ const PHASE4_SEED_ITEMS = [_][]const u8{
         "    }\n" ++
         "    return opt_in orelse 9;\n" ++
         "}\n",
-    "pub fn scan_dollar_indexed_and_labeled_break(items: &[i32]) -> i32 {\n" ++
+    "pub fn scan_dollar_indexed_and_labeled_break(items: &[i32]): i32 {\n" ++
         "    var acc_sum: i32 = 0;\n" ++
         "    for item_val, item_idx in items {\n" ++
         "        acc_sum += item_val + (item_idx as i32);\n" ++
@@ -155,14 +155,14 @@ const PHASE4_SEED_ITEMS = [_][]const u8{
         "    } else {\n" ++
         "        0\n" ++
         "    };\n" ++
-        "    let found_idx: usize = search_slot: for item_val, item_idx in items {\n" ++
+        "    let found_idx: usize = ^search_slot for item_val, item_idx in items {\n" ++
         "        if item_val > 10 {\n" ++
-        "            break :search_slot item_idx;\n" ++
+        "            break ^search_slot item_idx;\n" ++
         "        }\n" ++
         "    } orelse 0;\n" ++
         "    return acc_sum + tail_bonus + (found_idx as i32);\n" ++
         "}\n",
-    "pub fn check_with_cancel_token() -> usize {\n" ++
+    "pub fn check_with_cancel_token(): usize {\n" ++
         "    let local_flag: u64 = 7;\n" ++
         "    let local_tok = CancelToken { flag_ptr: &raw local_flag };\n" ++
         "    return with context.cancel_token = local_tok {\n" ++
@@ -170,63 +170,63 @@ const PHASE4_SEED_ITEMS = [_][]const u8{
         "        if fp.is_null() => 0_usize else unsafe { fp.* as usize }\n" ++
         "    };\n" ++
         "}\n",
-    "pub fn project_soa(items: #soa [Vec2]) -> f32 {\n" ++
-        "    let xs_col: [f32] = items.x;\n" ++
+    "pub fn project_soa(items: &@soa [Vec2]): f32 {\n" ++
+        "    let xs_col: &[f32] = items.x;\n" ++
         "    return xs_col[0];\n" ++
         "}\n",
 };
 
-/// Deliberately malformed or error-triggering snippets stressing `DR-21` & `DR-22` diagnostics & poison soundness.
+/// Deliberately malformed or error-triggering snippets stressing `DR-21`..`DR-32` diagnostics & poison soundness.
 const PHASE4_MUTATION_SNIPPETS = [_][]const u8{
-    "pub fn broken_hole(arg_val: i32) -> i32 { let x: = ; return x + arg_val; }\n",
-    "pub fn conflict_call(lhs: i32, rhs: i64) -> i32 { return add_numbers(lhs, rhs); }\n",
-    "pub fn bad_distinct(user_id: UserId, raw_val: u64) -> u64 { return user_id + raw_val; }\n",
-    "pub fn bad_refine() -> PortNum { return 9999; }\n",
-    "pub fn bad_try() -> i32 { return read_port(80)?; }\n",
-    "pub fn bad_match(flag: bool) -> i32 { return match flag { true => 1 }; }\n",
+    "pub fn broken_hole(arg_val: i32): i32 { let x: = ; return x + arg_val; }\n",
+    "pub fn conflict_call(lhs: i32, rhs: i64): i32 { return add_numbers(lhs, rhs); }\n",
+    "pub fn bad_distinct(user_id: UserId, raw_val: u64): u64 { return user_id + raw_val; }\n",
+    "pub fn bad_refine(): PortNum { return 9999; }\n",
+    "pub fn bad_try(): i32 { return read_port(80)?; }\n",
+    "pub fn bad_match(flag: bool): i32 { return match flag { true => 1 }; }\n",
     "pub fn bad_discard() { read_port(80); _ = read_port(80); }\n",
-    "pub fn bad_or_is_bind(opt_val: i32?) -> i32 {\n" ++
+    "pub fn bad_or_is_bind(opt_val: i32?): i32 {\n" ++
         "    if opt_val is .Some(inner_val) or true { return inner_val; }\n" ++
         "    return 0;\n" ++
         "}\n",
-    "pub fn bad_standalone_walrus() -> i32 { leaked_val := 42; return leaked_val; }\n",
-    "pub fn bad_or_walrus(flag: bool) -> i32 {\n" ++
+    "pub fn bad_standalone_walrus(): i32 { leaked_val := 42; return leaked_val; }\n",
+    "pub fn bad_or_walrus(flag: bool): i32 {\n" ++
         "    if flag or (leaked_val := 7) > 0 { return leaked_val; }\n" ++
         "    return 0;\n" ++
         "}\n",
-    "pub fn bad_legacy_colons() -> i32 { return PairCounter::with_seed(1).count; }\n",
-    "pub fn bad_retired_if_let(opt_val: i32?) -> i32 {\n" ++
+    "pub fn bad_legacy_colons(): i32 { return PairCounter::with_seed(1).count; }\n",
+    "pub fn bad_retired_if_let(opt_val: i32?): i32 {\n" ++
         "    if let .Some(inner_val) = opt_val { return inner_val; }\n" ++
         "    return 0;\n" ++
         "}\n",
-    "pub fn bad_outer_dollar() -> usize = $;\n",
-    "pub fn bad_irrefutable_is(raw_val: i32) -> i32 {\n" ++
+    "pub fn bad_outer_dollar(): usize => $;\n",
+    "pub fn bad_irrefutable_is(raw_val: i32): i32 {\n" ++
         "    if raw_val is bound_val { return bound_val; }\n" ++
         "    return 0;\n" ++
         "}\n",
-    "pub fn bad_named_arg_order() -> i32 = affine_calc(scale: 2, 10);\n",
-    "pub fn bad_slice_len_field(items: &[i32]) -> usize = items.len;\n",
+    "pub fn bad_named_arg_order(): i32 => affine_calc(scale: 2, 10);\n",
+    "pub fn bad_slice_len_field(items: &[i32]): usize => items.len;\n",
     "pub fn bad_opaque_deref(ptr: *opaque) { unsafe { _ = ptr.*; } }\n",
-    "pub fn bad_noncopy_val_param(err: IoError) -> i32 = err.code;\n",
+    "pub fn bad_noncopy_val_param(err: IoError): i32 => err.code;\n",
     "pub fn bad_missing_own_arg() {\n" ++
         "    let box_v = OwnedBox { payload: 1 };\n" ++
         "    var slot: i32;\n" ++
         "    take_owned_box(box_v, &out slot);\n" ++
         "}\n",
     "pub bit_field BadBitSum: u8 { pub low_bits: u8 | 3, pub high_bits: u8 | 3 }\n",
-    "pub fn bad_zone_call() -> usize = strip_head(data: \"hi\");\n",
-    "pub fn bad_fmt_spec(name: str) -> str = f\"{name:#x}\";\n",
+    "pub fn bad_zone_call(): usize => strip_head(data: \"hi\");\n",
+    "pub fn bad_fmt_spec(name: str): str => f\"{name:#x}\";\n",
     "@repr(packed: true)\npub struct BadPackedNoC { pub x_val: u32 }\n",
-    "pub fn bad_packed_borrow(hdr_in: &PackedWireHdr) -> &u32 = &hdr_in.body_len;\n",
-    "pub fn bad_inline_if_no_else(flag_b: bool) -> i32 = if flag_b => 1;\n",
-    "pub fn bad_missing_field() -> IoError = IoError {};\n",
+    "pub fn bad_packed_borrow(hdr_in: &PackedWireHdr): &u32 => &hdr_in.body_len;\n",
+    "pub fn bad_inline_if_no_else(flag_b: bool): i32 => if flag_b => 1;\n",
+    "pub fn bad_missing_field(): IoError => IoError {};\n",
     "pub fn bad_par_assign(lhs_v: i32) { var rhs_v: i32 = 0; (lhs_v + 1, rhs_v) = (1, 2); }\n",
-    "pub fn bad_fsm_continue(step_v: i32) -> i32 = fsm: match step_v { 0 => continue :fsm, _ => 1 };\n",
-    "use core.mem;\npub fn bad_core_import() -> i32 = 0;\n",
-    "use cx.mem;\npub fn unresolved_cx_standalone() -> i32 = 0;\n",
+    "pub fn bad_fsm_continue(step_v: i32): i32 => ^fsm match step_v { 0 => continue ^fsm, _ => 1 };\n",
+    "use core/mem;\npub fn bad_core_import(): i32 => 0;\n",
+    "use cx/mem;\npub fn unresolved_cx_standalone(): i32 => 0;\n",
 };
 
-/// Function body variants for incremental `CompilerDb` Phase 4, Phase 7.5, & Phase 7.6 (`DR-22`) parity fuzzing.
+/// Function body variants for incremental `CompilerDb` Phase 4 & `Phase 11.4a` parity fuzzing.
 const PHASE4_BODY_VARIANTS = [_][]const u8{
     "    let step = add_generic(input_val, 10);\n    return .Ok(step);\n",
     "    // Comment edit only:\n    let step = add_generic(input_val, 10);\n\n    return .Ok(step);\n",
@@ -242,8 +242,8 @@ const PHASE4_BODY_VARIANTS = [_][]const u8{
         "    for item_val, item_idx in view_nums[..$ - 1] {\n" ++
         "        loop_acc += item_val + (item_idx as i32);\n" ++
         "    }\n" ++
-        "    let hit_val: i32 = find_gt: for item_val, item_idx in view_nums {\n" ++
-        "        if item_val > 6 { break :find_gt item_val + (item_idx as i32); }\n" ++
+        "    let hit_val: i32 = ^find_gt for item_val, item_idx in view_nums {\n" ++
+        "        if item_val > 6 { break ^find_gt item_val + (item_idx as i32); }\n" ++
         "    } orelse 1;\n" ++
         "    return .Ok(loop_acc + hit_val);\n",
     "    let active_flag: u64 = 11;\n" ++
@@ -256,8 +256,8 @@ const PHASE4_BODY_VARIANTS = [_][]const u8{
     "    var left_v: i32 = input_val + (b'A' as i32);\n" ++
         "    var right_v: i32 = ~3_i32;\n" ++
         "    (left_v, right_v) = (right_v, left_v);\n" ++
-        "    let fsm_v: i32 = fsm: match left_v {\n" ++
-        "        0 => continue :fsm 1,\n" ++
+        "    let fsm_v: i32 = ^fsm match left_v {\n" ++
+        "        0 => continue ^fsm 1,\n" ++
         "        _ => left_v + right_v,\n" ++
         "    };\n" ++
         "    return .Ok(fsm_v);\n",
@@ -267,6 +267,28 @@ const PHASE4_BODY_VARIANTS = [_][]const u8{
 };
 
 // -------------------------------------- INTERNALS --------------------------------------
+
+/// Mounts the stub `stdlib/cx/{lib,mem}.cx` overlay modules into `db` and `vfs_map`.
+fn mountStubStdCore(db: *CompilerDb, vfs_map: *corex.VfsSourceMap) !void {
+    const cx_lib_fid = try vfs_map.setOverlay("stdlib/cx/lib.cx", CX_LIB_STUB_SOURCE, .std_core);
+    const cx_mem_fid = try vfs_map.setOverlay("stdlib/cx/mem.cx", CX_MEM_STUB_SOURCE, .std_core);
+
+    try db.setFilePackageId(cx_lib_fid, .std_core);
+    try db.setFilePath(cx_lib_fid, "stdlib/cx/lib.cx");
+    _ = try db.setInput(cx_lib_fid, CX_LIB_STUB_SOURCE, .high);
+
+    try db.setFilePackageId(cx_mem_fid, .std_core);
+    try db.setFilePath(cx_mem_fid, "stdlib/cx/mem.cx");
+    _ = try db.setInput(cx_mem_fid, CX_MEM_STUB_SOURCE, .high);
+
+    try db.registerRootModule("core", cx_lib_fid);
+    try db.registerRootModule("cx", cx_lib_fid);
+    try db.registerCxStdlibPreludeRoot(cx_lib_fid);
+    try db.discoverAndMountReachableUseGraph(&.{ cx_lib_fid, cx_mem_fid }, .{
+        .vfs_map = vfs_map,
+        .default_durability = .high,
+    });
+}
 
 /// Builds a multi-item `.cx` module for incremental `CompilerDb` fuzzing.
 fn buildIncrementalTypecheckModule(
@@ -279,13 +301,13 @@ fn buildIncrementalTypecheckModule(
     errdefer builder.deinit(allocator);
 
     if (has_banner_comment) {
-        try builder.appendSlice(allocator, "/# Incremental Phase 4 + DR-24 fuzz banner\n\n");
+        try builder.appendSlice(allocator, "/# Incremental Phase 4 + Phase 11.4a fuzz banner\n\n");
     }
     try builder.appendSlice(allocator, PHASE4_IMPORT_VARIANTS[import_choice]);
     try builder.appendSlice(
         allocator,
-        "pub fn add_generic(lhs: Number, rhs: Number) -> Number = lhs + rhs;\n\n" ++
-            "pub fn scale_step(base: i32, factor: i32 = 2, bonus: i32 = base + 1) -> i32 = base * factor + bonus;\n\n",
+        "pub fn add_generic(lhs: Number, rhs: Number): Number => lhs + rhs;\n\n" ++
+            "pub fn scale_step(base: i32, factor: i32 = 2, bonus: i32 = base + 1): i32 => base * factor + bonus;\n\n",
     );
 
     var fn_i: usize = 0;
@@ -295,7 +317,7 @@ fn buildIncrementalTypecheckModule(
             allocator,
             try std.fmt.bufPrint(
                 &hdr_buf,
-                "pub fn worker_{d}(input_val: i32) -> i32!i32 {{\n",
+                "pub fn worker_{d}(input_val: i32): i32!i32 {{\n",
                 .{fn_i},
             ),
         );
@@ -361,13 +383,15 @@ test "test_fuzz_phase4_incremental_typecheck_parity" {
 
     var inc_db = try CompilerDb.init(std.testing.allocator);
     defer inc_db.deinit();
+    var inc_vfs = corex.VfsSourceMap.init(std.testing.allocator, &inc_db.interner);
+    defer inc_vfs.deinit(std.testing.io);
+    try mountStubStdCore(&inc_db, &inc_vfs);
 
-    const core_fid = FileId.fromInt(2);
-    _ = try inc_db.setInput(core_fid, CORE_STUB_SOURCE, .high);
-    try inc_db.registerRootModule("core", core_fid);
-    try inc_db.registerRootModule("cx", core_fid);
+    const file_id = try inc_vfs.setOverlay("src/main.cx", "", .root);
+    try inc_db.setPackageSourceRoot(.root, "src");
+    try inc_db.setFilePackageId(file_id, .root);
+    try inc_db.setFilePath(file_id, "src/main.cx");
 
-    const file_id = FileId.fromInt(1);
     var import_choice: usize = 0;
     var body_choices = [3]usize{ 0, 2, 3 };
     var has_banner_comment = false;
@@ -396,14 +420,29 @@ test "test_fuzz_phase4_incremental_typecheck_parity" {
         );
         defer std.testing.allocator.free(src);
 
+        _ = try inc_vfs.setOverlay("src/main.cx", src, .root);
         _ = try inc_db.setInput(file_id, src, durability);
+        try inc_db.discoverAndMountReachableUseGraph(&.{file_id}, .{
+            .vfs_map = &inc_vfs,
+            .default_durability = durability,
+        });
 
         var scratch_db = try CompilerDb.init(std.testing.allocator);
         defer scratch_db.deinit();
-        _ = try scratch_db.setInput(core_fid, CORE_STUB_SOURCE, .high);
-        try scratch_db.registerRootModule("core", core_fid);
-        try scratch_db.registerRootModule("cx", core_fid);
-        _ = try scratch_db.setInput(file_id, src, durability);
+        var scratch_vfs = corex.VfsSourceMap.init(std.testing.allocator, &scratch_db.interner);
+        defer scratch_vfs.deinit(std.testing.io);
+        try mountStubStdCore(&scratch_db, &scratch_vfs);
+
+        const scratch_fid = try scratch_vfs.setOverlay("src/main.cx", src, .root);
+        try std.testing.expectEqual(file_id, scratch_fid);
+        try scratch_db.setPackageSourceRoot(.root, "src");
+        try scratch_db.setFilePackageId(scratch_fid, .root);
+        try scratch_db.setFilePath(scratch_fid, "src/main.cx");
+        _ = try scratch_db.setInput(scratch_fid, src, durability);
+        try scratch_db.discoverAndMountReachableUseGraph(&.{scratch_fid}, .{
+            .vfs_map = &scratch_vfs,
+            .default_durability = durability,
+        });
 
         // [1] Module-level signature & import (`use cx.*` vs `use core.*`) parity:
         const inc_mod_scope = try inc_db.resolveSignatures(file_id);

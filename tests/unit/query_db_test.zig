@@ -72,8 +72,8 @@ test "test_query_db_revision_durability_fingerprint_and_def_id_invariants" {
     try std.testing.expectEqual(Durability.high, Durability.minTier(.high, .high));
 
     // [3] `Fingerprint128` (`hashBytes`, `hashBlake3`, `ZERO`, `eql`) and `StructuralHasher`:
-    const bytes_alpha = "pub fn compute(val: i64) -> i64 { return val + 1; }";
-    const bytes_beta = "pub fn compute(val: i64) -> i64 { return val + 2; }";
+    const bytes_alpha = "pub fn compute(val: i64): i64 { return val + 1; }";
+    const bytes_beta = "pub fn compute(val: i64): i64 { return val + 2; }";
     const wy_alpha_1 = Fingerprint128.hashBytes(bytes_alpha);
     const wy_alpha_2 = Fingerprint128.hashBytes(bytes_alpha);
     const wy_beta = Fingerprint128.hashBytes(bytes_beta);
@@ -152,7 +152,7 @@ test "test_query_db_full_10_stage_pipeline_and_input_mutation_semantics" {
     const file_id = FileId.fromInt(1);
     const source_v1 =
         "pub const SCALE_FACTOR: i64 = 10;\n" ++
-        "pub fn scale_value(input_val: i64) -> i64 {\n" ++
+        "pub fn scale_value(input_val: i64): i64 {\n" ++
         "    return input_val * SCALE_FACTOR;\n" ++
         "}\n";
 
@@ -219,7 +219,7 @@ test "test_query_db_early_cutoff_at_lower_ast_on_whitespace_and_comment_edits" {
 
     const file_id = FileId.fromInt(3);
     const source_clean =
-        "pub fn add_pair(lhs: i32, rhs: i32) -> i32 {\n" ++
+        "pub fn add_pair(lhs: i32, rhs: i32): i32 {\n" ++
         "    return lhs + rhs;\n" ++
         "}\n";
 
@@ -238,7 +238,7 @@ test "test_query_db_early_cutoff_at_lower_ast_on_whitespace_and_comment_edits" {
     const source_commented =
         "// File header banner comment\n\n" ++
         "// Implementation note on add_pair\n" ++
-        "pub fn add_pair(\n    lhs: i32, // first operand\n    rhs: i32 // second operand\n) -> i32 {\n\n\n" ++
+        "pub fn add_pair(\n    lhs: i32, // first operand\n    rhs: i32 // second operand\n): i32 {\n\n\n" ++
         "    // Explaining addition step:\n" ++
         "    return lhs + rhs; // trailing comment\n" ++
         "}\n";
@@ -273,16 +273,16 @@ test "test_query_db_item_tree_firewall_and_50_line_sibling_shift_isolation" {
 
     const file_id = FileId.fromInt(4);
     const source_r1 =
-        "pub fn first_fn(alpha: i64) -> i64 {\n" ++
+        "pub fn first_fn(alpha: i64): i64 {\n" ++
         "    let base = alpha + 1;\n" ++
         "    return base;\n" ++
         "}\n\n" ++
-        "pub fn second_fn(beta: i64) -> i64 {\n" ++
+        "pub fn second_fn(beta: i64): i64 {\n" ++
         "    let doubled = beta * 2;\n" ++
         "    return doubled - 1;\n" ++
         "}\n\n" ++
         "impl Counter {\n" ++
-        "    pub fn step(&mut self) -> i64 {\n" ++
+        "    pub fn step(&mut self): i64 {\n" ++
         "        return 1;\n" ++
         "    }\n" ++
         "}\n";
@@ -303,18 +303,18 @@ test "test_query_db_item_tree_firewall_and_50_line_sibling_shift_isolation" {
     // Edit `first_fn`'s body and `impl Counter`'s method body, plus insert 50 lines so `second_fn` shifts by 50 lines:
     const fifty_newlines: *const [50]u8 = &@splat('\n');
     const source_r2 =
-        "pub fn first_fn(alpha: i64) -> i64 {\n" ++
+        "pub fn first_fn(alpha: i64): i64 {\n" ++
         "    let base = alpha + 999;\n" ++
         "    let extra = base * 7;\n" ++
         fifty_newlines ++
         "    return extra;\n" ++
         "}\n\n" ++
-        "pub fn second_fn(beta: i64) -> i64 {\n" ++
+        "pub fn second_fn(beta: i64): i64 {\n" ++
         "    let doubled = beta * 2;\n" ++
         "    return doubled - 1;\n" ++
         "}\n\n" ++
         "impl Counter {\n" ++
-        "    pub fn step(&mut self) -> i64 {\n" ++
+        "    pub fn step(&mut self): i64 {\n" ++
         "        return 42;\n" ++
         "    }\n" ++
         "}\n";
@@ -374,10 +374,11 @@ test "test_query_db_durability_fast_path_and_green_path_durability_demotion" {
 
     const stdlib_file = FileId.fromInt(10);
     const workspace_file = FileId.fromInt(11);
-    const stdlib_src = "pub fn min_i32(first_val: i32, second_val: i32) -> i32 { return first_val; }\n";
+    const stdlib_src = "pub fn min_i32(first_val: i32, second_val: i32): i32 { _ = second_val; return first_val; }\n";
 
+    try db.setFilePackageId(stdlib_file, .std_core);
     _ = try db.setInput(stdlib_file, stdlib_src, .high);
-    _ = try db.setInput(workspace_file, "pub fn main_entry() -> i32 { return 1; }\n", .low);
+    _ = try db.setInput(workspace_file, "pub fn main_entry(): i32 { return 1; }\n", .low);
 
     const stdlib_tree = try db.extractItemTree(stdlib_file);
     const stdlib_def = stdlib_tree.entries[0].def_id;
@@ -388,7 +389,7 @@ test "test_query_db_durability_fast_path_and_green_path_durability_demotion" {
     try std.testing.expect(memo_r2.is_pure_high_durability);
 
     // [1] Mutating `.low` durability `workspace_file` allows `stdlib_def` to skip edge traversal via fast-path:
-    _ = try db.setInput(workspace_file, "pub fn main_entry() -> i32 { return 2; }\n", .low);
+    _ = try db.setInput(workspace_file, "pub fn main_entry(): i32 { return 2; }\n", .low);
     const fast_hits_before = db.telemetry.durability_fast_path_hits;
     _ = try db.verifySastMir(stdlib_def);
     try std.testing.expectEqual(fast_hits_before + 1, db.telemetry.durability_fast_path_hits);
@@ -419,7 +420,7 @@ test "test_query_db_dependency_cycle_detection_and_cooperative_cancellation" {
     const file_id = FileId.fromInt(20);
     _ = try db.setInput(
         file_id,
-        "pub fn alpha(val: i32) -> i32 { return val; }\npub fn beta(val: i32) -> i32 { return val; }\n",
+        "pub fn alpha(val: i32): i32 { return val; }\npub fn beta(val: i32): i32 { return val; }\n",
         .low,
     );
     const tree = try db.extractItemTree(file_id);
@@ -457,17 +458,17 @@ test "test_query_db_extract_item_tree_all_item_kinds_and_lookup_helpers" {
 
     const file_id = FileId.fromInt(30);
     const all_items_src =
-        "pub mod network;\n" ++
-        "use cx.io.{Read, Write};\n" ++
+        "@cfg(target.os != \"plan9\");\n" ++
+        "use cx/io.{Read, Write};\n" ++
         "pub const MAX_RETRY: usize = (16 + 4);\n" ++
         "pub type PortNum = u16;\n" ++
         "pub struct PacketHeader {\n    pub length: u32,\n}\n" ++
         "pub enum ConnectionState {\n    Idle,\n    Active(u32),\n}\n" ++
         "pub union PayloadWord {\n    raw_u64: u64,\n    raw_f64: f64,\n}\n" ++
-        "pub trait Serializable {\n    fn encode(&self) -> u32;\n}\n" ++
-        "impl Serializable for PacketHeader {\n    fn encode(&self) -> u32 {\n        return self.length;\n    }\n}\n" ++
-        "impl Serializable for PortNum {\n    fn encode(&self) -> u32 {\n        return 0;\n    }\n}\n" ++
-        "pub fn dispatch_packet(hdr: PacketHeader) -> u32 {\n    return hdr.length;\n}\n" ++
+        "pub trait Serializable {\n    fn encode(&self): u32;\n}\n" ++
+        "impl Serializable for PacketHeader {\n    fn encode(&self): u32 {\n        return self.length;\n    }\n}\n" ++
+        "impl Serializable for PortNum {\n    fn encode(&self): u32 {\n        return 0;\n    }\n}\n" ++
+        "pub fn dispatch_packet(hdr: PacketHeader): u32 {\n    return hdr.length;\n}\n" ++
         "comptime {\n    let check_size = 1;\n}\n";
 
     _ = try db.setInput(file_id, all_items_src, .medium);
@@ -475,9 +476,9 @@ test "test_query_db_extract_item_tree_all_item_kinds_and_lookup_helpers" {
     try std.testing.expectEqual(@as(usize, 12), tree.entries.len);
 
     // Verify `ItemKind` categories, 4-tier `Visibility`, and extracted symbol names:
-    try std.testing.expectEqual(ItemKind.mod_decl, tree.entries[0].kind);
-    try std.testing.expectEqualStrings("network", tree.entries[0].name_text);
-    try std.testing.expectEqual(corex.symbol_resolver.Visibility.public, tree.entries[0].visibility);
+    try std.testing.expectEqual(ItemKind.file_cfg_decl, tree.entries[0].kind);
+    try std.testing.expectEqualStrings("@cfg", tree.entries[0].name_text);
+    try std.testing.expectEqual(corex.symbol_resolver.Visibility.private, tree.entries[0].visibility);
 
     try std.testing.expectEqual(ItemKind.use_decl, tree.entries[1].kind);
     try std.testing.expectEqualStrings("Write", tree.entries[1].name_text);
@@ -531,11 +532,11 @@ test "test_query_db_phase5_stages_10_to_13_and_sibling_body_hir_mir_firewall" {
     const source_v1 =
         \\pub const BASE_OFFSET: i64 = 12 * 3;
         \\
-        \\pub fn upstream_helper(val: i64) -> i64 {
+        \\pub fn upstream_helper(val: i64): i64 {
         \\    return val + 1;
         \\}
         \\
-        \\pub fn stable_worker(seed: i64) -> i64 {
+        \\pub fn stable_worker(seed: i64): i64 {
         \\    return (seed * 2) + BASE_OFFSET;
         \\}
     ;
@@ -575,14 +576,14 @@ test "test_query_db_phase5_stages_10_to_13_and_sibling_body_hir_mir_firewall" {
     const source_v2 =
         \\pub const BASE_OFFSET: i64 = 12 * 3;
         \\
-        \\pub fn upstream_helper(val: i64) -> i64 {
+        \\pub fn upstream_helper(val: i64): i64 {
         \\    let step_one = val + 10;
         \\    let step_two = step_one * 2;
         \\    let step_three = step_two - 9;
         \\    return step_three;
         \\}
         \\
-        \\pub fn stable_worker(seed: i64) -> i64 {
+        \\pub fn stable_worker(seed: i64): i64 {
         \\    return (seed * 2) + BASE_OFFSET;
         \\}
     ;
@@ -611,7 +612,7 @@ test "test_query_db_phase5_target_layout_step_limit_and_embed_sandbox_invalidati
     const source =
         \\pub const PTR_BYTES: usize = @size_of[&u8]();
         \\
-        \\pub comptime fn spin_steps(limit: i64) -> i64 {
+        \\pub comptime fn spin_steps(limit: i64): i64 {
         \\    var idx: i64 = 0;
         \\    var acc: i64 = 0;
         \\    while idx < limit {
@@ -685,24 +686,24 @@ test "test_query_db_stages_10_to_13_pool_order_independent_fingerprints" {
     const file_id = FileId.fromInt(1);
 
     const rev1_src =
-        "pub fn preamble(seed: i64) -> i64 { return seed; }\n" ++
+        "pub fn preamble(seed: i64): i64 { return seed; }\n" ++
         "pub const FACTOR: i64 = 12;\n" ++
-        "pub fn helper(val: i64) -> i64 { return val + FACTOR; }\n" ++
-        "pub fn entry_calc(seed: i64) -> i64 {\n" ++
+        "pub fn helper(val: i64): i64 { return val + FACTOR; }\n" ++
+        "pub fn entry_calc(seed: i64): i64 {\n" ++
         "    let transient_a: f64? = .Some(1.5);\n" ++
-        "    let _unused = transient_a;\n" ++
+        "    _ = transient_a;\n" ++
         "    return helper(seed);\n" ++
         "}\n";
     const rev2_src =
-        "pub fn preamble(seed: i64) -> i64 {\n" ++
+        "pub fn preamble(seed: i64): i64 {\n" ++
         "    let bumped = (seed + 1) * 2;\n" ++
         "    return bumped - 1;\n" ++
         "}\n" ++
         "pub const FACTOR: i64 = 25;\n" ++
-        "pub fn helper(val: i64) -> i64 { return val + FACTOR; }\n" ++
-        "pub fn entry_calc(seed: i64) -> i64 {\n" ++
+        "pub fn helper(val: i64): i64 { return val + FACTOR; }\n" ++
+        "pub fn entry_calc(seed: i64): i64 {\n" ++
         "    let opt_seed: i64? = .Some(seed);\n" ++
-        "    let .Some(unwrapped) = opt_seed else { return 0; };\n" ++
+        "    let unwrapped = opt_seed orelse return 0;\n" ++
         "    return helper(unwrapped);\n" ++
         "}\n";
 
@@ -765,19 +766,19 @@ test "test_query_db_comptime_derive_impl_methods_memo_isolation_and_invalidation
         "    pub count: i64,\n" ++
         "}\n" ++
         "impl Counter {\n" ++
-        "    pub fn plus_one(&self) -> i64 {\n" ++
+        "    pub fn plus_one(&self): i64 {\n" ++
         "        return self.count + 1;\n" ++
         "    }\n" ++
         "    @inline(always)\n" ++
-        "    pub fn plus_ten(&self) -> i64 {\n" ++
+        "    pub fn plus_ten(&self): i64 {\n" ++
         "        return self.count + 10;\n" ++
         "    }\n" ++
-        "    pub fn id_val[T](&self, item: T) -> T {\n" ++
+        "    pub fn id_val[T](&self, item: T): T {\n" ++
         "        _ = self;\n" ++
         "        return item;\n" ++
         "    }\n" ++
         "}\n" ++
-        "pub fn eval_impl_and_derive() -> i64 {\n" ++
+        "pub fn eval_impl_and_derive(): i64 {\n" ++
         "    let pa = Pt { px: 4, py: 8 };\n" ++
         "    let pb = pa.clone();\n" ++
         "    let eq_score: i64 = if pa == pb and pa.hash() == pb.hash() { 100 } else { 0 };\n" ++
@@ -785,7 +786,7 @@ test "test_query_db_comptime_derive_impl_methods_memo_isolation_and_invalidation
         "    return eq_score + ctr.plus_one() + ctr.plus_one() + ctr.plus_ten();\n" ++
         "}\n" ++
         "pub const TOTAL: i64 = eval_impl_and_derive();\n" ++
-        "pub fn runtime_entry(seed: i64) -> i64 {\n" ++
+        "pub fn runtime_entry(seed: i64): i64 {\n" ++
         "    let ctr = Counter { count: seed };\n" ++
         "    return ctr.plus_ten() + ctr.id_val(7);\n" ++
         "}\n";
@@ -800,19 +801,19 @@ test "test_query_db_comptime_derive_impl_methods_memo_isolation_and_invalidation
         "    pub count: i64,\n" ++
         "}\n" ++
         "impl Counter {\n" ++
-        "    pub fn plus_one(&self) -> i64 {\n" ++
+        "    pub fn plus_one(&self): i64 {\n" ++
         "        return self.count + 2;\n" ++
         "    }\n" ++
         "    @inline(always)\n" ++
-        "    pub fn plus_ten(&self) -> i64 {\n" ++
+        "    pub fn plus_ten(&self): i64 {\n" ++
         "        return self.count + 10;\n" ++
         "    }\n" ++
-        "    pub fn id_val[T](&self, item: T) -> T {\n" ++
+        "    pub fn id_val[T](&self, item: T): T {\n" ++
         "        _ = self;\n" ++
         "        return item;\n" ++
         "    }\n" ++
         "}\n" ++
-        "pub fn eval_impl_and_derive() -> i64 {\n" ++
+        "pub fn eval_impl_and_derive(): i64 {\n" ++
         "    let pa = Pt { px: 4, py: 8 };\n" ++
         "    let pb = pa.clone();\n" ++
         "    let eq_score: i64 = if pa == pb and pa.hash() == pb.hash() { 100 } else { 0 };\n" ++
@@ -820,7 +821,7 @@ test "test_query_db_comptime_derive_impl_methods_memo_isolation_and_invalidation
         "    return eq_score + ctr.plus_one() + ctr.plus_one() + ctr.plus_ten();\n" ++
         "}\n" ++
         "pub const TOTAL: i64 = eval_impl_and_derive();\n" ++
-        "pub fn runtime_entry(seed: i64) -> i64 {\n" ++
+        "pub fn runtime_entry(seed: i64): i64 {\n" ++
         "    let ctr = Counter { count: seed };\n" ++
         "    return ctr.plus_ten() + ctr.id_val(7);\n" ++
         "}\n";
@@ -854,25 +855,25 @@ test "test_query_db_incremental_default_and_named_arg_callee_signature_invalidat
     const file_id = FileId.fromInt(1);
 
     const rev1_src =
-        "pub fn compute(first_arg: i32, second_arg: i32 = 5) -> i32 = first_arg * 10 + second_arg;\n" ++
-        "pub fn caller_pos() -> i32 = compute(2);\n" ++
-        "pub fn caller_named() -> i32 = compute(first_arg: 2, second_arg: 3);\n" ++
+        "pub fn compute(first_arg: i32, second_arg: i32 = 5): i32 => first_arg * 10 + second_arg;\n" ++
+        "pub fn caller_pos(): i32 => compute(2);\n" ++
+        "pub fn caller_named(): i32 => compute(first_arg: 2, second_arg: 3);\n" ++
         "pub const POS_VAL: i32 = caller_pos();\n" ++
         "pub const NAMED_VAL: i32 = caller_named();\n";
 
     // Revision 2: only `second_arg`'s default expression changes (`5` -> `6`):
     const rev2_src =
-        "pub fn compute(first_arg: i32, second_arg: i32 = 6) -> i32 = first_arg * 10 + second_arg;\n" ++
-        "pub fn caller_pos() -> i32 = compute(2);\n" ++
-        "pub fn caller_named() -> i32 = compute(first_arg: 2, second_arg: 3);\n" ++
+        "pub fn compute(first_arg: i32, second_arg: i32 = 6): i32 => first_arg * 10 + second_arg;\n" ++
+        "pub fn caller_pos(): i32 => compute(2);\n" ++
+        "pub fn caller_named(): i32 => compute(first_arg: 2, second_arg: 3);\n" ++
         "pub const POS_VAL: i32 = caller_pos();\n" ++
         "pub const NAMED_VAL: i32 = caller_named();\n";
 
     // Revision 3: parameter order swaps `(first_arg, second_arg)` -> `(second_arg, first_arg = 6)`:
     const rev3_src =
-        "pub fn compute(second_arg: i32, first_arg: i32 = 6) -> i32 = first_arg * 10 + second_arg;\n" ++
-        "pub fn caller_pos() -> i32 = compute(2);\n" ++
-        "pub fn caller_named() -> i32 = compute(first_arg: 2, second_arg: 3);\n" ++
+        "pub fn compute(second_arg: i32, first_arg: i32 = 6): i32 => first_arg * 10 + second_arg;\n" ++
+        "pub fn caller_pos(): i32 => compute(2);\n" ++
+        "pub fn caller_named(): i32 => compute(first_arg: 2, second_arg: 3);\n" ++
         "pub const POS_VAL: i32 = caller_pos();\n" ++
         "pub const NAMED_VAL: i32 = caller_named();\n";
 
@@ -921,9 +922,9 @@ test "test_query_db_incremental_default_and_named_arg_callee_signature_invalidat
     try std.testing.expect(!Fingerprint128.eql(mir_named_fp_r2, mir_named_fp_r3));
 
     const rev4_src =
-        \\pub fn compute(second_arg: i32, first_arg: i32 = second_arg + 5) -> i32 = first_arg * 10 + second_arg;
-        \\pub fn caller_pos() -> i32 = compute(2);
-        \\pub fn caller_named() -> i32 = compute(second_arg: 3, first_arg: 2);
+        \\pub fn compute(second_arg: i32, first_arg: i32 = second_arg + 5): i32 => first_arg * 10 + second_arg;
+        \\pub fn caller_pos(): i32 => compute(2);
+        \\pub fn caller_named(): i32 => compute(second_arg: 3, first_arg: 2);
         \\pub const POS_VAL: i32 = caller_pos();
         \\pub const NAMED_VAL: i32 = caller_named();
     ;
@@ -937,7 +938,7 @@ test "test_query_db_incremental_default_and_named_arg_callee_signature_invalidat
     // [4] Cross-file `getExternalFileSyntaxView` records `parseCst(target_file)` and invalidates callers on default edit:
     const lib_fid = FileId.fromInt(10);
     const app_fid = FileId.fromInt(11);
-    _ = try db.setInput(lib_fid, "pub fn remote_add(base: i32, delta: i32 = 5) -> i32 = base + delta;\n", .low);
+    _ = try db.setInput(lib_fid, "pub fn remote_add(base: i32, delta: i32 = 5): i32 => base + delta;\n", .low);
     try db.registerRootModule("remote_lib", lib_fid);
     _ = try db.setInput(
         app_fid,
@@ -948,7 +949,7 @@ test "test_query_db_incremental_default_and_named_arg_callee_signature_invalidat
     try std.testing.expect(!remote_r1.has_errors);
     try std.testing.expectEqual(@as(i128, 15), remote_r1.value.int_val);
 
-    _ = try db.setInput(lib_fid, "pub fn remote_add(base: i32, delta: i32 = 9) -> i32 = base + delta;\n", .low);
+    _ = try db.setInput(lib_fid, "pub fn remote_add(base: i32, delta: i32 = 9): i32 => base + delta;\n", .low);
     const remote_r2 = try db.evalComptimeDef(DefId.init(app_fid, 1));
     try std.testing.expect(!remote_r2.has_errors);
     try std.testing.expectEqual(@as(i128, 19), remote_r2.value.int_val);
@@ -960,12 +961,12 @@ test "test_query_db_incremental_body_edit_ast_rebase_on_named_and_default_calls"
 
     const rev1_src =
         "pub const SCALE_FACTOR: i64 = 6 * 7;\n" ++
-        "pub fn add_offset(val: i64, offset: i64 = val + 2) -> i64 = val + offset;\n" ++
-        "pub fn self_step(flag: bool, bonus: i64 = 3 + 4) -> i64 {\n" ++
+        "pub fn add_offset(val: i64, offset: i64 = val + 2): i64 => val + offset;\n" ++
+        "pub fn self_step(flag: bool, bonus: i64 = 3 + 4): i64 {\n" ++
         "    if flag { return self_step(false); }\n" ++
         "    return bonus;\n" ++
         "}\n" ++
-        "pub fn worker(input_val: i64) -> i64 {\n" ++
+        "pub fn worker(input_val: i64): i64 {\n" ++
         "    return add_offset(offset: SCALE_FACTOR, val: input_val) + add_offset(input_val) + self_step(true);\n" ++
         "}\n" ++
         "pub const RESULT_VAL: i64 = worker(10);\n";
@@ -973,12 +974,12 @@ test "test_query_db_incremental_body_edit_ast_rebase_on_named_and_default_calls"
     // Body-only edit on `SCALE_FACTOR` shifts all downstream AST indices by `-2` while `resolveSignatures` hits Early Cutoff:
     const rev2_src =
         "pub const SCALE_FACTOR: i64 = 19;\n" ++
-        "pub fn add_offset(val: i64, offset: i64 = val + 2) -> i64 = val + offset;\n" ++
-        "pub fn self_step(flag: bool, bonus: i64 = 3 + 4) -> i64 {\n" ++
+        "pub fn add_offset(val: i64, offset: i64 = val + 2): i64 => val + offset;\n" ++
+        "pub fn self_step(flag: bool, bonus: i64 = 3 + 4): i64 {\n" ++
         "    if flag { return self_step(false); }\n" ++
         "    return bonus;\n" ++
         "}\n" ++
-        "pub fn worker(input_val: i64) -> i64 {\n" ++
+        "pub fn worker(input_val: i64): i64 {\n" ++
         "    return add_offset(offset: SCALE_FACTOR, val: input_val) + add_offset(input_val) + self_step(true);\n" ++
         "}\n" ++
         "pub const RESULT_VAL: i64 = worker(10);\n";
@@ -1011,7 +1012,7 @@ test "test_query_db_incremental_builtin_nominal_struct_lit_typed_fingerprint_par
     const file_id = FileId.fromInt(22);
 
     const rev1_src =
-        "pub fn with_cancel(val: i64) -> i64 {\n" ++
+        "pub fn with_cancel(val: i64): i64 {\n" ++
         "    let active_flag: u64 = 11;\n" ++
         "    let active_tok = CancelToken { flag_ptr: &raw active_flag };\n" ++
         "    return with context.cancel_token = active_tok {\n" ++
@@ -1024,7 +1025,7 @@ test "test_query_db_incremental_builtin_nominal_struct_lit_typed_fingerprint_par
     // Prepending an item shifts `with_cancel` from `DefId(22, 0)` to `DefId(22, 1)` after `CancelToken` is already cached in prelude:
     const rev2_src =
         "pub const EXTRA_CONST: i64 = 5;\n" ++
-        "pub fn with_cancel(val: i64) -> i64 {\n" ++
+        "pub fn with_cancel(val: i64): i64 {\n" ++
         "    let active_flag: u64 = 11;\n" ++
         "    let active_tok = CancelToken { flag_ptr: &raw active_flag };\n" ++
         "    return with context.cancel_token = active_tok {\n" ++
@@ -1054,9 +1055,9 @@ test "test_query_db_durability_transition_and_repeated_resolve_e0218_parity" {
     const allocator = std.testing.allocator;
     const core_fid = FileId.fromInt(23);
     const app_fid = FileId.fromInt(24);
-    const core_stub = "pub mod mem {\n    pub fn word_bytes() -> i32 = 8;\n}\n";
-    const src_v1 = "use core.mem;\npub fn probe_a() -> i32 = 1;\n";
-    const src_v2 = "use core.mem;\npub fn probe_b() -> i32 = 2;\n";
+    const core_stub = "pub fn word_bytes(): i32 => 8;\n";
+    const src_v1 = "use core.word_bytes;\npub fn probe_a(): i32 => 1;\n";
+    const src_v2 = "use core.word_bytes;\npub fn probe_b(): i32 => 2;\n";
 
     var inc_db = try CompilerDb.init(allocator);
     defer inc_db.deinit();
@@ -1094,23 +1095,23 @@ test "test_query_db_root_cx_qualified_path_and_signature_rerun_default_sast_pari
     const allocator = std.testing.allocator;
     const core_fid = FileId.fromInt(25);
     const app_fid = FileId.fromInt(26);
-    const core_stub = "pub mod mem {\n    pub fn word_bytes() -> i64 = 8;\n}\n";
+    const core_stub = "pub fn word_bytes(): i64 => 8;\n";
 
     const rev1_src =
-        "use cx.mem;\n" ++
+        "use cx.word_bytes;\n" ++
         "pub const SCALE_FACTOR: i64 = 6 * 7;\n" ++
-        "pub fn leaf_helper(val: i64) -> i64 = val * 3 + 1;\n" ++
-        "pub fn add_offset(val: i64, offset: i64 = val + 2) -> i64 = val + offset;\n" ++
-        "pub fn worker(input_val: i64) -> i64 {\n" ++
-        "    return cx.mem.word_bytes() + leaf_helper(SCALE_FACTOR) + add_offset(input_val);\n" ++
+        "pub fn leaf_helper(val: i64): i64 => val * 3 + 1;\n" ++
+        "pub fn add_offset(val: i64, offset: i64 = val + 2): i64 => val + offset;\n" ++
+        "pub fn worker(input_val: i64): i64 {\n" ++
+        "    return cx.word_bytes() + leaf_helper(SCALE_FACTOR) + add_offset(input_val);\n" ++
         "}\n";
 
     const rev2_src =
         "pub const SCALE_FACTOR: i64 = 19;\n" ++
-        "pub fn leaf_helper(val: i64) -> i64 = (val & 63) + 1;\n" ++
-        "pub fn add_offset(val: i64, offset: i64 = val + 2) -> i64 = val + offset;\n" ++
-        "pub fn worker(input_val: i64) -> i64 {\n" ++
-        "    return cx.mem.word_bytes() + leaf_helper(SCALE_FACTOR) + add_offset(input_val);\n" ++
+        "pub fn leaf_helper(val: i64): i64 => (val & 63) + 1;\n" ++
+        "pub fn add_offset(val: i64, offset: i64 = val + 2): i64 => val + offset;\n" ++
+        "pub fn worker(input_val: i64): i64 {\n" ++
+        "    return cx.word_bytes() + leaf_helper(SCALE_FACTOR) + add_offset(input_val);\n" ++
         "}\n";
 
     var inc_db = try CompilerDb.init(allocator);
@@ -1178,10 +1179,10 @@ test "test_query_db_dr22_cxi_public_interface_firewall_positional_erasure_and_te
 
     const file_id = FileId.fromInt(70);
     const src_v1 =
-        "pub fn exported_api(old_pos_name: i64, /) -> i64 {\n" ++
+        "pub fn exported_api(old_pos_name: i64, /): i64 {\n" ++
         "    return old_pos_name + 1;\n" ++
         "}\n" ++
-        "pub(pkg) fn pkg_helper(val: i32) -> i32 {\n" ++
+        "pub(pkg) fn pkg_helper(val: i32): i32 {\n" ++
         "    return val;\n" ++
         "}\n" ++
         "test \"smoke check\" {\n" ++
@@ -1206,10 +1207,10 @@ test "test_query_db_dr22_cxi_public_interface_firewall_positional_erasure_and_te
     // [2] Editing `pub(pkg)` signature AND renaming a `/` positional-only parameter keeps `.cxi`
     // `public_interface_fingerprint` and `exported_api`'s `signature_fingerprint` unchanged:
     const src_v2 =
-        "pub fn exported_api(new_pos_name: i64, /) -> i64 {\n" ++
+        "pub fn exported_api(new_pos_name: i64, /): i64 {\n" ++
         "    return new_pos_name + 1;\n" ++
         "}\n" ++
-        "pub(pkg) fn pkg_helper(val: i64) -> i64 {\n" ++
+        "pub(pkg) fn pkg_helper(val: i64): i64 {\n" ++
         "    return val;\n" ++
         "}\n" ++
         "test \"smoke check\" {\n" ++

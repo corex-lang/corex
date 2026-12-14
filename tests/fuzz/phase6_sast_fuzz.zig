@@ -5,7 +5,7 @@
 //!    `.cx` seed items (`AutoDrop` pre-`else` `ConditionScope` drops, `@linear` across `orelse` / loops,
 //!    `defer`/`errdefer`, `&`/`&mut`/`&out`/`own T`, `@no_alloc`/`@no_panic`/`@no_block`, `@max_stack`, `.narrow()`,
 //!    Pentagon `$` backward-offset slice indexing/slicing, `..own` spread drops, `(a, b) = (b, a)` `AutoDrop` swaps,
-//!    `fsm: match` + `continue :fsm`, `with context.allocator = &mut local_arena`, and `subscript … yield`) with
+//!    `^fsm match` + `continue ^fsm`, `with context.allocator = &mut local_arena`, and `subscript … yield`) with
 //!    error-triggering SAST snippets (`E0302`, `E0304`–`E0307`, `E0320`–`E0322`, `E0422`) and byte perturbations.
 //! 2. **Differential `--dev` vs `--release` Drop Elaboration & BCE Parity (`>= 180` programs x 2 layouts):**
 //!    Generates well-typed multi-function `.cx` programs exercising `@drop_trace(id)`, `ConditionScope` pre-`else`
@@ -80,38 +80,38 @@ const INCREMENTAL_SAST_DB_ITERATIONS: usize = 116;
 /// Maximum Demand-Sliced Sparse ABCD Pentagon scratch budget (`1.5 MiB`, `DR-20` `Fix-06A`).
 const MAX_PENTAGON_SCRATCH_BYTES: usize = 1536 * 1024;
 
-/// Valid Phase 6, Phase 7.5 (`DR-21`), & Phase 7.6 (`DR-22`) seed items covering `AutoDrop`, `@linear`, `&out`, `..own`, and BCE.
+/// Valid Phase 6 & `Phase 11.4a` (`DR-21`..`DR-32`) seed items covering `AutoDrop`, `@linear`, `&out`, `..own`, and BCE.
 const PHASE6_SEED_ITEMS = [_][]const u8{
     "pub trait Drop {\n    fn drop(&mut self);\n}\n",
     "pub struct TrackedBuf {\n    pub tag: i64,\n}\n" ++
         "impl Drop for TrackedBuf {\n    pub fn drop(&mut self) {\n        @drop_trace(self.tag);\n    }\n}\n" ++
-        "pub fn make_tracked_buf(tag_val: i64) -> TrackedBuf = TrackedBuf { tag: tag_val };\n" ++
-        "pub fn maybe_tracked_buf(is_present: bool, tag_val: i64) -> TrackedBuf? {\n" ++
+        "pub fn make_tracked_buf(tag_val: i64): TrackedBuf => TrackedBuf { tag: tag_val };\n" ++
+        "pub fn maybe_tracked_buf(is_present: bool, tag_val: i64): TrackedBuf? {\n" ++
         "    if is_present { return .Some(TrackedBuf { tag: tag_val }); }\n" ++
         "    return .None;\n" ++
         "}\n",
     "@linear\npub struct LinearTicket {\n    pub code: i64,\n}\n" ++
-        "pub fn close_ticket(ticket: own LinearTicket) -> i64 {\n" ++
+        "pub fn close_ticket(ticket: own LinearTicket): i64 {\n" ++
         "    let LinearTicket { code: extracted } = ticket;\n" ++
         "    return extracted;\n" ++
         "}\n" ++
-        "pub fn maybe_ticket(is_ready: bool, code_val: i64) -> LinearTicket? {\n" ++
+        "pub fn maybe_ticket(is_ready: bool, code_val: i64): LinearTicket? {\n" ++
         "    if is_ready { return .Some(LinearTicket { code: code_val }); }\n" ++
         "    return .None;\n" ++
         "}\n",
-    "pub fn consume_buf(item: own TrackedBuf) -> i64 = item.tag;\n",
-    "pub fn view_head_slice(items: &[i64]) -> &[i64] = items;\n",
+    "pub fn consume_buf(item: own TrackedBuf): i64 => item.tag;\n",
+    "pub fn view_head_slice(items: &[i64]): &[i64] => items;\n",
     "pub fn bump_first_slot(target: &mut [i64; 4], delta: i64) {\n    target[0] = delta;\n}\n",
     "pub struct Arena {\n    pub bump_tag: usize,\n}\n" ++
         "pub fn close_arena(arena_in: own Arena) {\n    let Arena { bump_tag: _bump_tag } = arena_in;\n}\n" ++
         "pub struct OwnedHeapBuf {\n    pub raw_handle: usize,\n    pub byte_len: usize,\n}\n" ++
         "impl OwnedHeapBuf {\n    pub fn drop(&mut self) {}\n}\n" ++
-        "pub fn alloc_ctx_buf(size_n: usize) -> OwnedHeapBuf {\n" ++
+        "pub fn alloc_ctx_buf(size_n: usize): OwnedHeapBuf {\n" ++
         "    let active_alloc: Allocator = context.allocator;\n" ++
         "    return OwnedHeapBuf { raw_handle: active_alloc._handle, byte_len: size_n };\n" ++
         "}\n",
     "@no_alloc @no_panic @no_block @max_stack(512)\n" ++
-        "pub fn strict_pentagon_probe(data: &[u8], raw_idx: usize, clamped_val: i32) -> u8 {\n" ++
+        "pub fn strict_pentagon_probe(data: &[u8], raw_idx: usize, clamped_val: i32): u8 {\n" ++
         "    if data.len() > 0 and clamped_val >= 0 and clamped_val <= 200 {\n" ++
         "        let elem_byte = data[raw_idx % data.len()];\n" ++
         "        let narrowed_byte: u8 = clamped_val.narrow[u8]();\n" ++
@@ -120,14 +120,14 @@ const PHASE6_SEED_ITEMS = [_][]const u8{
         "    return 0;\n" ++
         "}\n",
     "@no_panic\n" ++
-        "pub fn pentagon_dollar_tail_probe(items: &[i64]) -> i64 {\n" ++
+        "pub fn pentagon_dollar_tail_probe(items: &[i64]): i64 {\n" ++
         "    if items.len() >= 3 {\n" ++
         "        let head_trim: &[i64] = items[..$ - 2];\n" ++
         "        return items[$ - 1] +% items[$ - 2] +% (head_trim.len() as i64);\n" ++
         "    }\n" ++
         "    return 0;\n" ++
         "}\n",
-    "pub fn cond_walrus_pre_else_drop(is_present: bool, thresh: i64) -> i64 {\n" ++
+    "pub fn cond_walrus_pre_else_drop(is_present: bool, thresh: i64): i64 {\n" ++
         "    if maybe_tracked_buf(is_present, 15) is .Some(first_guard) and\n" ++
         "        (second_guard := make_tracked_buf(25)).tag > thresh\n" ++
         "    {\n" ++
@@ -138,19 +138,19 @@ const PHASE6_SEED_ITEMS = [_][]const u8{
         "        return 0;\n" ++
         "    }\n" ++
         "}\n",
-    "pub fn linear_orelse_and_loop(is_ready: bool) -> i64 {\n" ++
+    "pub fn linear_orelse_and_loop(is_ready: bool): i64 {\n" ++
         "    let live_tok = maybe_ticket(is_ready, 19) orelse return 0;\n" ++
         "    defer { _ = close_ticket(own live_tok); }\n" ++
         "    var loop_sum: i64 = 0;\n" ++
         "    var step_idx: i64 = 0;\n" ++
         "    while step_idx < 2 {\n" ++
         "        let iter_tok = LinearTicket { code: 10 +% step_idx };\n" ++
-        "        loop_sum = loop_sum +% close_ticket(own iter_tok);\n" ++
+        "        loop_sum +%= close_ticket(own iter_tok);\n" ++
         "        step_idx += 1;\n" ++
         "    }\n" ++
         "    return loop_sum;\n" ++
         "}\n",
-    "pub fn scoped_arena_non_escaping() -> usize {\n" ++
+    "pub fn scoped_arena_non_escaping(): usize {\n" ++
         "    var local_arena = Arena { bump_tag: 64 };\n" ++
         "    defer { close_arena(own local_arena); }\n" ++
         "    return with context.allocator = &mut local_arena {\n" ++
@@ -158,7 +158,7 @@ const PHASE6_SEED_ITEMS = [_][]const u8{
         "        temp_buf.byte_len\n" ++
         "    };\n" ++
         "}\n",
-    "pub fn linear_defer_and_errdefer(is_ok: bool) -> i64!u32 {\n" ++
+    "pub fn linear_defer_and_errdefer(is_ok: bool): i64!u32 {\n" ++
         "    let ticket = LinearTicket { code: 19 };\n" ++
         "    defer { _ = close_ticket(own ticket); }\n" ++
         "    var rollback_note: i64 = 0;\n" ++
@@ -166,7 +166,7 @@ const PHASE6_SEED_ITEMS = [_][]const u8{
         "    if not is_ok { return .Err(3); }\n" ++
         "    return .Ok(42 + rollback_note);\n" ++
         "}\n",
-    "pub fn sequential_nll_and_branch_drop(cond_flag: bool) -> usize {\n" ++
+    "pub fn sequential_nll_and_branch_drop(cond_flag: bool): usize {\n" ++
         "    var local_arr: [i64; 4] = [2, 4, 6, 8];\n" ++
         "    let borrowed = view_head_slice(&local_arr);\n" ++
         "    let snap_len = borrowed.len();\n" ++
@@ -179,7 +179,7 @@ const PHASE6_SEED_ITEMS = [_][]const u8{
         "}\n",
     "pub struct CheckedLanes {\n    pub lanes: [i64; 4],\n}\n" ++
         "impl CheckedLanes {\n" ++
-        "    pub subscript(lane_idx: usize, /) -> i64 {\n" ++
+        "    pub subscript(lane_idx: usize, /): i64 {\n" ++
         "        let { yield self.lanes[lane_idx % 4]; }\n" ++
         "        inout { yield &mut self.lanes[lane_idx % 4]; }\n" ++
         "    }\n" ++
@@ -190,18 +190,18 @@ const PHASE6_SEED_ITEMS = [_][]const u8{
         "pub fn init_out_buf(out_buf: &out TrackedBuf, tag_v: i64, /) {\n" ++
         "    out_buf.* = TrackedBuf { tag: tag_v };\n" ++
         "}\n" ++
-        "pub fn dr22_out_spread_swap_and_fsm() -> i64 {\n" ++
+        "pub fn dr22_out_spread_swap_and_fsm(): i64 {\n" ++
         "    var slot_a: TrackedBuf;\n" ++
         "    var slot_b = TrackedBuf { tag: 22 };\n" ++
         "    init_out_buf(&out slot_a, 11);\n" ++
         "    (slot_a, slot_b) = (slot_b, slot_a);\n" ++
         "    let pair_init = GuardPair { primary: own slot_a, secondary: own slot_b };\n" ++
         "    let pair_upd = GuardPair { primary: TrackedBuf { tag: 33 }, ..own pair_init };\n" ++
-        "    let fsm_v: i64 = fsm: match FsmTag.First {\n" ++
+        "    let fsm_v: i64 = ^fsm match FsmTag.First {\n" ++
         "        .First => {\n" ++
         "            let arm_guard = TrackedBuf { tag: 44 };\n" ++
         "            _ = arm_guard.tag;\n" ++
-        "            continue :fsm .Second;\n" ++
+        "            continue ^fsm .Second;\n" ++
         "        }\n" ++
         "        .Second => pair_upd.primary.tag +% pair_upd.secondary.tag,\n" ++
         "    };\n" ++
@@ -211,37 +211,37 @@ const PHASE6_SEED_ITEMS = [_][]const u8{
 
 /// Deliberately invalid SAST & syntax snippets (`E0302`, `E0304`–`E0307`, `E0320`–`E0322`, `E0422`) for fault-tolerance fuzzing.
 const PHASE6_MUTATION_SNIPPETS = [_][]const u8{
-    "pub fn bad_use_after_move() -> i64 {\n" ++
+    "pub fn bad_use_after_move(): i64 {\n" ++
         "    let owned_buf = TrackedBuf { tag: 11 };\n" ++
         "    _ = consume_buf(own owned_buf);\n" ++
         "    return owned_buf.tag;\n" ++
         "}\n",
-    "pub fn bad_loan_conflict() -> usize {\n" ++
+    "pub fn bad_loan_conflict(): usize {\n" ++
         "    var local_arr: [i64; 4] = [1, 2, 3, 4];\n" ++
         "    let view = view_head_slice(&local_arr);\n" ++
         "    bump_first_slot(&mut local_arr, 55);\n" ++
         "    return view.len();\n" ++
         "}\n",
-    "pub fn bad_stack_escape() -> &i64 {\n" ++
+    "pub fn bad_stack_escape(): &i64 {\n" ++
         "    let ephemeral_val: i64 = 123;\n" ++
         "    return &ephemeral_val;\n" ++
         "}\n",
-    "pub fn bad_static_oob() -> i64 {\n" ++
+    "pub fn bad_static_oob(): i64 {\n" ++
         "    let fixed_vals: [i64; 3] = [10, 20, 30];\n" ++
         "    return fixed_vals[3];\n" ++
         "}\n",
-    "pub fn bad_dollar_underflow() -> i64 {\n" ++
+    "pub fn bad_dollar_underflow(): i64 {\n" ++
         "    let fixed_vals: [i64; 3] = [10, 20, 30];\n" ++
         "    return fixed_vals[$ - 4];\n" ++
         "}\n",
-    "pub fn bad_arena_escape_return() -> OwnedHeapBuf {\n" ++
+    "pub fn bad_arena_escape_return(): OwnedHeapBuf {\n" ++
         "    var local_arena = Arena { bump_tag: 64 };\n" ++
         "    defer { close_arena(own local_arena); }\n" ++
         "    with context.allocator = &mut local_arena {\n" ++
         "        return alloc_ctx_buf(48);\n" ++
         "    }\n" ++
         "}\n",
-    "pub fn bad_arena_escape_outer_var() -> usize {\n" ++
+    "pub fn bad_arena_escape_outer_var(): usize {\n" ++
         "    var outer_buf = alloc_ctx_buf(8);\n" ++
         "    var local_arena = Arena { bump_tag: 128 };\n" ++
         "    defer { close_arena(own local_arena); }\n" ++
@@ -250,7 +250,7 @@ const PHASE6_MUTATION_SNIPPETS = [_][]const u8{
         "    }\n" ++
         "    return outer_buf.byte_len;\n" ++
         "}\n",
-    "pub fn bad_linear_cond_b2_leak(is_ready: bool, allow_gate: bool) -> i64 {\n" ++
+    "pub fn bad_linear_cond_b2_leak(is_ready: bool, allow_gate: bool): i64 {\n" ++
         "    if maybe_ticket(is_ready, 7) is .Some(live_tok) and allow_gate {\n" ++
         "        return close_ticket(own live_tok);\n" ++
         "    }\n" ++
@@ -259,11 +259,11 @@ const PHASE6_MUTATION_SNIPPETS = [_][]const u8{
     "pub fn bad_uninit_out_param(slot: &out TrackedBuf, skip_init: bool) {\n" ++
         "    if not skip_init { slot.* = TrackedBuf { tag: 1 }; }\n" ++
         "}\n",
-    "@no_alloc\npub fn bad_no_alloc_concat(left_s: str, right_s: str) -> str {\n    return left_s + right_s;\n}\n",
-    "@no_panic\npub fn bad_no_panic_index(items: &[i64], raw_idx: usize) -> i64 {\n    return items[raw_idx];\n}\n",
-    "extern \"C\" fn blocking_host_call() -> i32;\n" ++
-        "@no_block\npub fn bad_no_block_ffi() -> i32 {\n    return unsafe { blocking_host_call() };\n}\n",
-    "pub fn malformed_sast_syntax(seed: i64) -> i64 { let broken: = ; return seed; }\n",
+    "@no_alloc\npub fn bad_no_alloc_concat(left_s: str, right_s: str): str {\n    return left_s + right_s;\n}\n",
+    "@no_panic\npub fn bad_no_panic_index(items: &[i64], raw_idx: usize): i64 {\n    return items[raw_idx];\n}\n",
+    "extern \"C\" fn blocking_host_call(): i32;\n" ++
+        "@no_block\npub fn bad_no_block_ffi(): i32 {\n    return unsafe { blocking_host_call() };\n}\n",
+    "pub fn malformed_sast_syntax(seed: i64): i64 { let broken: = ; return seed; }\n",
 };
 
 /// `const` initializer variants for Stage 12 `evalComptimeDef` + `E0325` sandbox gate parity.
@@ -386,25 +386,25 @@ fn generateWellTypedPhase6Program(
             "    }\n" ++
             "}\n" ++
             "pub struct GuardPair {\n    pub left_g: TrackedGuard,\n    pub right_g: TrackedGuard,\n}\n" ++
-            "pub fn consume_guard(guard: own TrackedGuard) -> i64 = guard.id;\n" ++
+            "pub fn consume_guard(guard: own TrackedGuard): i64 => guard.id;\n" ++
             "pub fn init_guard_out(slot: &out TrackedGuard, guard_id: i64, /) {\n" ++
             "    slot.* = TrackedGuard { id: guard_id };\n" ++
             "}\n" ++
-            "pub fn make_guard(guard_id: i64) -> TrackedGuard = TrackedGuard { id: guard_id };\n" ++
-            "pub fn maybe_guard(is_present: bool, guard_id: i64) -> TrackedGuard? {\n" ++
+            "pub fn make_guard(guard_id: i64): TrackedGuard => TrackedGuard { id: guard_id };\n" ++
+            "pub fn maybe_guard(is_present: bool, guard_id: i64): TrackedGuard? {\n" ++
             "    if is_present { return .Some(TrackedGuard { id: guard_id }); }\n" ++
             "    return .None;\n" ++
             "}\n" ++
             "@linear\npub struct LinearTicket {\n    pub code: i64,\n}\n" ++
-            "pub fn close_ticket(ticket: own LinearTicket) -> i64 {\n" ++
+            "pub fn close_ticket(ticket: own LinearTicket): i64 {\n" ++
             "    let LinearTicket { code: extracted } = ticket;\n" ++
             "    return extracted;\n" ++
             "}\n" ++
-            "pub fn maybe_ticket(is_ready: bool, code_val: i64) -> LinearTicket? {\n" ++
+            "pub fn maybe_ticket(is_ready: bool, code_val: i64): LinearTicket? {\n" ++
             "    if is_ready { return .Some(LinearTicket { code: code_val }); }\n" ++
             "    return .None;\n" ++
             "}\n" ++
-            "pub fn consume_opt_ticket(opt_ticket: own LinearTicket?, fallback_val: i64) -> i64 {\n" ++
+            "pub fn consume_opt_ticket(opt_ticket: own LinearTicket?, fallback_val: i64): i64 {\n" ++
             "    let live_ticket = opt_ticket orelse return fallback_val;\n" ++
             "    return close_ticket(own live_ticket);\n" ++
             "}\n" ++
@@ -419,8 +419,8 @@ fn generateWellTypedPhase6Program(
         allocator,
         try std.fmt.bufPrint(
             &helper_buf,
-            "pub fn mix_lane(val: i64, delta: i64 = 3) -> i64 = (val ^ delta) + 3;\n" ++
-                "pub fn slice_and_narrow_step(items: &[i64], raw_idx: usize, raw_byte: i32) -> i64 {{\n" ++
+            "pub fn mix_lane(val: i64, delta: i64 = 3): i64 => (val ^ delta) + 3;\n" ++
+                "pub fn slice_and_narrow_step(items: &[i64], raw_idx: usize, raw_byte: i32): i64 {{\n" ++
                 "    let scoped_helper_guard = TrackedGuard {{ id: {d} }};\n" ++
                 "    var total: i64 = scoped_helper_guard.id & 15;\n" ++
                 "    if items.len() > 0 {{\n" ++
@@ -428,14 +428,14 @@ fn generateWellTypedPhase6Program(
                 "    }}\n" ++
                 "    if items.len() >= 3 {{\n" ++
                 "        let head_trim: &[i64] = items[..$ - 2];\n" ++
-                "        total = total + items[$ - 1] + items[$ - 2] + (head_trim.len() as i64);\n" ++
+                "        total += items[$ - 1] + items[$ - 2] + (head_trim.len() as i64);\n" ++
                 "    }}\n" ++
                 "    if raw_idx < items.len() {{\n" ++
-                "        total = total + items[raw_idx];\n" ++
+                "        total += items[raw_idx];\n" ++
                 "    }}\n" ++
                 "    if raw_byte >= 0 and raw_byte <= 200 {{\n" ++
                 "        let narrowed_u8: u8 = raw_byte.narrow[u8]();\n" ++
-                "        total = total + (narrowed_u8 as i64);\n" ++
+                "        total += (narrowed_u8 as i64);\n" ++
                 "    }}\n" ++
                 "    return total;\n" ++
                 "}}\n",
@@ -453,7 +453,7 @@ fn generateWellTypedPhase6Program(
         allocator,
         try std.fmt.bufPrint(
             &main_buf,
-            "pub fn entry_main(seed: i64) -> i64 {{\n" ++
+            "pub fn entry_main(seed: i64): i64 {{\n" ++
                 "    let safe_seed: i64 = (seed & 31) + 1;\n" ++
                 "    let outer_guard = TrackedGuard {{ id: {d} }};\n" ++
                 "    let branch_guard = TrackedGuard {{ id: {d} }};\n" ++
@@ -461,9 +461,9 @@ fn generateWellTypedPhase6Program(
                 "    let view_slice: &[i64] = &weights;\n" ++
                 "    var acc: i64 = 0;\n" ++
                 "    if (safe_seed & 1) == 0 {{\n" ++
-                "        acc = acc + consume_guard(own branch_guard);\n" ++
+                "        acc += consume_guard(own branch_guard);\n" ++
                 "    }} else {{\n" ++
-                "        acc = acc + 5;\n" ++
+                "        acc += 5;\n" ++
                 "    }}\n" ++
                 "    var out_g1: TrackedGuard;\n" ++
                 "    var out_g2 = TrackedGuard {{ id: 610 }};\n" ++
@@ -471,22 +471,22 @@ fn generateWellTypedPhase6Program(
                 "    (out_g1, out_g2) = (out_g2, out_g1);\n" ++
                 "    let gp_init = GuardPair {{ left_g: own out_g1, right_g: own out_g2 }};\n" ++
                 "    let gp_upd = GuardPair {{ left_g: TrackedGuard {{ id: 620 }}, ..own gp_init }};\n" ++
-                "    acc = acc + (gp_upd.left_g.id & 7) + (gp_upd.right_g.id & 7);\n" ++
+                "    acc += (gp_upd.left_g.id & 7) + (gp_upd.right_g.id & 7);\n" ++
                 "    if maybe_guard((safe_seed & 2) == 0, {d}) is .Some(cond_first) and\n" ++
                 "        (cond_second := make_guard({d})).id > {d}\n" ++
                 "    {{\n" ++
                 "        @drop_trace(700);\n" ++
-                "        acc = acc + cond_first.id + cond_second.id;\n" ++
+                "        acc += cond_first.id + cond_second.id;\n" ++
                 "    }} else {{\n" ++
                 "        @drop_trace(800);\n" ++
-                "        acc = acc + 3;\n" ++
+                "        acc += 3;\n" ++
                 "    }}\n" ++
                 "    var local_arena = Arena {{ bump_tag: 64 }};\n" ++
                 "    let arena_bonus: i64 = with context.allocator = &mut local_arena {{\n" ++
                 "        if context.allocator._handle != 0 => 9 else 1\n" ++
                 "    }};\n" ++
                 "    close_arena(own local_arena);\n" ++
-                "    acc = acc + arena_bonus;\n" ++
+                "    acc += arena_bonus;\n" ++
                 "    var iter_idx: i64 = 0;\n" ++
                 "    while iter_idx < {d} {{\n" ++
                 "        let loop_guard = TrackedGuard {{ id: 400 + iter_idx }};\n" ++
@@ -494,7 +494,7 @@ fn generateWellTypedPhase6Program(
                 "        let opt_ticket_val = consume_opt_ticket(maybe_ticket((iter_idx & 1) == 0, 5 + iter_idx), 2);\n" ++
                 "        let probe_pos: usize = ((safe_seed + iter_idx) as usize) & 7;\n" ++
                 "        let narrow_cand: i32 = ((safe_seed as i32) & 63) + {d};\n" ++
-                "        acc = acc + slice_and_narrow_step(view_slice, probe_pos, narrow_cand) + (loop_guard.id & 7) +\n" ++
+                "        acc += slice_and_narrow_step(view_slice, probe_pos, narrow_cand) + (loop_guard.id & 7) +\n" ++
                 "            close_ticket(own loop_ticket) + opt_ticket_val;\n" ++
                 "        iter_idx += 1;\n" ++
                 "    }}\n" ++
@@ -593,7 +593,7 @@ fn buildIncrementalPhase6Module(
     }
     try builder.appendSlice(allocator, INCREMENTAL_CONST_VARIANTS[const_choice]);
 
-    try builder.appendSlice(allocator, "pub fn leaf_helper(val: i64) -> i64 {\n");
+    try builder.appendSlice(allocator, "pub fn leaf_helper(val: i64): i64 {\n");
     try builder.appendSlice(allocator, INCREMENTAL_LEAF_VARIANTS[leaf_choice]);
     try builder.appendSlice(allocator, "}\n\n");
 
@@ -604,7 +604,7 @@ fn buildIncrementalPhase6Module(
             allocator,
             try std.fmt.bufPrint(
                 &hdr_buf,
-                "pub fn caller_{d}(input_val: i64, probe_idx: usize) -> i64 {{\n",
+                "pub fn caller_{d}(input_val: i64, probe_idx: usize): i64 {{\n",
                 .{caller_idx},
             ),
         );

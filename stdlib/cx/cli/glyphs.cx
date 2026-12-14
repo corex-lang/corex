@@ -1,0 +1,71 @@
+/# Monochrome Terminal Glyph Vocabulary (`cx.cli.glyphs`)
+/#
+/# Defines CoreX's canonical zero-emoji monochrome Unicode box-drawing, badge, spinner,
+/# and sparkline glyph constants (`AGENTS.md` §5, `STD-04` §1.1).
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| Eight-step horizontal fractional block bar glyphs (`1/8` through `8/8` full block).
+pub const BLOCK_EIGHTHS: [str; 8] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"];
+
+/| Ten-frame monochrome Braille spinner sequence (`80 ms` cadence in `ProgressSpinner`).
+pub const BRAILLE_FRAMES: [str; 10] = [
+    "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧",
+    "⠇", "⠏",
+];
+
+/| Monochrome bullet separator and note marker (`U+2022`).
+pub const BULLET: str = "•";
+
+/| Rounded bottom-left box corner (`U+2570`).
+pub const CORNER_BL: str = "╰";
+
+/| Rounded bottom-right box corner (`U+256F`).
+pub const CORNER_BR: str = "╯";
+
+/| Rounded top-left box corner (`U+256D`).
+pub const CORNER_TL: str = "╭";
+
+/| Rounded top-right box corner (`U+256E`).
+pub const CORNER_TR: str = "╮";
+
+/| Box-drawing four-way interior intersection (`U+253C`).
+pub const CROSS: str = "┼";
+
+/| Horizontal single-character Unicode ellipsis (`U+2026`).
+pub const ELLIPSIS: str = "…";
+
+/| Vertical ellipsis for omitted diff/snippet context lines (`U+22EE`).
+pub const ELLIPSIS_V: str = "⋮";
+
+/| Monochrome ballot-cross failure badge (`U+2717`).
+pub const FAIL: str = "✗";
+
+/| Box-drawing horizontal rule (`U+2500`).
+pub const HORIZ: str = "─";
+
+/| Monochrome check-mark pass badge (`U+2713`).
+pub const PASS: str = "✓";
+
+/| Monochrome right-pointing triangle pointer (`U+25B8`).
+pub const POINTER: str = "▸";
+
+/| Eight-level vertical sparkline bar glyphs (`1/8` bottom bar through full block).
+pub const SPARK_BARS: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+
+/| Box-drawing top T-junction (`U+252C`).
+pub const TEE_DOWN: str = "┬";
+
+/| Box-drawing right-border T-junction (`U+2524`).
+pub const TEE_LEFT: str = "┤";
+
+/| Box-drawing left-border T-junction (`U+251C`).
+pub const TEE_RIGHT: str = "├";
+
+/| Box-drawing bottom T-junction (`U+2534`).
+pub const TEE_UP: str = "┴";
+
+/| Box-drawing vertical rule and gutter bar (`U+2502`).
+pub const VERT: str = "│";
+
+/| Monochrome warning sign forced to text presentation via `VS15` (`U+26A0 U+FE0E`).
+pub const WARN: str = "⚠\u{FE0E}";

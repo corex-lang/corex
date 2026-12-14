@@ -17,6 +17,7 @@ const FixApplicability = corex.diagnostic.FixApplicability;
 const RuleId = corex.diagnostic.RuleId;
 const SuggestedFix = corex.SuggestedFix;
 const TransactionalPatcher = corex.TransactionalPatcher;
+const VfsSourceMap = corex.vfs_sourcemap.VfsSourceMap;
 const lint_filter = corex.lint_filter;
 
 // -------------------------------------- INTERNALS --------------------------------------
@@ -77,7 +78,7 @@ test "test_dr25_w0101_rollback_guard_w0102_trojan_controls_and_w0104_unicode_imp
     try db.setFilePath(fid_char, "D:/ws/src/char_guard.cx");
     _ = try db.setInput(
         fid_char,
-        "pub fn demo() -> char {\n    let bad = '\\'b';\n    return bad;\n}\n",
+        "pub fn demo(): char {\n    let bad = '\\'b';\n    return bad;\n}\n",
         .low,
     );
     const char_sink = try db.projectFileDiagnostics(fid_char);
@@ -88,7 +89,7 @@ test "test_dr25_w0101_rollback_guard_w0102_trojan_controls_and_w0104_unicode_imp
     const fid_trojan = FileId.fromInt(802);
     try db.setFilePackageId(fid_trojan, .root);
     try db.setFilePath(fid_trojan, "D:/ws/src/trojan.cx");
-    const trojan_src = "\xEF\xBB\xBFpub fn check_bidi() -> str {\n    // hidden\u{202E}note\n    return \"ab\u{202E}cd\";\n}\n";
+    const trojan_src = "\xEF\xBB\xBFpub fn check_bidi(): str {\n    // hidden\u{202E}note\n    return \"ab\u{202E}cd\";\n}\n";
     _ = try db.setInput(fid_trojan, trojan_src, .low);
     const trojan_sink = try db.projectFileDiagnostics(fid_trojan);
     try std.testing.expectEqual(@as(usize, 2), countDiagnosticCode(trojan_sink, .w0102_unicode_trojan_control));
@@ -103,14 +104,14 @@ test "test_dr25_w0101_rollback_guard_w0102_trojan_controls_and_w0104_unicode_imp
     try db.setFilePath(fid_uni, "D:/ws/src/uni_text.cx");
     const clean_uni_src =
         "// Canonical – … § × ≤ ≥ ≠ → ╭─▸ ✓ ✗ ⚠ Привет мир\n" ++
-        "pub fn banner() -> str {\n    \"Привет – ok…\"\n}\n";
+        "pub fn banner(): str {\n    \"Привет – ok…\"\n}\n";
     _ = try db.setInput(fid_uni, clean_uni_src, .low);
     const clean_uni_sink = try db.projectFileDiagnostics(fid_uni);
     try std.testing.expectEqual(@as(usize, 0), clean_uni_sink.countDiagnostics());
 
     const bad_uni_src =
         "// Title \u{2014} summary\n" ++
-        "pub fn label() -> str {\n    return \"\u{0421}ache\";\n}\n";
+        "pub fn label(): str {\n    return \"\u{0421}ache\";\n}\n";
     _ = try db.setInput(fid_uni, bad_uni_src, .low);
     const bad_uni_sink = try db.projectFileDiagnostics(fid_uni);
     try std.testing.expectEqual(@as(usize, 2), countDiagnosticCode(bad_uni_sink, .w0104_ambiguous_unicode_text));
@@ -135,7 +136,7 @@ test "test_dr25_w0103_scientific_greek_allowlist_mixed_script_and_skeleton_colli
     try db.setFilePackageId(fid_sci, .root);
     try db.setFilePath(fid_sci, "D:/ws/src/physics.cx");
     const sci_src =
-        "pub fn step_sim(Δt: f64, μs: f64) -> f64 {\n" ++
+        "pub fn step_sim(Δt: f64, μs: f64): f64 {\n" ++
         "    let λ_max = Δt + μs;\n" ++
         "    λ_max * 2.0\n" ++
         "}\n";
@@ -148,7 +149,7 @@ test "test_dr25_w0103_scientific_greek_allowlist_mixed_script_and_skeleton_colli
     try db.setFilePackageId(fid_conf, .root);
     try db.setFilePath(fid_conf, "D:/ws/src/confusable.cx");
     const conf_src =
-        "pub fn verify() -> i32 {\n" ++
+        "pub fn verify(): i32 {\n" ++
         "    let p\u{0430}ypal = 10;\n" ++
         "    let c_ascii = 20;\n" ++
         "    let \u{0441}_ascii = 30;\n" ++
@@ -173,7 +174,7 @@ test "test_dr25_w0119_w0121_w0122_and_w0123_single_pass_literal_rewrites_and_gua
         "pub const PORT_YEAR: u32 = 2026;\n" ++
         "pub const BYTE_MASK: u32 = 0x10_00;\n" ++
         "pub const UNIX_MODE: u32 = 0o0755;\n" ++
-        "pub fn format_path(val: i32) -> str {\n" ++
+        "pub fn format_path(val: i32): str {\n" ++
         "    let rx = r\"a\\b\";\n" ++
         "    _ = f#\"a\\n{val} {rx}\"#;\n" ++
         "    rx\n" ++
@@ -188,7 +189,7 @@ test "test_dr25_w0119_w0121_w0122_and_w0123_single_pass_literal_rewrites_and_gua
     try db.setFilePackageId(fid_fix, .root);
     try db.setFilePath(fid_fix, "D:/ws/src/lit_fix.cx");
     const dirty_src =
-        "pub fn literals(val: u32) -> u32 {\n" ++
+        "pub fn literals(val: u32): u32 {\n" ++
         "    let _s1 = f###\"a\"b\"###;\n" ++
         "    let _s2 = r#\"abc\"#;\n" ++
         "    let _s3 = f#\"hi {val}\"#;\n" ++
@@ -223,11 +224,11 @@ test "test_dr25_w0201_decl_emission_and_ref_rename_w0202_cst_idioms_and_w0203_si
     try db.setFilePath(fid_case, "D:/ws/src/casing.cx");
     const case_src =
         "extern \"C\" fn ForeignMixedName(p: *mut opaque);\n" ++
-        "pub fn computeSum(userId: i32) -> i32 {\n" ++
+        "pub fn computeSum(userId: i32): i32 {\n" ++
         "    let _msg = f\"id={userId}\";\n" ++
         "    return userId + 1;\n" ++
         "}\n" ++
-        "pub fn caller() -> i32 {\n" ++
+        "pub fn caller(): i32 {\n" ++
         "    return computeSum(userId: 42);\n" ++
         "}\n";
     _ = try db.setInput(fid_case, case_src, .low);
@@ -236,19 +237,19 @@ test "test_dr25_w0201_decl_emission_and_ref_rename_w0202_cst_idioms_and_w0203_si
     try std.testing.expectEqual(@as(usize, 2), countDiagnosticCode(case_sink, .w0201_non_canonical_identifier_case));
     const patched_case = try applyProjectedFixes(allocator, &db, fid_case, case_src, case_sink, false);
     defer allocator.free(patched_case);
-    try std.testing.expect(std.mem.indexOf(u8, patched_case, "pub fn compute_sum(user_id: i32) -> i32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, patched_case, "pub fn compute_sum(user_id: i32): i32") != null);
     try std.testing.expect(std.mem.indexOf(u8, patched_case, "f\"id={user_id}\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, patched_case, "return user_id + 1;") != null);
     try std.testing.expect(std.mem.indexOf(u8, patched_case, "return compute_sum(user_id: 42);") != null);
 
-    // [2] `W0202` (`-> unit`, empty `;`, `Point { x: x }`) and `W0203` (`|v| v + 1` allowed vs `let q = 1` flagged):
+    // [2] `W0202` (`: unit`, empty `;`, `Point { x: x }`) and `W0203` (`|v| v + 1` allowed vs `let q = 1` flagged):
     const fid_cst = FileId.fromInt(809);
     try db.setFilePackageId(fid_cst, .root);
     try db.setFilePath(fid_cst, "D:/ws/src/idioms.cx");
     const cst_src =
         "pub struct Point {\n    pub x: i32,\n    pub y: i32,\n}\n" ++
-        "pub type Callback = fn() -> unit;\n" ++
-        "pub fn build_point(x: i32) -> unit {\n" ++
+        "pub type Callback = fn();\n" ++
+        "pub fn build_point(x: i32): unit {\n" ++
         "    let map_fn = |v: i32| v + 1;\n" ++
         "    let q = map_fn(x);\n" ++
         "    let pt = Point { x: x, y: q };\n" ++
@@ -258,13 +259,13 @@ test "test_dr25_w0201_decl_emission_and_ref_rename_w0202_cst_idioms_and_w0203_si
         "}\n";
     _ = try db.setInput(fid_cst, cst_src, .low);
     const cst_sink = try db.projectFileDiagnostics(fid_cst);
-    // `W0202` fires on `-> unit` (NOT `fn() -> unit`!), `x: x`, and empty `;` (= 3):
+    // `W0202` fires on `: unit`, `x: x`, and empty `;` (= 3):
     try std.testing.expectEqual(@as(usize, 3), countDiagnosticCode(cst_sink, .w0202_non_idiomatic_construct));
     // `W0203` fires ONLY on `let q` (`x` is allowed math coord, `|v: i32| v + 1` is single-expr non-block closure):
     try std.testing.expectEqual(@as(usize, 1), countDiagnosticCode(cst_sink, .w0203_single_char_ident));
     const patched_cst = try applyProjectedFixes(allocator, &db, fid_cst, cst_src, cst_sink, false);
     defer allocator.free(patched_cst);
-    try std.testing.expect(std.mem.indexOf(u8, patched_cst, "pub type Callback = fn() -> unit;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, patched_cst, "pub type Callback = fn();") != null);
     try std.testing.expect(std.mem.indexOf(u8, patched_cst, "pub fn build_point(x: i32) {") != null);
     try std.testing.expect(std.mem.indexOf(u8, patched_cst, "Point { x, y: q }") != null);
 }
@@ -280,8 +281,8 @@ test "test_dr25_w0402_struct_shorthand_w0404_surgical_use_tree_and_w0406_sig_lea
     try db.setFilePath(fid_unused, "D:/ws/src/unused.cx");
     const unused_src =
         "pub struct Pair {\n    pub left: i32,\n    pub right: i32,\n}\n" ++
-        "fn dead_private_helper() -> i32 {\n    return 9;\n}\n" ++
-        "pub fn take_left(pr: Pair) -> i32 {\n" ++
+        "fn dead_private_helper(): i32 {\n    return 9;\n}\n" ++
+        "pub fn take_left(pr: Pair): i32 {\n" ++
         "    let Pair { left, right } = pr;\n" ++
         "    return left;\n" ++
         "}\n";
@@ -296,69 +297,96 @@ test "test_dr25_w0402_struct_shorthand_w0404_surgical_use_tree_and_w0406_sig_lea
     const patched_unused = try applyProjectedFixes(allocator, &db, fid_unused, unused_src, unused_sink, true);
     defer allocator.free(patched_unused);
     try std.testing.expect(std.mem.indexOf(u8, patched_unused, "let Pair { left, right: _right } = pr;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, patched_unused, "fn _dead_private_helper() -> i32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, patched_unused, "fn _dead_private_helper(): i32") != null);
 
-    // [2] `W0404` (`Auto`): trait-method usage marks trait import used; `use sub.{alpha, beta};` prunes to `use sub.alpha;`:
-    const fid_imp = FileId.fromInt(811);
-    try db.setFilePackageId(fid_imp, .root);
-    try db.setFilePath(fid_imp, "D:/ws/src/imports.cx");
-    const imp_src =
-        "pub mod traits {\n" ++
-        "    pub trait Score {\n        fn score(&self) -> i32;\n    }\n" ++
-        "}\n" ++
-        "pub mod helpers {\n" ++
-        "    pub fn alpha() -> i32 {\n        return 1;\n    }\n" ++
-        "    pub fn beta() -> i32 {\n        return 2;\n    }\n" ++
-        "    pub fn gamma() -> i32 {\n        return 3;\n    }\n" ++
-        "}\n" ++
+    // [2] `W0404` (`Auto`): trait-method usage marks trait import used; `use ./helpers.{alpha, beta};` prunes to `use ./helpers.alpha;`:
+    var imp_db = try CompilerDb.init(allocator);
+    defer imp_db.deinit();
+    var imp_vfs = VfsSourceMap.init(allocator, &imp_db.interner);
+    defer imp_vfs.deinit(std.testing.io);
+    try imp_db.setPackageSourceRoot(.root, "D:/ws/src");
+    const traits_src =
+        "pub trait Score {\n    fn score(&self): i32;\n}\n" ++
         "pub struct Item {\n    pub val: i32,\n}\n" ++
-        "impl traits.Score for Item {\n" ++
-        "    pub fn score(&self) -> i32 {\n        return self.val;\n    }\n" ++
-        "}\n" ++
-        "use traits.Score;\n" ++
-        "use helpers.{alpha, beta};\n" ++
-        "use helpers.gamma;\n" ++
-        "pub fn run_item(item: Item) -> i32 {\n" ++
+        "impl Score for Item {\n" ++
+        "    pub fn score(&self): i32 {\n        return self.val;\n    }\n" ++
+        "}\n";
+    const helpers_src =
+        "pub fn alpha(): i32 {\n    return 1;\n}\n" ++
+        "pub fn beta(): i32 {\n    return 2;\n}\n" ++
+        "pub fn gamma(): i32 {\n    return 3;\n}\n";
+    const imp_src =
+        "use ./traits.Item;\n" ++
+        "use ./traits.Score;\n" ++
+        "use ./helpers.{alpha, beta};\n" ++
+        "use ./helpers.gamma;\n" ++
+        "pub fn run_item(item: Item): i32 {\n" ++
         "    return item.score() + alpha();\n" ++
         "}\n";
-    _ = try db.setInput(fid_imp, imp_src, .low);
-    const imp_sink = try db.projectFileDiagnostics(fid_imp);
-    // `traits.Score` IS used via `item.score()` (`impl_method_trait`!); only `beta` and `gamma` emit `W0404`:
+    const fid_traits = try imp_vfs.setOverlay("D:/ws/src/traits.cx", traits_src, .root);
+    const fid_helpers = try imp_vfs.setOverlay("D:/ws/src/helpers.cx", helpers_src, .root);
+    const fid_imp = try imp_vfs.setOverlay("D:/ws/src/imports.cx", imp_src, .root);
+    for ([_]struct { fid: FileId, path: []const u8, src: []const u8 }{
+        .{ .fid = fid_traits, .path = "D:/ws/src/traits.cx", .src = traits_src },
+        .{ .fid = fid_helpers, .path = "D:/ws/src/helpers.cx", .src = helpers_src },
+        .{ .fid = fid_imp, .path = "D:/ws/src/imports.cx", .src = imp_src },
+    }) |entry| {
+        try imp_db.setFilePackageId(entry.fid, .root);
+        try imp_db.setFilePath(entry.fid, entry.path);
+        _ = try imp_db.setInput(entry.fid, entry.src, .low);
+    }
+    try imp_db.discoverAndMountReachableUseGraph(&.{ fid_traits, fid_helpers, fid_imp }, .{ .vfs_map = &imp_vfs });
+    const imp_sink = try imp_db.projectFileDiagnostics(fid_imp);
+    // `Score` IS used via `item.score()` (`impl_method_trait`!); only `beta` and `gamma` emit `W0404`:
     try std.testing.expectEqual(@as(usize, 2), countDiagnosticCode(imp_sink, .w0404_unused_import));
-    const patched_imp = try applyProjectedFixes(allocator, &db, fid_imp, imp_src, imp_sink, false);
+    const patched_imp = try applyProjectedFixes(allocator, &imp_db, fid_imp, imp_src, imp_sink, false);
     defer allocator.free(patched_imp);
-    try std.testing.expect(std.mem.indexOf(u8, patched_imp, "use traits.Score;\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, patched_imp, "use helpers.alpha;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, patched_imp, "use ./traits.Score;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, patched_imp, "use ./helpers.alpha;\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, patched_imp, "gamma") == null or
-        std.mem.indexOf(u8, patched_imp, "use helpers.gamma;") == null);
+        std.mem.indexOf(u8, patched_imp, "use ./helpers.gamma;") == null);
 
     // [3] `W0406` (`Auto`) + `rustc #110923` signature leakage guard across parent & sibling modules:
     var parent_db = try CompilerDb.init(allocator);
     defer parent_db.deinit();
-    const fid_lex_p = FileId.fromInt(818);
-    const fid_root_p = FileId.fromInt(819);
-    try parent_db.setFilePackageId(fid_lex_p, .root);
-    try parent_db.setFilePackageId(fid_root_p, .root);
-    try parent_db.setFilePath(fid_lex_p, "D:/ws/src/lex_mod.cx");
-    try parent_db.setFilePath(fid_root_p, "D:/ws/src/lib.cx");
+    var parent_vfs = VfsSourceMap.init(allocator, &parent_db.interner);
+    defer parent_vfs.deinit(std.testing.io);
+    try parent_db.setPackageSourceRoot(.root, "D:/ws/src");
     const lex_mod_src =
         "pub(pkg) struct HiddenToken {\n    pub(pkg) code: i32,\n}\n" ++
-        "pub(pkg) fn next_token() -> HiddenToken {\n" ++
+        "pub(pkg) fn next_token(): HiddenToken {\n" ++
         "    return HiddenToken { code: 7 };\n" ++
         "}\n" ++
-        "pub(pkg) fn unused_cross_mod() -> i32 {\n" ++
+        "pub(pkg) fn unused_cross_mod(): i32 {\n" ++
         "    return 5;\n" ++
         "}\n";
-    const parent_only_root_src =
-        "pub(pkg) mod lex_mod;\n" ++
-        "pub fn entry() -> i32 {\n" ++
+    const parent_frontend_src =
+        "use ./frontend/lex_mod;\n" ++
+        "pub fn eval_front(): i32 {\n" ++
         "    let tok = lex_mod.next_token();\n" ++
         "    return tok.code;\n" ++
         "}\n";
-    _ = try parent_db.setInput(fid_lex_p, lex_mod_src, .low);
-    _ = try parent_db.setInput(fid_root_p, parent_only_root_src, .low);
-    try parent_db.bindExternalModule(fid_root_p, "lex_mod", fid_lex_p);
+    const parent_only_root_src =
+        "use ./frontend;\n" ++
+        "pub fn entry(): i32 {\n" ++
+        "    return frontend.eval_front();\n" ++
+        "}\n";
+    const fid_lex_p = try parent_vfs.setOverlay("D:/ws/src/frontend/lex_mod.cx", lex_mod_src, .root);
+    const fid_front_p = try parent_vfs.setOverlay("D:/ws/src/frontend.cx", parent_frontend_src, .root);
+    const fid_root_p = try parent_vfs.setOverlay("D:/ws/src/lib.cx", parent_only_root_src, .root);
+    for ([_]struct { fid: FileId, path: []const u8, src: []const u8 }{
+        .{ .fid = fid_lex_p, .path = "D:/ws/src/frontend/lex_mod.cx", .src = lex_mod_src },
+        .{ .fid = fid_front_p, .path = "D:/ws/src/frontend.cx", .src = parent_frontend_src },
+        .{ .fid = fid_root_p, .path = "D:/ws/src/lib.cx", .src = parent_only_root_src },
+    }) |entry| {
+        try parent_db.setFilePackageId(entry.fid, .root);
+        try parent_db.setFilePath(entry.fid, entry.path);
+        _ = try parent_db.setInput(entry.fid, entry.src, .low);
+    }
+    try parent_db.registerPackageRootFile(.root, fid_root_p);
+    try parent_db.discoverAndMountReachableUseGraph(&.{ fid_root_p, fid_front_p, fid_lex_p }, .{ .vfs_map = &parent_vfs });
     _ = try parent_db.projectFileDiagnostics(fid_root_p);
+    _ = try parent_db.projectFileDiagnostics(fid_front_p);
     const parent_vis_sink = try parent_db.projectFileDiagnostics(fid_lex_p);
     // Direct parent-only access narrows `HiddenToken` (`#110923`!), `code`, and `next_token` to `pub(super)`,
     // and `unused_cross_mod` to private (`4` `W0406` diagnostics):
@@ -366,46 +394,41 @@ test "test_dr25_w0402_struct_shorthand_w0404_surgical_use_tree_and_w0406_sig_lea
     const patched_parent_vis = try applyProjectedFixes(allocator, &parent_db, fid_lex_p, lex_mod_src, parent_vis_sink, false);
     defer allocator.free(patched_parent_vis);
     try std.testing.expect(std.mem.indexOf(u8, patched_parent_vis, "pub(super) struct HiddenToken") != null);
-    try std.testing.expect(std.mem.indexOf(u8, patched_parent_vis, "fn unused_cross_mod() -> i32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, patched_parent_vis, "fn unused_cross_mod(): i32") != null);
 
-    // Cousin module access outside `super` (`lib -> frontend -> lex_mod` accessed from `lib -> backend`):
+    // Cousin module access outside `super` (`frontend/lex_mod.cx` accessed from `backend.cx`):
     // `HiddenToken` (`#110923`), `code`, and `next_token` require `pub(pkg)`; ONLY `unused_cross_mod` (`1` diag) narrows!
     var vis_db = try CompilerDb.init(allocator);
     defer vis_db.deinit();
-    const fid_lex = FileId.fromInt(820);
-    const fid_frontend = FileId.fromInt(821);
-    const fid_backend = FileId.fromInt(822);
-    const fid_root = FileId.fromInt(823);
-    try vis_db.setFilePackageId(fid_lex, .root);
-    try vis_db.setFilePackageId(fid_frontend, .root);
-    try vis_db.setFilePackageId(fid_backend, .root);
-    try vis_db.setFilePackageId(fid_root, .root);
-    try vis_db.setFilePath(fid_lex, "D:/ws/src/frontend/lex_mod.cx");
-    try vis_db.setFilePath(fid_frontend, "D:/ws/src/frontend/mod.cx");
-    try vis_db.setFilePath(fid_backend, "D:/ws/src/backend.cx");
-    try vis_db.setFilePath(fid_root, "D:/ws/src/lib.cx");
-    const frontend_mod_src = "pub(pkg) mod lex_mod;\n";
+    var vis_vfs = VfsSourceMap.init(allocator, &vis_db.interner);
+    defer vis_vfs.deinit(std.testing.io);
+    try vis_db.setPackageSourceRoot(.root, "D:/ws/src");
     const backend_mod_src =
-        "use super.frontend.lex_mod;\n" ++
-        "pub(super) fn emit_head() -> i32 {\n" ++
+        "use ./frontend/lex_mod;\n" ++
+        "pub(super) fn emit_head(): i32 {\n" ++
         "    let tok = lex_mod.next_token();\n" ++
         "    return tok.code;\n" ++
         "}\n";
     const lib_clean_src =
-        "pub(pkg) mod frontend;\n" ++
-        "pub(pkg) mod backend;\n" ++
-        "pub fn entry() -> i32 {\n" ++
+        "use ./backend;\n" ++
+        "pub fn entry(): i32 {\n" ++
         "    return backend.emit_head();\n" ++
         "}\n";
-    _ = try vis_db.setInput(fid_lex, lex_mod_src, .low);
-    _ = try vis_db.setInput(fid_frontend, frontend_mod_src, .low);
-    _ = try vis_db.setInput(fid_backend, backend_mod_src, .low);
-    _ = try vis_db.setInput(fid_root, lib_clean_src, .low);
-    try vis_db.bindExternalModule(fid_frontend, "lex_mod", fid_lex);
-    try vis_db.bindExternalModule(fid_root, "frontend", fid_frontend);
-    try vis_db.bindExternalModule(fid_root, "backend", fid_backend);
+    const fid_lex = try vis_vfs.setOverlay("D:/ws/src/frontend/lex_mod.cx", lex_mod_src, .root);
+    const fid_backend = try vis_vfs.setOverlay("D:/ws/src/backend.cx", backend_mod_src, .root);
+    const fid_root = try vis_vfs.setOverlay("D:/ws/src/lib.cx", lib_clean_src, .root);
+    for ([_]struct { fid: FileId, path: []const u8, src: []const u8 }{
+        .{ .fid = fid_lex, .path = "D:/ws/src/frontend/lex_mod.cx", .src = lex_mod_src },
+        .{ .fid = fid_backend, .path = "D:/ws/src/backend.cx", .src = backend_mod_src },
+        .{ .fid = fid_root, .path = "D:/ws/src/lib.cx", .src = lib_clean_src },
+    }) |entry| {
+        try vis_db.setFilePackageId(entry.fid, .root);
+        try vis_db.setFilePath(entry.fid, entry.path);
+        _ = try vis_db.setInput(entry.fid, entry.src, .low);
+    }
+    try vis_db.registerPackageRootFile(.root, fid_root);
+    try vis_db.discoverAndMountReachableUseGraph(&.{ fid_root, fid_backend, fid_lex }, .{ .vfs_map = &vis_vfs });
     _ = try vis_db.projectFileDiagnostics(fid_root);
-    _ = try vis_db.projectFileDiagnostics(fid_frontend);
     _ = try vis_db.projectFileDiagnostics(fid_backend);
 
     const vis_sink = try vis_db.projectFileDiagnostics(fid_lex);
@@ -413,7 +436,7 @@ test "test_dr25_w0402_struct_shorthand_w0404_surgical_use_tree_and_w0406_sig_lea
     const patched_vis = try applyProjectedFixes(allocator, &vis_db, fid_lex, lex_mod_src, vis_sink, false);
     defer allocator.free(patched_vis);
     try std.testing.expect(std.mem.indexOf(u8, patched_vis, "pub(pkg) struct HiddenToken") != null);
-    try std.testing.expect(std.mem.indexOf(u8, patched_vis, "fn unused_cross_mod() -> i32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, patched_vis, "fn unused_cross_mod(): i32") != null);
 }
 
 test "test_dr25_symbol_is_mutated_flag_and_incremental_raw_lint_candidate_splicing" {
@@ -425,8 +448,8 @@ test "test_dr25_symbol_is_mutated_flag_and_incremental_raw_lint_candidate_splici
     try db.setFilePackageId(fid, .root);
     try db.setFilePath(fid, "D:/ws/src/inc_lints.cx");
     const src_v1 =
-        "pub fn top_fn(val: i32) -> i32 {\n    return val + 1;\n}\n\n" ++
-        "pub fn bottom_fn() -> u32 {\n    return 100000;\n}\n";
+        "pub fn top_fn(val: i32): i32 {\n    return val + 1;\n}\n\n" ++
+        "pub fn bottom_fn(): u32 {\n    return 100000;\n}\n";
     _ = try db.setInput(fid, src_v1, .low);
     const sink_v1 = try db.projectFileDiagnostics(fid);
     try std.testing.expectEqual(@as(usize, 1), countDiagnosticCode(sink_v1, .w0122_ungrouped_numeric_literal));
@@ -452,8 +475,8 @@ test "test_dr25_symbol_is_mutated_flag_and_incremental_raw_lint_candidate_splici
     // Apply an incremental edit inside `top_fn` (+4 bytes) and verify `bottom_fn`'s `100000` `W0122` span shifts by +4!
     const edit_pos: u32 = @intCast(std.mem.indexOf(u8, src_v1, "val + 1").?);
     const src_v2 =
-        "pub fn top_fn(val: i32) -> i32 {\n    return val + 12_345;\n}\n\n" ++
-        "pub fn bottom_fn() -> u32 {\n    return 100000;\n}\n";
+        "pub fn top_fn(val: i32): i32 {\n    return val + 12_345;\n}\n\n" ++
+        "pub fn bottom_fn(): u32 {\n    return 100000;\n}\n";
     _ = try db.setInputWithEdit(
         fid,
         src_v2,

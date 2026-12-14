@@ -63,128 +63,128 @@ pub struct Vec16u8 {
 // ------------------------------------- PUBLIC API --------------------------------------
 /| Broadcasts `scalar_lane` across all 4 lanes of a `Vec4f32`.
 @inline @no_alloc @no_panic
-pub fn splat_v4f32(scalar_lane: f32) -> Vec4f32 {
+pub fn splat_v4f32(scalar_lane: f32): Vec4f32 {
     Vec4f32 { lanes: @simd_splat[[f32; 4]](scalar_lane) }
 }
 
 /| Computes lane-wise `left_vec + right_vec` (`Vec4f32`).
 @inline @no_alloc @no_panic
-pub fn add_v4f32(left_vec: Vec4f32, right_vec: Vec4f32) -> Vec4f32 {
+pub fn add_v4f32(left_vec: Vec4f32, right_vec: Vec4f32): Vec4f32 {
     Vec4f32 { lanes: @simd_add(left_vec.lanes, right_vec.lanes) }
 }
 
 /| Computes lane-wise `left_vec - right_vec` (`Vec4f32`).
 @inline @no_alloc @no_panic
-pub fn sub_v4f32(left_vec: Vec4f32, right_vec: Vec4f32) -> Vec4f32 {
+pub fn sub_v4f32(left_vec: Vec4f32, right_vec: Vec4f32): Vec4f32 {
     Vec4f32 { lanes: @simd_sub(left_vec.lanes, right_vec.lanes) }
 }
 
 /| Computes lane-wise `left_vec * right_vec` (`Vec4f32`).
 @inline @no_alloc @no_panic
-pub fn mul_v4f32(left_vec: Vec4f32, right_vec: Vec4f32) -> Vec4f32 {
+pub fn mul_v4f32(left_vec: Vec4f32, right_vec: Vec4f32): Vec4f32 {
     Vec4f32 { lanes: @simd_mul(left_vec.lanes, right_vec.lanes) }
 }
 
 /| Computes the deterministic left-to-right horizontal sum of `vec_val` (`Vec4f32`).
 @inline @no_alloc @no_panic
-pub fn reduce_add_v4f32(vec_val: Vec4f32) -> f32 {
+pub fn reduce_add_v4f32(vec_val: Vec4f32): f32 {
     @simd_reduce_add(vec_val.lanes)
 }
 
 /| Broadcasts `scalar_lane` across both lanes of a `Vec2f64`.
 @inline @no_alloc @no_panic
-pub fn splat_v2f64(scalar_lane: f64) -> Vec2f64 {
+pub fn splat_v2f64(scalar_lane: f64): Vec2f64 {
     Vec2f64 { lanes: @simd_splat[[f64; 2]](scalar_lane) }
 }
 
 /| Computes lane-wise `left_vec + right_vec` (`Vec2f64`).
 @inline @no_alloc @no_panic
-pub fn add_v2f64(left_vec: Vec2f64, right_vec: Vec2f64) -> Vec2f64 {
+pub fn add_v2f64(left_vec: Vec2f64, right_vec: Vec2f64): Vec2f64 {
     Vec2f64 { lanes: @simd_add(left_vec.lanes, right_vec.lanes) }
 }
 
 /| Computes the deterministic horizontal sum of `vec_val` (`Vec2f64`).
 @inline @no_alloc @no_panic
-pub fn reduce_add_v2f64(vec_val: Vec2f64) -> f64 {
+pub fn reduce_add_v2f64(vec_val: Vec2f64): f64 {
     @simd_reduce_add(vec_val.lanes)
 }
 
 /| Broadcasts `scalar_lane` across all 4 lanes of a `Vec4i32`.
 @inline @no_alloc @no_panic
-pub fn splat_v4i32(scalar_lane: i32) -> Vec4i32 {
+pub fn splat_v4i32(scalar_lane: i32): Vec4i32 {
     Vec4i32 { lanes: @simd_splat[[i32; 4]](scalar_lane) }
 }
 
 /| Computes lane-wise wrapping `left_vec + right_vec` (`Vec4i32`).
 @inline @no_alloc @no_panic
-pub fn add_v4i32(left_vec: Vec4i32, right_vec: Vec4i32) -> Vec4i32 {
+pub fn add_v4i32(left_vec: Vec4i32, right_vec: Vec4i32): Vec4i32 {
     Vec4i32 { lanes: @simd_add(left_vec.lanes, right_vec.lanes) }
 }
 
 /| Computes lane-wise wrapping `left_vec - right_vec` (`Vec4i32`).
 @inline @no_alloc @no_panic
-pub fn sub_v4i32(left_vec: Vec4i32, right_vec: Vec4i32) -> Vec4i32 {
+pub fn sub_v4i32(left_vec: Vec4i32, right_vec: Vec4i32): Vec4i32 {
     Vec4i32 { lanes: @simd_sub(left_vec.lanes, right_vec.lanes) }
 }
 
 /| Computes lane-wise wrapping `left_vec * right_vec` (`Vec4i32`).
 @inline @no_alloc @no_panic
-pub fn mul_v4i32(left_vec: Vec4i32, right_vec: Vec4i32) -> Vec4i32 {
+pub fn mul_v4i32(left_vec: Vec4i32, right_vec: Vec4i32): Vec4i32 {
     Vec4i32 { lanes: @simd_mul(left_vec.lanes, right_vec.lanes) }
 }
 
 /| Computes the horizontal wrapping sum across all 4 lanes of `vec_val` (`Vec4i32`).
 @inline @no_alloc @no_panic
-pub fn reduce_add_v4i32(vec_val: Vec4i32) -> i32 {
+pub fn reduce_add_v4i32(vec_val: Vec4i32): i32 {
     @simd_reduce_add(vec_val.lanes)
 }
 
 /| Broadcasts `scalar_lane` across all 8 lanes of a `Vec8i32`.
 @inline @no_alloc @no_panic
-pub fn splat_v8i32(scalar_lane: i32) -> Vec8i32 {
+pub fn splat_v8i32(scalar_lane: i32): Vec8i32 {
     Vec8i32 { lanes: @simd_splat[[i32; 8]](scalar_lane) }
 }
 
 /| Computes lane-wise wrapping `left_vec + right_vec` (`Vec8i32`).
 @inline @no_alloc @no_panic
-pub fn add_v8i32(left_vec: Vec8i32, right_vec: Vec8i32) -> Vec8i32 {
+pub fn add_v8i32(left_vec: Vec8i32, right_vec: Vec8i32): Vec8i32 {
     Vec8i32 { lanes: @simd_add(left_vec.lanes, right_vec.lanes) }
 }
 
 /| Computes the horizontal wrapping sum across all 8 lanes of `vec_val` (`Vec8i32`).
 @inline @no_alloc @no_panic
-pub fn reduce_add_v8i32(vec_val: Vec8i32) -> i32 {
+pub fn reduce_add_v8i32(vec_val: Vec8i32): i32 {
     @simd_reduce_add(vec_val.lanes)
 }
 
 /| Broadcasts `scalar_lane` across all 16 byte lanes of a `Vec16u8`.
 @inline @no_alloc @no_panic
-pub fn splat_v16u8(scalar_lane: u8) -> Vec16u8 {
+pub fn splat_v16u8(scalar_lane: u8): Vec16u8 {
     Vec16u8 { lanes: @simd_splat[[u8; 16]](scalar_lane) }
 }
 
 /| Computes lane-wise wrapping `left_vec + right_vec` (`Vec16u8`).
 @inline @no_alloc @no_panic
-pub fn add_v16u8(left_vec: Vec16u8, right_vec: Vec16u8) -> Vec16u8 {
+pub fn add_v16u8(left_vec: Vec16u8, right_vec: Vec16u8): Vec16u8 {
     Vec16u8 { lanes: @simd_add(left_vec.lanes, right_vec.lanes) }
 }
 
 /| Computes the horizontal wrapping byte sum across all 16 lanes of `vec_val` (`Vec16u8`).
 @inline @no_alloc @no_panic
-pub fn reduce_add_v16u8(vec_val: Vec16u8) -> u8 {
+pub fn reduce_add_v16u8(vec_val: Vec16u8): u8 {
     @simd_reduce_add(vec_val.lanes)
 }
 
 // -------------------- Word-Lane u32x4 SIMD --------------------
 /| Broadcasts `scalar_lane` across all 4 lanes of a `Simd[u32, 4]` vector.
 @inline @no_alloc @no_panic @no_block
-pub fn splat_u32x4(scalar_lane: u32) -> Simd[u32, 4] {
+pub fn splat_u32x4(scalar_lane: u32): Simd[u32, 4] {
     @simd_splat[[u32; 4]](scalar_lane)
 }
 
 /| Loads 4 little-endian `u32` words from the leading 16 bytes of `bytes` (`[0; 4]` if `bytes.len() < 16`).
 @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic @no_block
-pub fn load_u32x4_le(bytes: &[u8]) -> Simd[u32, 4] {
+pub fn load_u32x4_le(bytes: &[u8]): Simd[u32, 4] {
     if bytes.len() < 16 {
         return [0_u32; 4];
     }
@@ -206,121 +206,121 @@ pub fn store_u32x4_le(out_bytes: &mut [u8], vec_val: Simd[u32, 4]) {
 
 /| Computes lane-wise wrapping `left_vec + right_vec` across 4 `u32` lanes.
 @inline @no_alloc @no_panic @no_block
-pub fn add_u32x4(left_vec: Simd[u32, 4], right_vec: Simd[u32, 4]) -> Simd[u32, 4] {
+pub fn add_u32x4(left_vec: Simd[u32, 4], right_vec: Simd[u32, 4]): Simd[u32, 4] {
     @simd_add(left_vec, right_vec)
 }
 
 /| Computes lane-wise wrapping `left_vec - right_vec` across 4 `u32` lanes.
 @inline @no_alloc @no_panic @no_block
-pub fn sub_u32x4(left_vec: Simd[u32, 4], right_vec: Simd[u32, 4]) -> Simd[u32, 4] {
+pub fn sub_u32x4(left_vec: Simd[u32, 4], right_vec: Simd[u32, 4]): Simd[u32, 4] {
     @simd_sub(left_vec, right_vec)
 }
 
 /| Computes lane-wise bitwise `left_vec & right_vec` across 4 `u32` lanes.
 @inline @no_alloc @no_panic @no_block
-pub fn and_u32x4(left_vec: Simd[u32, 4], right_vec: Simd[u32, 4]) -> Simd[u32, 4] {
+pub fn and_u32x4(left_vec: Simd[u32, 4], right_vec: Simd[u32, 4]): Simd[u32, 4] {
     @simd_and(left_vec, right_vec)
 }
 
 /| Computes lane-wise bitwise `left_vec | right_vec` across 4 `u32` lanes.
 @inline @no_alloc @no_panic @no_block
-pub fn or_u32x4(left_vec: Simd[u32, 4], right_vec: Simd[u32, 4]) -> Simd[u32, 4] {
+pub fn or_u32x4(left_vec: Simd[u32, 4], right_vec: Simd[u32, 4]): Simd[u32, 4] {
     @simd_or(left_vec, right_vec)
 }
 
 /| Computes lane-wise bitwise `left_vec ^ right_vec` across 4 `u32` lanes.
 @inline @no_alloc @no_panic @no_block
-pub fn xor_u32x4(left_vec: Simd[u32, 4], right_vec: Simd[u32, 4]) -> Simd[u32, 4] {
+pub fn xor_u32x4(left_vec: Simd[u32, 4], right_vec: Simd[u32, 4]): Simd[u32, 4] {
     @simd_xor(left_vec, right_vec)
 }
 
 /| Shifts each of the 4 `u32` lanes left by `bits` (`0` when `bits >= 32`).
 @inline @no_alloc @no_panic @no_block
-pub fn shl_u32x4(vec_val: Simd[u32, 4], bits: u32) -> Simd[u32, 4] {
+pub fn shl_u32x4(vec_val: Simd[u32, 4], bits: u32): Simd[u32, 4] {
     @simd_shl(vec_val, bits)
 }
 
 /| Shifts each of the 4 `u32` lanes logically right by `bits` (`0` when `bits >= 32`).
 @inline @no_alloc @no_panic @no_block
-pub fn shr_u32x4(vec_val: Simd[u32, 4], bits: u32) -> Simd[u32, 4] {
+pub fn shr_u32x4(vec_val: Simd[u32, 4], bits: u32): Simd[u32, 4] {
     @simd_shr(vec_val, bits)
 }
 
 /| Rotates each of the 4 `u32` lanes left by `bits & 31`.
 @inline @no_alloc @no_panic @no_block
-pub fn rotl_u32x4(vec_val: Simd[u32, 4], bits: u32) -> Simd[u32, 4] {
+pub fn rotl_u32x4(vec_val: Simd[u32, 4], bits: u32): Simd[u32, 4] {
     @simd_rotl(vec_val, bits)
 }
 
 /| Rotates each of the 4 `u32` lanes right by `bits & 31`.
 @inline @no_alloc @no_panic @no_block
-pub fn rotr_u32x4(vec_val: Simd[u32, 4], bits: u32) -> Simd[u32, 4] {
+pub fn rotr_u32x4(vec_val: Simd[u32, 4], bits: u32): Simd[u32, 4] {
     @simd_rotr(vec_val, bits)
 }
 
 /| Permutes the 4 `u32` lanes of `vec_val` according to `mask[i] & 3`.
 @inline @no_alloc @no_panic @no_block
-pub fn shuffle_u32x4(vec_val: Simd[u32, 4], mask: [u32; 4]) -> Simd[u32, 4] {
+pub fn shuffle_u32x4(vec_val: Simd[u32, 4], mask: [u32; 4]): Simd[u32, 4] {
     @simd_shuffle(vec_val, mask)
 }
 
 // -------------------- Word-Lane u32x8 SIMD --------------------
 /| Broadcasts `scalar_lane` across all 8 lanes of a `Simd[u32, 8]` vector.
 @inline @no_alloc @no_panic @no_block
-pub fn splat_u32x8(scalar_lane: u32) -> Simd[u32, 8] {
+pub fn splat_u32x8(scalar_lane: u32): Simd[u32, 8] {
     @simd_splat[[u32; 8]](scalar_lane)
 }
 
 /| Computes lane-wise wrapping `left_vec + right_vec` across 8 `u32` lanes.
 @inline @no_alloc @no_panic @no_block
-pub fn add_u32x8(left_vec: Simd[u32, 8], right_vec: Simd[u32, 8]) -> Simd[u32, 8] {
+pub fn add_u32x8(left_vec: Simd[u32, 8], right_vec: Simd[u32, 8]): Simd[u32, 8] {
     @simd_add(left_vec, right_vec)
 }
 
 /| Computes lane-wise wrapping `left_vec - right_vec` across 8 `u32` lanes.
 @inline @no_alloc @no_panic @no_block
-pub fn sub_u32x8(left_vec: Simd[u32, 8], right_vec: Simd[u32, 8]) -> Simd[u32, 8] {
+pub fn sub_u32x8(left_vec: Simd[u32, 8], right_vec: Simd[u32, 8]): Simd[u32, 8] {
     @simd_sub(left_vec, right_vec)
 }
 
 /| Computes lane-wise bitwise `left_vec & right_vec` across 8 `u32` lanes.
 @inline @no_alloc @no_panic @no_block
-pub fn and_u32x8(left_vec: Simd[u32, 8], right_vec: Simd[u32, 8]) -> Simd[u32, 8] {
+pub fn and_u32x8(left_vec: Simd[u32, 8], right_vec: Simd[u32, 8]): Simd[u32, 8] {
     @simd_and(left_vec, right_vec)
 }
 
 /| Computes lane-wise bitwise `left_vec | right_vec` across 8 `u32` lanes.
 @inline @no_alloc @no_panic @no_block
-pub fn or_u32x8(left_vec: Simd[u32, 8], right_vec: Simd[u32, 8]) -> Simd[u32, 8] {
+pub fn or_u32x8(left_vec: Simd[u32, 8], right_vec: Simd[u32, 8]): Simd[u32, 8] {
     @simd_or(left_vec, right_vec)
 }
 
 /| Computes lane-wise bitwise `left_vec ^ right_vec` across 8 `u32` lanes.
 @inline @no_alloc @no_panic @no_block
-pub fn xor_u32x8(left_vec: Simd[u32, 8], right_vec: Simd[u32, 8]) -> Simd[u32, 8] {
+pub fn xor_u32x8(left_vec: Simd[u32, 8], right_vec: Simd[u32, 8]): Simd[u32, 8] {
     @simd_xor(left_vec, right_vec)
 }
 
 /| Shifts each of the 8 `u32` lanes left by `bits` (`0` when `bits >= 32`).
 @inline @no_alloc @no_panic @no_block
-pub fn shl_u32x8(vec_val: Simd[u32, 8], bits: u32) -> Simd[u32, 8] {
+pub fn shl_u32x8(vec_val: Simd[u32, 8], bits: u32): Simd[u32, 8] {
     @simd_shl(vec_val, bits)
 }
 
 /| Shifts each of the 8 `u32` lanes logically right by `bits` (`0` when `bits >= 32`).
 @inline @no_alloc @no_panic @no_block
-pub fn shr_u32x8(vec_val: Simd[u32, 8], bits: u32) -> Simd[u32, 8] {
+pub fn shr_u32x8(vec_val: Simd[u32, 8], bits: u32): Simd[u32, 8] {
     @simd_shr(vec_val, bits)
 }
 
 /| Rotates each of the 8 `u32` lanes left by `bits & 31`.
 @inline @no_alloc @no_panic @no_block
-pub fn rotl_u32x8(vec_val: Simd[u32, 8], bits: u32) -> Simd[u32, 8] {
+pub fn rotl_u32x8(vec_val: Simd[u32, 8], bits: u32): Simd[u32, 8] {
     @simd_rotl(vec_val, bits)
 }
 
 /| Rotates each of the 8 `u32` lanes right by `bits & 31`.
 @inline @no_alloc @no_panic @no_block
-pub fn rotr_u32x8(vec_val: Simd[u32, 8], bits: u32) -> Simd[u32, 8] {
+pub fn rotr_u32x8(vec_val: Simd[u32, 8], bits: u32): Simd[u32, 8] {
     @simd_rotr(vec_val, bits)
 }

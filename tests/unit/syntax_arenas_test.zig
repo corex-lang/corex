@@ -1,6 +1,6 @@
 //! Unit Tests for Lossless CST, TokenBuffer & AST Arenas (`tests/unit/syntax_arenas_test.zig`)
 //!
-//! Verifies the 121-variant `TokenKind` table, 9-variant `TriviaKind` table, 98-variant `AstTag`
+//! Verifies the 123-variant `TokenKind` table, 9-variant `TriviaKind` table, 98-variant `AstTag`
 //! table, SoA `TokenBuffer`, `LosslessCstArena` source reconstruction, and `AstArena`.
 //!
 //! Enforces zero memory leaks and tests resource caps (`MAX_PARSE_DEPTH`) and semantic hole nodes.
@@ -25,33 +25,37 @@ const AstStore = corex.AstStore;
 // ----------------- TokenBuffer & Trivia Tests -----------------
 
 test "test_token_kind_taxonomy_and_soa_token_buffer" {
-    // [1] Verify 121-variant `TokenKind` (`0..120`), 9-variant `TriviaKind`, 98-variant `AstTag`, and `DR-24` ordinals:
-    try std.testing.expectEqual(@as(usize, 121), @typeInfo(TokenKind).@"enum".field_names.len);
+    // [1] Verify 123-variant `TokenKind` (`0..122`), 9-variant `TriviaKind`, 98-variant `AstTag`, and `Phase 11.4a` ordinals:
+    try std.testing.expectEqual(@as(usize, 123), @typeInfo(TokenKind).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 9), @typeInfo(syntax.TriviaKind).@"enum".field_names.len);
     try std.testing.expect(!@hasField(syntax.TriviaKind, "block_comment"));
     try std.testing.expect(@hasField(syntax.TriviaKind, "doc_comment"));
     try std.testing.expect(@hasField(syntax.TriviaKind, "module_doc_comment"));
     try std.testing.expectEqual(@as(usize, 98), @typeInfo(syntax.AstTag).@"enum".field_names.len);
     try std.testing.expect(@hasField(syntax.AstTag, "fmt_string_lit"));
+    try std.testing.expect(@hasField(syntax.AstTag, "bind_sub_pat"));
+    try std.testing.expect(@hasField(syntax.AstTag, "file_cfg_decl"));
     try std.testing.expectEqual(TokenKind.lbrace, TokenKind.l_brace);
     try std.testing.expectEqual(TokenKind.rbrace, TokenKind.r_brace);
     try std.testing.expectEqual(TokenKind.lparen, TokenKind.l_paren);
     try std.testing.expectEqual(TokenKind.rparen, TokenKind.r_paren);
-    try std.testing.expectEqual(@as(u8, 16), @backingInt(TokenKind.kw_subscript));
-    try std.testing.expectEqual(@as(u8, 27), @backingInt(TokenKind.kw_with));
-    try std.testing.expectEqual(@as(u8, 28), @backingInt(TokenKind.kw_context));
-    try std.testing.expectEqual(@as(u8, 40), @backingInt(TokenKind.kw_orelse));
-    try std.testing.expectEqual(@as(u8, 41), @backingInt(TokenKind.kw_unreachable));
-    try std.testing.expectEqual(@as(u8, 42), @backingInt(TokenKind.kw_yield));
-    try std.testing.expectEqual(@as(u8, 58), @backingInt(TokenKind.byte_lit));
-    try std.testing.expectEqual(@as(u8, 59), @backingInt(TokenKind.byte_string_lit));
-    try std.testing.expectEqual(@as(u8, 60), @backingInt(TokenKind.fmt_string_lit));
-    try std.testing.expectEqual(@as(u8, 73), @backingInt(TokenKind.dotdotdot));
-    try std.testing.expectEqual(@as(u8, 75), @backingInt(TokenKind.fat_arrow));
-    try std.testing.expectEqual(@as(u8, 81), @backingInt(TokenKind.colon_eq));
-    try std.testing.expectEqual(@as(u8, 82), @backingInt(TokenKind.dollar));
-    try std.testing.expectEqual(@as(u8, 119), @backingInt(TokenKind.invalid_token));
-    try std.testing.expectEqual(@as(u8, 120), @backingInt(TokenKind.eof));
+    try std.testing.expectEqual(@as(u8, 15), @backingInt(TokenKind.kw_subscript));
+    try std.testing.expectEqual(@as(u8, 26), @backingInt(TokenKind.kw_with));
+    try std.testing.expectEqual(@as(u8, 27), @backingInt(TokenKind.kw_context));
+    try std.testing.expectEqual(@as(u8, 39), @backingInt(TokenKind.kw_orelse));
+    try std.testing.expectEqual(@as(u8, 40), @backingInt(TokenKind.kw_unreachable));
+    try std.testing.expectEqual(@as(u8, 41), @backingInt(TokenKind.kw_yield));
+    try std.testing.expectEqual(@as(u8, 57), @backingInt(TokenKind.byte_lit));
+    try std.testing.expectEqual(@as(u8, 58), @backingInt(TokenKind.byte_string_lit));
+    try std.testing.expectEqual(@as(u8, 59), @backingInt(TokenKind.fmt_string_lit));
+    try std.testing.expectEqual(@as(u8, 72), @backingInt(TokenKind.dotdotdot));
+    try std.testing.expectEqual(@as(u8, 73), @backingInt(TokenKind.fat_arrow));
+    try std.testing.expectEqual(@as(u8, 77), @backingInt(TokenKind.colon_eq));
+    try std.testing.expectEqual(@as(u8, 78), @backingInt(TokenKind.dollar));
+    try std.testing.expectEqual(@as(u8, 115), @backingInt(TokenKind.plus_percent_eq));
+    try std.testing.expectEqual(@as(u8, 120), @backingInt(TokenKind.star_pipe_eq));
+    try std.testing.expectEqual(@as(u8, 121), @backingInt(TokenKind.invalid_token));
+    try std.testing.expectEqual(@as(u8, 122), @backingInt(TokenKind.eof));
     try std.testing.expectEqual(TokenKind.invalid_token, TokenKind.invalid);
 
     var token_buffer = TokenBuffer.init(std.testing.allocator);
@@ -99,7 +103,7 @@ test "test_token_kind_taxonomy_and_soa_token_buffer" {
 // ------------------- LosslessCstArena Tests -------------------
 
 test "test_lossless_cst_subtree_skipping_and_exact_source_reconstruction" {
-    const raw_source = "/| Doc header\r\npub fn calc(val: i32) -> i32 {\n    val +% 1\n}\n";
+    const raw_source = "/| Doc header\r\npub fn calc(val: i32): i32 {\n    val +% 1\n}\n";
     var token_buffer = TokenBuffer.init(std.testing.allocator);
     defer token_buffer.deinit();
 

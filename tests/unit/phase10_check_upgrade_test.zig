@@ -183,7 +183,7 @@ test "test_cli_check_w0202_lints_scoped_allow_fix_and_deny_warnings" {
         "    cond: bool,\n" ++
         "    maybe_num: Option[i32],\n" ++
         "    outcome: Result[i32, ParseIssue],\n" ++
-        ") -> bool {\n" ++
+        "): bool {\n" ++
         "    // Keep local trivia inside body:\n" ++
         "    let _keep_opt = maybe_num;\n" ++
         "    let _keep_res = outcome catch 0;\n" ++
@@ -199,7 +199,7 @@ test "test_cli_check_w0202_lints_scoped_allow_fix_and_deny_warnings" {
         "    return;\n" ++
         "}\n\n" ++
         "@allow(W0202, W0407, reason: \"intentional idiom fixture\")\n" ++
-        "pub fn is_scoped_suppressed(cond: bool, kept_opt: Option[i32]) -> bool {\n" ++
+        "pub fn is_scoped_suppressed(cond: bool, kept_opt: Option[i32]): bool {\n" ++
         "    let _keep = kept_opt;\n" ++
         "    if cond == true {\n" ++
         "        return true;\n" ++
@@ -265,7 +265,7 @@ test "test_cli_check_w0202_lints_scoped_allow_fix_and_deny_warnings" {
     // Dedicated `@expect(W0202, reason: …)` file emits zero warnings and stays byte-for-byte untouched on disk:
     const sup_only_src =
         "@expect(W0202, reason: \"intentional idiom fixture\")\n" ++
-        "pub fn is_untouched_suppressed(kept_opt: Option[i32]) -> bool {\n" ++
+        "pub fn is_untouched_suppressed(kept_opt: Option[i32]): bool {\n" ++
         "    let _keep = kept_opt;\n" ++
         "    true\n" ++
         "}\n";
@@ -317,25 +317,25 @@ test "test_cli_check_deprecated_w0403_caps_table_and_explain_caps" {
 
     // [1] `@deprecated` emits `W0403`; `check --fix` rewrites pure `$0` and skips impure side-effecting `$0`:
     const depr_src =
-        "pub fn new_api(val: i32) -> i32 {\n" ++
+        "pub fn new_api(val: i32): i32 {\n" ++
         "    return val +% 10;\n" ++
         "}\n\n" ++
         "@deprecated(since: \"0.1.0\", reason: \"use new_api\", upgrade: \"new_api($0)\")\n" ++
-        "pub fn old_api(val: i32) -> i32 {\n" ++
+        "pub fn old_api(val: i32): i32 {\n" ++
         "    return new_api(val);\n" ++
         "}\n\n" ++
-        "pub fn new_pair(lhs: i32, rhs: i32) -> i32 {\n" ++
+        "pub fn new_pair(lhs: i32, rhs: i32): i32 {\n" ++
         "    return lhs +% rhs;\n" ++
         "}\n\n" ++
         "@deprecated(since: \"0.1.0\", reason: \"use new_pair\", upgrade: \"new_pair($0, $0)\")\n" ++
-        "pub fn old_dup(val: i32) -> i32 {\n" ++
+        "pub fn old_dup(val: i32): i32 {\n" ++
         "    return new_pair(val, val);\n" ++
         "}\n\n" ++
-        "pub fn next_counter(slot: &mut i32) -> i32 {\n" ++
+        "pub fn next_counter(slot: &mut i32): i32 {\n" ++
         "    slot.* = slot.* +% 1;\n" ++
         "    return slot.*;\n" ++
         "}\n\n" ++
-        "pub fn call_deprecated(seed: i32) -> i32 {\n" ++
+        "pub fn call_deprecated(seed: i32): i32 {\n" ++
         "    let first_val = old_api(seed);\n" ++
         "    let second_val = old_dup(seed);\n" ++
         "    var counter: i32 = seed;\n" ++
@@ -377,16 +377,16 @@ test "test_cli_check_deprecated_w0403_caps_table_and_explain_caps" {
 
     // [2] Standalone `.cx` mode `--caps`, `--explain-caps=unsafe_op`, and `--explain-caps unsafe_op <path>`:
     const standalone_src =
-        "extern \"C\" fn raw_probe_fn() -> i32;\n\n" ++
-        "fn invoke_probe() -> i32 {\n" ++
+        "extern \"C\" fn raw_probe_fn(): i32;\n\n" ++
+        "fn invoke_probe(): i32 {\n" ++
         "    return unsafe { raw_probe_fn() };\n" ++
         "}\n\n" ++
         "@no_alloc\n" ++
         "@no_panic\n" ++
-        "pub fn pure_step(val: i32) -> i32 {\n" ++
+        "pub fn pure_step(val: i32): i32 {\n" ++
         "    return val +% 4;\n" ++
         "}\n\n" ++
-        "pub fn run_entry() -> i32 {\n" ++
+        "pub fn run_entry(): i32 {\n" ++
         "    return invoke_probe() +% pure_step(8);\n" ++
         "}\n";
     const standalone_path = try writeScratchFile(allocator, io, scratch_dir, "standalone_probe.cx", standalone_src);
@@ -433,9 +433,9 @@ test "test_cli_check_deprecated_w0403_caps_table_and_explain_caps" {
         allocator,
         io,
         reg_dir,
-        "packages/ffi-bridge-1.0.0/src/root.cx",
-        "extern \"C\" fn host_ping() -> i32;\n\n" ++
-            "pub fn ping_bridge() -> i32 {\n" ++
+        "packages/ffi-bridge-1.0.0/src/lib.cx",
+        "extern \"C\" fn host_ping(): i32;\n\n" ++
+            "pub fn ping_bridge(): i32 {\n" ++
             "    return unsafe { host_ping() };\n" ++
             "}\n",
     );
@@ -462,8 +462,8 @@ test "test_cli_check_deprecated_w0403_caps_table_and_explain_caps" {
         scratch_dir,
         "ws/src/main.cx",
         "use ffi_bridge.ping_bridge;\n\n" ++
-            "@no_alloc\n@no_panic\npub fn local_pure(num: i32) -> i32 = num +% 1;\n\n" ++
-            "pub fn main() -> i32 {\n" ++
+            "@no_alloc\n@no_panic\npub fn local_pure(num: i32): i32 => num +% 1;\n\n" ++
+            "pub fn main(): i32 {\n" ++
             "    return ping_bridge() +% local_pure(2);\n" ++
             "}\n",
     );
@@ -535,9 +535,9 @@ test "test_cli_upgrade_list_explain_surgical_rule_check_and_accept_caps" {
     );
     defer list_res.deinit(allocator);
     try std.testing.expectEqual(@as(u8, 0), list_res.exit_code);
-    try std.testing.expectEqual(@as(usize, 29), corex.UPGRADE_RULE_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 49), corex.UPGRADE_RULE_CATALOG.len);
     try std.testing.expect(
-        std.mem.indexOf(u8, list_res.stdout, "✓ 29 canonical Zero-Legacy upgrade rules registered") != null,
+        std.mem.indexOf(u8, list_res.stdout, "✓ 49 canonical Zero-Legacy upgrade rules registered") != null,
     );
     for (corex.UPGRADE_RULE_CATALOG) |rule_entry| {
         try std.testing.expect(std.mem.indexOf(u8, list_res.stdout, rule_entry.rule_code) != null);
@@ -577,7 +577,7 @@ test "test_cli_upgrade_list_explain_surgical_rule_check_and_accept_caps" {
     try std.testing.expectEqual(@as(u8, 1), exp_bad.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, exp_bad.stderr, "E0001") != null);
 
-    // [2] Surgical `corex upgrade --rule=UR-21-00` rewrites only `std::` -> `cx.`, leaving `Option` & `-> unit`:
+    // [2] Surgical `corex upgrade --rule=UR-21-00` rewrites only `std::` -> `cx/`, leaving `Option` & `-> unit`:
     const surgical_path = try writeScratchFile(
         allocator,
         io,
@@ -599,7 +599,7 @@ test "test_cli_upgrade_list_explain_surgical_rule_check_and_accept_caps" {
     const surgical_after = try readDiskFileAlloc(allocator, io, surgical_path);
     defer allocator.free(surgical_after);
     try std.testing.expectEqualStrings(
-        "use cx.io;\npub fn keep_shape(opt_v: Option[i32]) -> unit {}\n",
+        "use cx/io;\npub fn keep_shape(opt_v: Option[i32]) -> unit {}\n",
         surgical_after,
     );
 
@@ -667,7 +667,7 @@ test "test_cli_upgrade_list_explain_surgical_rule_check_and_accept_caps" {
 
     const upgraded_main_bytes = try readDiskFileAlloc(allocator, io, upg_main_path);
     defer allocator.free(upgraded_main_bytes);
-    try std.testing.expect(std.mem.indexOf(u8, upgraded_main_bytes, "use cx.io;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, upgraded_main_bytes, "use cx/io;") != null);
     try std.testing.expect(std.mem.indexOf(u8, upgraded_main_bytes, "opt_v: i32?") != null);
     try std.testing.expect(std.mem.indexOf(u8, upgraded_main_bytes, "var count: i32 = 1;") != null);
 
@@ -698,9 +698,9 @@ test "test_cli_upgrade_list_explain_surgical_rule_check_and_accept_caps" {
         allocator,
         io,
         reg_dir,
-        "packages/cap-lib-1.0.0/src/root.cx",
-        "extern \"C\" fn raw_cap_call() -> i32;\n\n" ++
-            "pub fn run_cap() -> i32 {\n" ++
+        "packages/cap-lib-1.0.0/src/lib.cx",
+        "extern \"C\" fn raw_cap_call(): i32;\n\n" ++
+            "pub fn run_cap(): i32 {\n" ++
             "    return unsafe { raw_cap_call() };\n" ++
             "}\n",
     );
@@ -728,7 +728,7 @@ test "test_cli_upgrade_list_explain_surgical_rule_check_and_accept_caps" {
         io,
         caps_ws_dir,
         "src/main.cx",
-        "use cap_lib.run_cap;\npub fn main() -> i32 { return run_cap(); }\n",
+        "use cap_lib.run_cap;\npub fn main(): i32 { return run_cap(); }\n",
     );
 
     var lock_interner = try StringInterner.init(allocator);
@@ -851,21 +851,21 @@ test "test_phase10_w0202_precedence_ur2204_array_multifile_upgrade_and_accept_ca
     try env_map.put("COREX_HOME", home_dir);
     try env_map.put("COREX_REGISTRY_DIR", reg_dir);
 
-    // [1] `W0202` `corex check --fix` preserves `(a or b) and c`, `(a and b) |> tap`, `(a == b) == c`, and `if ({ … })`:
+    // [1] `W0202` `corex check --fix` preserves `(a or b) and c`, `is_tapped_bool(a and b)`, `(a == b) == c`, and `if ({ … })`:
     const w0202_prec_src =
-        "pub fn is_guard_ok(flag_a: bool, flag_b: bool, flag_c: bool) -> bool {\n" ++
+        "pub fn is_guard_ok(flag_a: bool, flag_b: bool, flag_c: bool): bool {\n" ++
         "    return (flag_a or flag_b) == true and flag_c;\n" ++
         "}\n\n" ++
-        "pub fn is_tapped_bool(flag_v: bool) -> bool {\n" ++
+        "pub fn is_tapped_bool(flag_v: bool): bool {\n" ++
         "    return flag_v;\n" ++
         "}\n\n" ++
-        "pub fn is_pipe_ok(flag_a: bool, flag_b: bool) -> bool {\n" ++
-        "    return ((flag_a and flag_b) == true) |> is_tapped_bool();\n" ++
+        "pub fn is_tap_ok(flag_a: bool, flag_b: bool): bool {\n" ++
+        "    return is_tapped_bool((flag_a and flag_b) == true);\n" ++
         "}\n\n" ++
-        "pub fn is_eq_chain_ok(flag_a: bool, flag_b: bool, flag_c: bool) -> bool {\n" ++
+        "pub fn is_eq_chain_ok(flag_a: bool, flag_b: bool, flag_c: bool): bool {\n" ++
         "    return ((flag_a == flag_b) == true) == flag_c;\n" ++
         "}\n\n" ++
-        "pub fn eval_block_if(seed: i32) -> i32 {\n" ++
+        "pub fn eval_block_if(seed: i32): i32 {\n" ++
         "    if ({\n" ++
         "        let is_ok = seed > 0;\n" ++
         "        is_ok and seed != 99\n" ++
@@ -908,7 +908,7 @@ test "test_phase10_w0202_precedence_ur2204_array_multifile_upgrade_and_accept_ca
     defer allocator.free(prec_after);
     try std.testing.expect(std.mem.indexOf(u8, prec_after, "(flag_a or flag_b) and flag_c\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, prec_after, "flag_a or flag_b and flag_c") == null);
-    try std.testing.expect(std.mem.indexOf(u8, prec_after, "(flag_a and flag_b) |> is_tapped_bool()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prec_after, "is_tapped_bool(flag_a and flag_b)") != null);
     try std.testing.expect(std.mem.indexOf(u8, prec_after, "(flag_a == flag_b) == flag_c") != null);
     try std.testing.expect(std.mem.indexOf(u8, prec_after, "== true") == null);
     try std.testing.expect(std.mem.indexOf(u8, prec_after, "let is_ok = seed > 0;") != null);
@@ -969,7 +969,7 @@ test "test_phase10_w0202_precedence_ur2204_array_multifile_upgrade_and_accept_ca
     defer ur2204_check.deinit(allocator);
     try std.testing.expectEqual(@as(u8, 0), ur2204_check.exit_code);
 
-    // [3] Multi-file workspace `corex upgrade` resolves `mod legacy;` `@deprecated` + syncs `corex.lock` hash:
+    // [3] Multi-file workspace `corex upgrade` resolves `use ./legacy;` `@deprecated` + syncs `corex.lock` hash:
     const multi_ws_dir = try std.fmt.allocPrint(allocator, "{s}/multi_ws", .{scratch_dir});
     defer allocator.free(multi_ws_dir);
     const multi_toml_path = try writeScratchFile(
@@ -985,11 +985,11 @@ test "test_phase10_w0202_precedence_ur2204_array_multifile_upgrade_and_accept_ca
         io,
         multi_ws_dir,
         "src/legacy.cx",
-        "pub fn modern(val: i32) -> i32 {\n" ++
+        "pub fn modern(val: i32): i32 {\n" ++
             "    val +% 5\n" ++
             "}\n\n" ++
             "@deprecated(since: \"0.2.0\", reason: \"use modern\", upgrade: \"modern($0)\")\n" ++
-            "pub fn old_api(val: i32) -> i32 {\n" ++
+            "pub fn old_api(val: i32): i32 {\n" ++
             "    modern(val)\n" ++
             "}\n",
     );
@@ -998,8 +998,8 @@ test "test_phase10_w0202_precedence_ur2204_array_multifile_upgrade_and_accept_ca
         io,
         multi_ws_dir,
         "src/main.cx",
-        "pub mod legacy;\n\n" ++
-            "pub fn main() -> i32 {\n" ++
+        "use ./legacy;\n\n" ++
+            "pub fn main(): i32 {\n" ++
             "    legacy.old_api(10)\n" ++
             "}\n",
     );
@@ -1054,9 +1054,9 @@ test "test_phase10_w0202_precedence_ur2204_array_multifile_upgrade_and_accept_ca
         allocator,
         io,
         reg_dir,
-        "packages/drift-lib-1.0.0/src/root.cx",
-        "extern \"C\" fn drift_ffi_call() -> i32;\n\n" ++
-            "pub fn invoke_drift() -> i32 {\n" ++
+        "packages/drift-lib-1.0.0/src/lib.cx",
+        "extern \"C\" fn drift_ffi_call(): i32;\n\n" ++
+            "pub fn invoke_drift(): i32 {\n" ++
             "    return unsafe { drift_ffi_call() };\n" ++
             "}\n",
     );
@@ -1080,7 +1080,7 @@ test "test_phase10_w0202_precedence_ur2204_array_multifile_upgrade_and_accept_ca
         io,
         drift_ws_dir,
         "src/main.cx",
-        "pub fn main() -> i32 {\n    return 0;\n}\n",
+        "pub fn main(): i32 {\n    return 0;\n}\n",
     );
 
     var drift_interner = try StringInterner.init(allocator);
@@ -1153,7 +1153,8 @@ test "test_phase10_w0202_precedence_ur2204_array_multifile_upgrade_and_accept_ca
 
     // [5] `UR-22-00` preserves `r"""\n\{raw\}\n"""` and `br"""\n\{bytes\}\n"""` inside `{ … }` while upgrading `::`:
     const interp_src =
-        "pub mod tag_mod {\n" ++
+        "pub struct TagMod;\n\n" ++
+        "impl TagMod {\n" ++
         "    pub fn pick(first_s: str, second_b: &[u8]) -> i32 {\n" ++
         "        _ = first_s;\n" ++
         "        _ = second_b;\n" ++
@@ -1162,7 +1163,7 @@ test "test_phase10_w0202_precedence_ur2204_array_multifile_upgrade_and_accept_ca
         "}\n\n" ++
         "pub fn trigger_msg() -> never {\n" ++
         "    @panic(\"\"\"\n" ++
-        "        val=\\{legacy\\}:{tag_mod::pick(\n" ++
+        "        val=\\{legacy\\}:{TagMod::pick(\n" ++
         "            r\"\"\"\n" ++
         "            \\{raw\\}\n" ++
         "            \"\"\",\n" ++
@@ -1201,8 +1202,8 @@ test "test_phase10_w0202_precedence_ur2204_array_multifile_upgrade_and_accept_ca
     try std.testing.expect(std.mem.indexOf(u8, interp_after, "f\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, interp_after, "\"\"\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, interp_after, "val={{legacy}}:{") != null);
-    try std.testing.expect(std.mem.indexOf(u8, interp_after, "tag_mod.pick(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, interp_after, "tag_mod::pick") == null);
+    try std.testing.expect(std.mem.indexOf(u8, interp_after, "TagMod.pick(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, interp_after, "TagMod::pick") == null);
     try std.testing.expect(std.mem.indexOf(u8, interp_after, "\\{raw\\}") != null);
     try std.testing.expect(std.mem.indexOf(u8, interp_after, "\\{bytes\\}") != null);
 
@@ -1497,7 +1498,7 @@ test "test_phase111b_dr24_upgrade_rules_ur2400_through_ur2406_and_w0202_hierarch
     try std.testing.expect(
         std.mem.indexOf(u8, dr24_after, "@link(name: \"__cx_ring_entry\", section: \".text.hot\")") != null,
     );
-    try std.testing.expect(std.mem.indexOf(u8, dr24_after, "\nfn private_bump(cur: u16) -> u16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dr24_after, "\nfn private_bump(cur: u16): u16") != null);
     try std.testing.expect(std.mem.indexOf(u8, dr24_after, "let zero_hole_braces = \"{}\";") != null);
     try std.testing.expect(std.mem.indexOf(u8, dr24_after, "let route_literal = \"/users/{id}\";") != null);
     try std.testing.expect(std.mem.indexOf(u8, dr24_after, "let live_endpoint = f\"0.0.0.0:{port}\";") != null);
@@ -1532,7 +1533,7 @@ test "test_phase111b_dr24_upgrade_rules_ur2400_through_ur2406_and_w0202_hierarch
         "    Put = 2,\n" ++
         "    Delete = 3,\n" ++
         "}\n\n" ++
-        "pub fn eval_tiers(method: Method, code: u32, delta: i32, flag: bool) -> i32 {\n" ++
+        "pub fn eval_tiers(method: Method, code: u32, delta: i32, flag: bool): i32 {\n" ++
         "    let by_method = if method == .Get {\n" ++
         "        1_i32\n" ++
         "    } else if method == .Post or method == .Put {\n" ++
@@ -1707,7 +1708,7 @@ test "test_w0202_and_ur24_06_long_arm_non_oscillation_and_header_struct_lit_pare
         "    beta_factor: i32,\n" ++
         "    gamma_factor: i32,\n" ++
         "    delta_weight_0: i32,\n" ++
-        ") -> i32 {\n" ++
+        "): i32 {\n" ++
         "    alpha_factor +% beta_factor +% gamma_factor +% delta_weight_0\n" ++
         "}\n\n" ++
         "/| Keeps braced value `if` when inline `if flag => …` would exceed 100 columns.\n" ++
@@ -1717,7 +1718,7 @@ test "test_w0202_and_ur24_06_long_arm_non_oscillation_and_header_struct_lit_pare
         "    beta_factor: i32,\n" ++
         "    gamma_factor: i32,\n" ++
         "    delta_weight_0: i32,\n" ++
-        ") -> i32 {\n" ++
+        "): i32 {\n" ++
         "    if flag {\n" ++
         "        compute_weighted_metric_value(alpha_factor, beta_factor, gamma_factor, delta_weight_0)\n" ++
         "    } else {\n" ++
@@ -1802,7 +1803,7 @@ test "test_w0202_and_ur24_06_long_arm_non_oscillation_and_header_struct_lit_pare
         "    pub ok: bool,\n" ++
         "}\n\n" ++
         "/| Evaluates `if` with struct-literal arms inside `match` and `if` headers.\n" ++
-        "pub fn eval_header_struct_if(flag: bool) -> i32 {\n" ++
+        "pub fn eval_header_struct_if(flag: bool): i32 {\n" ++
         "    let matched = match if flag { Pt { x: 1 } } else { Pt { x: 0 } } {\n" ++
         "        Pt { x } => x,\n" ++
         "    };\n" ++
@@ -1907,7 +1908,7 @@ test "test_cli_dr25_disable_only_unsafe_fixes_manifest_lint_fmt_and_stray_dotfil
         io,
         ws_dir,
         "standalone_probe.cx",
-        "pub fn is_sample_ok(flag: bool) -> bool {\n" ++
+        "pub fn is_sample_ok(flag: bool): bool {\n" ++
             "    let unused_val = 1;\n" ++
             "    if flag {\n        return true;\n    } else {\n        return false;\n    }\n}\n",
     );
@@ -1961,7 +1962,7 @@ test "test_cli_dr25_disable_only_unsafe_fixes_manifest_lint_fmt_and_stray_dotfil
         io,
         ws_dir,
         "stale_expect.cx",
-        "@expect(unused-binding, reason: \"was unused before cleanup\")\npub fn clean_fn(seed: i32) -> i32 {\n    seed + 1\n}\n",
+        "@expect(unused-binding, reason: \"was unused before cleanup\")\npub fn clean_fn(seed: i32): i32 {\n    seed + 1\n}\n",
     );
     defer allocator.free(stale_path);
 
@@ -2003,8 +2004,8 @@ test "test_cli_dr25_disable_only_unsafe_fixes_manifest_lint_fmt_and_stray_dotfil
         io,
         pkg_dir,
         "src/lib.cx",
-        "pub mod legacy;\n\n" ++
-            "pub fn is_active_flag(flag: bool) -> bool {\n" ++
+        "pub use ./legacy.is_legacy_flag;\n\n" ++
+            "pub fn is_active_flag(flag: bool): bool {\n" ++
             "    if flag {\n        return true;\n    } else {\n        return false;\n    }\n}\n",
     );
     try writeScratchFileDiscard(
@@ -2012,21 +2013,21 @@ test "test_cli_dr25_disable_only_unsafe_fixes_manifest_lint_fmt_and_stray_dotfil
         io,
         pkg_dir,
         "src/legacy.cx",
-        "pub fn is_legacy_flag(flag: bool) -> bool {\n    if flag {\n        return true;\n    } else {\n        return false;\n    }\n}\n",
+        "pub fn is_legacy_flag(flag: bool): bool {\n    if flag {\n        return true;\n    } else {\n        return false;\n    }\n}\n",
     );
     try writeScratchFileDiscard(
         allocator,
         io,
         pkg_dir,
         "src/skip_fmt.cx",
-        "pub fn   unformatted_skip(x:i32)->i32{return x;}\n",
+        "pub fn   unformatted_skip(x:i32):i32{return x;}\n",
     );
     try writeScratchFileDiscard(
         allocator,
         io,
         pkg_dir,
         "src/gen_file.cx",
-        "// @generated by tool\npub fn   unformatted_gen(x:i32)->i32{return x;}\n",
+        "// @generated by tool\npub fn   unformatted_gen(x:i32):i32{return x;}\n",
     );
 
     var fmt_check_ok = try runCliCaptured(

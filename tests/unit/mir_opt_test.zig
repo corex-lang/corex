@@ -259,7 +259,7 @@ test "test_mir_opt_dev_pipeline_d1_to_d4_subscript_dead_trap_ghost_strip_and_pru
         \\}
         \\
         \\impl GridRow {
-        \\    pub subscript(idx: usize) -> i64 {
+        \\    pub subscript(idx: usize): i64 {
         \\        let {
         \\            yield self.cells[idx];
         \\        }
@@ -270,11 +270,11 @@ test "test_mir_opt_dev_pipeline_d1_to_d4_subscript_dead_trap_ghost_strip_and_pru
         \\}
         \\
         \\@inline(always)
-        \\pub fn scale_up(val: i64) -> i64 {
+        \\pub fn scale_up(val: i64): i64 {
         \\    return val * 3;
         \\}
         \\
-        \\pub fn dev_compute(seed: i64) -> i64 {
+        \\pub fn dev_compute(seed: i64): i64 {
         \\    if false {
         \\        return 1 / 0;
         \\    }
@@ -349,7 +349,7 @@ test "test_mir_opt_dev_pipeline_d1_to_d4_subscript_dead_trap_ghost_strip_and_pru
 
     // [2] Reachable constant `1 / 0` in `D2` MUST emit `E0507` without cascading extra traps:
     const trap_src =
-        \\pub fn reachable_zero_div() -> i64 {
+        \\pub fn reachable_zero_div(): i64 {
         \\    if true {
         \\        return 99 / (4 - 4);
         \\    }
@@ -386,11 +386,11 @@ test "test_mir_opt_d5_monomorphize_type_groups_and_tarjan_scc_contextless_promot
     const allocator = std.testing.allocator;
 
     const mono_src =
-        \\pub fn triple_num(val: Number) -> Number {
+        \\pub fn triple_num(val: Number): Number {
         \\    return val + val + val;
         \\}
         \\
-        \\pub fn abs_diff_signed(lhs: any Signed, rhs: any Signed) -> i64 {
+        \\pub fn abs_diff_signed(lhs: any Signed, rhs: any Signed): i64 {
         \\    let left_i64 = lhs as i64;
         \\    let right_i64 = rhs as i64;
         \\    if left_i64 >= right_i64 {
@@ -399,25 +399,25 @@ test "test_mir_opt_d5_monomorphize_type_groups_and_tarjan_scc_contextless_promot
         \\    return right_i64 - left_i64;
         \\}
         \\
-        \\pub fn head_plus_tail[T: Number, const LEN: usize](arr: [T; LEN]) -> T {
+        \\pub fn head_plus_tail[T: Number, const LEN: usize](arr: [T; LEN]): T {
         \\    return arr[0] + arr[LEN - 1];
         \\}
         \\
-        \\pub fn even_ping(count: i64) -> i64 {
+        \\pub fn even_ping(count: i64): i64 {
         \\    if count <= 0 {
         \\        return 1;
         \\    }
         \\    return odd_pong(count - 1);
         \\}
         \\
-        \\pub fn odd_pong(count: i64) -> i64 {
+        \\pub fn odd_pong(count: i64): i64 {
         \\    if count <= 0 {
         \\        return 2;
         \\    }
         \\    return even_ping(count - 1);
         \\}
         \\
-        \\pub fn run_poly_suite() -> i64 {
+        \\pub fn run_poly_suite(): i64 {
         \\    let val_i64: i64 = 7;
         \\    let val_u32: u32 = 4;
         \\    let val_f64: f64 = 2.5;
@@ -484,14 +484,14 @@ test "test_mir_opt_d5_layout_shape_dedup_positive_and_negative_soundness_guards"
     // [1] Positive `D5` deduplication: `select_ref[T]` instantiated with `&u32` and `&i32` shares
     // identical `LayoutShapeKey` + `OpSemanticsTag.pointer_or_ref` and merges (`dedup_merged_count >= 1`):
     const pos_src =
-        \\pub fn select_ref[T](is_left: bool, left_ptr: T, right_ptr: T) -> T {
+        \\pub fn select_ref[T](is_left: bool, left_ptr: T, right_ptr: T): T {
         \\    if is_left {
         \\        return left_ptr;
         \\    }
         \\    return right_ptr;
         \\}
         \\
-        \\pub fn run_ptr_dedup() -> i64 {
+        \\pub fn run_ptr_dedup(): i64 {
         \\    let u_left: u32 = 11;
         \\    let u_right: u32 = 22;
         \\    let i_left: i32 = 33;
@@ -541,30 +541,30 @@ test "test_mir_opt_d5_layout_shape_dedup_positive_and_negative_soundness_guards"
     // [2] Negative soundness guards (`@type_name[T]()` on `&u32` vs `&i32`, signed vs unsigned
     // `i32` vs `u32` division/comparison, and distinct field-offset 8-byte tuples never merge):
     const neg_src =
-        \\pub fn ptr_type_label[T](ptr_val: T) -> str {
+        \\pub fn ptr_type_label[T](ptr_val: T): str {
         \\    _ = ptr_val;
         \\    return @type_name[T]();
         \\}
         \\
-        \\pub fn div_and_cmp[T: Integer](lhs: T, rhs: T) -> (T, bool) {
+        \\pub fn div_and_cmp[T: Integer](lhs: T, rhs: T): (T, bool) {
         \\    return (lhs / rhs, lhs < rhs);
         \\}
         \\
-        \\pub fn extract_second[A, B](quad: (A, B)) -> B {
+        \\pub fn extract_second[A, B](quad: (A, B)): B {
         \\    return quad.1;
         \\}
         \\
-        \\pub fn label_ref_u32() -> str {
+        \\pub fn label_ref_u32(): str {
         \\    let sample: u32 = 1;
         \\    return ptr_type_label(&sample);
         \\}
         \\
-        \\pub fn label_ref_i32() -> str {
+        \\pub fn label_ref_i32(): str {
         \\    let sample: i32 = 1;
         \\    return ptr_type_label(&sample);
         \\}
         \\
-        \\pub fn verify_negative_dedup_guards() -> i64 {
+        \\pub fn verify_negative_dedup_guards(): i64 {
         \\    let neg_eight: i32 = -8;
         \\    let pos_two_i: i32 = 2;
         \\    let big_u32: u32 = 4294967288;
@@ -637,12 +637,12 @@ test "test_mir_opt_release_r1_inliner_and_w0501_on_recursion_and_budget_overflow
 
     const r1_src =
         \\@inline
-        \\pub fn tiny_step(val: i64) -> i64 {
+        \\pub fn tiny_step(val: i64): i64 {
         \\    return val + 7;
         \\}
         \\
         \\@inline
-        \\pub fn rec_countdown(num: i64) -> i64 {
+        \\pub fn rec_countdown(num: i64): i64 {
         \\    if num <= 0 {
         \\        return 0;
         \\    }
@@ -650,7 +650,7 @@ test "test_mir_opt_release_r1_inliner_and_w0501_on_recursion_and_budget_overflow
         \\}
         \\
         \\@inline
-        \\pub fn huge_over_budget(seed: i64) -> i64 {
+        \\pub fn huge_over_budget(seed: i64): i64 {
         \\    var acc = seed;
         \\    acc = (acc + 1) * 2 - 1;
         \\    acc = (acc + 2) * 2 - 3;
@@ -677,11 +677,11 @@ test "test_mir_opt_release_r1_inliner_and_w0501_on_recursion_and_budget_overflow
         \\    return acc;
         \\}
         \\
-        \\pub fn call_small_only(val: i64) -> i64 {
+        \\pub fn call_small_only(val: i64): i64 {
         \\    return tiny_step(val) + tiny_step(val + 1);
         \\}
         \\
-        \\pub fn call_all_r1(val: i64) -> i64 {
+        \\pub fn call_all_r1(val: i64): i64 {
         \\    return call_small_only(val) + rec_countdown(3) + huge_over_budget(1);
         \\}
     ;
@@ -768,7 +768,7 @@ test "test_mir_opt_release_r2_sroa_composite_promotion_and_loop_accumulator_45" 
         \\    pub steps: i64,
         \\}
         \\
-        \\pub fn loop_sum_ten() -> i64 {
+        \\pub fn loop_sum_ten(): i64 {
         \\    var acc = Accumulator { sum: 0, steps: 0 };
         \\    let start_i: i64 = 0;
         \\    let end_i: i64 = 10;
@@ -779,7 +779,7 @@ test "test_mir_opt_release_r2_sroa_composite_promotion_and_loop_accumulator_45" 
         \\    return acc.sum;
         \\}
         \\
-        \\pub fn tuple_pair_math(lhs: i64, rhs: i64) -> i64 {
+        \\pub fn tuple_pair_math(lhs: i64, rhs: i64): i64 {
         \\    var pair = (lhs + 3, rhs * 2);
         \\    pair.0 = pair.0 + 1;
         \\    return pair.0 + pair.1;
@@ -860,7 +860,7 @@ test "test_mir_opt_release_r3_vrp_assert_folding_and_u128_high_bit_soundness" {
     const allocator = std.testing.allocator;
 
     const vrp_src =
-        \\pub fn vrp_provable_bounds(raw_idx: usize) -> i64 {
+        \\pub fn vrp_provable_bounds(raw_idx: usize): i64 {
         \\    let table: [i64; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
         \\    if raw_idx < 4 {
         \\        if raw_idx < 8 {
@@ -871,7 +871,7 @@ test "test_mir_opt_release_r3_vrp_assert_folding_and_u128_high_bit_soundness" {
         \\    return -1;
         \\}
         \\
-        \\pub fn vrp_high_bit_u128(is_top_bit: bool) -> i64 {
+        \\pub fn vrp_high_bit_u128(is_top_bit: bool): i64 {
         \\    var wide_num: u128 = 170141183460469231731687303715884105729;
         \\    if not is_top_bit {
         \\        wide_num = 25;
@@ -986,7 +986,7 @@ test "test_mir_opt_release_r4_sccp_switch_fusion_commutative_gvn_r5_dce_and_r6_i
     const allocator = std.testing.allocator;
 
     const r4_r6_src =
-        \\pub fn sccp_and_switch_fusion(tag_in: i64) -> i64 {
+        \\pub fn sccp_and_switch_fusion(tag_in: i64): i64 {
         \\    let fixed_mode: i64 = 2;
         \\    let mode_tag: i64 = if fixed_mode == 2 { 20 } else { 90 };
         \\    let dead_calc = (tag_in + 123) * 3;
@@ -999,11 +999,11 @@ test "test_mir_opt_release_r4_sccp_switch_fusion_commutative_gvn_r5_dce_and_r6_i
         \\    return tag_in + 999;
         \\}
         \\
-        \\pub fn cascaded_switch_target(disc: i64) -> i64 {
+        \\pub fn cascaded_switch_target(disc: i64): i64 {
         \\    return disc;
         \\}
         \\
-        \\pub fn commutative_gvn_calc(lhs: i64, rhs: i64) -> i64 {
+        \\pub fn commutative_gvn_calc(lhs: i64, rhs: i64): i64 {
         \\    let sum_ab = lhs + rhs;
         \\    let sum_ba = rhs + lhs;
         \\    let prod_ab = lhs * rhs;
@@ -1012,20 +1012,20 @@ test "test_mir_opt_release_r4_sccp_switch_fusion_commutative_gvn_r5_dce_and_r6_i
         \\}
         \\
         \\@inline(never)
-        \\pub fn twin_hash_one(first: i64, second: i64) -> i64 {
+        \\pub fn twin_hash_one(first: i64, second: i64): i64 {
         \\    let sum_part = first + second;
         \\    let mix_part = sum_part * 3;
         \\    return mix_part - first;
         \\}
         \\
         \\@inline(never)
-        \\pub fn twin_hash_two(alpha: i64, beta: i64) -> i64 {
+        \\pub fn twin_hash_two(alpha: i64, beta: i64): i64 {
         \\    let total_part = alpha + beta;
         \\    let scaled_part = total_part * 3;
         \\    return scaled_part - alpha;
         \\}
         \\
-        \\pub fn invoke_twins(seed: i64) -> i64 {
+        \\pub fn invoke_twins(seed: i64): i64 {
         \\    return sccp_and_switch_fusion(seed)
         \\        + commutative_gvn_calc(seed, 3)
         \\        + twin_hash_one(seed, 5)
@@ -1242,7 +1242,7 @@ test "test_mir_opt_differential_dev_vs_release_across_native64_and_wasm32_target
         \\    pub edits: i64,
         \\}
         \\
-        \\pub fn apply_cmd(state: MachineState, cmd: OpCmd) -> MachineState {
+        \\pub fn apply_cmd(state: MachineState, cmd: OpCmd): MachineState {
         \\    return match cmd {
         \\        .Add(delta) => MachineState { value: state.value + delta, edits: state.edits + 1 },
         \\        .Scale(factor) => MachineState { value: state.value * factor, edits: state.edits + 1 },
@@ -1250,7 +1250,7 @@ test "test_mir_opt_differential_dev_vs_release_across_native64_and_wasm32_target
         \\    };
         \\}
         \\
-        \\pub fn run_workload(seed: i64) -> i64 {
+        \\pub fn run_workload(seed: i64): i64 {
         \\    var st = MachineState { value: seed, edits: 0 };
         \\    let cmd_add: OpCmd = .Add(5);
         \\    let cmd_scale: OpCmd = .Scale(3);
@@ -1376,16 +1376,16 @@ test "test_mir_opt_dr24_inline_if_branch_folding_and_dev_release_parity" {
 
     const dr24_opt_src =
         \\@inline(always)
-        \\fn scale_fast(val: i64) -> i64 {
+        \\fn scale_fast(val: i64): i64 {
         \\    return if val > 0 => val * 3 else 0;
         \\}
         \\
         \\@inline(never)
-        \\fn cold_fallback(val: i64) -> i64 {
+        \\fn cold_fallback(val: i64): i64 {
         \\    return val - 1;
         \\}
         \\
-        \\pub fn eval_dr24_opt(seed: i64) -> i64 {
+        \\pub fn eval_dr24_opt(seed: i64): i64 {
         \\    let const_folded: i64 = if true => 10 else 99;
         \\    let selected = if seed > 10 => scale_fast(seed)
         \\        else if seed == 0 => const_folded

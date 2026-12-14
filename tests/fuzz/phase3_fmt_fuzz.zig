@@ -34,8 +34,8 @@ const QUERY_DB_FUZZ_ITERATIONS: usize = 300;
 
 /// Syntactic item and statement building blocks for Phase 3 formatter fuzzing.
 const FMT_SEED_ITEMS = [_][]const u8{
-    "use cx.io.{Write, self, Read, BufReader as Br};\n",
-    "use cx.mem.{size_of, align_of,};\n",
+    "use cx/io as io.{Write, Read, BufReader as Br};\n",
+    "use cx/mem.{size_of, align_of,};\n",
     "const MAX_LIMIT: usize = 0x1000u64;\n",
     "const MIN_LIMIT: usize = 16_usize;\n",
     "pub(pkg) type Port = u16;\n",
@@ -43,16 +43,16 @@ const FMT_SEED_ITEMS = [_][]const u8{
     "pub enum Status { Idle, Active(u32), Failed { code: i32, }, }\n",
     "pub enum WireOrder: u8 { Relaxed = 0, SeqCst = 5, }\n",
     "pub bit_field PacketBits: u16 { pub ready: bool | 1, pub tag: u16 | 15, }\n",
-    "pub trait Measurable { fn measure(&self) -> i32; }\n",
+    "pub trait Measurable { fn measure(&self): i32; }\n",
     "unsafe impl Send for Point[i32] {}\n",
-    "impl Point[i32] { pub subscript(idx: usize, /) -> i32 { let { yield self.x; } inout { yield &mut self.x; } } }\n",
-    "@no_panic @must_use @no_alloc\npub fn scale_val(val: i32, /, *, factor: i32 = 2) -> i32 = val * factor;\n",
+    "impl Point[i32] { pub subscript(idx: usize, /): i32 { let { yield self.x; } inout { yield &mut self.x; } } }\n",
+    "@no_panic @must_use @no_alloc\npub fn scale_val(val: i32, /, *, factor: i32 = 2): i32 => val * factor;\n",
     "@derive(Copy, Equatable, Debug)\n@repr(zero_pad: true, align: .CacheLine, packed: 4, C)\n@cfg(target.ptr_width == 64)\n" ++
         "pub struct DmaSlot { /| Physical address.\n pub dma_addr: u64, }\n",
-    "@link(section: \".text.hot\", name: \"cx_fast_hook\")\nextern \"C\" fn fast_hook(code: i32) -> i32;\n",
+    "@link(section: \".text.hot\", name: \"cx_fast_hook\")\nextern \"C\" fn fast_hook(code: i32): i32;\n",
     "pub fn normalize_sigs[Data: str | &[u8]](\n" ++
         "    opt_in: Option[Data], out_slot: &out i32, owned_pt: own Point[i32],\n" ++
-        ") -> Result[i32, IoError] {\n" ++
+        "): Result[i32, IoError] {\n" ++
         "    out_slot.* = owned_pt.x + (b'A' as i32) + (b\"ok\".len() as i32);\n" ++
         "    let copy_pt = Point { y: 9, ..owned_pt };\n" ++
         "    let moved_pt = Point { x: 1, ..own copy_pt };\n" ++
@@ -62,7 +62,7 @@ const FMT_SEED_ITEMS = [_][]const u8{
         "    let raw_p: *i32 = &raw left_v;\n" ++
         "    return .Ok(unsafe { raw_p.* });\n" ++
         "}\n",
-    "pub fn multiline_interp_showcase(flag: bool, port: u16, mask: u32) -> str {\n" ++
+    "pub fn multiline_interp_showcase(flag: bool, port: u16, mask: u32): str {\n" ++
         "    if flag {\n" ++
         "        let nested_banner = f\"\n" ++
         "            ╭─ Wire {{v1.0}} ────────────────╮\n" ++
@@ -89,7 +89,7 @@ const FMT_SEED_ITEMS = [_][]const u8{
         "          indented line two\n" ++
         "        \";\n" ++
         "}\n",
-    "pub fn inline_if_and_braced_normalization(level: i32, compact: bool) -> i32 {\n" ++
+    "pub fn inline_if_and_braced_normalization(level: i32, compact: bool): i32 {\n" ++
         "    let pad = if compact => 8_i32 else 16_i32;\n" ++
         "    let normalized = if compact { 1_i32 } else { 2_i32 };\n" ++
         "    let tier = if level > 90 => 3_i32\n" ++
@@ -97,24 +97,24 @@ const FMT_SEED_ITEMS = [_][]const u8{
         "        else 1_i32;\n" ++
         "    return pad + normalized + tier;\n" ++
         "}\n",
-    "pub fn compute_pipeline(val: i32, flag: bool) -> i32 {\n" ++
+    "pub fn compute_pipeline(val: i32, flag: bool): i32 {\n" ++
         "    ;\n" ++
         "    let neg = - -val;\n" ++
         "    let inv = not flag;\n" ++
         "    let comp = ~0xFF_i32;\n" ++
         "    let grid = [ 1, 20, 300, 4, 50, 600, 7, 80, 900, 10 ];\n" ++
         "    let tail = grid[..$-2];\n" ++
-        "    let piped = val |> step_one() |> step_two();\n" ++
+        "    let piped = step_two(step_one(val));\n" ++
         "    let chained = tail.iter().count_all() + comp;\n" ++
         "    if (rem := piped) > 0 { while (neg < rem) { break; }; };\n" ++
         "    with context.allocator = &mut scratch { _ = opt_v orelse 0; }\n" ++
-        "    return fsm: match (piped) { 0 => continue :fsm 1, 1 => chained, _ => neg, };\n" ++
+        "    return ^fsm match (piped) { 0 => continue ^fsm 1, 1 => chained, _ => neg, };\n" ++
         "}\n",
-    "test \"formatter prose test\" (raw: &[u8]) -> unit { _ = raw.len(); }\n",
-    "bench \"formatter bench\" (bencher: &mut Bencher) -> unit { _ = bencher; }\n",
+    "test \"formatter prose test\" (raw: &[u8]) { _ = raw.len(); }\n",
+    "bench \"formatter bench\" (bencher: &mut Bencher) { _ = bencher; }\n",
     "// corex fmt: off\nconst   RAW_UNTOUCHED:   i32  =   777;\n// corex fmt: on\n",
     "@fmt_off\nconst   ATTR_UNTOUCHED:  i32  =   888;\n",
-    "const unfixed_const: i32 = 42\nstruct bad_struct { FieldOne: i32 }\nfn BadFunc( ArgVal: i32 ) -> i32 { return ArgVal }\n",
+    "const unfixed_const: i32 = 42\nstruct bad_struct { FieldOne: i32 }\nfn BadFunc( ArgVal: i32 ): i32 { return ArgVal }\n",
 };
 
 /// Comment snippets injected at valid positions between seed items.
@@ -124,13 +124,13 @@ const RANDOM_COMMENT_SNIPPETS = [_][]const u8{
     "// standalone line comment snippet:\n",
     "///| commented-out item docstring snippet\n",
     "///# commented-out module docstring snippet\n",
-    "pub fn empty_holder(\n    // comment in params:\n) {\n    // comment in empty body.\n}\n",
+    "pub fn empty_holder(\n    // comment in params:\n) {\n    // comment in empty body:\n}\n",
 };
 
 /// Function body variants for `CompilerDb` incremental firewall fuzzing.
 const QUERY_BODY_VARIANTS = [_][]const u8{
     "    let step = input_val + 1;\n    return step;\n",
-    "    // Comment-only change inside body\n    let step = input_val + 1;\n\n    return step;\n",
+    "    // Comment-only change inside body:\n    let step = input_val + 1;\n\n    return step;\n",
     "    let step = (input_val * 3) + 42;\n    return step - 7;\n",
     "    let first = input_val + 10;\n    let second = first * 2;\n\n\n\n    return second;\n",
     "    return match input_val { 0 => 100, _ => input_val };\n",
@@ -204,7 +204,7 @@ fn buildMultiItemModule(
         var header_buf: [128]u8 = undefined;
         const header_slice = try std.fmt.bufPrint(
             &header_buf,
-            "{s}{d}(input_val: i32) -> i32 {{\n",
+            "{s}{d}(input_val: i32): i32 {{\n",
             .{ QUERY_SIG_VARIANTS[sig_choices[fn_idx]], fn_idx },
         );
         try builder.appendSlice(allocator, header_slice);

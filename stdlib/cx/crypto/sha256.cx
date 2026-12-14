@@ -1,0 +1,448 @@
+/# FIPS 180-4 SHA-256, HMAC-SHA256, and HKDF-SHA256 (`cx.crypto.sha256`)
+/#
+/# Implements streaming FIPS 180-4 SHA-256 hashing with `Simd[u32, 4]` message-schedule acceleration,
+/# RFC 2104 HMAC-SHA256 authentication, and RFC 5869 HKDF-SHA256 key derivation (`STD-03` §2.1.1).
+
+use core/simd.{
+    Simd,
+    add_u32x4,
+    rotr_u32x4,
+    shr_u32x4,
+    xor_u32x4,
+};
+
+use ../crypto.{CryptoError, zeroize};
+
+// ---------------------------------------- TYPES ----------------------------------------
+/| Streaming FIPS 180-4 SHA-256 digest state (`108 B`).
+@repr(C)
+pub struct Hasher {
+    /| 256-bit running compression state.
+    state: [u32; 8],
+    /| Partial 64-byte input block buffer.
+    buf: [u8; 64],
+    /| Total input byte count processed across `update` calls.
+    total_bytes: u64,
+    /| Number of buffered bytes in `buf` (`0..63`).
+    buf_len: u8,
+    /| Alignment padding (`[0; 7]`).
+    _pad: [u8; 7],
+}
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| SHA-256 digest byte length (`32`).
+pub const OUT_LEN: usize = 32;
+/| SHA-256 compression and HMAC block byte length (`64`).
+pub const BLOCK_LEN: usize = 64;
+
+/| FIPS 180-4 SHA-256 initial hash words (`H^(0)`).
+const H256_INIT: [u32; 8] = [
+    0x6A09_E667_u32,
+    0xBB67_AE85_u32,
+    0x3C6E_F372_u32,
+    0xA54F_F53A_u32,
+    0x510E_527F_u32,
+    0x9B05_688C_u32,
+    0x1F83_D9AB_u32,
+    0x5BE0_CD19_u32,
+];
+
+/| FIPS 180-4 SHA-256 64-round cubic-root constants (`256 B` `.rodata`).
+const ROUND_K256: [u32; 64] = [
+    0x428A_2F98_u32, 0x7137_4491_u32, 0xB5C0_FBCF_u32, 0xE9B5_DBA5_u32, 0x3956_C25B_u32,
+    0x59F1_11F1_u32, 0x923F_82A4_u32, 0xAB1C_5ED5_u32, 0xD807_AA98_u32, 0x1283_5B01_u32,
+    0x2431_85BE_u32, 0x550C_7DC3_u32, 0x72BE_5D74_u32, 0x80DE_B1FE_u32, 0x9BDC_06A7_u32,
+    0xC19B_F174_u32, 0xE49B_69C1_u32, 0xEFBE_4786_u32, 0x0FC1_9DC6_u32, 0x240C_A1CC_u32,
+    0x2DE9_2C6F_u32, 0x4A74_84AA_u32, 0x5CB0_A9DC_u32, 0x76F9_88DA_u32, 0x983E_5152_u32,
+    0xA831_C66D_u32, 0xB003_27C8_u32, 0xBF59_7FC7_u32, 0xC6E0_0BF3_u32, 0xD5A7_9147_u32,
+    0x06CA_6351_u32, 0x1429_2967_u32, 0x27B7_0A85_u32, 0x2E1B_2138_u32, 0x4D2C_6DFC_u32,
+    0x5338_0D13_u32, 0x650A_7354_u32, 0x766A_0ABB_u32, 0x81C2_C92E_u32, 0x9272_2C85_u32,
+    0xA2BF_E8A1_u32, 0xA81A_664B_u32, 0xC24B_8B70_u32, 0xC76C_51A3_u32, 0xD192_E819_u32,
+    0xD699_0624_u32, 0xF40E_3585_u32, 0x106A_A070_u32, 0x19A4_C116_u32, 0x1E37_6C08_u32,
+    0x2748_774C_u32, 0x34B0_BCB5_u32, 0x391C_0CB3_u32, 0x4ED8_AA4A_u32, 0x5B9C_CA4F_u32,
+    0x682E_6FF3_u32, 0x748F_82EE_u32, 0x78A5_636F_u32, 0x84C8_7814_u32, 0x8CC7_0208_u32,
+    0x90BE_FFFA_u32, 0xA450_6CEB_u32, 0xBEF9_A3F7_u32, 0xC671_78F2_u32,
+];
+
+// -------------------------------------- INTERNALS --------------------------------------
+/| Rotates 32-bit unsigned `word` right by `bits`.
+fn rotr32(word: u32, bits: u32, /): u32 {
+    (word >> (bits & 31_u32)) | (word << ((32_u32 -% bits) & 31_u32))
+}
+
+/| Vectorized `Simd[u32, 4]` SHA-256 `sigma0(x) = ROTR^7(x) ^ ROTR^18(x) ^ SHR^3(x)`.
+fn sigma0_v4(vec_x: Simd[u32, 4], /): Simd[u32, 4] {
+    xor_u32x4(
+        xor_u32x4(rotr_u32x4(vec_x, 7_u32), rotr_u32x4(vec_x, 18_u32)),
+        shr_u32x4(vec_x, 3_u32),
+    )
+}
+
+/| Vectorized `Simd[u32, 4]` SHA-256 `sigma1(x) = ROTR^17(x) ^ ROTR^19(x) ^ SHR^10(x)`.
+fn sigma1_v4(vec_x: Simd[u32, 4], /): Simd[u32, 4] {
+    xor_u32x4(
+        xor_u32x4(rotr_u32x4(vec_x, 17_u32), rotr_u32x4(vec_x, 19_u32)),
+        shr_u32x4(vec_x, 10_u32),
+    )
+}
+
+/| Compresses one 64-byte big-endian block into `state` using `Simd[u32, 4]` schedule expansion.
+fn compress_block(state: &mut [u32; 8], block: &[u8; 64], /) {
+    var sched: [u32; 64] = [0; 64];
+    var i: usize = 0;
+    while i < 16 {
+        let b0: usize = i *% 4;
+        let b1: usize = b0 +% 1;
+        let b2: usize = b0 +% 2;
+        let b3: usize = b0 +% 3;
+        if b0 < 64 and b1 < 64 and b2 < 64 and b3 < 64 {
+            sched[i] = @from_be_bytes[u32]([block[b0], block[b1], block[b2], block[b3]]);
+        }
+        i +%= 1;
+    }
+
+    var base: usize = 16;
+    while base <= 60 {
+        let i_m16: usize = base -% 16;
+        let i_m15: usize = base -% 15;
+        let i_m14: usize = base -% 14;
+        let i_m13: usize = base -% 13;
+        let i_m12: usize = base -% 12;
+        let i_m7: usize = base -% 7;
+        let i_m6: usize = base -% 6;
+        let i_m5: usize = base -% 5;
+        let i_m4: usize = base -% 4;
+        let i_m2: usize = base -% 2;
+        let i_m1: usize = base -% 1;
+        if i_m16 < 64
+            and i_m15 < 64
+            and i_m14 < 64
+            and i_m13 < 64
+            and i_m12 < 64
+            and i_m7 < 64
+            and i_m6 < 64
+            and i_m5 < 64
+            and i_m4 < 64
+            and i_m2 < 64
+            and i_m1 < 64 {
+            let w_m16: Simd[u32, 4] = [sched[i_m16], sched[i_m15], sched[i_m14], sched[i_m13]];
+            let w_m15: Simd[u32, 4] = [sched[i_m15], sched[i_m14], sched[i_m13], sched[i_m12]];
+            let w_m7: Simd[u32, 4] = [sched[i_m7], sched[i_m6], sched[i_m5], sched[i_m4]];
+            let partial: Simd[u32, 4] = add_u32x4(add_u32x4(w_m16, sigma0_v4(w_m15)), w_m7);
+            let s1_lo: Simd[u32, 4] = sigma1_v4([sched[i_m2], sched[i_m1], 0_u32, 0_u32]);
+            let word0: u32 = partial[0] +% s1_lo[0];
+            let word1: u32 = partial[1] +% s1_lo[1];
+            if base < 64 {
+                sched[base] = word0;
+            }
+            let p1: usize = base +% 1;
+            if p1 < 64 {
+                sched[p1] = word1;
+            }
+            let s1_hi: Simd[u32, 4] = sigma1_v4([word0, word1, 0_u32, 0_u32]);
+            let p2: usize = base +% 2;
+            if p2 < 64 {
+                sched[p2] = partial[2] +% s1_hi[0];
+            }
+            let p3: usize = base +% 3;
+            if p3 < 64 {
+                sched[p3] = partial[3] +% s1_hi[1];
+            }
+        }
+        base +%= 4;
+    }
+
+    var reg_a: u32 = state[0];
+    var reg_b: u32 = state[1];
+    var reg_c: u32 = state[2];
+    var reg_d: u32 = state[3];
+    var reg_e: u32 = state[4];
+    var reg_f: u32 = state[5];
+    var reg_g: u32 = state[6];
+    var reg_h: u32 = state[7];
+
+    var round_i: usize = 0;
+    while round_i < 64 {
+        let big_s1: u32 = rotr32(reg_e, 6_u32) ^ rotr32(reg_e, 11_u32) ^ rotr32(reg_e, 25_u32);
+        let ch_val: u32 = (reg_e & reg_f) ^ ((~reg_e) & reg_g);
+        let temp1: u32 = reg_h +% big_s1 +% ch_val +% ROUND_K256[round_i] +% sched[round_i];
+        let big_s0: u32 = rotr32(reg_a, 2_u32) ^ rotr32(reg_a, 13_u32) ^ rotr32(reg_a, 22_u32);
+        let maj_val: u32 = (reg_a & reg_b) ^ (reg_a & reg_c) ^ (reg_b & reg_c);
+        let temp2: u32 = big_s0 +% maj_val;
+
+        reg_h = reg_g;
+        reg_g = reg_f;
+        reg_f = reg_e;
+        reg_e = reg_d +% temp1;
+        reg_d = reg_c;
+        reg_c = reg_b;
+        reg_b = reg_a;
+        reg_a = temp1 +% temp2;
+        round_i +%= 1;
+    }
+
+    state[0] +%= reg_a;
+    state[1] +%= reg_b;
+    state[2] +%= reg_c;
+    state[3] +%= reg_d;
+    state[4] +%= reg_e;
+    state[5] +%= reg_f;
+    state[6] +%= reg_g;
+    state[7] +%= reg_h;
+}
+
+// ------------------------------------- PUBLIC API --------------------------------------
+impl Hasher {
+    /| Constructs a fresh SHA-256 `Hasher`.
+    @no_alloc @no_panic @no_block
+    pub fn new(): Self {
+        Self {
+            state: H256_INIT,
+            buf: [0; 64],
+            total_bytes: 0,
+            buf_len: 0,
+            _pad: [0; 7],
+        }
+    }
+
+    /| Resets `self` to the initial FIPS 180-4 SHA-256 state.
+    @no_alloc @no_panic @no_block
+    pub fn reset(&mut self) {
+        self.state = H256_INIT;
+        self.total_bytes = 0;
+        self.buf_len = 0;
+    }
+
+    /| Feeds arbitrary byte slice `data` into the SHA-256 state.
+    @no_alloc @no_panic @no_block
+    pub fn update(&mut self, data: &[u8], /) {
+        if data.is_empty() {
+            return;
+        }
+        self.total_bytes +%= (data.len() as u64);
+        var offset: usize = 0;
+        let cur_len = self.buf_len as usize;
+
+        if cur_len > 0 and cur_len < 64 {
+            let want: usize = 64 -% cur_len;
+            if data.len() < want {
+                var i: usize = 0;
+                while i < data.len() {
+                    let dst_idx: usize = cur_len +% i;
+                    if dst_idx < 64 {
+                        self.buf[dst_idx] = data[i];
+                    }
+                    i +%= 1;
+                }
+                self.buf_len = (cur_len +% data.len()) as u8;
+                return;
+            }
+            var j: usize = 0;
+            while j < want {
+                let dst_idx: usize = cur_len +% j;
+                if dst_idx < 64 and j < data.len() {
+                    self.buf[dst_idx] = data[j];
+                }
+                j +%= 1;
+            }
+            compress_block(&mut self.state, &self.buf);
+            self.buf_len = 0;
+            offset = want;
+        }
+
+        while offset <= data.len() and data.len() -% offset >= 64 {
+            var blk: [u8; 64] = [0; 64];
+            var k: usize = 0;
+            while k < 64 {
+                let src_idx: usize = offset +% k;
+                if src_idx < data.len() {
+                    blk[k] = data[src_idx];
+                }
+                k +%= 1;
+            }
+            compress_block(&mut self.state, &blk);
+            offset +%= 64;
+        }
+
+        let rem: usize = if data.len() >= offset => data.len() -% offset else 0_usize;
+        var t_i: usize = 0;
+        while t_i < rem and t_i < 64 {
+            let src_idx: usize = offset +% t_i;
+            if src_idx < data.len() {
+                self.buf[t_i] = data[src_idx];
+            }
+            t_i +%= 1;
+        }
+        self.buf_len = rem as u8;
+    }
+
+    /| Finalizes and returns the 32-byte big-endian SHA-256 digest without mutating `self`.
+    @no_alloc @no_panic @no_block
+    pub fn finalize(&self): [u8; 32] {
+        var cur_state: [u32; 8] = self.state;
+        var pad_blk: [u8; 64] = [0; 64];
+        let rem_len: usize = if (self.buf_len as usize) < 64 => self.buf_len as usize else 0_usize;
+        var i: usize = 0;
+        while i < rem_len and i < 64 {
+            pad_blk[i] = self.buf[i];
+            i +%= 1;
+        }
+        if rem_len < 64 {
+            pad_blk[rem_len] = 0x80_u8;
+        }
+
+        if rem_len >= 56 {
+            compress_block(&mut cur_state, &pad_blk);
+            pad_blk = [0; 64];
+        }
+        let total_bits_be: [u8; 8] = @to_be_bytes(self.total_bytes << 3_u64);
+        var b_i: usize = 0;
+        while b_i < 8 {
+            let dst_idx: usize = 56 +% b_i;
+            if dst_idx < 64 {
+                pad_blk[dst_idx] = total_bits_be[b_i];
+            }
+            b_i +%= 1;
+        }
+        compress_block(&mut cur_state, &pad_blk);
+
+        var out: [u8; 32] = [0; 32];
+        var w_i: usize = 0;
+        while w_i < 8 {
+            let word_be: [u8; 4] = @to_be_bytes(cur_state[w_i]);
+            let b0: usize = w_i *% 4;
+            let b1: usize = b0 +% 1;
+            let b2: usize = b0 +% 2;
+            let b3: usize = b0 +% 3;
+            if b0 < 32 and b1 < 32 and b2 < 32 and b3 < 32 {
+                out[b0] = word_be[0];
+                out[b1] = word_be[1];
+                out[b2] = word_be[2];
+                out[b3] = word_be[3];
+            }
+            w_i +%= 1;
+        }
+        out
+    }
+}
+
+/| Computes the one-shot 32-byte SHA-256 digest of `data`.
+@no_alloc @no_panic @no_block
+pub fn hash(data: &[u8], /): [u8; 32] {
+    var hasher = Hasher.new();
+    hasher.update(data);
+    hasher.finalize()
+}
+
+/| Computes RFC 2104 `HMAC-SHA256(key, data)` and zeroizes intermediate key pads.
+@no_alloc @no_panic @no_block
+pub fn hmac(key: &[u8], data: &[u8], /): [u8; 32] {
+    var key_block: [u8; 64] = [0; 64];
+    if key.len() > 64 {
+        let hashed_key: [u8; 32] = hash(key);
+        var k_i: usize = 0;
+        while k_i < 32 {
+            key_block[k_i] = hashed_key[k_i];
+            k_i +%= 1;
+        }
+    } else {
+        var k_i: usize = 0;
+        while k_i < key.len() and k_i < 64 {
+            key_block[k_i] = key[k_i];
+            k_i +%= 1;
+        }
+    }
+
+    var ipad: [u8; 64] = [0; 64];
+    var opad: [u8; 64] = [0; 64];
+    var p_i: usize = 0;
+    while p_i < 64 {
+        ipad[p_i] = key_block[p_i] ^ 0x36_u8;
+        opad[p_i] = key_block[p_i] ^ 0x5C_u8;
+        p_i +%= 1;
+    }
+
+    var inner = Hasher.new();
+    inner.update(&ipad);
+    inner.update(data);
+    var inner_digest: [u8; 32] = inner.finalize();
+
+    var outer = Hasher.new();
+    outer.update(&opad);
+    outer.update(&inner_digest);
+    let mac: [u8; 32] = outer.finalize();
+
+    zeroize(&mut key_block);
+    zeroize(&mut ipad);
+    zeroize(&mut opad);
+    zeroize(&mut inner_digest);
+    mac
+}
+
+/| Executes RFC 5869 §2.2 `HKDF-Extract(salt, ikm)` using HMAC-SHA256.
+@no_alloc @no_panic @no_block
+pub fn hkdf_extract(salt: &[u8], ikm: &[u8], /): [u8; 32] {
+    if salt.is_empty() {
+        let zero_salt: [u8; 32] = [0; 32];
+        return hmac(&zero_salt, ikm);
+    }
+    hmac(salt, ikm)
+}
+
+/| Executes RFC 5869 §2.3 `HKDF-Expand(prk, info, out)`, rejecting `out.len() > 255 * 32`.
+@no_alloc @no_panic @no_block
+pub fn hkdf_expand(prk: &[u8; 32], info: &[u8], out: &mut [u8], /): unit!CryptoError {
+    if out.len() > 8_160 {
+        return .Err(.OutputTooLong);
+    }
+    if out.is_empty() {
+        return .Ok(());
+    }
+    var ipad: [u8; 64] = [0x36_u8; 64];
+    var opad: [u8; 64] = [0x5C_u8; 64];
+    var k_i: usize = 0;
+    while k_i < 32 {
+        ipad[k_i] ^= prk[k_i];
+        opad[k_i] ^= prk[k_i];
+        k_i +%= 1;
+    }
+
+    var prev_t: [u8; 32] = [0; 32];
+    var written: usize = 0;
+    var block_idx: u8 = 1;
+    while written < out.len() {
+        var inner = Hasher.new();
+        inner.update(&ipad);
+        if block_idx > 1_u8 {
+            inner.update(&prev_t);
+        }
+        inner.update(info);
+        inner.update(&[block_idx]);
+        var inner_hash: [u8; 32] = inner.finalize();
+
+        var outer = Hasher.new();
+        outer.update(&opad);
+        outer.update(&inner_hash);
+        prev_t = outer.finalize();
+        zeroize(&mut inner_hash);
+
+        let rem: usize = out.len() -% written;
+        let take: usize = if rem > 32 => 32 else rem;
+        var c_i: usize = 0;
+        while c_i < take and c_i < 32 {
+            let dst_idx: usize = written +% c_i;
+            if dst_idx < out.len() {
+                out[dst_idx] = prev_t[c_i];
+            }
+            c_i +%= 1;
+        }
+        written +%= take;
+        if written < out.len() {
+            block_idx +%= 1_u8;
+        }
+    }
+    zeroize(&mut ipad);
+    zeroize(&mut opad);
+    zeroize(&mut prev_t);
+    .Ok(())
+}

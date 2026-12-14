@@ -158,7 +158,7 @@ const LN_POLY_LG7: f64 = 0.14798198605116586;
 // -------------------------------------- INTERNALS --------------------------------------
 // ------------ Double-Double Error-Free Primitives -------------
 /| Knuth error-free addition `x + y = (sum_hi, sum_lo)`.
-fn two_sum_f64(x: f64, y: f64, /) -> (f64, f64) {
+fn two_sum_f64(x: f64, y: f64, /): (f64, f64) {
     let sum_hi: f64 = x + y;
     let virt_y: f64 = sum_hi - x;
     let sum_lo: f64 = (x - (sum_hi - virt_y)) + (y - virt_y);
@@ -166,7 +166,7 @@ fn two_sum_f64(x: f64, y: f64, /) -> (f64, f64) {
 }
 
 /| Veltkamp 27-bit split error-free multiplication `x * y = (prod_hi, prod_lo)` on scaled finite inputs.
-fn two_prod_f64(x: f64, y: f64, /) -> (f64, f64) {
+fn two_prod_f64(x: f64, y: f64, /): (f64, f64) {
     let cx_val: f64 = VELTKAMP_SPLIT * x;
     let x_hi: f64 = cx_val - (cx_val - x);
     let x_lo: f64 = x - x_hi;
@@ -179,7 +179,7 @@ fn two_prod_f64(x: f64, y: f64, /) -> (f64, f64) {
 }
 
 /| Double-double division `(num_hi + num_lo) / (den_hi + den_lo)` accurate to `~105` bits.
-fn dd_div_f64(num_hi: f64, num_lo: f64, den_hi: f64, den_lo: f64, /) -> (f64, f64) {
+fn dd_div_f64(num_hi: f64, num_lo: f64, den_hi: f64, den_lo: f64, /): (f64, f64) {
     let quo_hi: f64 = num_hi / den_hi;
     let (prod_hi, prod_lo) = two_prod_f64(quo_hi, den_hi);
     let rem: f64 = ((num_hi - prod_hi) - prod_lo) + (num_lo - quo_hi * den_lo);
@@ -188,7 +188,7 @@ fn dd_div_f64(num_hi: f64, num_lo: f64, den_hi: f64, den_lo: f64, /) -> (f64, f6
 }
 
 /| Double-double principal square root `sqrt(val_hi + val_lo)` accurate to `~105` bits.
-fn dd_sqrt_f64(val_hi: f64, val_lo: f64, /) -> (f64, f64) {
+fn dd_sqrt_f64(val_hi: f64, val_lo: f64, /): (f64, f64) {
     if val_hi <= 0.0 {
         return (0.0, 0.0);
     }
@@ -200,7 +200,7 @@ fn dd_sqrt_f64(val_hi: f64, val_lo: f64, /) -> (f64, f64) {
 }
 
 /| Boldo–Melquiond round-to-odd sticky adjustment of `hi` given exact remainder `lo`.
-fn round_to_odd_f64(hi: f64, lo: f64, /) -> f64 {
+fn round_to_odd_f64(hi: f64, lo: f64, /): f64 {
     if lo == 0.0 {
         return hi;
     }
@@ -217,7 +217,7 @@ fn round_to_odd_f64(hi: f64, lo: f64, /) -> f64 {
 }
 
 /| Exact single-rounded scaling `(u_hi + v_hi + v_lo) * 2^scale_exp` across normal and subnormal `f64` ranges.
-fn scale_triple_to_f64(u_hi: f64, v_hi: f64, v_lo: f64, scale_exp: i32, /) -> f64 {
+fn scale_triple_to_f64(u_hi: f64, v_hi: f64, v_lo: f64, scale_exp: i32, /): f64 {
     let v_odd: f64 = round_to_odd_f64(v_hi, v_lo);
     let (comb_hi, comb_lo) = two_sum_f64(u_hi, v_odd);
     if comb_hi == 0.0 {
@@ -277,7 +277,7 @@ fn scale_triple_to_f64(u_hi: f64, v_hi: f64, v_lo: f64, scale_exp: i32, /) -> f6
 
 /| Converts an already-integral `f64` in `[-2_147_483_648.0, +2_147_483_647.0]` to `i32` via pure bit extraction (`@no_panic`).
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-fn exact_f64_to_i32(int_val: f64, /) -> i32 {
+fn exact_f64_to_i32(int_val: f64, /): i32 {
     let bits: u64 = @bit_cast[u64](int_val);
     let biased_exp = ((bits >> 52_u64) & 0x7FF_u64) as i32;
     if biased_exp < 1023 {
@@ -295,53 +295,53 @@ fn exact_f64_to_i32(int_val: f64, /) -> i32 {
 
 // ----------------- IEEE-754 f64 & f32 Kernels -----------------
 /| Returns `true` iff `x` is `NaN` (`f64`).
-fn is_nan_f64(x: f64, /) -> bool =
+fn is_nan_f64(x: f64, /): bool =>
     (@bit_cast[u64](x) & 0x7FFF_FFFF_FFFF_FFFF_u64) > 0x7FF0_0000_0000_0000_u64;
 
 /| Returns `true` iff `x` is `NaN` (`f32`).
-fn is_nan_f32(x: f32, /) -> bool = (@bit_cast[u32](x) & 0x7FFF_FFFF_u32) > 0x7F80_0000_u32;
+fn is_nan_f32(x: f32, /): bool => (@bit_cast[u32](x) & 0x7FFF_FFFF_u32) > 0x7F80_0000_u32;
 
 /| Returns `true` iff `x` is finite (`f64`).
-fn is_finite_f64(x: f64, /) -> bool =
+fn is_finite_f64(x: f64, /): bool =>
     (@bit_cast[u64](x) & 0x7FF0_0000_0000_0000_u64) != 0x7FF0_0000_0000_0000_u64;
 
 /| Returns `true` iff `x` is finite (`f32`).
-fn is_finite_f32(x: f32, /) -> bool = (@bit_cast[u32](x) & 0x7F80_0000_u32) != 0x7F80_0000_u32;
+fn is_finite_f32(x: f32, /): bool => (@bit_cast[u32](x) & 0x7F80_0000_u32) != 0x7F80_0000_u32;
 
 /| Returns `true` iff `x` is a non-zero subnormal (`f64`).
-fn is_subnormal_f64(x: f64, /) -> bool {
+fn is_subnormal_f64(x: f64, /): bool {
     let abs_bits: u64 = @bit_cast[u64](x) & 0x7FFF_FFFF_FFFF_FFFF_u64;
     abs_bits != 0_u64 and (abs_bits >> 52_u64) == 0_u64
 }
 
 /| Returns `true` iff `x` is a non-zero subnormal (`f32`).
-fn is_subnormal_f32(x: f32, /) -> bool {
+fn is_subnormal_f32(x: f32, /): bool {
     let abs_bits: u32 = @bit_cast[u32](x) & 0x7FFF_FFFF_u32;
     abs_bits != 0_u32 and (abs_bits >> 23_u32) == 0_u32
 }
 
 /| Clears the IEEE-754 sign bit of `x` (`abs_f64(-0.0) == +0.0`).
-fn abs_f64(x: f64, /) -> f64 = @bit_cast[f64](@bit_cast[u64](x) & 0x7FFF_FFFF_FFFF_FFFF_u64);
+fn abs_f64(x: f64, /): f64 => @bit_cast[f64](@bit_cast[u64](x) & 0x7FFF_FFFF_FFFF_FFFF_u64);
 
 /| Clears the IEEE-754 sign bit of `x` (`abs_f32(-0.0) == +0.0`).
-fn abs_f32(x: f32, /) -> f32 = @bit_cast[f32](@bit_cast[u32](x) & 0x7FFF_FFFF_u32);
+fn abs_f32(x: f32, /): f32 => @bit_cast[f32](@bit_cast[u32](x) & 0x7FFF_FFFF_u32);
 
 /| Copies the IEEE-754 sign bit of `sgn` onto `mag` (`f64`).
-fn copysign_f64(mag: f64, sgn: f64, /) -> f64 {
+fn copysign_f64(mag: f64, sgn: f64, /): f64 {
     let mag_bits: u64 = @bit_cast[u64](mag) & 0x7FFF_FFFF_FFFF_FFFF_u64;
     let sgn_bit: u64 = @bit_cast[u64](sgn) & 0x8000_0000_0000_0000_u64;
     @bit_cast[f64](mag_bits | sgn_bit)
 }
 
 /| Copies the IEEE-754 sign bit of `sgn` onto `mag` (`f32`).
-fn copysign_f32(mag: f32, sgn: f32, /) -> f32 {
+fn copysign_f32(mag: f32, sgn: f32, /): f32 {
     let mag_bits: u32 = @bit_cast[u32](mag) & 0x7FFF_FFFF_u32;
     let sgn_bit: u32 = @bit_cast[u32](sgn) & 0x8000_0000_u32;
     @bit_cast[f32](mag_bits | sgn_bit)
 }
 
 /| Least representable `f64` strictly greater than `x` (`next_up_f64(-0.0) == +MIN_SUBNORMAL`).
-fn next_up_f64(x: f64, /) -> f64 {
+fn next_up_f64(x: f64, /): f64 {
     let pos_inf: f64 = @bit_cast[f64](0x7FF0_0000_0000_0000_u64);
     if is_nan_f64(x) or x == pos_inf {
         return x;
@@ -355,7 +355,7 @@ fn next_up_f64(x: f64, /) -> f64 {
 }
 
 /| Least representable `f32` strictly greater than `x` (`next_up_f32(-0.0_f32) == +MIN_SUBNORMAL`).
-fn next_up_f32(x: f32, /) -> f32 {
+fn next_up_f32(x: f32, /): f32 {
     let pos_inf: f32 = @bit_cast[f32](0x7F80_0000_u32);
     if is_nan_f32(x) or x == pos_inf {
         return x;
@@ -369,14 +369,14 @@ fn next_up_f32(x: f32, /) -> f32 {
 }
 
 /| Greatest representable `f64` strictly less than `x` (`next_down_f64(+0.0) == -MIN_SUBNORMAL`).
-fn next_down_f64(x: f64, /) -> f64 = -next_up_f64(-x);
+fn next_down_f64(x: f64, /): f64 => -next_up_f64(-x);
 
 /| Greatest representable `f32` strictly less than `x` (`next_down_f32(+0.0_f32) == -MIN_SUBNORMAL`).
-fn next_down_f32(x: f32, /) -> f32 = -next_up_f32(-x);
+fn next_down_f32(x: f32, /): f32 => -next_up_f32(-x);
 
 /| Returns `1` unit in the last place at `x`'s `f64` binade (`NaN` for `NaN` or `+-Inf`).
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-fn ulp_f64(x: f64, /) -> f64 {
+fn ulp_f64(x: f64, /): f64 {
     let abs_bits: u64 = @bit_cast[u64](x) & 0x7FFF_FFFF_FFFF_FFFF_u64;
     let biased_exp: u64 = abs_bits >> 52_u64;
     if biased_exp == 0x7FF_u64 {
@@ -390,7 +390,7 @@ fn ulp_f64(x: f64, /) -> f64 {
 
 /| Returns `1` unit in the last place at `x`'s `f32` binade (`NaN` for `NaN` or `+-Inf`).
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-fn ulp_f32(x: f32, /) -> f32 {
+fn ulp_f32(x: f32, /): f32 {
     let abs_bits: u32 = @bit_cast[u32](x) & 0x7FFF_FFFF_u32;
     let biased_exp: u32 = abs_bits >> 23_u32;
     if biased_exp == 0xFF_u32 {
@@ -403,7 +403,7 @@ fn ulp_f32(x: f32, /) -> f32 {
 }
 
 /| Branchless IEEE-754 `totalOrder` on `f64` (`-NaN < -Inf < -0.0 < +0.0 < +Inf < +NaN`).
-fn total_cmp_f64(lhs: f64, rhs: f64, /) -> Ordering {
+fn total_cmp_f64(lhs: f64, rhs: f64, /): Ordering {
     let lhs_bits: u64 = @bit_cast[u64](lhs);
     let rhs_bits: u64 = @bit_cast[u64](rhs);
     let lhs_mask: u64 = if (lhs_bits >> 63_u64) != 0_u64 => 0x7FFF_FFFF_FFFF_FFFF_u64 else 0_u64;
@@ -419,7 +419,7 @@ fn total_cmp_f64(lhs: f64, rhs: f64, /) -> Ordering {
 }
 
 /| Branchless IEEE-754 `totalOrder` on `f32` (`-NaN < -Inf < -0.0 < +0.0 < +Inf < +NaN`).
-fn total_cmp_f32(lhs: f32, rhs: f32, /) -> Ordering {
+fn total_cmp_f32(lhs: f32, rhs: f32, /): Ordering {
     let lhs_bits: u32 = @bit_cast[u32](lhs);
     let rhs_bits: u32 = @bit_cast[u32](rhs);
     let lhs_mask: u32 = if (lhs_bits >> 31_u32) != 0_u32 => 0x7FFF_FFFF_u32 else 0_u32;
@@ -436,7 +436,7 @@ fn total_cmp_f32(lhs: f32, rhs: f32, /) -> Ordering {
 
 /| Rounds `f64` toward `0.0` preserving `-0.0` (`trunc_f64(-0.9) == -0.0`, `0.0000 ULP`).
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-fn trunc_f64(x: f64, /) -> f64 {
+fn trunc_f64(x: f64, /): f64 {
     let bits: u64 = @bit_cast[u64](x);
     let unbiased_exp: i32 = (((bits >> 52_u64) & 0x7FF_u64) as i32) -% 1023;
     if unbiased_exp < 0 {
@@ -452,7 +452,7 @@ fn trunc_f64(x: f64, /) -> f64 {
 
 /| Rounds `f32` toward `0.0` preserving `-0.0` (`0.0000 ULP`).
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-fn trunc_f32(x: f32, /) -> f32 {
+fn trunc_f32(x: f32, /): f32 {
     let bits: u32 = @bit_cast[u32](x);
     let unbiased_exp: i32 = (((bits >> 23_u32) & 0xFF_u32) as i32) -% 127;
     if unbiased_exp < 0 {
@@ -467,7 +467,7 @@ fn trunc_f32(x: f32, /) -> f32 {
 }
 
 /| Rounds `f64` toward `-Infinity` preserving `-0.0` (`0.0000 ULP`).
-fn floor_f64(x: f64, /) -> f64 {
+fn floor_f64(x: f64, /): f64 {
     if is_nan_f64(x) {
         return x;
     }
@@ -476,7 +476,7 @@ fn floor_f64(x: f64, /) -> f64 {
 }
 
 /| Rounds `f32` toward `-Infinity` preserving `-0.0` (`0.0000 ULP`).
-fn floor_f32(x: f32, /) -> f32 {
+fn floor_f32(x: f32, /): f32 {
     if is_nan_f32(x) {
         return x;
     }
@@ -485,7 +485,7 @@ fn floor_f32(x: f32, /) -> f32 {
 }
 
 /| Rounds `f64` toward `+Infinity` preserving `-0.0` (`ceil_f64(-0.5) == -0.0`, `0.0000 ULP`).
-fn ceil_f64(x: f64, /) -> f64 {
+fn ceil_f64(x: f64, /): f64 {
     if is_nan_f64(x) {
         return x;
     }
@@ -498,7 +498,7 @@ fn ceil_f64(x: f64, /) -> f64 {
 }
 
 /| Rounds `f32` toward `+Infinity` preserving `-0.0` (`0.0000 ULP`).
-fn ceil_f32(x: f32, /) -> f32 {
+fn ceil_f32(x: f32, /): f32 {
     if is_nan_f32(x) {
         return x;
     }
@@ -511,7 +511,7 @@ fn ceil_f32(x: f32, /) -> f32 {
 }
 
 /| IEEE-754 `f64` `roundToIntegralTiesToEven` preserving `-0.0` (`round_ties_even_f64(-0.5) == -0.0`).
-fn round_ties_even_f64(x: f64, /) -> f64 {
+fn round_ties_even_f64(x: f64, /): f64 {
     if is_nan_f64(x) {
         return x;
     }
@@ -523,7 +523,7 @@ fn round_ties_even_f64(x: f64, /) -> f64 {
 }
 
 /| IEEE-754 `f32` `roundToIntegralTiesToEven` preserving `-0.0` (`round_ties_even_f32(-0.5_f32) == -0.0_f32`).
-fn round_ties_even_f32(x: f32, /) -> f32 {
+fn round_ties_even_f32(x: f32, /): f32 {
     if is_nan_f32(x) {
         return x;
     }
@@ -535,7 +535,7 @@ fn round_ties_even_f32(x: f32, /) -> f32 {
 }
 
 /| Decomposes `f64` `x = frac * 2^exp` with `|frac| in [0.5, 1.0)`, normalizing subnormals.
-fn frexp_f64(x: f64, /) -> (f64, i32) {
+fn frexp_f64(x: f64, /): (f64, i32) {
     let bits: u64 = @bit_cast[u64](x);
     let abs_bits: u64 = bits & 0x7FFF_FFFF_FFFF_FFFF_u64;
     if abs_bits == 0_u64 or abs_bits >= 0x7FF0_0000_0000_0000_u64 {
@@ -554,7 +554,7 @@ fn frexp_f64(x: f64, /) -> (f64, i32) {
 }
 
 /| Decomposes `f32` `x = frac * 2^exp` with `|frac| in [0.5, 1.0)`, normalizing subnormals.
-fn frexp_f32(x: f32, /) -> (f32, i32) {
+fn frexp_f32(x: f32, /): (f32, i32) {
     let bits: u32 = @bit_cast[u32](x);
     let abs_bits: u32 = bits & 0x7FFF_FFFF_u32;
     if abs_bits == 0_u32 or abs_bits >= 0x7F80_0000_u32 {
@@ -574,7 +574,7 @@ fn frexp_f32(x: f32, /) -> (f32, i32) {
 
 /| Scales `f64` `x * 2^exp2` safely across `i32.MIN..=i32.MAX` (`[-2100, 2100]` clamped, gradual underflow).
 @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
-fn ldexp_f64(x: f64, exp2: i32, /) -> f64 {
+fn ldexp_f64(x: f64, exp2: i32, /): f64 {
     if x == 0.0 or is_nan_f64(x) or not is_finite_f64(x) {
         return x;
     }
@@ -584,18 +584,18 @@ fn ldexp_f64(x: f64, exp2: i32, /) -> f64 {
     var res: f64 = x;
     while rem_exp > 1023 {
         res *= SCALE_UP_1023;
-        rem_exp = rem_exp -% 1023;
+        rem_exp -%= 1023;
     }
     while rem_exp < -1022 {
         res *= SCALE_DN_1022;
-        rem_exp = rem_exp +% 1022;
+        rem_exp +%= 1022;
     }
     let biased_bits: u64 = (((rem_exp +% 1023) as u32) as u64 & 0x7FF_u64) << 52_u64;
     res * @bit_cast[f64](biased_bits)
 }
 
 /| Scales `f32` `x * 2^exp2` safely across `i32.MIN..=i32.MAX` (`[-280, 280]` clamped).
-fn ldexp_f32(x: f32, exp2: i32, /) -> f32 {
+fn ldexp_f32(x: f32, exp2: i32, /): f32 {
     if x == 0.0_f32 or is_nan_f32(x) or not is_finite_f32(x) {
         return x;
     }
@@ -606,7 +606,7 @@ fn ldexp_f32(x: f32, exp2: i32, /) -> f32 {
 }
 
 /| Exact single-rounded software `f64` `mul_add` (`0.0000 ULP` vs IEEE-754 across normals, subnormals & cancellation).
-fn mul_add_f64(x: f64, y: f64, z: f64, /) -> f64 {
+fn mul_add_f64(x: f64, y: f64, z: f64, /): f64 {
     if is_nan_f64(x) or is_nan_f64(y) or is_nan_f64(z) {
         return @bit_cast[f64](0x7FF8_0000_0000_0000_u64);
     }
@@ -656,7 +656,7 @@ fn mul_add_f64(x: f64, y: f64, z: f64, /) -> f64 {
 }
 
 /| Exact single-rounded `f32` `mul_add` via Boldo–Melquiond `f64` round-to-odd (`0.0000 ULP` across normals & subnormals).
-fn mul_add_f32(x: f32, y: f32, z: f32, /) -> f32 {
+fn mul_add_f32(x: f32, y: f32, z: f32, /): f32 {
     if is_nan_f32(x) or is_nan_f32(y) or is_nan_f32(z) {
         return @bit_cast[f32](0x7FC0_0000_u32);
     }
@@ -680,7 +680,7 @@ fn mul_add_f32(x: f32, y: f32, z: f32, /) -> f32 {
 
 /| Pure-software correctly-rounded IEEE-754 `f64` `sqrt` (`0.0000 ULP`, zero `libm`).
 @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
-fn sqrt_f64(x: f64, /) -> f64 {
+fn sqrt_f64(x: f64, /): f64 {
     if is_nan_f64(x) or x == 0.0 or x == @bit_cast[f64](0x7FF0_0000_0000_0000_u64) {
         return x;
     }
@@ -690,7 +690,7 @@ fn sqrt_f64(x: f64, /) -> f64 {
     var (mant, exp2) = frexp_f64(x);
     if (exp2 & 1) != 0 {
         mant *= 2.0;
-        exp2 = exp2 -% 1;
+        exp2 -%= 1;
     }
     var root: f64 = 0.5 + 0.5 * mant;
     root = 0.5 * (root + mant / root);
@@ -703,7 +703,7 @@ fn sqrt_f64(x: f64, /) -> f64 {
 }
 
 /| Pure-software correctly-rounded `f32` `sqrt` (`0.0000 ULP`).
-fn sqrt_f32(x: f32, /) -> f32 {
+fn sqrt_f32(x: f32, /): f32 {
     if is_nan_f32(x) or x == 0.0_f32 {
         return x;
     }
@@ -715,7 +715,7 @@ fn sqrt_f32(x: f32, /) -> f32 {
 
 /| Reduces `abs_x >= 2^20` modulo `pi / 2` via the 19-word Payne–Hanek `TWO_OVER_PI_WORDS` expansion (`> 115` bits).
 @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
-fn payne_hanek_reduce_f64(abs_x: f64, /) -> (i32, f64, f64) {
+fn payne_hanek_reduce_f64(abs_x: f64, /): (i32, f64, f64) {
     let bits: u64 = @bit_cast[u64](abs_x);
     let unbiased_exp: i32 = (((bits >> 52_u64) & 0x7FF_u64) as i32) -% 1023;
     let sig53: u64 = (bits & ((1_u64 << 52_u64) - 1_u64)) | (1_u64 << 52_u64);
@@ -797,7 +797,7 @@ fn payne_hanek_reduce_f64(abs_x: f64, /) -> (i32, f64, f64) {
 }
 
 /| Hybrid 4-part Cody–Waite (`|x| < 2^20`) + 19-word Payne–Hanek (`|x| >= 2^20`) `pi / 2` range reduction.
-fn reduce_pio2_f64(x: f64, /) -> (i32, f64, f64) {
+fn reduce_pio2_f64(x: f64, /): (i32, f64, f64) {
     let abs_x: f64 = abs_f64(x);
     if abs_x < 0.7853981633974483 {
         return (0, x, 0.0);
@@ -826,7 +826,7 @@ fn reduce_pio2_f64(x: f64, /) -> (i32, f64, f64) {
 }
 
 /| Degree-13 minimax `sin(r_hi + r_lo)` kernel on `[-pi / 4, +pi / 4]`.
-fn kernel_sin_f64(r_hi: f64, r_lo: f64, /) -> f64 {
+fn kernel_sin_f64(r_hi: f64, r_lo: f64, /): f64 {
     let s1: f64 = @bit_cast[f64](0xBFC5_5555_5555_5549_u64);
     let s2: f64 = @bit_cast[f64](0x3F81_1111_1110_F8A6_u64);
     let s3: f64 = @bit_cast[f64](0xBF2A_01A0_19C1_61D5_u64);
@@ -843,7 +843,7 @@ fn kernel_sin_f64(r_hi: f64, r_lo: f64, /) -> f64 {
 }
 
 /| Degree-12 minimax `cos(r_hi + r_lo)` kernel on `[-pi / 4, +pi / 4]`.
-fn kernel_cos_f64(r_hi: f64, r_lo: f64, /) -> f64 {
+fn kernel_cos_f64(r_hi: f64, r_lo: f64, /): f64 {
     let c1: f64 = @bit_cast[f64](0x3FA5_5555_5555_554C_u64);
     let c2: f64 = @bit_cast[f64](0xBF56_C16C_16C1_5177_u64);
     let c3: f64 = @bit_cast[f64](0x3EFA_01A0_19CB_1590_u64);
@@ -859,7 +859,7 @@ fn kernel_cos_f64(r_hi: f64, r_lo: f64, /) -> f64 {
 }
 
 /| Double-double `(sin_hi, sin_lo, cos_hi, cos_lo)` on `[-pi / 4, +pi / 4]` for `<= 0.52 ULP` `tan` across poles.
-fn sin_cos_dd_f64(r_hi: f64, r_lo: f64, /) -> (f64, f64, f64, f64) {
+fn sin_cos_dd_f64(r_hi: f64, r_lo: f64, /): (f64, f64, f64, f64) {
     let (z_a, z_b) = two_prod_f64(r_hi, r_hi);
     let (z_hi, z_lo) = two_sum_f64(z_a, z_b + 2.0 * r_hi * r_lo);
 
@@ -914,7 +914,7 @@ fn sin_cos_dd_f64(r_hi: f64, r_lo: f64, /) -> (f64, f64, f64, f64) {
 
 /| Double-double `atan(x_hi + x_lo)` for `x_hi >= 0`, shared across `atan`, `atan2`, `asin`, and `acos`.
 @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
-fn atan_pos_ext_f64(x_hi: f64, x_lo: f64, /) -> (f64, f64) {
+fn atan_pos_ext_f64(x_hi: f64, x_lo: f64, /): (f64, f64) {
     if x_hi >= 7.3786976294838206e19 {
         return (@bit_cast[f64](0x3FF9_21FB_5444_2D18_u64), @bit_cast[f64](0x3C91_A626_3314_5C07_u64));
     }
@@ -974,14 +974,14 @@ fn atan_pos_ext_f64(x_hi: f64, x_lo: f64, /) -> (f64, f64) {
 }
 
 /| Evaluates the degree-14 minimax polynomial tail for `ln((1 + s) / (1 - s))` on `z = s^2`.
-fn ln_remez_poly_f64(z: f64, /) -> f64 {
+fn ln_remez_poly_f64(z: f64, /): f64 {
     let w: f64 = z * z;
     z * (LN_POLY_LG1 + w * (LN_POLY_LG3 + w * (LN_POLY_LG5 + w * LN_POLY_LG7)))
         + w * (LN_POLY_LG2 + w * (LN_POLY_LG4 + w * LN_POLY_LG6))
 }
 
 /| Evaluates the rational Remez `exp` auxiliary `r_val - r_val^2 * P(r_val^2)` shared by `exp`, `exp2`, and `powf`.
-fn exp_remez_c_f64(r_val: f64, /) -> f64 {
+fn exp_remez_c_f64(r_val: f64, /): f64 {
     let z: f64 = r_val * r_val;
     r_val
         - z
@@ -992,7 +992,7 @@ fn exp_remez_c_f64(r_val: f64, /) -> f64 {
 }
 
 /| Minimax `ln(f_val) + corr / f_val` kernel on `[sqrt(2)/2, sqrt(2)]` returning `(hi, lo)`.
-fn ln_kernel_ext_f64(f_val: f64, corr: f64, /) -> (f64, f64) {
+fn ln_kernel_ext_f64(f_val: f64, corr: f64, /): (f64, f64) {
     let s_arg: f64 = (f_val - 1.0) / (f_val + 1.0);
     let r_poly: f64 = ln_remez_poly_f64(s_arg * s_arg);
     let f_minus_1: f64 = f_val - 1.0;
@@ -1010,7 +1010,7 @@ fn dd_horner_odd_recip(
     acc_lo: f64,
     odd_denom: f64,
     /,
-) -> (f64, f64) {
+): (f64, f64) {
     let (ph, pl) = two_prod_f64(z_hi, acc_hi);
     let (rh, rl) = dd_div_f64(1.0, 0.0, odd_denom, 0.0);
     let (sh, sl) = two_sum_f64(rh, ph);
@@ -1018,11 +1018,11 @@ fn dd_horner_odd_recip(
 }
 
 /| Extended-precision `log2(x) = (hi, lo)` accurate to `~98` bits (`0 B` `.rodata`), powering `log2`, `log10`, `powf`, and `powi`.
-fn log2_ext_f64(x: f64, /) -> (f64, f64) {
+fn log2_ext_f64(x: f64, /): (f64, f64) {
     var (frac, k) = frexp_f64(x);
     if frac < 0.7071067811865475 {
         frac *= 2.0;
-        k = k -% 1;
+        k -%= 1;
     }
     let (rt_hi, rt_lo) = dd_sqrt_f64(frac, 0.0);
     let (nh, nl) = two_sum_f64(rt_hi - 1.0, rt_lo);
@@ -1060,7 +1060,7 @@ fn log2_ext_f64(x: f64, /) -> (f64, f64) {
 }
 
 /| Extended-precision `2^(y_hi + y_lo)` kernel for `powf` and `powi`.
-fn exp2_ext_f64(y_hi: f64, y_lo: f64, /) -> f64 {
+fn exp2_ext_f64(y_hi: f64, y_lo: f64, /): f64 {
     let total: f64 = y_hi + y_lo;
     if total >= 1024.0 and (y_hi > 1024.0 or (y_hi == 1024.0 and y_lo >= 0.0)) {
         return @bit_cast[f64](0x7FF0_0000_0000_0000_u64);
@@ -1084,7 +1084,7 @@ fn exp2_ext_f64(y_hi: f64, y_lo: f64, /) -> f64 {
 }
 
 /| Classifies `exp` as `0 = non-integer`, `1 = odd integer`, or `2 = even integer` without `i64` cast overflow.
-fn float_int_parity_f64(exp: f64, /) -> i32 {
+fn float_int_parity_f64(exp: f64, /): i32 {
     if abs_f64(exp) >= 9_007_199_254_740_992.0 {
         return 2;
     }
@@ -1096,7 +1096,7 @@ fn float_int_parity_f64(exp: f64, /) -> i32 {
 
 /| Real `f64` cube root `cbrt` (`max 0.5000 ULP`; odd-symmetric, `frexp`-scaled to prevent `> MAX/2` overflow).
 @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
-fn cbrt_f64(x: f64, /) -> f64 {
+fn cbrt_f64(x: f64, /): f64 {
     if x == 0.0 or is_nan_f64(x) or not is_finite_f64(x) {
         return x;
     }
@@ -1110,7 +1110,7 @@ fn cbrt_f64(x: f64, /) -> f64 {
     while step_i < 3_u32 {
         let est3: f64 = est * est * est;
         est *= (est3 + 2.0 * m_scaled) / (2.0 * est3 + m_scaled);
-        step_i = step_i +% 1_u32;
+        step_i +%= 1_u32;
     }
     let (sq_hi, sq_lo) = two_prod_f64(est, est);
     let (cb_hi, cb_lo) = two_prod_f64(sq_hi, est);
@@ -1120,7 +1120,7 @@ fn cbrt_f64(x: f64, /) -> f64 {
 }
 
 /| Overflow/underflow-immune `f64` Euclidean norm (`max 0.4999 ULP`; `hypot(+-Inf, NaN) == +Inf`).
-fn hypot_f64(x: f64, y: f64, /) -> f64 {
+fn hypot_f64(x: f64, y: f64, /): f64 {
     let abs_x: f64 = abs_f64(x);
     let abs_y: f64 = abs_f64(y);
     let pos_inf: f64 = @bit_cast[f64](0x7FF0_0000_0000_0000_u64);
@@ -1149,7 +1149,7 @@ fn hypot_f64(x: f64, y: f64, /) -> f64 {
 }
 
 /| Simultaneous `f64` `(sin(x), cos(x))` (`max 0.7121 ULP` `sin`, `0.7366 ULP` `cos`).
-fn sin_cos_f64(x: f64, /) -> (f64, f64) {
+fn sin_cos_f64(x: f64, /): (f64, f64) {
     if is_nan_f64(x) or not is_finite_f64(x) {
         let nan_val: f64 = @bit_cast[f64](0x7FF8_0000_0000_0000_u64);
         return (nan_val, nan_val);
@@ -1169,7 +1169,7 @@ fn sin_cos_f64(x: f64, /) -> (f64, f64) {
 }
 
 /| Trigonometric `f64` tangent (`max 0.5200 ULP` across all quadrants and odd-quadrant poles).
-fn tan_f64(x: f64, /) -> f64 {
+fn tan_f64(x: f64, /): f64 {
     if is_nan_f64(x) or not is_finite_f64(x) {
         return @bit_cast[f64](0x7FF8_0000_0000_0000_u64);
     }
@@ -1184,7 +1184,7 @@ fn tan_f64(x: f64, /) -> f64 {
 }
 
 /| Principal `f64` arc-sine in `[-pi / 2, +pi / 2]` (`max 0.6717 ULP`).
-fn asin_f64(x: f64, /) -> f64 {
+fn asin_f64(x: f64, /): f64 {
     if is_nan_f64(x) {
         return x;
     }
@@ -1219,7 +1219,7 @@ fn asin_f64(x: f64, /) -> f64 {
 }
 
 /| Principal `f64` arc-cosine in `[0, pi]` (`max 0.6551 ULP`).
-fn acos_f64(x: f64, /) -> f64 {
+fn acos_f64(x: f64, /): f64 {
     if is_nan_f64(x) {
         return x;
     }
@@ -1248,7 +1248,7 @@ fn acos_f64(x: f64, /) -> f64 {
 }
 
 /| Principal `f64` arc-tangent in `[-pi / 2, +pi / 2]` (`max 0.7227 ULP`).
-fn atan_f64(x: f64, /) -> f64 {
+fn atan_f64(x: f64, /): f64 {
     if is_nan_f64(x) or x == 0.0 {
         return x;
     }
@@ -1257,7 +1257,7 @@ fn atan_f64(x: f64, /) -> f64 {
 }
 
 /| Four-quadrant `f64` `atan2(y, x)` honoring IEEE-754 signed zeros via sign-bit inspection (`max 1.1074 ULP`).
-fn atan2_f64(y: f64, x: f64, /) -> f64 {
+fn atan2_f64(y: f64, x: f64, /): f64 {
     if is_nan_f64(x) or is_nan_f64(y) {
         return @bit_cast[f64](0x7FF8_0000_0000_0000_u64);
     }
@@ -1303,7 +1303,7 @@ fn atan2_f64(y: f64, x: f64, /) -> f64 {
 }
 
 /| Natural `f64` exponential `e^x` (`max 0.8079 ULP`).
-fn exp_f64(x: f64, /) -> f64 {
+fn exp_f64(x: f64, /): f64 {
     if is_nan_f64(x) {
         return x;
     }
@@ -1328,7 +1328,7 @@ fn exp_f64(x: f64, /) -> f64 {
 }
 
 /| Base-2 `f64` exponential `2^x` (`max 0.9778 ULP`).
-fn exp2_f64(x: f64, /) -> f64 {
+fn exp2_f64(x: f64, /): f64 {
     if is_nan_f64(x) {
         return x;
     }
@@ -1355,7 +1355,7 @@ fn exp2_f64(x: f64, /) -> f64 {
 }
 
 /| Cancellation-free `f64` `e^x - 1` (`max 0.9825 ULP`).
-fn expm1_f64(x: f64, /) -> f64 {
+fn expm1_f64(x: f64, /): f64 {
     if is_nan_f64(x) or x == 0.0 {
         return x;
     }
@@ -1414,7 +1414,7 @@ fn expm1_f64(x: f64, /) -> f64 {
 }
 
 /| Natural `f64` logarithm `ln(x)` (`max 0.6885 ULP`).
-fn ln_f64(x: f64, /) -> f64 {
+fn ln_f64(x: f64, /): f64 {
     if is_nan_f64(x) or x == @bit_cast[f64](0x7FF0_0000_0000_0000_u64) {
         return x;
     }
@@ -1427,7 +1427,7 @@ fn ln_f64(x: f64, /) -> f64 {
     var (frac, k) = frexp_f64(x);
     if frac < 0.7071067811865475 {
         frac *= 2.0;
-        k = k -% 1;
+        k -%= 1;
     }
     let (k_hi, k_lo) = ln_kernel_ext_f64(frac, 0.0);
     if k == 0 {
@@ -1438,7 +1438,7 @@ fn ln_f64(x: f64, /) -> f64 {
 }
 
 /| Base-2 `f64` logarithm `log2(x)` (`max 0.5000 ULP`; exact on integer powers of `2`).
-fn log2_f64(x: f64, /) -> f64 {
+fn log2_f64(x: f64, /): f64 {
     if is_nan_f64(x) or x == @bit_cast[f64](0x7FF0_0000_0000_0000_u64) {
         return x;
     }
@@ -1453,7 +1453,7 @@ fn log2_f64(x: f64, /) -> f64 {
 }
 
 /| Base-10 `f64` logarithm `log10(x)` (`max 0.5000 ULP`).
-fn log10_f64(x: f64, /) -> f64 {
+fn log10_f64(x: f64, /): f64 {
     if is_nan_f64(x) or x == @bit_cast[f64](0x7FF0_0000_0000_0000_u64) {
         return x;
     }
@@ -1471,7 +1471,7 @@ fn log10_f64(x: f64, /) -> f64 {
 }
 
 /| Cancellation-free `f64` `ln(1 + x)` (`max 0.5754 ULP`).
-fn ln_1p_f64(x: f64, /) -> f64 {
+fn ln_1p_f64(x: f64, /): f64 {
     if is_nan_f64(x) or x == 0.0 or x == @bit_cast[f64](0x7FF0_0000_0000_0000_u64) {
         return x;
     }
@@ -1497,7 +1497,7 @@ fn ln_1p_f64(x: f64, /) -> f64 {
     if frac < 0.7071067811865475 {
         frac *= 2.0;
         corr *= 2.0;
-        k = k -% 1;
+        k -%= 1;
     }
     let (k_hi, k_lo) = ln_kernel_ext_f64(frac, corr);
     if k == 0 {
@@ -1508,7 +1508,7 @@ fn ln_1p_f64(x: f64, /) -> f64 {
 }
 
 /| Floating-point `f64` power `base^exp` honoring all 19 IEEE-754-2019 special cases (`max 0.8450 ULP`).
-fn powf_f64(base: f64, exp: f64, /) -> f64 {
+fn powf_f64(base: f64, exp: f64, /): f64 {
     if exp == 0.0 or base == 1.0 {
         return 1.0;
     }
@@ -1556,7 +1556,7 @@ fn powf_f64(base: f64, exp: f64, /) -> f64 {
 }
 
 /| Integer-exponent `f64` power `base^exp` in `O(1)` via `log2_ext` + `exp2_ext` (`max 0.8422 ULP`).
-fn powi_f64(base: f64, exp: i32, /) -> f64 {
+fn powi_f64(base: f64, exp: i32, /): f64 {
     if exp == 0 {
         return 1.0;
     }
@@ -1587,7 +1587,7 @@ fn powi_f64(base: f64, exp: i32, /) -> f64 {
 // ------------ Scalar, Bitwise & Checked Arithmetic ------------
 /| Returns the smaller of `lhs` and `rhs` (signed-zero-commutative `-0.0 < +0.0` & non-`NaN` preferring on `Float`).
 @no_alloc @no_panic
-pub fn min[T: Comparable + Copy](lhs: T, rhs: T, /) -> T {
+pub fn min[T: Comparable + Copy](lhs: T, rhs: T, /): T {
     comptime if @implements[T, Float]() {
         comptime if @size_of[T]() == 4_usize {
             if is_nan_f32(lhs as f32) {
@@ -1616,7 +1616,7 @@ pub fn min[T: Comparable + Copy](lhs: T, rhs: T, /) -> T {
 
 /| Returns the larger of `lhs` and `rhs` (signed-zero-commutative `+0.0 > -0.0` & non-`NaN` preferring on `Float`).
 @no_alloc @no_panic
-pub fn max[T: Comparable + Copy](lhs: T, rhs: T, /) -> T {
+pub fn max[T: Comparable + Copy](lhs: T, rhs: T, /): T {
     comptime if @implements[T, Float]() {
         comptime if @size_of[T]() == 4_usize {
             if is_nan_f32(lhs as f32) {
@@ -1645,7 +1645,7 @@ pub fn max[T: Comparable + Copy](lhs: T, rhs: T, /) -> T {
 
 /| Clamps `value` into the inclusive range `[low, high]`.
 @no_alloc @no_panic
-pub fn clamp[T: Comparable + Copy](value: T, low: T, high: T, /) -> T {
+pub fn clamp[T: Comparable + Copy](value: T, low: T, high: T, /): T {
     if value < low {
         return low;
     } else if value > high {
@@ -1656,7 +1656,7 @@ pub fn clamp[T: Comparable + Copy](value: T, low: T, high: T, /) -> T {
 
 /| Overflow-free unsigned ceiling division `ceil(lhs / rhs)` for `rhs >= 1`.
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-pub fn div_ceil[T: Unsigned](lhs: T, rhs: T is 1..=T.MAX, /) -> T {
+pub fn div_ceil[T: Unsigned](lhs: T, rhs: T is 1..=T.MAX, /): T {
     if rhs == (0 as T) or lhs == (0 as T) {
         return 0 as T;
     }
@@ -1665,7 +1665,7 @@ pub fn div_ceil[T: Unsigned](lhs: T, rhs: T is 1..=T.MAX, /) -> T {
 
 /| Euclidean floor division `floor(lhs / rhs)`, returning `.None` when `rhs == 0` or signed `T.MIN / -1`.
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-pub fn div_floor[T: Integer](lhs: T, rhs: T, /) -> T? {
+pub fn div_floor[T: Integer](lhs: T, rhs: T, /): T? {
     if rhs == (0 as T) {
         return .None;
     }
@@ -1684,13 +1684,13 @@ pub fn div_floor[T: Integer](lhs: T, rhs: T, /) -> T? {
 
 /| Returns `true` iff `x` is a non-zero unsigned power of two (`1`, `2`, `4`, `8`, …).
 @no_alloc @no_panic
-pub fn is_power_of_two[T: Unsigned](x: T, /) -> bool {
+pub fn is_power_of_two[T: Unsigned](x: T, /): bool {
     x != (0 as T) and (x & (x -% (1 as T))) == (0 as T)
 }
 
 /| Returns the smallest power of two `>= x`, or `.None` if the result overflows `T`.
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-pub fn next_power_of_two[T: Unsigned](x: T, /) -> T? {
+pub fn next_power_of_two[T: Unsigned](x: T, /): T? {
     if x <= (1 as T) {
         return .Some(1 as T);
     }
@@ -1703,7 +1703,7 @@ pub fn next_power_of_two[T: Unsigned](x: T, /) -> T? {
 
 /| Returns `floor(log2(x))` for positive `x >= 1`.
 @no_alloc @no_panic
-pub fn ilog2[T: Unsigned](x: T is 1..=T.MAX, /) -> u32 {
+pub fn ilog2[T: Unsigned](x: T is 1..=T.MAX, /): u32 {
     if x == (0 as T) {
         return 0_u32;
     }
@@ -1712,23 +1712,23 @@ pub fn ilog2[T: Unsigned](x: T is 1..=T.MAX, /) -> u32 {
 
 /| Returns `floor(log10(x))` for positive `x >= 1` (`0 B` `.rodata`, supports `u8..u128`).
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-pub fn ilog10[T: Unsigned](x: T is 1..=T.MAX, /) -> u32 {
+pub fn ilog10[T: Unsigned](x: T is 1..=T.MAX, /): u32 {
     var rem_val = x as u128;
     var digits = 0_u32;
     while rem_val >= 10_000_u128 {
         rem_val /= 10_000_u128;
-        digits = digits +% 4_u32;
+        digits +%= 4_u32;
     }
     while rem_val >= 10_u128 {
         rem_val /= 10_u128;
-        digits = digits +% 1_u32;
+        digits +%= 1_u32;
     }
     digits
 }
 
 /| Checked integer addition returning `.None` on signed or unsigned overflow.
 @no_alloc @no_panic
-pub fn checked_add[T: Integer](lhs: T, rhs: T, /) -> T? {
+pub fn checked_add[T: Integer](lhs: T, rhs: T, /): T? {
     let sum: T = lhs +% rhs;
     comptime if @implements[T, Unsigned]() {
         return if sum < lhs => .None else .Some(sum);
@@ -1740,7 +1740,7 @@ pub fn checked_add[T: Integer](lhs: T, rhs: T, /) -> T? {
 
 /| Checked integer subtraction returning `.None` on signed or unsigned overflow/underflow.
 @no_alloc @no_panic
-pub fn checked_sub[T: Integer](lhs: T, rhs: T, /) -> T? {
+pub fn checked_sub[T: Integer](lhs: T, rhs: T, /): T? {
     let diff: T = lhs -% rhs;
     comptime if @implements[T, Unsigned]() {
         return if lhs < rhs => .None else .Some(diff);
@@ -1752,7 +1752,7 @@ pub fn checked_sub[T: Integer](lhs: T, rhs: T, /) -> T? {
 
 /| Checked integer multiplication returning `.None` on signed or unsigned overflow.
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-pub fn checked_mul[T: Integer](lhs: T, rhs: T, /) -> T? {
+pub fn checked_mul[T: Integer](lhs: T, rhs: T, /): T? {
     if lhs == (0 as T) or rhs == (0 as T) {
         return .Some(0 as T);
     }
@@ -1776,7 +1776,7 @@ pub fn checked_mul[T: Integer](lhs: T, rhs: T, /) -> T? {
 
 /| Checked truncating integer division returning `.None` when `rhs == 0` or signed `T.MIN / -1`.
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-pub fn checked_div[T: Integer](lhs: T, rhs: T, /) -> T? {
+pub fn checked_div[T: Integer](lhs: T, rhs: T, /): T? {
     if rhs == (0 as T) {
         return .None;
     }
@@ -1790,7 +1790,7 @@ pub fn checked_div[T: Integer](lhs: T, rhs: T, /) -> T? {
 
 /| Checked left shift returning `.None` when `shift >= T.BITS`.
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-pub fn checked_shl[T: Integer](lhs: T, shift: u32, /) -> T? {
+pub fn checked_shl[T: Integer](lhs: T, shift: u32, /): T? {
     if shift >= T.BITS {
         return .None;
     }
@@ -1799,7 +1799,7 @@ pub fn checked_shl[T: Integer](lhs: T, shift: u32, /) -> T? {
 
 /| Checked right shift returning `.None` when `shift >= T.BITS`.
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-pub fn checked_shr[T: Integer](lhs: T, shift: u32, /) -> T? {
+pub fn checked_shr[T: Integer](lhs: T, shift: u32, /): T? {
     if shift >= T.BITS {
         return .None;
     }
@@ -1808,31 +1808,31 @@ pub fn checked_shr[T: Integer](lhs: T, shift: u32, /) -> T? {
 
 /| Bit-width-masked wrapping left shift `lhs << (shift & (T.BITS - 1))`.
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-pub fn wrapping_shl[T: Integer](lhs: T, shift: u32, /) -> T {
+pub fn wrapping_shl[T: Integer](lhs: T, shift: u32, /): T {
     lhs << ((shift & (T.BITS -% 1_u32)) as T)
 }
 
 /| Bit-width-masked wrapping right shift `lhs >> (shift & (T.BITS - 1))`.
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-pub fn wrapping_shr[T: Integer](lhs: T, shift: u32, /) -> T {
+pub fn wrapping_shr[T: Integer](lhs: T, shift: u32, /): T {
     lhs >> ((shift & (T.BITS -% 1_u32)) as T)
 }
 
 /| Saturating integer addition clamping at `T.MIN` and `T.MAX` (`lhs +| rhs`).
 @no_alloc @no_panic
-pub fn saturating_add[T: Integer](lhs: T, rhs: T, /) -> T = lhs +| rhs;
+pub fn saturating_add[T: Integer](lhs: T, rhs: T, /): T => lhs +| rhs;
 
 /| Saturating integer subtraction clamping at `T.MIN` and `T.MAX` (`lhs -| rhs`).
 @no_alloc @no_panic
-pub fn saturating_sub[T: Integer](lhs: T, rhs: T, /) -> T = lhs -| rhs;
+pub fn saturating_sub[T: Integer](lhs: T, rhs: T, /): T => lhs -| rhs;
 
 /| Saturating integer multiplication clamping at `T.MIN` and `T.MAX` (`lhs *| rhs`).
 @no_alloc @no_panic
-pub fn saturating_mul[T: Integer](lhs: T, rhs: T, /) -> T = lhs *| rhs;
+pub fn saturating_mul[T: Integer](lhs: T, rhs: T, /): T => lhs *| rhs;
 
 /| Pure `u64` 128-bit unsigned product `lhs * rhs = (low_64, high_64)` (zero `__multi3` on `wasm32`).
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-pub fn widening_mul_u64(lhs: u64, rhs: u64, /) -> (u64, u64) {
+pub fn widening_mul_u64(lhs: u64, rhs: u64, /): (u64, u64) {
     let lhs_lo: u64 = lhs & 0xFFFF_FFFF_u64;
     let lhs_hi: u64 = lhs >> 32_u64;
     let rhs_lo: u64 = rhs & 0xFFFF_FFFF_u64;
@@ -1851,7 +1851,7 @@ pub fn widening_mul_u64(lhs: u64, rhs: u64, /) -> (u64, u64) {
 
 /| Pure `u64` addition with `carry_in` returning `(sum, carry_out)`.
 @inline @no_alloc @no_panic
-pub fn carrying_add_u64(lhs: u64, rhs: u64, carry_in: bool, /) -> (u64, bool) {
+pub fn carrying_add_u64(lhs: u64, rhs: u64, carry_in: bool, /): (u64, bool) {
     let sum0: u64 = lhs +% rhs;
     let carry0: bool = sum0 < lhs;
     let sum1: u64 = sum0 +% (carry_in as u64);
@@ -1861,7 +1861,7 @@ pub fn carrying_add_u64(lhs: u64, rhs: u64, carry_in: bool, /) -> (u64, bool) {
 // ---------- IEEE-754 Bit, ULP & Approximate Equality ----------
 /| Returns `true` iff `x` is IEEE-754 `NaN`.
 @no_alloc @no_panic
-pub fn is_nan[T: Float](x: T, /) -> bool {
+pub fn is_nan[T: Float](x: T, /): bool {
     comptime if @size_of[T]() == 4_usize {
         return is_nan_f32(x as f32);
     } else {
@@ -1871,7 +1871,7 @@ pub fn is_nan[T: Float](x: T, /) -> bool {
 
 /| Returns `true` iff `x` is neither `NaN` nor `+-Infinity`.
 @no_alloc @no_panic
-pub fn is_finite[T: Float](x: T, /) -> bool {
+pub fn is_finite[T: Float](x: T, /): bool {
     comptime if @size_of[T]() == 4_usize {
         return is_finite_f32(x as f32);
     } else {
@@ -1881,7 +1881,7 @@ pub fn is_finite[T: Float](x: T, /) -> bool {
 
 /| Returns `true` iff `x` is a non-zero IEEE-754 subnormal (`denormal`) number.
 @no_alloc @no_panic
-pub fn is_subnormal[T: Float](x: T, /) -> bool {
+pub fn is_subnormal[T: Float](x: T, /): bool {
     comptime if @size_of[T]() == 4_usize {
         return is_subnormal_f32(x as f32);
     } else {
@@ -1891,7 +1891,7 @@ pub fn is_subnormal[T: Float](x: T, /) -> bool {
 
 /| Copies the IEEE-754 sign bit of `sgn` onto the magnitude of `mag`.
 @no_alloc @no_panic
-pub fn copysign[T: Float](mag: T, sgn: T, /) -> T {
+pub fn copysign[T: Float](mag: T, sgn: T, /): T {
     comptime if @size_of[T]() == 4_usize {
         return copysign_f32(mag as f32, sgn as f32) as T;
     } else {
@@ -1901,7 +1901,7 @@ pub fn copysign[T: Float](mag: T, sgn: T, /) -> T {
 
 /| Returns the least representable `T` strictly greater than `x` (`next_up(-0.0) == +MIN_SUBNORMAL`).
 @no_alloc @no_panic
-pub fn next_up[T: Float](x: T, /) -> T {
+pub fn next_up[T: Float](x: T, /): T {
     comptime if @size_of[T]() == 4_usize {
         return next_up_f32(x as f32) as T;
     } else {
@@ -1911,7 +1911,7 @@ pub fn next_up[T: Float](x: T, /) -> T {
 
 /| Returns the greatest representable `T` strictly less than `x` (`next_down(+0.0) == -MIN_SUBNORMAL`).
 @no_alloc @no_panic
-pub fn next_down[T: Float](x: T, /) -> T {
+pub fn next_down[T: Float](x: T, /): T {
     comptime if @size_of[T]() == 4_usize {
         return next_down_f32(x as f32) as T;
     } else {
@@ -1921,7 +1921,7 @@ pub fn next_down[T: Float](x: T, /) -> T {
 
 /| Returns `1` unit in the last place at `x`'s binade (`NaN` for `NaN` or `+-Infinity`).
 @no_alloc @no_panic
-pub fn ulp[T: Float](x: T, /) -> T {
+pub fn ulp[T: Float](x: T, /): T {
     comptime if @size_of[T]() == 4_usize {
         return ulp_f32(x as f32) as T;
     } else {
@@ -1931,7 +1931,7 @@ pub fn ulp[T: Float](x: T, /) -> T {
 
 /| Branchless IEEE-754 `totalOrder` comparison (`-NaN < -Inf < -0.0 < +0.0 < +Inf < +NaN`).
 @no_alloc @no_panic
-pub fn total_cmp[T: Float](lhs: T, rhs: T, /) -> Ordering {
+pub fn total_cmp[T: Float](lhs: T, rhs: T, /): Ordering {
     comptime if @size_of[T]() == 4_usize {
         return total_cmp_f32(lhs as f32, rhs as f32);
     } else {
@@ -1941,7 +1941,7 @@ pub fn total_cmp[T: Float](lhs: T, rhs: T, /) -> Ordering {
 
 /| Converts angle `deg` from degrees to radians (`deg * (pi / 180)`).
 @no_alloc @no_panic
-pub fn degrees_to_radians[T: Float](deg: T, /) -> T {
+pub fn degrees_to_radians[T: Float](deg: T, /): T {
     if deg == (0.0 as T) or not is_finite(deg) {
         return deg;
     }
@@ -1957,7 +1957,7 @@ pub fn degrees_to_radians[T: Float](deg: T, /) -> T {
 
 /| Converts angle `rad` from radians to degrees (`rad * (180 / pi)`).
 @no_alloc @no_panic
-pub fn radians_to_degrees[T: Float](rad: T, /) -> T {
+pub fn radians_to_degrees[T: Float](rad: T, /): T {
     if rad == (0.0 as T) or not is_finite(rad) {
         return rad;
     }
@@ -1973,7 +1973,7 @@ pub fn radians_to_degrees[T: Float](rad: T, /) -> T {
 
 /| Returns `true` when `|lhs - rhs| <= tol` (`false` if any argument is `NaN` or `tol < 0`).
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-pub fn approx_eq_abs[T: Float](lhs: T, rhs: T, /, *, tol: T) -> bool {
+pub fn approx_eq_abs[T: Float](lhs: T, rhs: T, /, *, tol: T): bool {
     if is_nan(lhs) or is_nan(rhs) or is_nan(tol) or tol < (0.0 as T) {
         return false;
     }
@@ -1994,7 +1994,7 @@ pub fn approx_eq_abs[T: Float](lhs: T, rhs: T, /, *, tol: T) -> bool {
 
 /| Returns `true` when `|lhs - rhs| <= rel_tol * max(|lhs|, |rhs|)` (`default rel_tol = 1.0e-12`).
 @std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
-pub fn approx_eq_rel[T: Float](lhs: T, rhs: T, /, *, rel_tol: T = 1.0e-12) -> bool {
+pub fn approx_eq_rel[T: Float](lhs: T, rhs: T, /, *, rel_tol: T = 1.0e-12): bool {
     if is_nan(lhs) or is_nan(rhs) or is_nan(rel_tol) or rel_tol < (0.0 as T) {
         return false;
     }
@@ -2018,7 +2018,7 @@ pub fn approx_eq_rel[T: Float](lhs: T, rhs: T, /, *, rel_tol: T = 1.0e-12) -> bo
 
 /| Returns `true` when `lhs` and `rhs` lie within `max_ulps` (`default = 4`) representable floats.
 @no_alloc @no_panic
-pub fn approx_eq_ulp[T: Float](lhs: T, rhs: T, /, *, max_ulps: u64 = 4_u64) -> bool {
+pub fn approx_eq_ulp[T: Float](lhs: T, rhs: T, /, *, max_ulps: u64 = 4_u64): bool {
     if is_nan(lhs) or is_nan(rhs) {
         return false;
     }
@@ -2052,9 +2052,9 @@ pub fn approx_eq_ulp[T: Float](lhs: T, rhs: T, /, *, max_ulps: u64 = 4_u64) -> b
 }
 
 // --------- Rounding, FMA & Elementary Transcendentals ---------
-/| Magnitude `|x|` clearing `-0.0 -> +0.0` on `Float` and wrapping `T.MIN` on `Signed` (`@no_panic`).
+/| Magnitude `|x|` clearing `-0.0 → +0.0` on `Float` and wrapping `T.MIN` on `Signed` (`@no_panic`).
 @no_alloc @no_panic
-pub fn abs[T: Signed | Float](x: T, /) -> T {
+pub fn abs[T: Signed | Float](x: T, /): T {
     comptime if @implements[T, Float]() {
         comptime if @size_of[T]() == 4_usize {
             return abs_f32(x as f32) as T;
@@ -2069,7 +2069,7 @@ pub fn abs[T: Signed | Float](x: T, /) -> T {
 
 /| Rounds `x` toward `-Infinity`, preserving `-0.0` (`0.0000 ULP`).
 @no_alloc @no_panic
-pub fn floor[T: Float](x: T, /) -> T {
+pub fn floor[T: Float](x: T, /): T {
     comptime if @size_of[T]() == 4_usize {
         return floor_f32(x as f32) as T;
     } else {
@@ -2079,7 +2079,7 @@ pub fn floor[T: Float](x: T, /) -> T {
 
 /| Rounds `x` toward `+Infinity`, preserving `-0.0` (`ceil(-0.5) == -0.0`, `0.0000 ULP`).
 @no_alloc @no_panic
-pub fn ceil[T: Float](x: T, /) -> T {
+pub fn ceil[T: Float](x: T, /): T {
     comptime if @size_of[T]() == 4_usize {
         return ceil_f32(x as f32) as T;
     } else {
@@ -2089,7 +2089,7 @@ pub fn ceil[T: Float](x: T, /) -> T {
 
 /| Rounds `x` toward `0.0`, preserving `-0.0` (`trunc(-0.9) == -0.0`, `0.0000 ULP`).
 @no_alloc @no_panic
-pub fn trunc[T: Float](x: T, /) -> T {
+pub fn trunc[T: Float](x: T, /): T {
     comptime if @size_of[T]() == 4_usize {
         return trunc_f32(x as f32) as T;
     } else {
@@ -2099,7 +2099,7 @@ pub fn trunc[T: Float](x: T, /) -> T {
 
 /| Rounds `x` to nearest integral value with halfway cases to even (`round_ties_even(-0.5) == -0.0`).
 @no_alloc @no_panic
-pub fn round_ties_even[T: Float](x: T, /) -> T {
+pub fn round_ties_even[T: Float](x: T, /): T {
     comptime if @size_of[T]() == 4_usize {
         return round_ties_even_f32(x as f32) as T;
     } else {
@@ -2109,7 +2109,7 @@ pub fn round_ties_even[T: Float](x: T, /) -> T {
 
 /| Single-rounded fused multiply-add `(x * y) + z` (`0.0000 ULP` deterministic across all 4 tiers).
 @no_alloc @no_panic
-pub fn mul_add[T: Float](x: T, y: T, z: T, /) -> T {
+pub fn mul_add[T: Float](x: T, y: T, z: T, /): T {
     comptime if @size_of[T]() == 4_usize {
         return mul_add_f32(x as f32, y as f32, z as f32) as T;
     } else {
@@ -2119,7 +2119,7 @@ pub fn mul_add[T: Float](x: T, y: T, z: T, /) -> T {
 
 /| Correctly-rounded principal square root `sqrt(x)` (`0.0000 ULP` vs IEEE-754, zero `libm`).
 @no_alloc @no_panic
-pub fn sqrt[T: Float](x: T, /) -> T {
+pub fn sqrt[T: Float](x: T, /): T {
     comptime if @size_of[T]() == 4_usize {
         return sqrt_f32(x as f32) as T;
     } else {
@@ -2129,19 +2129,19 @@ pub fn sqrt[T: Float](x: T, /) -> T {
 
 /| Real cube root `cbrt(x)` (`<= 0.5000 ULP`; preserves sign on negative inputs and `-0.0`).
 @no_alloc @no_panic
-pub fn cbrt[T: Float](x: T, /) -> T {
+pub fn cbrt[T: Float](x: T, /): T {
     cbrt_f64(x as f64) as T
 }
 
 /| Overflow/underflow-immune Euclidean norm `sqrt(x^2 + y^2)` (`hypot(+-Inf, NaN) == +Inf`).
 @no_alloc @no_panic
-pub fn hypot[T: Float](x: T, y: T, /) -> T {
+pub fn hypot[T: Float](x: T, y: T, /): T {
     hypot_f64(x as f64, y as f64) as T
 }
 
 /| Decomposes `x = frac * 2^exp` with `|frac| in [0.5, 1.0)` (`(x, 0)` on `+-0.0`, `+-Inf`, `NaN`).
 @no_alloc @no_panic
-pub fn frexp[T: Float](x: T, /) -> (T, i32) {
+pub fn frexp[T: Float](x: T, /): (T, i32) {
     comptime if @size_of[T]() == 4_usize {
         let (frac32, exp2) = frexp_f32(x as f32);
         return (frac32 as T, exp2);
@@ -2153,7 +2153,7 @@ pub fn frexp[T: Float](x: T, /) -> (T, i32) {
 
 /| Scales `x * 2^exp2` with gradual subnormal underflow and `i32.MIN..=i32.MAX` clamping.
 @no_alloc @no_panic
-pub fn ldexp[T: Float](x: T, exp2: i32, /) -> T {
+pub fn ldexp[T: Float](x: T, exp2: i32, /): T {
     comptime if @size_of[T]() == 4_usize {
         return ldexp_f32(x as f32, exp2) as T;
     } else {
@@ -2163,105 +2163,105 @@ pub fn ldexp[T: Float](x: T, exp2: i32, /) -> T {
 
 /| Trigonometric sine `sin(x)` in radians (`max 0.7121 ULP` on `f64`, `0.5000 ULP` on `f32`).
 @no_alloc @no_panic
-pub fn sin[T: Float](x: T, /) -> T {
+pub fn sin[T: Float](x: T, /): T {
     let (sin_val, _) = sin_cos_f64(x as f64);
     sin_val as T
 }
 
 /| Trigonometric cosine `cos(x)` in radians (`max 0.7366 ULP` on `f64`, `0.5000 ULP` on `f32`).
 @no_alloc @no_panic
-pub fn cos[T: Float](x: T, /) -> T {
+pub fn cos[T: Float](x: T, /): T {
     let (_, cos_val) = sin_cos_f64(x as f64);
     cos_val as T
 }
 
 /| Simultaneous `(sin(x), cos(x))` sharing a single Cody–Waite / Payne–Hanek reduction.
 @no_alloc @no_panic
-pub fn sin_cos[T: Float](x: T, /) -> (T, T) {
+pub fn sin_cos[T: Float](x: T, /): (T, T) {
     let (sin_val, cos_val) = sin_cos_f64(x as f64);
     (sin_val as T, cos_val as T)
 }
 
 /| Trigonometric tangent `tan(x)` in radians (`max 0.5200 ULP` on `f64`, `0.5000 ULP` on `f32`).
 @no_alloc @no_panic
-pub fn tan[T: Float](x: T, /) -> T {
+pub fn tan[T: Float](x: T, /): T {
     tan_f64(x as f64) as T
 }
 
 /| Principal arc-sine `asin(x)` in `[-pi / 2, +pi / 2]` (`NaN` for `|x| > 1.0`).
 @no_alloc @no_panic
-pub fn asin[T: Float](x: T, /) -> T {
+pub fn asin[T: Float](x: T, /): T {
     asin_f64(x as f64) as T
 }
 
 /| Principal arc-cosine `acos(x)` in `[0, pi]` (`NaN` for `|x| > 1.0`).
 @no_alloc @no_panic
-pub fn acos[T: Float](x: T, /) -> T {
+pub fn acos[T: Float](x: T, /): T {
     acos_f64(x as f64) as T
 }
 
 /| Principal arc-tangent `atan(x)` in `[-pi / 2, +pi / 2]`.
 @no_alloc @no_panic
-pub fn atan[T: Float](x: T, /) -> T {
+pub fn atan[T: Float](x: T, /): T {
     atan_f64(x as f64) as T
 }
 
 /| Four-quadrant arc-tangent `atan2(y, x)` in `[-pi, +pi]` honoring IEEE-754 signed zeros.
 @no_alloc @no_panic
-pub fn atan2[T: Float](y: T, x: T, /) -> T {
+pub fn atan2[T: Float](y: T, x: T, /): T {
     atan2_f64(y as f64, x as f64) as T
 }
 
 /| Natural exponential `e^x` (`max 0.8079 ULP` on `f64`, `0.5000 ULP` on `f32`).
 @no_alloc @no_panic
-pub fn exp[T: Float](x: T, /) -> T {
+pub fn exp[T: Float](x: T, /): T {
     exp_f64(x as f64) as T
 }
 
 /| Base-2 exponential `2^x` (`max 0.9778 ULP` on `f64`, `0.5000 ULP` on `f32`).
 @no_alloc @no_panic
-pub fn exp2[T: Float](x: T, /) -> T {
+pub fn exp2[T: Float](x: T, /): T {
     exp2_f64(x as f64) as T
 }
 
 /| Cancellation-free `e^x - 1` accurate for `|x| << 1` (`max 0.9825 ULP` on `f64`).
 @no_alloc @no_panic
-pub fn expm1[T: Float](x: T, /) -> T {
+pub fn expm1[T: Float](x: T, /): T {
     expm1_f64(x as f64) as T
 }
 
 /| Natural logarithm `ln(x)` (`-Inf` on `+-0.0`, `NaN` on `x < 0`).
 @no_alloc @no_panic
-pub fn ln[T: Float](x: T, /) -> T {
+pub fn ln[T: Float](x: T, /): T {
     ln_f64(x as f64) as T
 }
 
 /| Base-2 logarithm `log2(x)` (`max 0.5000 ULP`; exact on integer powers of `2`).
 @no_alloc @no_panic
-pub fn log2[T: Float](x: T, /) -> T {
+pub fn log2[T: Float](x: T, /): T {
     log2_f64(x as f64) as T
 }
 
 /| Base-10 logarithm `log10(x)` (`max 0.5000 ULP`).
 @no_alloc @no_panic
-pub fn log10[T: Float](x: T, /) -> T {
+pub fn log10[T: Float](x: T, /): T {
     log10_f64(x as f64) as T
 }
 
 /| Cancellation-free `ln(1 + x)` accurate for `|x| << 1` (`max 0.5754 ULP` on `f64`).
 @no_alloc @no_panic
-pub fn ln_1p[T: Float](x: T, /) -> T {
+pub fn ln_1p[T: Float](x: T, /): T {
     ln_1p_f64(x as f64) as T
 }
 
 /| Floating-point power `base^exp` honoring all 19 IEEE-754-2019 special cases (`max 0.8450 ULP`).
 @no_alloc @no_panic
-pub fn powf[T: Float](base: T, exp: T, /) -> T {
+pub fn powf[T: Float](base: T, exp: T, /): T {
     powf_f64(base as f64, exp as f64) as T
 }
 
 /| Integer-exponent power `base^exp` in `O(1)` (`max 0.8422 ULP`, immune to `i32.MIN` overflow).
 @no_alloc @no_panic
-pub fn powi[T: Float](base: T, exp: i32, /) -> T {
+pub fn powi[T: Float](base: T, exp: i32, /): T {
     powi_f64(base as f64, exp) as T
 }

@@ -7,7 +7,7 @@
 /# Every OS entry point carries a `DR-17` `@std_cap_boundary` and routes through `context.reactor`
 /# (`ReactorVTable.submit_io` `SIM_OP_FS_*`) for deterministic `corex test --sim` replay with zero pre-`main` code.
 
-use core.async.{
+use core/async.{
     IoSubmission,
     SIM_OP_FS_CLOSE,
     SIM_OP_FS_DIR_OP,
@@ -25,9 +25,10 @@ use core.async.{
     SIM_OP_FS_WATCH_POLL,
     SIM_UNHANDLED_SENTINEL,
 };
-use core.sys;
-use cx.col.Vec;
-use cx.io.{
+use core/sys;
+
+use ./col.Vec;
+use ./io.{
     ErrDomain,
     IoError,
     IoErrorBits,
@@ -47,8 +48,8 @@ use cx.io.{
     Writer,
     WriterVTable,
 };
-use cx.mem.{Arena, Layout, System, align_up};
-use cx.path.{
+use ./mem.{Arena, Layout, System, align_up};
+use ./path.{
     Path,
     PathBuf,
     VerbatimMode,
@@ -56,8 +57,8 @@ use cx.path.{
     encode_wtf8_to_wtf16,
     should_promote_verbatim_win32,
 };
-use cx.str.{String, is_valid_utf8};
-use cx.time.{Duration, Instant, SystemTime};
+use ./str.{String, is_valid_utf8};
+use ./time.{Duration, Instant, SystemTime};
 
 // ---------------------------------------- TYPES ----------------------------------------
 // ---------------- Raw OS Descriptors & FsError ----------------
@@ -66,7 +67,7 @@ use cx.time.{Duration, Instant, SystemTime};
 pub type RawOsFd = *mut opaque;
 
 /| Operating-system raw file or directory descriptor (`i32` on POSIX and WASI).
-@cfg(not (target.os == "windows"))
+@cfg(target.os != "windows")
 pub type RawOsFd = i32;
 
 /| Register-sized 8-byte filesystem error isomorphic to `IoError` (`swifterror`-ready, `bit[0] == 0`, `0` heap allocs).
@@ -92,7 +93,7 @@ pub struct FsDiagPathSlot {
 pub struct FsDiagPathRing {
     /| Magic header word (`FS_DIAG_RING_MAGIC`) identifying an initialized `FsDiagPathRing`.
     pub magic_tag: u64,
-    /| Next ring write cursor (`0..7`, wrapping modulo `8` -> encoded as `diag_slot = 1..=8`).
+    /| Next ring write cursor (`0..7`, wrapping modulo `8` → encoded as `diag_slot = 1..=8`).
     pub write_cursor: u32,
     /| Reserved header word (`0`).
     pub reserved_word: u32,
@@ -259,6 +260,7 @@ pub struct DirIter {
 }
 
 /| Windows `FindFirstFileExW` directory enumeration state allocated via `System`.
+@cfg(target.os == "windows")
 struct WinDirIterState {
     /| Active `FindFirstFileExW` search handle (`INVALID_HANDLE_VALUE` when finished).
     find_handle: *mut opaque,
@@ -371,7 +373,7 @@ pub struct StagedAtomicFile {
 pub enum MaterializePolicy: u8 {
     /| Mutable destination file: try `Reflink` (`FICLONE` / `clonefileat` / ReFS), else `Copy` (never hardlink).
     ReflinkOrCopy = 0,
-    /| Immutable content-addressable artifact: try `Reflink` -> `Hardlink` (`< 1023` links) -> `Copy`.
+    /| Immutable content-addressable artifact: try `Reflink` → `Hardlink` (`< 1023` links) → `Copy`.
     ImmutableCas = 1,
 }
 
@@ -477,6 +479,7 @@ pub struct FsWatcher {
 }
 
 /| Single watched directory slot managed by `WinWatcherState` (`ReadDirectoryChangesW`).
+@cfg(target.os == "windows")
 struct WinWatchSlot {
     /| Public registration handle (`>= 1`).
     watch_id: u32,
@@ -503,6 +506,7 @@ struct WinWatchSlot {
 }
 
 /| Windows `FsWatcher` state managing bounded overlapped `ReadDirectoryChangesW` registrations.
+@cfg(target.os == "windows")
 struct WinWatcherState {
     /| Active watch slots (`<= MAX_WATCH_ENTRIES`).
     slots: Vec[WinWatchSlot],
@@ -510,7 +514,7 @@ struct WinWatcherState {
     next_watch_id: u32,
     /| Monotonic rename correlation cookie (`>= 1`) pairing `OLD_NAME` and `NEW_NAME`.
     next_rename_cookie: u32,
-    /| Active cookie carried across adjacent `OLD_NAME` -> `NEW_NAME` records (`0` when idle).
+    /| Active cookie carried across adjacent `OLD_NAME` → `NEW_NAME` records (`0` when idle).
     pending_cookie: u32,
 }
 
@@ -562,7 +566,7 @@ struct DarwinWatcherState {
 
 // --------------- Reactor Sim & OS Path Buffers ----------------
 /| C-ABI callback signature for `ReactorVTable.submit_io` (`slot 3` of `ReactorVTable`).
-type ReactorSubmitFn = extern "C" fn(ctx: *mut opaque, sub: *IoSubmission) -> i64;
+type ReactorSubmitFn = extern "C" fn(ctx: *mut opaque, sub: *IoSubmission): i64;
 
 /| Structured `--sim` request/response payload for `SIM_OP_FS_OPEN` and `SIM_OP_FS_OP_BENEATH`.
 @repr(C)
@@ -606,6 +610,7 @@ struct SimMmapReq {
 }
 
 /| Zero-heap-fast-path (`[u16; 528]` = `1,056 B` stack) Windows UTF-16 + `\\?\` / `\??\` path buffer (`STD-02` §3.2).
+@cfg(target.os == "windows")
 struct Win32PathBuf {
     /| Stack UTF-16 scratch buffer handling all normal paths `< 512` `WCHAR`s with `0` heap allocations.
     stack_u16: [u16; 528],
@@ -714,7 +719,7 @@ const LINUX_IN_ISDIR: u32 = 0x4000_0000;
 // --------------- Slice, String & Error Helpers ----------------
 /| Reads `slice[idx]` without bounds panics (`0` when `idx >= slice.len()`).
 @std_cap_boundary(clears: [unsafe_op, may_panic])
-fn byte_at(slice: &[u8], idx: usize, /) -> u8 {
+fn byte_at(slice: &[u8], idx: usize, /): u8 {
     if idx >= slice.len() {
         return 0_u8;
     }
@@ -725,7 +730,7 @@ fn byte_at(slice: &[u8], idx: usize, /) -> u8 {
 
 /| Reads `slice[idx]` on a UTF-16 slice without bounds panics (`0` when `idx >= slice.len()`).
 @std_cap_boundary(clears: [unsafe_op, may_panic])
-fn u16_at(slice: &[u16], idx: usize, /) -> u16 {
+fn u16_at(slice: &[u16], idx: usize, /): u16 {
     if idx >= slice.len() {
         return 0_u16;
     }
@@ -736,7 +741,7 @@ fn u16_at(slice: &[u16], idx: usize, /) -> u16 {
 
 /| Projects `slice[start_idx..end_idx]` without bounds panics (`EMPTY_BYTES` on invalid range).
 @std_cap_boundary(clears: [unsafe_op, may_panic])
-fn subslice_u8(slice: &[u8], start_idx: usize, end_idx: usize, /) -> &[u8] {
+fn subslice_u8(slice: &[u8], start_idx: usize, end_idx: usize, /): &[u8] {
     if start_idx >= end_idx or end_idx > slice.len() {
         return EMPTY_BYTES;
     }
@@ -747,7 +752,7 @@ fn subslice_u8(slice: &[u8], start_idx: usize, end_idx: usize, /) -> &[u8] {
 
 /| Projects `slice[start_idx..end_idx]` on a UTF-16 slice without bounds panics.
 @std_cap_boundary(clears: [unsafe_op, may_panic])
-fn subslice_u16(slice: &[u16], start_idx: usize, end_idx: usize, /) -> &[u16] {
+fn subslice_u16(slice: &[u16], start_idx: usize, end_idx: usize, /): &[u16] {
     if start_idx >= end_idx or end_idx > slice.len() {
         return unsafe {
             @slice_from_raw_parts(2_usize as *u16, 0_usize)
@@ -760,7 +765,7 @@ fn subslice_u16(slice: &[u16], start_idx: usize, end_idx: usize, /) -> &[u16] {
 
 /| Scans `ptr` up to `max_len` bytes for a NUL terminator (`0_u8`).
 @std_cap_boundary(clears: [unsafe_op])
-fn cstr_len_bounded(ptr: *u8, max_len: usize, /) -> usize {
+fn cstr_len_bounded(ptr: *u8, max_len: usize, /): usize {
     if ptr.is_null() {
         return 0_usize;
     }
@@ -772,14 +777,14 @@ fn cstr_len_bounded(ptr: *u8, max_len: usize, /) -> usize {
         if cur_byte == 0_u8 {
             break;
         }
-        idx = idx +% 1_usize;
+        idx +%= 1_usize;
     }
     idx
 }
 
 /| Scans `ptr` up to `max_units` UTF-16 code units for a NUL terminator (`0_u16`).
 @std_cap_boundary(clears: [unsafe_op])
-fn wstr_len_bounded(ptr: *u16, max_units: usize, /) -> usize {
+fn wstr_len_bounded(ptr: *u16, max_units: usize, /): usize {
     if ptr.is_null() {
         return 0_usize;
     }
@@ -791,18 +796,18 @@ fn wstr_len_bounded(ptr: *u16, max_units: usize, /) -> usize {
         if cur_unit == 0_u16 {
             break;
         }
-        idx = idx +% 1_usize;
+        idx +%= 1_usize;
     }
     idx
 }
 
 /| Returns `true` if `seg` equals `"."`.
-fn is_single_dot(seg: &[u8], /) -> bool {
+fn is_single_dot(seg: &[u8], /): bool {
     seg.len() == 1_usize and byte_at(seg, 0_usize) == b'.'
 }
 
 /| Returns `true` if `seg` equals `"."` or `".."`.
-fn is_dot_or_dotdot(seg: &[u8], /) -> bool {
+fn is_dot_or_dotdot(seg: &[u8], /): bool {
     if seg.len() == 1_usize and byte_at(seg, 0_usize) == b'.' {
         return true;
     }
@@ -810,20 +815,20 @@ fn is_dot_or_dotdot(seg: &[u8], /) -> bool {
 }
 
 /| Returns `true` when `slice` contains an interior `0_u8` NUL byte.
-fn has_interior_nul(slice: &[u8], /) -> bool {
+fn has_interior_nul(slice: &[u8], /): bool {
     var idx = 0_usize;
     let total: usize = slice.len();
     while idx < total {
         if byte_at(slice, idx) == 0_u8 {
             return true;
         }
-        idx = idx +% 1_usize;
+        idx +%= 1_usize;
     }
     false
 }
 
 /| Packs `IoErrorBits` into a range-refined `FsError` (`packed_repr >= 2`, `bit[0] == 0`).
-fn pack_fs_error_bits(bits: IoErrorBits, /) -> FsError {
+fn pack_fs_error_bits(bits: IoErrorBits, /): FsError {
     let raw_word: u64 = (@bit_cast[u64](bits) & ~3_u64) | (FS_ERR_INLINE_TAG as u64);
     FsError {
         packed_repr: raw_word.narrow[u64 is 2..=u64.MAX](),
@@ -832,7 +837,7 @@ fn pack_fs_error_bits(bits: IoErrorBits, /) -> FsError {
 
 /| Records `failed_bytes` inside `context.diagnostics` when an `FsDiagPathRing` is attached, returning `err` with `diag_slot`.
 @std_cap_boundary(clears: [unsafe_op, may_panic])
-fn attach_failed_path(err: FsError, failed_bytes: &[u8], /) -> FsError {
+fn attach_failed_path(err: FsError, failed_bytes: &[u8], /): FsError {
     if failed_bytes.is_empty() {
         return err;
     }
@@ -883,7 +888,7 @@ fn attach_failed_path(err: FsError, failed_bytes: &[u8], /) -> FsError {
 }
 
 /| Converts signed `(sec, nsec)` timestamps into `SystemTime?` (returning `.None` when `nsec` is invalid).
-fn make_system_time_opt(secs: i64, nsec: i64, /) -> SystemTime? {
+fn make_system_time_opt(secs: i64, nsec: i64, /): SystemTime? {
     if nsec < 0_i64 or nsec > 999_999_999_i64 {
         return .None;
     }
@@ -891,7 +896,7 @@ fn make_system_time_opt(secs: i64, nsec: i64, /) -> SystemTime? {
 }
 
 /| Validates relative path `rel_bytes` for capability-confined `*_beneath` operations (`STD-02` §3.4B).
-fn validate_beneath_lexical(rel_bytes: &[u8], op: IoOp, /) -> unit!FsError {
+fn validate_beneath_lexical(rel_bytes: &[u8], op: IoOp, /): unit!FsError {
     if rel_bytes.is_empty() {
         return .Err(attach_failed_path(FsError.from_kind(.InvalidInput, op: op), rel_bytes));
     }
@@ -926,7 +931,7 @@ fn validate_beneath_lexical(rel_bytes: &[u8], op: IoOp, /) -> unit!FsError {
             }
             seg_start = idx +% 1_usize;
         }
-        idx = idx +% 1_usize;
+        idx +%= 1_usize;
     }
     if not saw_normal {
         return .Err(attach_failed_path(FsError.from_kind(.InvalidInput, op: op), rel_bytes));
@@ -940,7 +945,7 @@ fn join_confined_symlink_target(
     link_target: &[u8],
     op: IoOp,
     /,
-) -> PathBuf!FsError {
+): PathBuf!FsError {
     if link_target.is_empty() {
         return .Err(attach_failed_path(FsError.from_kind(.FilesystemLoop, op: op), cur_rel));
     }
@@ -982,11 +987,11 @@ fn join_confined_symlink_target(
                     seg_srcs[stack_len] = 0_u8;
                     seg_starts[stack_len] = par_start;
                     seg_ends[stack_len] = par_idx;
-                    stack_len = stack_len +% 1_usize;
+                    stack_len +%= 1_usize;
                 }
                 par_start = par_idx +% 1_usize;
             }
-            par_idx = par_idx +% 1_usize;
+            par_idx +%= 1_usize;
         }
     }
 
@@ -1010,7 +1015,7 @@ fn join_confined_symlink_target(
                         attach_failed_path(FsError.from_kind(.FilesystemLoop, op: op), cur_rel),
                     );
                 }
-                stack_len = stack_len -% 1_usize;
+                stack_len -%= 1_usize;
             } else if tgt_seg.len() > 0_usize and not is_single_dot(tgt_seg) {
                 if stack_len >= 128_usize {
                     return .Err(
@@ -1020,11 +1025,11 @@ fn join_confined_symlink_target(
                 seg_srcs[stack_len] = 1_u8;
                 seg_starts[stack_len] = tgt_start;
                 seg_ends[stack_len] = tgt_idx;
-                stack_len = stack_len +% 1_usize;
+                stack_len +%= 1_usize;
             }
             tgt_start = tgt_idx +% 1_usize;
         }
-        tgt_idx = tgt_idx +% 1_usize;
+        tgt_idx +%= 1_usize;
     }
 
     if stack_len == 0_usize {
@@ -1039,13 +1044,13 @@ fn join_confined_symlink_target(
         }
         let src_slice: &[u8] = if seg_srcs[out_i] == 0_u8 => parent_bytes else link_target;
         joined.extend_from_slice(subslice_u8(src_slice, seg_starts[out_i], seg_ends[out_i]));
-        out_i = out_i +% 1_usize;
+        out_i +%= 1_usize;
     }
     .Ok(PathBuf.from(joined.as_slice()))
 }
 
 /| Splits `dst_path` into `(parent_dir_path_or_dot, leaf_name_bytes)`, failing with `.InvalidInput` when leaf is missing.
-fn split_parent_and_leaf(dst_path: Path, op: IoOp, /) -> (Path, &[u8])!FsError {
+fn split_parent_and_leaf(dst_path: Path, op: IoOp, /): (Path, &[u8])!FsError {
     let leaf_bytes: &[u8] = dst_path.file_name() orelse {
         return .Err(
             attach_failed_path(FsError.from_kind(.InvalidInput, op: op), dst_path.as_bytes()),
@@ -1059,7 +1064,7 @@ fn split_parent_and_leaf(dst_path: Path, op: IoOp, /) -> (Path, &[u8])!FsError {
 
 /| Formats a collision-resistant staged sibling filename `.<stem>.cxtmp.<hex16>` inside `parent_dir`.
 @std_cap_boundary(clears: [unsafe_op, may_panic])
-fn build_staged_tmp_path(parent_dir: Path, leaf_bytes: &[u8], attempt: u32, /) -> PathBuf {
+fn build_staged_tmp_path(parent_dir: Path, leaf_bytes: &[u8], attempt: u32, /): PathBuf {
     let now_ns: u64 = Instant.now().duration_since(Instant.from_raw_nanos(0_u64)).as_nanos();
     let rng_mix: u64 = @ctx_next_rng_seed();
     var state: u64 = now_ns ^ rng_mix ^ ((attempt as u64) *% 0x9E37_79B9_7F4A_7C15_u64);
@@ -1097,7 +1102,7 @@ fn build_staged_tmp_path(parent_dir: Path, leaf_bytes: &[u8], attempt: u32, /) -
         unsafe {
             (&raw mut name_buf[0]).add(hex_off +% nib_idx).write(hex_char);
         }
-        nib_idx = nib_idx +% 1_usize;
+        nib_idx +%= 1_usize;
     }
     let total_name_len: usize = hex_off +% 16_usize;
     let tmp_leaf_slice: &[u8] = unsafe {
@@ -1111,7 +1116,7 @@ fn build_staged_tmp_path(parent_dir: Path, leaf_bytes: &[u8], attempt: u32, /) -
 
 /| Streams `src_file` into `dst_file` in `64 KiB` chunks (`System.alloc_pages` with `8 KiB` stack fallback).
 @std_cap_boundary(clears: [unsafe_op])
-fn copy_file_loop_64k(src_file: &mut File, dst_file: &mut File, /) -> unit!FsError {
+fn copy_file_loop_64k(src_file: &mut File, dst_file: &mut File, /): unit!FsError {
     if System.alloc_pages(COPY_CHUNK_BYTES) is .Ok(page_buf) {
         while true {
             var out = unsafe {
@@ -1156,16 +1161,16 @@ fn copy_file_loop_64k(src_file: &mut File, dst_file: &mut File, /) -> unit!FsErr
 
 // ---------------- Reactor Simulation Dispatch -----------------
 /| Converts `RawOsFd` into OS-neutral `isize` bits (`-1` on invalid Win32/POSIX/WASI descriptor).
-fn raw_fd_to_bits(raw_fd: RawOsFd, /) -> isize = raw_fd as isize;
+fn raw_fd_to_bits(raw_fd: RawOsFd, /): isize => raw_fd as isize;
 
 /| Converts OS-neutral `isize` bits back into `RawOsFd`.
-fn bits_to_raw_fd(fd_bits: isize, /) -> RawOsFd = fd_bits as RawOsFd;
+fn bits_to_raw_fd(fd_bits: isize, /): RawOsFd => fd_bits as RawOsFd;
 
 /| Encodes `RawOsFd` into a 32-bit integer descriptor slot for `IoSubmission.fd_or_handle`.
-fn raw_fd_to_sim_i32(raw_fd: RawOsFd, /) -> i32 = (raw_fd as isize) as i32;
+fn raw_fd_to_sim_i32(raw_fd: RawOsFd, /): i32 => (raw_fd as isize) as i32;
 
 /| Decodes a non-negative `SimReactor` descriptor integer into `RawOsFd`.
-fn sim_i32_to_raw_fd(sim_fd: i32, /) -> RawOsFd = (sim_fd as isize) as RawOsFd;
+fn sim_i32_to_raw_fd(sim_fd: i32, /): RawOsFd => (sim_fd as isize) as RawOsFd;
 
 /| Submits an `IoSubmission` to `context.reactor.vtable.submit_io` when attached (`STD-02` §4.1).
 @std_cap_boundary(clears: [ffi, unsafe_op, indirect_opaque])
@@ -1178,7 +1183,7 @@ fn try_reactor_fs_submit(
     buf_len: usize,
     slot_index: u32,
     /,
-) -> i64? {
+): i64? {
     let reactor_slot = context.reactor;
     let vt_ptr: *u8 = unsafe {
         (&raw reactor_slot as **u8).read()
@@ -1221,19 +1226,19 @@ fn try_reactor_fs_submit(
 }
 
 /| Converts a negative `SimReactor` fault return code into `FsError` (`ErrDomain.SimFault`).
-fn sim_rc_to_fs_error(sim_rc: i64, op: IoOp, path_bytes: &[u8], /) -> FsError {
+fn sim_rc_to_fs_error(sim_rc: i64, op: IoOp, path_bytes: &[u8], /): FsError {
     let fault_code = (0_i64 -% sim_rc) as i32;
     attach_failed_path(FsError.from_raw_os(fault_code, domain: .SimFault, op: op), path_bytes)
 }
 
 /| Converts a negative `SimReactor` fault return code into `IoError` (`ErrDomain.SimFault`).
-fn sim_rc_to_io_error(sim_rc: i64, op: IoOp, /) -> IoError {
+fn sim_rc_to_io_error(sim_rc: i64, op: IoOp, /): IoError {
     let fault_code = (0_i64 -% sim_rc) as i32;
     IoError.from_raw_os(fault_code, domain: .SimFault, op: op)
 }
 
 /| Constructs a simulated `FileLock` from `sim_fd`.
-fn make_sim_file_lock(sim_fd: i32, /) -> FileLock {
+fn make_sim_file_lock(sim_fd: i32, /): FileLock {
     FileLock {
         file: File { raw_fd: sim_i32_to_raw_fd(sim_fd) },
     }
@@ -1249,7 +1254,7 @@ fn consume_sim_file_lock(lock: own FileLock, /) {
 // ---------------- File Stream VTable Callbacks ----------------
 /| Sentinel `Reader.read_out` callback dispatching `READER_SENTINEL_FILE` to `File.read_out`.
 @std_cap_boundary(clears: [fs, blocking_sync, ffi, unsafe_op, indirect_opaque])
-pub(super) fn file_sentinel_read_out(ctx: *mut opaque, out: &mut OutBuf, /) -> usize!IoError {
+pub(super) fn file_sentinel_read_out(ctx: *mut opaque, out: &mut OutBuf, /): usize!IoError {
     let file_ptr = ctx as *mut File;
     if file_ptr.is_null() {
         return .Ok(0_usize);
@@ -1266,7 +1271,7 @@ pub(super) fn file_sentinel_read_vectored(
     ctx: *mut opaque,
     bufs: &mut [IoSliceMut],
     /,
-) -> usize!IoError {
+): usize!IoError {
     let file_ptr = ctx as *mut File;
     if file_ptr.is_null() {
         return .Ok(0_usize);
@@ -1279,14 +1284,14 @@ pub(super) fn file_sentinel_read_vectored(
         if not bufs[idx].is_empty() {
             return file_ref.read(bufs[idx].as_mut_slice());
         }
-        idx = idx +% 1_usize;
+        idx +%= 1_usize;
     }
     .Ok(0_usize)
 }
 
 /| Sentinel `Writer.write` callback dispatching `WRITER_SENTINEL_FILE` to `File.write`.
 @std_cap_boundary(clears: [fs, blocking_sync, ffi, unsafe_op, indirect_opaque])
-pub(super) fn file_sentinel_write(ctx: *mut opaque, buf: &[u8], /) -> usize!IoError {
+pub(super) fn file_sentinel_write(ctx: *mut opaque, buf: &[u8], /): usize!IoError {
     let file_ptr = ctx as *mut File;
     if file_ptr.is_null() {
         return .Ok(0_usize);
@@ -1299,7 +1304,7 @@ pub(super) fn file_sentinel_write(ctx: *mut opaque, buf: &[u8], /) -> usize!IoEr
 
 /| Sentinel `Writer.write_vectored` callback dispatching `WRITER_SENTINEL_FILE` to `File.write_vectored`.
 @std_cap_boundary(clears: [fs, blocking_sync, ffi, unsafe_op, indirect_opaque])
-pub(super) fn file_sentinel_write_vectored(ctx: *mut opaque, bufs: &[IoSlice], /) -> usize!IoError {
+pub(super) fn file_sentinel_write_vectored(ctx: *mut opaque, bufs: &[IoSlice], /): usize!IoError {
     let file_ptr = ctx as *mut File;
     if file_ptr.is_null() {
         return .Ok(0_usize);
@@ -1312,14 +1317,14 @@ pub(super) fn file_sentinel_write_vectored(ctx: *mut opaque, bufs: &[IoSlice], /
 
 /| Sentinel `Writer.flush` callback for `WRITER_SENTINEL_FILE` (unbuffered OS `File` no-op).
 @std_cap_boundary(clears: [fs, blocking_sync, ffi, unsafe_op, indirect_opaque])
-pub(super) fn file_sentinel_flush(ctx: *mut opaque) -> unit!IoError {
+pub(super) fn file_sentinel_flush(ctx: *mut opaque): unit!IoError {
     _ = ctx;
     .Ok(())
 }
 
 /| Sentinel `Seek.seek` callback dispatching `SEEK_SENTINEL_FILE` to `File.seek`.
 @std_cap_boundary(clears: [fs, blocking_sync, ffi, unsafe_op, indirect_opaque])
-pub(super) fn file_sentinel_seek(ctx: *mut opaque, pos: SeekFrom, /) -> u64!IoError {
+pub(super) fn file_sentinel_seek(ctx: *mut opaque, pos: SeekFrom, /): u64!IoError {
     let file_ptr = ctx as *mut File;
     if file_ptr.is_null() {
         return .Ok(0_u64);
@@ -1331,10 +1336,11 @@ pub(super) fn file_sentinel_seek(ctx: *mut opaque, pos: SeekFrom, /) -> u64!IoEr
 }
 
 // ---------------- Windows Host Implementation -----------------
+@cfg(target.os == "windows")
 impl Win32PathBuf {
     /| Transcodes WTF-8 `path_bytes` into a NUL-terminated Win32/NT UTF-16 buffer with `\\?\` / `\??\` promotion (`STD-02` §3.2).
     @std_cap_boundary(clears: [ffi, unsafe_op, may_panic])
-    fn encode(path_bytes: &[u8], mode: VerbatimMode, op: IoOp, /) -> Win32PathBuf!FsError {
+    fn encode(path_bytes: &[u8], mode: VerbatimMode, op: IoOp, /): Win32PathBuf!FsError {
         if path_bytes.is_empty() {
             return .Err(FsError.from_kind(.NotFound, op: op));
         }
@@ -1395,7 +1401,7 @@ impl Win32PathBuf {
                         work_base.add(norm_idx).write(0x005C_u16);
                     }
                 }
-                norm_idx = norm_idx +% 1_usize;
+                norm_idx +%= 1_usize;
             }
         } else if mode == .NtNamespace
             and u16_at(imm_view, 1_usize) == 0x005C_u16
@@ -1572,7 +1578,7 @@ impl Win32PathBuf {
 
     /| Returns the NUL-terminated `*u16` pointer for Win32 syscalls.
     @std_cap_boundary(clears: [unsafe_op])
-    fn as_ptr(&self) -> *u16 {
+    fn as_ptr(&self): *u16 {
         let base_ptr: *u16 = if self.heap_ptr.is_null() => &raw self.stack_u16[0]
             else self.heap_ptr as *u16;
         unsafe {
@@ -1596,13 +1602,14 @@ impl Win32PathBuf {
 }
 
 /| Returns `true` when `raw_fd` is `null` or `INVALID_HANDLE_VALUE` on Windows.
-fn is_invalid_win_handle(raw_fd: *mut opaque, /) -> bool {
+@cfg(target.os == "windows")
+fn is_invalid_win_handle(raw_fd: *mut opaque, /): bool {
     raw_fd.is_null() or (raw_fd as isize) == sys.windows.INVALID_HANDLE_BITS
 }
 
 /| Builds `FsError` from `GetLastError()` with optional `failed_bytes` context.
-@std_cap_boundary(clears: [ffi, unsafe_op])
-fn win32_last_fs_error(op: IoOp, failed_bytes: &[u8], /) -> FsError {
+@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+fn win32_last_fs_error(op: IoOp, failed_bytes: &[u8], /): FsError {
     let win_err: u32 = unsafe {
         sys.windows.win32_get_last_error()
     };
@@ -1613,7 +1620,8 @@ fn win32_last_fs_error(op: IoOp, failed_bytes: &[u8], /) -> FsError {
 }
 
 /| Converts a Win32 `FILETIME` (`100 ns` ticks since `1601-01-01`) into `SystemTime?` (`None` when `0`).
-fn win32_filetime_to_systime(ft: sys.windows.Win32FileTime, /) -> SystemTime? {
+@cfg(target.os == "windows")
+fn win32_filetime_to_systime(ft: sys.windows.Win32FileTime, /): SystemTime? {
     let raw_ticks: u64 = ((ft.high_date_time as u64) << 32_u64) | (ft.low_date_time as u64);
     if raw_ticks == 0_u64 {
         return .None;
@@ -1638,7 +1646,8 @@ fn win32_filetime_to_systime(ft: sys.windows.Win32FileTime, /) -> SystemTime? {
 }
 
 /| Classifies Win32 `file_attributes` + optional `reparse_tag` + `GetFileType` into `FileType`.
-fn classify_win32_attrs(attrs: u32, reparse_tag: u32, win_file_type: u32, /) -> FileType {
+@cfg(target.os == "windows")
+fn classify_win32_attrs(attrs: u32, reparse_tag: u32, win_file_type: u32, /): FileType {
     if win_file_type == sys.windows.FILE_TYPE_CHAR {
         return .CharDevice;
     }
@@ -1660,7 +1669,8 @@ fn classify_win32_attrs(attrs: u32, reparse_tag: u32, win_file_type: u32, /) -> 
 }
 
 /| Synthesizes `FilePermissions` from Win32 `FILE_ATTRIBUTE_*` flags.
-fn perms_from_win32_attrs(attrs: u32, is_dir: bool, /) -> FilePermissions {
+@cfg(target.os == "windows")
+fn perms_from_win32_attrs(attrs: u32, is_dir: bool, /): FilePermissions {
     let is_ro: bool = (attrs & sys.windows.FILE_ATTRIBUTE_READONLY) != 0_u32;
     let mode_u16: u16 = if is_dir {
         if is_ro => 0o555_u16 else 0o755_u16
@@ -1679,7 +1689,7 @@ fn perms_from_win32_attrs(attrs: u32, is_dir: bool, /) -> FilePermissions {
 
 /| Opens a Win32 `File` handle enforcing `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` (`STD-02` §1.2).
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_open(path_bytes: &[u8], opts: OpenOptions, /) -> isize!FsError {
+fn os_file_open(path_bytes: &[u8], opts: OpenOptions, /): isize!FsError {
     var wpath: Win32PathBuf = Win32PathBuf.encode(path_bytes, .AutoPromote, .Open)?;
     var access = 0_u32;
     if opts.flags.read {
@@ -1777,7 +1787,7 @@ fn win32_lock_opened_handle(
     opts: OpenOptions,
     failed_bytes: &[u8],
     /,
-) -> unit!FsError {
+): unit!FsError {
     if not opts.flags.lock_shared and not opts.flags.lock_exclusive {
         return .Ok(());
     }
@@ -1822,7 +1832,7 @@ fn win32_lock_opened_handle(
 
 /| Closes a Win32 `File` or `Dir` handle if valid.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_close_fd(fd_bits: isize, /) -> unit!FsError {
+fn os_close_fd(fd_bits: isize, /): unit!FsError {
     let raw_fd = fd_bits as *mut opaque;
     if is_invalid_win_handle(raw_fd) {
         return .Ok(());
@@ -1838,7 +1848,7 @@ fn os_close_fd(fd_bits: isize, /) -> unit!FsError {
 
 /| Reads sequentially from a Win32 `HANDLE` into `dst_ptr[0..cap]`.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_read(fd_bits: isize, dst_ptr: *mut u8, cap: usize, /) -> usize!IoError {
+fn os_file_read(fd_bits: isize, dst_ptr: *mut u8, cap: usize, /): usize!IoError {
     let raw_fd = fd_bits as *mut opaque;
     let chunk_u32: u32 = if cap > 0x7FFF_FFFF_usize => 0x7FFF_FFFF_u32 else cap as u32;
     var read_n = 0_u32;
@@ -1865,7 +1875,7 @@ fn os_file_read(fd_bits: isize, dst_ptr: *mut u8, cap: usize, /) -> usize!IoErro
 
 /| Reads positionally at `offset` from a Win32 `HANDLE`.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_pread(fd_bits: isize, dst_ptr: *mut u8, cap: usize, offset: u64, /) -> usize!IoError {
+fn os_file_pread(fd_bits: isize, dst_ptr: *mut u8, cap: usize, offset: u64, /): usize!IoError {
     let raw_fd = fd_bits as *mut opaque;
     let chunk_u32: u32 = if cap > 0x7FFF_FFFF_usize => 0x7FFF_FFFF_u32 else cap as u32;
     var ov = @default_init[sys.windows.Win32Overlapped]();
@@ -1895,7 +1905,7 @@ fn os_file_pread(fd_bits: isize, dst_ptr: *mut u8, cap: usize, offset: u64, /) -
 
 /| Writes sequentially to a Win32 `HANDLE`.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_write(fd_bits: isize, buf: &[u8], /) -> usize!IoError {
+fn os_file_write(fd_bits: isize, buf: &[u8], /): usize!IoError {
     let raw_fd = fd_bits as *mut opaque;
     if buf.is_empty() {
         return .Ok(0_usize);
@@ -1922,7 +1932,7 @@ fn os_file_write(fd_bits: isize, buf: &[u8], /) -> usize!IoError {
 
 /| Writes positionally at `offset` to a Win32 `HANDLE`.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_pwrite(fd_bits: isize, buf: &[u8], offset: u64, /) -> usize!IoError {
+fn os_file_pwrite(fd_bits: isize, buf: &[u8], offset: u64, /): usize!IoError {
     let raw_fd = fd_bits as *mut opaque;
     if buf.is_empty() {
         return .Ok(0_usize);
@@ -1952,7 +1962,7 @@ fn os_file_pwrite(fd_bits: isize, buf: &[u8], offset: u64, /) -> usize!IoError {
 
 /| Writes the first non-empty `IoSlice` on Windows (skipping leading empty slices per `STD-02` §1.1 / `rust#58452`).
 @cfg(target.os == "windows")
-fn os_file_write_vectored(fd_bits: isize, bufs: &[IoSlice], /) -> usize!IoError {
+fn os_file_write_vectored(fd_bits: isize, bufs: &[IoSlice], /): usize!IoError {
     let raw_fd = fd_bits as *mut opaque;
     for slice in bufs {
         if not slice.is_empty() {
@@ -1964,7 +1974,7 @@ fn os_file_write_vectored(fd_bits: isize, bufs: &[IoSlice], /) -> usize!IoError 
 
 /| Seeks a Win32 `HANDLE` via `SetFilePointerEx`.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_seek(fd_bits: isize, pos: SeekFrom, /) -> u64!IoError {
+fn os_file_seek(fd_bits: isize, pos: SeekFrom, /): u64!IoError {
     let raw_fd = fd_bits as *mut opaque;
     let (dist_i64, method_u32) = match pos {
         .Start(abs_off) => {
@@ -1991,7 +2001,7 @@ fn os_file_seek(fd_bits: isize, pos: SeekFrom, /) -> u64!IoError {
 
 /| Truncates or extends a Win32 `HANDLE` via `FileEndOfFileInfo` without disturbing the seek cursor.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_set_len(fd_bits: isize, size: u64, /) -> unit!FsError {
+fn os_file_set_len(fd_bits: isize, size: u64, /): unit!FsError {
     let raw_fd = fd_bits as *mut opaque;
     if size > (i64.MAX as u64) {
         return .Err(FsError.from_kind(.InvalidInput, op: .Write));
@@ -2013,7 +2023,7 @@ fn os_file_set_len(fd_bits: isize, size: u64, /) -> unit!FsError {
 
 /| Updates `FILE_ATTRIBUTE_READONLY` on a Win32 `HANDLE` via `FileBasicInfo`.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_set_permissions(fd_bits: isize, perms: FilePermissions, /) -> unit!FsError {
+fn os_file_set_permissions(fd_bits: isize, perms: FilePermissions, /): unit!FsError {
     let raw_fd = fd_bits as *mut opaque;
     var basic = @default_init[sys.windows.Win32FileBasicInfo]();
     basic.file_attributes = if perms.readonly => sys.windows.FILE_ATTRIBUTE_READONLY
@@ -2034,7 +2044,7 @@ fn os_file_set_permissions(fd_bits: isize, perms: FilePermissions, /) -> unit!Fs
 
 /| Flushes a Win32 `HANDLE` according to `mode` (`FastLocal` is a zero-syscall no-op).
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_sync(fd_bits: isize, mode: DurabilityMode, /) -> unit!FsError {
+fn os_file_sync(fd_bits: isize, mode: DurabilityMode, /): unit!FsError {
     let raw_fd = fd_bits as *mut opaque;
     if mode == .FastLocal {
         return .Ok(());
@@ -2056,7 +2066,7 @@ fn os_file_sync(fd_bits: isize, mode: DurabilityMode, /) -> unit!FsError {
 
 /| Queries `Metadata` from an open Win32 `HANDLE`.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_metadata(fd_bits: isize, /) -> Metadata!FsError {
+fn os_file_metadata(fd_bits: isize, /): Metadata!FsError {
     let raw_fd = fd_bits as *mut opaque;
     let win_ftype: u32 = unsafe {
         sys.windows.win32_get_file_type(raw_fd)
@@ -2134,7 +2144,7 @@ fn os_file_metadata(fd_bits: isize, /) -> Metadata!FsError {
 
 /| Opens a Win32 directory handle (`FILE_FLAG_BACKUP_SEMANTICS | FILE_SHARE_ALL`).
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_dir_open(path_bytes: &[u8], /) -> isize!FsError {
+fn os_dir_open(path_bytes: &[u8], /): isize!FsError {
     var wpath: Win32PathBuf = Win32PathBuf.encode(path_bytes, .AutoPromote, .Open)?;
     let handle: *mut opaque = unsafe {
         sys.windows.win32_create_file_w(
@@ -2167,7 +2177,7 @@ fn os_dir_open(path_bytes: &[u8], /) -> isize!FsError {
 }
 
 /| Walks single-component `NtCreateFile` segments beneath `root_dir` (`leaf_kind`: `0` = file, `1` = dir, `2` = any entry).
-@std_cap_boundary(clears: [ffi, unsafe_op, may_panic])
+@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op, may_panic])
 fn win_nt_open_beneath(
     root_dir: *mut opaque,
     rel_bytes: &[u8],
@@ -2179,7 +2189,7 @@ fn win_nt_open_beneath(
     reject_leaf_reparse: bool,
     op: IoOp,
     /,
-) -> (*mut opaque)!FsError {
+): (*mut opaque)!FsError {
     validate_beneath_lexical(rel_bytes, op)?;
     var stack_u16: [u16; 520] = [0_u16; 520];
     var heap_u16: *mut u16 = @default_init[*mut u16]();
@@ -2240,7 +2250,7 @@ fn win_nt_open_beneath(
                     attach_failed_path(FsError.from_kind(.FilesystemLoop, op: op), rel_bytes),
                 );
             }
-            seg_end = seg_end +% 1_usize;
+            seg_end +%= 1_usize;
         }
         let seg_slice: &[u16] = subslice_u16(rel_u16_view, pos, seg_end);
         var next_pos: usize = seg_end;
@@ -2249,7 +2259,7 @@ fn win_nt_open_beneath(
             if sep_ch != 0x005C_u16 and sep_ch != 0x002F_u16 {
                 break;
             }
-            next_pos = next_pos +% 1_usize;
+            next_pos +%= 1_usize;
         }
         pos = next_pos;
 
@@ -2426,7 +2436,7 @@ fn win_nt_open_beneath(
 
 /| Opens a file strictly beneath `dir_fd` on Windows (`NtCreateFile` + reparse verification + optional lock).
 @cfg(target.os == "windows")
-fn os_open_file_beneath(dir_bits: isize, rel_bytes: &[u8], opts: OpenOptions, /) -> isize!FsError {
+fn os_open_file_beneath(dir_bits: isize, rel_bytes: &[u8], opts: OpenOptions, /): isize!FsError {
     var access = 0_u32;
     if opts.flags.read {
         access |= sys.windows.GENERIC_READ;
@@ -2464,7 +2474,7 @@ fn os_open_file_beneath(dir_bits: isize, rel_bytes: &[u8], opts: OpenOptions, /)
 
 /| Opens a subdirectory strictly beneath `dir_fd` on Windows.
 @cfg(target.os == "windows")
-fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> isize!FsError {
+fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /): isize!FsError {
     let opened_handle: *mut opaque = win_nt_open_beneath(
         dir_bits as *mut opaque,
         rel_bytes,
@@ -2481,7 +2491,7 @@ fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> isize!FsError {
 
 /| Creates a subdirectory strictly beneath `dir_fd` on Windows.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissions, /) -> unit!FsError {
+fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissions, /): unit!FsError {
     _ = perms;
     let created_h: *mut opaque = win_nt_open_beneath(
         dir_bits as *mut opaque,
@@ -2502,7 +2512,7 @@ fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissio
 
 /| Unlinks a regular file strictly beneath `dir_fd` on Windows (`FileDispositionInfoEx` POSIX delete).
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_unlink_file_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> unit!FsError {
+fn os_unlink_file_beneath(dir_bits: isize, rel_bytes: &[u8], /): unit!FsError {
     let target_h: *mut opaque = win_nt_open_beneath(
         dir_bits as *mut opaque,
         rel_bytes,
@@ -2555,7 +2565,7 @@ fn win32_read_relative_symlink_target(
     reparse_handle: *mut opaque,
     failed_bytes: &[u8],
     /,
-) -> PathBuf!FsError {
+): PathBuf!FsError {
     var stack_words: [u64; 260] = [0_u64; 260];
     let buf_ptr = (&raw mut stack_words[0]) as *mut u8;
     var bytes_ret = 0_u32;
@@ -2601,7 +2611,7 @@ fn os_metadata_beneath(
     rel_bytes: &[u8],
     follow_symlinks: bool,
     /,
-) -> Metadata!FsError {
+): Metadata!FsError {
     let dir_fd = dir_bits as *mut opaque;
     validate_beneath_lexical(rel_bytes, .Stat)?;
     if not follow_symlinks {
@@ -2676,14 +2686,14 @@ fn os_metadata_beneath(
             return os_file_metadata(dir_bits);
         }
         cur_pb = own next_pb;
-        hops = hops +% 1_usize;
+        hops +%= 1_usize;
     }
     .Err(attach_failed_path(FsError.from_kind(.FilesystemLoop, op: .Stat), rel_bytes))
 }
 
 /| Starts directory enumeration on `dir_fd` via `GetFinalPathNameByHandleW` + `FindFirstFileExW`.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op, may_panic])
-fn os_dir_entries(dir_bits: isize, /) -> (*mut opaque)!FsError {
+fn os_dir_entries(dir_bits: isize, /): (*mut opaque)!FsError {
     let dir_fd = dir_bits as *mut opaque;
     var stack_path: [u16; 1_040] = [0_u16; 1_040];
     let path_len: u32 = unsafe {
@@ -2705,7 +2715,7 @@ fn os_dir_entries(dir_bits: isize, /) -> (*mut opaque)!FsError {
         unsafe {
             (&raw mut stack_path[0]).add(pat_len).write(0x005C_u16);
         }
-        pat_len = pat_len +% 1_usize;
+        pat_len +%= 1_usize;
     }
     unsafe {
         (&raw mut stack_path[0]).add(pat_len).write(0x002A_u16);
@@ -2770,7 +2780,7 @@ fn os_dir_entries(dir_bits: isize, /) -> (*mut opaque)!FsError {
 
 /| Advances `WinDirIterState`, skipping `.` and `..` entries.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_dir_iter_next(raw_state: *mut opaque, /) -> DirEntry?!FsError {
+fn os_dir_iter_next(raw_state: *mut opaque, /): DirEntry?!FsError {
     let state_ptr = raw_state as *mut WinDirIterState;
     if state_ptr.is_null() {
         return .Ok(.None);
@@ -2867,7 +2877,7 @@ fn os_mmap_open_read_only(
     len_bytes: usize,
     require_nul_sentinel: bool,
     /,
-) -> Mmap!FsError {
+): Mmap!FsError {
     let raw_fd = fd_bits as *mut opaque;
     // Win32 zero-fills mapped pages up to `4 KiB`; exact page multiples fall back to `Arena` + `\0`:
     if require_nul_sentinel and (len_bytes & 4_095_usize) == 0_usize {
@@ -2929,9 +2939,9 @@ fn os_mmap_close(ptr: *u8, map_cap: usize, /) {
     }
 }
 
-/| Strips `\\?\` or converts `\\?\UNC\` -> `\\` on a `GetFinalPathNameByHandleW` slice unless verbatim promotion is required.
-@std_cap_boundary(clears: [unsafe_op, may_panic])
-fn trim_win32_final_path_u16(buf_ptr: *mut u16, raw_len: usize, /) -> &[u16] {
+/| Strips `\\?\` or converts `\\?\UNC\` → `\\` on a `GetFinalPathNameByHandleW` slice unless verbatim promotion is required.
+@cfg(target.os == "windows") @std_cap_boundary(clears: [unsafe_op, may_panic])
+fn trim_win32_final_path_u16(buf_ptr: *mut u16, raw_len: usize, /): &[u16] {
     let full_slice: &[u16] = unsafe {
         @slice_from_raw_parts(buf_ptr as *u16, raw_len)
     };
@@ -2996,7 +3006,7 @@ fn trim_win32_final_path_u16(buf_ptr: *mut u16, raw_len: usize, /) -> &[u16] {
 }
 
 /| Returns `true` if `path_bytes` starts with `\\wsl` or `//wsl` (WSL Plan 9 network redirector).
-fn is_wsl_plan9_path(path_bytes: &[u8], /) -> bool {
+fn is_wsl_plan9_path(path_bytes: &[u8], /): bool {
     if path_bytes.len() < 5_usize {
         return false;
     }
@@ -3014,7 +3024,7 @@ fn is_wsl_plan9_path(path_bytes: &[u8], /) -> bool {
 
 /| Resolves canonical physical path on Windows (`GetFinalPathNameByHandleW` + WSL Plan 9 fallback, `STD-02` §1.2).
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_resolve_path(path_bytes: &[u8], /) -> PathBuf!FsError {
+fn os_resolve_path(path_bytes: &[u8], /): PathBuf!FsError {
     var wpath: Win32PathBuf = Win32PathBuf.encode(path_bytes, .AutoPromote, .Resolve)?;
     let handle: *mut opaque = unsafe {
         sys.windows.win32_create_file_w(
@@ -3104,7 +3114,7 @@ fn os_resolve_path(path_bytes: &[u8], /) -> PathBuf!FsError {
 
 /| Queries path `Metadata` on Windows (following or not following terminal reparse points).
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_path_metadata(path_bytes: &[u8], follow_symlinks: bool, /) -> Metadata!FsError {
+fn os_path_metadata(path_bytes: &[u8], follow_symlinks: bool, /): Metadata!FsError {
     var wpath: Win32PathBuf = Win32PathBuf.encode(path_bytes, .AutoPromote, .Stat)?;
     var flags: u32 = sys.windows.FILE_FLAG_BACKUP_SEMANTICS;
     if not follow_symlinks {
@@ -3162,7 +3172,7 @@ fn os_path_metadata(path_bytes: &[u8], follow_symlinks: bool, /) -> Metadata!FsE
 
 /| Creates a single directory on Windows via `CreateDirectoryW`.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_mkdir_single(path_bytes: &[u8], perms: FilePermissions, /) -> unit!FsError {
+fn os_mkdir_single(path_bytes: &[u8], perms: FilePermissions, /): unit!FsError {
     _ = perms;
     var wpath: Win32PathBuf = Win32PathBuf.encode(path_bytes, .AutoPromote, .Mkdir)?;
     let ok: i32 = unsafe {
@@ -3182,7 +3192,7 @@ fn os_mkdir_single(path_bytes: &[u8], perms: FilePermissions, /) -> unit!FsError
 
 /| Unlinks a file or file-symlink on Windows using `FileDispositionInfoEx` (`POSIX_SEMANTICS`) + `DeleteFileW` fallback.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_remove_file(path_bytes: &[u8], /) -> unit!FsError {
+fn os_remove_file(path_bytes: &[u8], /): unit!FsError {
     var wpath: Win32PathBuf = Win32PathBuf.encode(path_bytes, .AutoPromote, .Unlink)?;
     let handle: *mut opaque = unsafe {
         sys.windows.win32_create_file_w(
@@ -3260,7 +3270,7 @@ fn os_remove_file(path_bytes: &[u8], /) -> unit!FsError {
 
 /| Removes an empty directory (or directory junction) on Windows via `RemoveDirectoryW`.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_remove_empty_dir(path_bytes: &[u8], /) -> unit!FsError {
+fn os_remove_empty_dir(path_bytes: &[u8], /): unit!FsError {
     var wpath: Win32PathBuf = Win32PathBuf.encode(path_bytes, .AutoPromote, .Unlink)?;
     let attrs: u32 = unsafe {
         sys.windows.win32_get_file_attributes_w(wpath.as_ptr())
@@ -3287,7 +3297,7 @@ fn os_remove_empty_dir(path_bytes: &[u8], /) -> unit!FsError {
 }
 
 /| Unlinks a staged Win32 temporary handle + path on error or `abort()` (`STD-02` §3.3).
-@std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn win32_cleanup_staged_handle(tmp_handle: *mut opaque, tmp_bytes: &[u8], /) {
     if not is_invalid_win_handle(tmp_handle) {
         let disp_ex = sys.windows.Win32FileDispositionInfoEx {
@@ -3332,7 +3342,7 @@ fn os_staged_atomic_create(
     dst_bytes: &[u8],
     perms: FilePermissions,
     /,
-) -> StagedAtomicFile!FsError {
+): StagedAtomicFile!FsError {
     let dst_view = Path.from_bytes(dst_bytes);
     let (parent_dir, leaf_bytes) = split_parent_and_leaf(dst_view, .Open)?;
     var attempt = 0_u32;
@@ -3373,13 +3383,13 @@ fn os_staged_atomic_create(
                 ),
             );
         }
-        attempt = attempt +% 1_u32;
+        attempt +%= 1_u32;
     }
     .Err(attach_failed_path(FsError.from_kind(.AlreadyExists, op: .Open), dst_bytes))
 }
 
 /| Publishes an open `tmp_handle` atomically onto `dst_bytes` on Windows (`FileRenameInfoEx` + `POSIX_SEMANTICS` + AV retry, `STD-02` §3.3).
-@std_cap_boundary(clears: [ffi, unsafe_op, may_panic])
+@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op, may_panic])
 fn win32_publish_handle_to_dst(
     var tmp_handle: *mut opaque,
     tmp_bytes: &[u8],
@@ -3387,7 +3397,7 @@ fn win32_publish_handle_to_dst(
     perms: FilePermissions,
     durability: DurabilityMode,
     /,
-) -> unit!FsError {
+): unit!FsError {
     if durability != .FastLocal {
         let flush_ok: i32 = unsafe {
             sys.windows.win32_flush_file_buffers(tmp_handle)
@@ -3505,7 +3515,7 @@ fn win32_publish_handle_to_dst(
                         dst_attrs & ~sys.windows.FILE_ATTRIBUTE_READONLY,
                     );
                 }
-                attempt = attempt +% 1_u32;
+                attempt +%= 1_u32;
                 continue;
             }
         }
@@ -3517,7 +3527,7 @@ fn win32_publish_handle_to_dst(
         unsafe {
             sys.windows.win32_sleep(1_u32 << attempt);
         }
-        attempt = attempt +% 1_u32;
+        attempt +%= 1_u32;
     }
 
     if not heap_ren.is_null() {
@@ -3595,7 +3605,7 @@ fn os_staged_atomic_publish(
     staged: own StagedAtomicFile,
     durability: DurabilityMode,
     /,
-) -> unit!FsError {
+): unit!FsError {
     let StagedAtomicFile { file, parent_dir_fd, tmp_path, dst_path, perms } = staged;
     _ = parent_dir_fd;
     let File { raw_fd } = file;
@@ -3626,7 +3636,7 @@ fn os_publish_staged_path(
     dst_bytes: &[u8],
     durability: DurabilityMode,
     /,
-) -> unit!FsError {
+): unit!FsError {
     var wstaged: Win32PathBuf = Win32PathBuf.encode(staged_bytes, .AutoPromote, .Rename)?;
     let handle: *mut opaque = unsafe {
         sys.windows.win32_create_file_w(
@@ -3660,14 +3670,14 @@ fn os_publish_staged_path(
 }
 
 /| Attempts ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (`64 KiB` / `4 KiB` cluster alignment + tail write, `STD-02` §3.4A).
-@std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn try_win32_refs_block_clone(
     src_handle: *mut opaque,
     dst_handle: *mut opaque,
     file_size: u64,
     cluster_size: u64,
     /,
-) -> bool {
+): bool {
     if file_size == 0_u64 {
         return true;
     }
@@ -3720,7 +3730,7 @@ fn try_win32_refs_block_clone(
             }
             return false;
         }
-        offset = offset +% chunk;
+        offset +%= chunk;
     }
     let tail_len = (file_size -% aligned_bytes) as usize;
     if tail_len > 0_usize {
@@ -3754,7 +3764,7 @@ fn try_win32_refs_block_clone(
     true
 }
 
-/| Executes 3-tier `Reflink -> Hardlink -> 64 KiB Copy` materialization on Windows (`STD-02` §3.4A).
+/| Executes 3-tier `Reflink → Hardlink → 64 KiB Copy` materialization on Windows (`STD-02` §3.4A).
 @cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn os_materialize_file(
     src_bytes: &[u8],
@@ -3762,7 +3772,7 @@ fn os_materialize_file(
     src_meta: Metadata,
     policy: MaterializePolicy,
     /,
-) -> MaterializeMethod!FsError {
+): MaterializeMethod!FsError {
     // Tier 2 fast-path for `ImmutableCas` when ReFS isn't active or after Tier 1 probe:
     var src_file: File = File.open(Path.from_bytes(src_bytes))?;
     var staged: StagedAtomicFile = os_staged_atomic_create(dst_bytes, src_meta.permissions) catch |se| {
@@ -3843,7 +3853,7 @@ fn os_file_lock_acquire(
     mode: LockMode,
     nonblocking: bool,
     /,
-) -> FileLock!FsError {
+): FileLock!FsError {
     var wpath: Win32PathBuf = Win32PathBuf.encode(path_bytes, .AutoPromote, .Lock)?;
     let handle: *mut opaque = unsafe {
         sys.windows.win32_create_file_w(
@@ -3920,8 +3930,8 @@ fn os_file_lock_release(lock: own FileLock, /) {
 }
 
 /| Arms an overlapped `ReadDirectoryChangesW` call on `slot`.
-@std_cap_boundary(clears: [ffi, unsafe_op])
-fn win32_arm_watch_slot(slot_ptr: *mut WinWatchSlot, /) -> unit!FsError {
+@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+fn win32_arm_watch_slot(slot_ptr: *mut WinWatchSlot, /): unit!FsError {
     if slot_ptr.is_null() {
         return .Ok(());
     }
@@ -3970,7 +3980,7 @@ fn win32_arm_watch_slot(slot_ptr: *mut WinWatchSlot, /) -> unit!FsError {
 }
 
 /| Tears down handles and buffers owned by a single `WinWatchSlot`.
-@std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn win32_free_watch_slot(slot_ptr: *mut WinWatchSlot, /) {
     if slot_ptr.is_null() {
         return;
@@ -4026,7 +4036,7 @@ fn win32_free_watch_slot(slot_ptr: *mut WinWatchSlot, /) {
 
 /| Allocates a new `WinWatcherState` on Windows.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [unsafe_op])
-fn os_watcher_new() -> (*mut opaque)!FsError {
+fn os_watcher_new(): (*mut opaque)!FsError {
     let mem: *mut u8 = System
         .handle()
         .alloc(
@@ -4056,7 +4066,7 @@ fn os_watcher_watch(
     path_bytes: &[u8],
     mask: WatchMask,
     /,
-) -> WatchId!FsError {
+): WatchId!FsError {
     let state_ptr = backend_state as *mut WinWatcherState;
     if state_ptr.is_null() {
         return .Err(FsError.from_kind(.InvalidInput, op: .Watch));
@@ -4153,7 +4163,7 @@ fn os_watcher_watch(
     }
 
     let assigned_id: u32 = state.next_watch_id;
-    state.next_watch_id = state.next_watch_id +% 1_u32;
+    state.next_watch_id +%= 1_u32;
     var slot = WinWatchSlot {
         watch_id: assigned_id,
         dir_handle: dir_h,
@@ -4177,7 +4187,7 @@ fn os_watcher_watch(
 
 /| Removes an active registration by `WatchId` from `WinWatcherState`.
 @cfg(target.os == "windows") @std_cap_boundary(clears: [unsafe_op, may_panic])
-fn os_watcher_unwatch(backend_state: *mut opaque, id: WatchId, /) -> unit!FsError {
+fn os_watcher_unwatch(backend_state: *mut opaque, id: WatchId, /): unit!FsError {
     let state_ptr = backend_state as *mut WinWatcherState;
     if state_ptr.is_null() {
         return .Err(FsError.from_kind(.InvalidInput, op: .Watch));
@@ -4193,7 +4203,7 @@ fn os_watcher_unwatch(backend_state: *mut opaque, id: WatchId, /) -> unit!FsErro
             win32_free_watch_slot(&raw mut removed);
             return .Ok(());
         }
-        idx = idx +% 1_usize;
+        idx +%= 1_usize;
     }
     .Err(FsError.from_kind(.NotFound, op: .Watch))
 }
@@ -4205,7 +4215,7 @@ fn os_watcher_poll(
     out_events: &mut Vec[WatchEvent],
     timeout: Duration?,
     /,
-) -> usize!FsError {
+): usize!FsError {
     let state_ptr = backend_state as *mut WinWatcherState;
     if state_ptr.is_null() {
         return .Ok(0_usize);
@@ -4263,7 +4273,7 @@ fn os_watcher_poll(
                                 rename_cookie: 0_u32,
                             },
                         );
-                        emitted = emitted +% 1_usize;
+                        emitted +%= 1_usize;
                     }
                 } else if transferred == 0_u32 {
                     out_events.push(
@@ -4284,7 +4294,7 @@ fn os_watcher_poll(
                             rename_cookie: 0_u32,
                         },
                     );
-                    emitted = emitted +% 1_usize;
+                    emitted +%= 1_usize;
                 } else {
                     var byte_off = 0_usize;
                     let raw_transferred = transferred as usize;
@@ -4323,7 +4333,7 @@ fn os_watcher_poll(
                                 var cookie = 0_u32;
                                 if action_code == sys.windows.FILE_ACTION_RENAMED_OLD_NAME {
                                     cookie = state.next_rename_cookie;
-                                    state.next_rename_cookie = state.next_rename_cookie +% 1_u32;
+                                    state.next_rename_cookie +%= 1_u32;
                                     state.pending_cookie = cookie;
                                 } else if action_code == sys.windows.FILE_ACTION_RENAMED_NEW_NAME {
                                     cookie = state.pending_cookie;
@@ -4350,7 +4360,7 @@ fn os_watcher_poll(
                                         rename_cookie: cookie,
                                     },
                                 );
-                                emitted = emitted +% 1_usize;
+                                emitted +%= 1_usize;
                             }
                         }
                         if next_step == 0_usize
@@ -4358,7 +4368,7 @@ fn os_watcher_poll(
                             or next_step > max_bytes -| byte_off {
                             break;
                         }
-                        byte_off = byte_off +% next_step;
+                        byte_off +%= next_step;
                     }
                 }
                 let arm_ptr: *mut WinWatchSlot = unsafe {
@@ -4366,7 +4376,7 @@ fn os_watcher_poll(
                 };
                 win32_arm_watch_slot(arm_ptr)?;
             }
-            slot_idx = slot_idx +% 1_usize;
+            slot_idx +%= 1_usize;
         }
 
         if emitted > 0_usize {
@@ -4416,7 +4426,7 @@ fn os_watcher_close(backend_state: *mut opaque, /) {
             state.slots.as_mut_ptr().add(idx)
         };
         win32_free_watch_slot(free_ptr);
-        idx = idx +% 1_usize;
+        idx +%= 1_usize;
     }
     unsafe {
         @drop_in_place(state_ptr);
@@ -4433,7 +4443,7 @@ fn os_watcher_close(backend_state: *mut opaque, /) {
 impl PosixCStrBuf {
     /| Copies `path_bytes` into a NUL-terminated buffer (`[u8; 1024]` stack fast path), rejecting empty or interior-NUL inputs.
     @std_cap_boundary(clears: [unsafe_op, may_panic])
-    fn encode(path_bytes: &[u8], op: IoOp, /) -> PosixCStrBuf!FsError {
+    fn encode(path_bytes: &[u8], op: IoOp, /): PosixCStrBuf!FsError {
         if path_bytes.is_empty() {
             return .Err(FsError.from_kind(.NotFound, op: op));
         }
@@ -4476,7 +4486,7 @@ impl PosixCStrBuf {
     }
 
     /| Returns the NUL-terminated `*u8` pointer for POSIX syscalls.
-    fn as_ptr(&self) -> *u8 {
+    fn as_ptr(&self): *u8 {
         if self.heap_ptr.is_null() {
             return &raw self.stack_bytes[0];
         }
@@ -4499,7 +4509,7 @@ impl PosixCStrBuf {
 }
 
 /| Classifies POSIX `S_IFMT` mode bits (`u32`) into `FileType`.
-fn classify_posix_mode(mode_bits: u32, /) -> FileType {
+fn classify_posix_mode(mode_bits: u32, /): FileType {
     let kind_bits: u32 = mode_bits & 0o170_000_u32;
     if kind_bits == 0o100_000_u32 {
         return .RegularFile;
@@ -4526,7 +4536,7 @@ fn classify_posix_mode(mode_bits: u32, /) -> FileType {
 }
 
 /| Classifies POSIX `dirent.d_type` (`DT_*`) into `FileType`.
-fn classify_posix_dtype(dtype: u8, /) -> FileType {
+fn classify_posix_dtype(dtype: u8, /): FileType {
     if dtype == 8_u8 {
         return .RegularFile;
     }
@@ -4552,7 +4562,7 @@ fn classify_posix_dtype(dtype: u8, /) -> FileType {
 }
 
 /| Builds `FilePermissions` from a POSIX `st_mode` low 12-bit mask.
-fn perms_from_posix_bits(raw_mode: u32, /) -> FilePermissions {
+fn perms_from_posix_bits(raw_mode: u32, /): FilePermissions {
     let low_mode = (raw_mode & 0o7777_u32) as u16;
     FilePermissions {
         posix_mode: low_mode,
@@ -4564,15 +4574,16 @@ fn perms_from_posix_bits(raw_mode: u32, /) -> FilePermissions {
 
 // ----------------- Linux Host Implementation ------------------
 /| Reads thread-local `errno` on Linux (`__errno_location`).
-@std_cap_boundary(clears: [ffi, unsafe_op])
-fn linux_errno() -> i32 {
+@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
+fn linux_errno(): i32 {
     unsafe {
         sys.linux.linux_errno_location().read()
     }
 }
 
 /| Builds `FsError` from `linux_errno()` with optional `failed_bytes` context.
-fn linux_last_fs_error(op: IoOp, failed_bytes: &[u8], /) -> FsError {
+@cfg(target.os == "linux")
+fn linux_last_fs_error(op: IoOp, failed_bytes: &[u8], /): FsError {
     attach_failed_path(
         FsError.from_raw_os(linux_errno(), domain: .PosixErrno, op: op),
         failed_bytes,
@@ -4580,7 +4591,8 @@ fn linux_last_fs_error(op: IoOp, failed_bytes: &[u8], /) -> FsError {
 }
 
 /| Extracts a positive `errno` from a `syscall(…)` return value (`-1` + `errno` or `-errno`).
-fn linux_syscall_err(sys_rc: isize, /) -> i32 {
+@cfg(target.os == "linux")
+fn linux_syscall_err(sys_rc: isize, /): i32 {
     if sys_rc >= 0_isize {
         return 0;
     }
@@ -4593,7 +4605,7 @@ fn linux_syscall_err(sys_rc: isize, /) -> i32 {
 
 /| Applies optional advisory `flock` flags (`lock_shared` / `lock_exclusive`) to `raw_fd` on Linux, closing `raw_fd` on failure.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn linux_apply_open_flock(raw_fd: i32, flags: OpenFlags, failed_bytes: &[u8], /) -> unit!FsError {
+fn linux_apply_open_flock(raw_fd: i32, flags: OpenFlags, failed_bytes: &[u8], /): unit!FsError {
     if not flags.lock_shared and not flags.lock_exclusive {
         return .Ok(());
     }
@@ -4632,7 +4644,7 @@ fn linux_apply_open_flock(raw_fd: i32, flags: OpenFlags, failed_bytes: &[u8], /)
 
 /| Opens a Linux `File` descriptor with `O_CLOEXEC` and optional `flock`.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_open(path_bytes: &[u8], opts: OpenOptions, /) -> isize!FsError {
+fn os_file_open(path_bytes: &[u8], opts: OpenOptions, /): isize!FsError {
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(path_bytes, .Open)?;
     var flags: i32 = sys.linux.O_CLOEXEC;
     if opts.flags.append {
@@ -4677,7 +4689,7 @@ fn os_file_open(path_bytes: &[u8], opts: OpenOptions, /) -> isize!FsError {
 
 /| Closes a Linux descriptor if non-negative.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_close_fd(fd_bits: isize, /) -> unit!FsError {
+fn os_close_fd(fd_bits: isize, /): unit!FsError {
     let raw_fd = fd_bits as i32;
     if raw_fd < 0 {
         return .Ok(());
@@ -4696,7 +4708,7 @@ fn os_close_fd(fd_bits: isize, /) -> unit!FsError {
 
 /| Reads sequentially from a Linux descriptor.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_read(fd_bits: isize, dst_ptr: *mut u8, cap: usize, /) -> usize!IoError {
+fn os_file_read(fd_bits: isize, dst_ptr: *mut u8, cap: usize, /): usize!IoError {
     let raw_fd = fd_bits as i32;
     let rc: isize = unsafe {
         sys.linux.linux_posix_read(raw_fd, dst_ptr, cap)
@@ -4709,7 +4721,7 @@ fn os_file_read(fd_bits: isize, dst_ptr: *mut u8, cap: usize, /) -> usize!IoErro
 
 /| Reads positionally at `offset` from a Linux descriptor via `pread`.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_pread(fd_bits: isize, dst_ptr: *mut u8, cap: usize, offset: u64, /) -> usize!IoError {
+fn os_file_pread(fd_bits: isize, dst_ptr: *mut u8, cap: usize, offset: u64, /): usize!IoError {
     let raw_fd = fd_bits as i32;
     if offset > (i64.MAX as u64) {
         return .Err(IoError.from_kind(.InvalidInput, op: .Read));
@@ -4725,7 +4737,7 @@ fn os_file_pread(fd_bits: isize, dst_ptr: *mut u8, cap: usize, offset: u64, /) -
 
 /| Writes sequentially to a Linux descriptor.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_write(fd_bits: isize, buf: &[u8], /) -> usize!IoError {
+fn os_file_write(fd_bits: isize, buf: &[u8], /): usize!IoError {
     let raw_fd = fd_bits as i32;
     if buf.is_empty() {
         return .Ok(0_usize);
@@ -4741,7 +4753,7 @@ fn os_file_write(fd_bits: isize, buf: &[u8], /) -> usize!IoError {
 
 /| Writes positionally at `offset` to a Linux descriptor via `pwrite`.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_pwrite(fd_bits: isize, buf: &[u8], offset: u64, /) -> usize!IoError {
+fn os_file_pwrite(fd_bits: isize, buf: &[u8], offset: u64, /): usize!IoError {
     let raw_fd = fd_bits as i32;
     if buf.is_empty() {
         return .Ok(0_usize);
@@ -4760,7 +4772,7 @@ fn os_file_pwrite(fd_bits: isize, buf: &[u8], offset: u64, /) -> usize!IoError {
 
 /| Writes scatter-gather `IoSlice`s via `writev` clamped to `POSIX_IOV_MAX = 1024` (`STD-02` §1.1).
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_write_vectored(fd_bits: isize, bufs: &[IoSlice], /) -> usize!IoError {
+fn os_file_write_vectored(fd_bits: isize, bufs: &[IoSlice], /): usize!IoError {
     let raw_fd = fd_bits as i32;
     if bufs.is_empty() {
         return .Ok(0_usize);
@@ -4778,7 +4790,7 @@ fn os_file_write_vectored(fd_bits: isize, bufs: &[IoSlice], /) -> usize!IoError 
 
 /| Seeks a Linux descriptor via `lseek`.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_seek(fd_bits: isize, pos: SeekFrom, /) -> u64!IoError {
+fn os_file_seek(fd_bits: isize, pos: SeekFrom, /): u64!IoError {
     let raw_fd = fd_bits as i32;
     let (delta, whence) = match pos {
         .Start(abs_off) => {
@@ -4801,7 +4813,7 @@ fn os_file_seek(fd_bits: isize, pos: SeekFrom, /) -> u64!IoError {
 
 /| Truncates or extends a Linux descriptor via `ftruncate`.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_set_len(fd_bits: isize, size: u64, /) -> unit!FsError {
+fn os_file_set_len(fd_bits: isize, size: u64, /): unit!FsError {
     let raw_fd = fd_bits as i32;
     if size > (i64.MAX as u64) {
         return .Err(FsError.from_kind(.InvalidInput, op: .Write));
@@ -4817,7 +4829,7 @@ fn os_file_set_len(fd_bits: isize, size: u64, /) -> unit!FsError {
 
 /| Sets POSIX mode bits on a Linux descriptor via `fchmod`.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_set_permissions(fd_bits: isize, perms: FilePermissions, /) -> unit!FsError {
+fn os_file_set_permissions(fd_bits: isize, perms: FilePermissions, /): unit!FsError {
     let raw_fd = fd_bits as i32;
     let rc: i32 = unsafe {
         sys.linux.linux_fchmod(raw_fd, perms.posix_mode as u32)
@@ -4830,7 +4842,7 @@ fn os_file_set_permissions(fd_bits: isize, perms: FilePermissions, /) -> unit!Fs
 
 /| Flushes a Linux descriptor according to `mode` (`fdatasync` vs. `fsync`).
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_sync(fd_bits: isize, mode: DurabilityMode, /) -> unit!FsError {
+fn os_file_sync(fd_bits: isize, mode: DurabilityMode, /): unit!FsError {
     let raw_fd = fd_bits as i32;
     if mode == .FastLocal {
         return .Ok(());
@@ -4850,7 +4862,8 @@ fn os_file_sync(fd_bits: isize, mode: DurabilityMode, /) -> unit!FsError {
 }
 
 /| Converts `LinuxStatx` into `Metadata`.
-fn metadata_from_linux_statx(stx: &sys.linux.LinuxStatx, /) -> Metadata {
+@cfg(target.os == "linux")
+fn metadata_from_linux_statx(stx: &sys.linux.LinuxStatx, /): Metadata {
     let created_opt: SystemTime? = if (stx.stx_mask & sys.linux.STATX_BTIME) != 0_u32 {
         make_system_time_opt(stx.stx_btime.tv_sec, stx.stx_btime.tv_nsec as i64)
     } else {
@@ -4871,7 +4884,8 @@ fn metadata_from_linux_statx(stx: &sys.linux.LinuxStatx, /) -> Metadata {
 }
 
 /| Converts fallback `LinuxStat` (`newfstatat`) into `Metadata`.
-fn metadata_from_linux_stat(st: &sys.linux.LinuxStat, /) -> Metadata {
+@cfg(target.os == "linux")
+fn metadata_from_linux_stat(st: &sys.linux.LinuxStat, /): Metadata {
     let clamped_size: u64 = if st.st_size < 0_i64 => 0_u64 else st.st_size as u64;
     Metadata {
         file_type: classify_posix_mode(st.st_mode),
@@ -4887,14 +4901,14 @@ fn metadata_from_linux_stat(st: &sys.linux.LinuxStat, /) -> Metadata {
 }
 
 /| Queries `Metadata` on `dir_fd` + `cpath_ptr` via `SYS_statx` with `SYS_newfstatat` fallback.
-@std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn linux_stat_at(
     dir_fd: i32,
     cpath_ptr: *u8,
     at_flags: i32,
     failed_bytes: &[u8],
     /,
-) -> Metadata!FsError {
+): Metadata!FsError {
     var stx = @default_init[sys.linux.LinuxStatx]();
     let stx_rc: isize = unsafe {
         sys.linux.linux_sys_statx(
@@ -4935,7 +4949,7 @@ fn linux_stat_at(
 
 /| Queries `Metadata` from an open Linux descriptor (`AT_EMPTY_PATH`).
 @cfg(target.os == "linux")
-fn os_file_metadata(fd_bits: isize, /) -> Metadata!FsError {
+fn os_file_metadata(fd_bits: isize, /): Metadata!FsError {
     let raw_fd = fd_bits as i32;
     let empty_nul: [u8; 1] = [0_u8];
     linux_stat_at(raw_fd, &raw empty_nul[0], sys.linux.AT_EMPTY_PATH, EMPTY_BYTES)
@@ -4943,7 +4957,7 @@ fn os_file_metadata(fd_bits: isize, /) -> Metadata!FsError {
 
 /| Opens a directory descriptor on Linux (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`).
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_dir_open(path_bytes: &[u8], /) -> isize!FsError {
+fn os_dir_open(path_bytes: &[u8], /): isize!FsError {
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(path_bytes, .Open)?;
     let fd: i32 = unsafe {
         sys.linux.linux_openat_mode(
@@ -4961,7 +4975,7 @@ fn os_dir_open(path_bytes: &[u8], /) -> isize!FsError {
 }
 
 /| Per-component `O_NOFOLLOW` fallback beneath `root_dir` for pre-5.6 Linux kernels (`ENOSYS`).
-@std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn linux_walk_beneath_fallback(
     root_dir: i32,
     rel_bytes: &[u8],
@@ -4969,7 +4983,7 @@ fn linux_walk_beneath_fallback(
     leaf_mode: u32,
     op: IoOp,
     /,
-) -> i32!FsError {
+): i32!FsError {
     validate_beneath_lexical(rel_bytes, op)?;
     var cur_fd: i32 = root_dir;
     var pos = 0_usize;
@@ -4977,12 +4991,12 @@ fn linux_walk_beneath_fallback(
     while pos < total {
         var seg_end: usize = pos;
         while seg_end < total and byte_at(rel_bytes, seg_end) != b'/' {
-            seg_end = seg_end +% 1_usize;
+            seg_end +%= 1_usize;
         }
         let seg: &[u8] = subslice_u8(rel_bytes, pos, seg_end);
         var next_pos: usize = seg_end;
         while next_pos < total and byte_at(rel_bytes, next_pos) == b'/' {
-            next_pos = next_pos +% 1_usize;
+            next_pos +%= 1_usize;
         }
         pos = next_pos;
         if seg.is_empty() or (seg.len() == 1_usize and byte_at(seg, 0_usize) == b'.') {
@@ -5049,7 +5063,7 @@ fn linux_walk_beneath_fallback(
 }
 
 /| Opens a descriptor strictly beneath `dir_fd` via Linux 5.6+ `SYS_openat2` (`RESOLVE_BENEATH`) with `ENOSYS` fallback (`STD-02` §3.4B).
-@std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn linux_open_beneath(
     dir_fd: i32,
     rel_bytes: &[u8],
@@ -5057,7 +5071,7 @@ fn linux_open_beneath(
     mode_bits: u32,
     op: IoOp,
     /,
-) -> i32!FsError {
+): i32!FsError {
     validate_beneath_lexical(rel_bytes, op)?;
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(rel_bytes, op)?;
     let open_flags: i32 = flags | sys.linux.O_CLOEXEC;
@@ -5092,12 +5106,13 @@ fn linux_open_beneath(
 }
 
 /| Opens a confined parent directory + single leaf name beneath `dir_fd` on Linux.
+@cfg(target.os == "linux")
 fn linux_open_parent_beneath(
     dir_fd: i32,
     rel_bytes: &[u8],
     op: IoOp,
     /,
-) -> (i32, bool, PosixCStrBuf)!FsError {
+): (i32, bool, PosixCStrBuf)!FsError {
     validate_beneath_lexical(rel_bytes, op)?;
     let rel_view = Path.from_bytes(rel_bytes);
     let (parent_view, leaf_bytes) = split_parent_and_leaf(rel_view, op)?;
@@ -5121,7 +5136,7 @@ fn linux_open_parent_beneath(
 
 /| Opens a file strictly beneath `dir_fd` on Linux.
 @cfg(target.os == "linux")
-fn os_open_file_beneath(dir_bits: isize, rel_bytes: &[u8], opts: OpenOptions, /) -> isize!FsError {
+fn os_open_file_beneath(dir_bits: isize, rel_bytes: &[u8], opts: OpenOptions, /): isize!FsError {
     let dir_fd = dir_bits as i32;
     var flags: i32 = 0;
     if opts.flags.append {
@@ -5158,7 +5173,7 @@ fn os_open_file_beneath(dir_bits: isize, rel_bytes: &[u8], opts: OpenOptions, /)
 
 /| Opens a subdirectory strictly beneath `dir_fd` on Linux.
 @cfg(target.os == "linux")
-fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> isize!FsError {
+fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /): isize!FsError {
     let dir_fd = dir_bits as i32;
     let fd: i32 = linux_open_beneath(
         dir_fd,
@@ -5172,7 +5187,7 @@ fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> isize!FsError {
 
 /| Creates a directory strictly beneath `dir_fd` on Linux.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissions, /) -> unit!FsError {
+fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissions, /): unit!FsError {
     let dir_fd = dir_bits as i32;
     var (parent_fd, owns_parent, leaf_cstr) = linux_open_parent_beneath(dir_fd, rel_bytes, .Mkdir)?;
     let rc: i32 = unsafe {
@@ -5193,7 +5208,7 @@ fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissio
 
 /| Unlinks a non-symlink file strictly beneath `dir_fd` on Linux.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_unlink_file_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> unit!FsError {
+fn os_unlink_file_beneath(dir_bits: isize, rel_bytes: &[u8], /): unit!FsError {
     let dir_fd = dir_bits as i32;
     var (parent_fd, owns_parent, leaf_cstr) = linux_open_parent_beneath(dir_fd, rel_bytes, .Unlink)?;
     let leaf_meta: Metadata!FsError = linux_stat_at(
@@ -5234,7 +5249,7 @@ fn os_metadata_beneath(
     rel_bytes: &[u8],
     follow_symlinks: bool,
     /,
-) -> Metadata!FsError {
+): Metadata!FsError {
     let dir_fd = dir_bits as i32;
     validate_beneath_lexical(rel_bytes, .Stat)?;
     if not follow_symlinks {
@@ -5369,14 +5384,14 @@ fn os_metadata_beneath(
             return os_file_metadata(dir_fd as isize);
         }
         cur_pb = next_pb;
-        hops = hops +% 1_usize;
+        hops +%= 1_usize;
     }
     .Err(attach_failed_path(FsError.from_kind(.FilesystemLoop, op: .Stat), rel_bytes))
 }
 
 /| Opens an independent `LinuxDirIterState` (`openat(dir_fd, ".")` + `getdents64` `8 KiB` batching).
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_dir_entries(dir_bits: isize, /) -> (*mut opaque)!FsError {
+fn os_dir_entries(dir_bits: isize, /): (*mut opaque)!FsError {
     let dir_fd = dir_bits as i32;
     let dot_nul: [u8; 2] = [b'.', 0_u8];
     let dup_fd: i32 = unsafe {
@@ -5418,7 +5433,7 @@ fn os_dir_entries(dir_bits: isize, /) -> (*mut opaque)!FsError {
 
 /| Advances `LinuxDirIterState` via `SYS_getdents64`, resolving `DT_UNKNOWN` via `AT_SYMLINK_NOFOLLOW`.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op, may_panic])
-fn os_dir_iter_next(raw_state: *mut opaque, /) -> DirEntry?!FsError {
+fn os_dir_iter_next(raw_state: *mut opaque, /): DirEntry?!FsError {
     let state_ptr = raw_state as *mut LinuxDirIterState;
     if state_ptr.is_null() {
         return .Ok(.None);
@@ -5469,7 +5484,7 @@ fn os_dir_iter_next(raw_state: *mut opaque, /) -> DirEntry?!FsError {
         };
         let max_name: usize = reclen -% 19_usize;
         let name_len: usize = cstr_len_bounded(name_ptr, max_name);
-        state.buf_pos = state.buf_pos +% reclen;
+        state.buf_pos +%= reclen;
 
         let name_slice: &[u8] = unsafe {
             @slice_from_raw_parts(name_ptr, name_len)
@@ -5530,7 +5545,7 @@ fn os_mmap_open_read_only(
     len_bytes: usize,
     require_nul_sentinel: bool,
     /,
-) -> Mmap!FsError {
+): Mmap!FsError {
     let raw_fd = fd_bits as i32;
     if require_nul_sentinel and (len_bytes & 4_095_usize) == 0_usize {
         return .Err(FsError.from_kind(.Unsupported, op: .Mmap));
@@ -5580,7 +5595,7 @@ fn os_mmap_close(ptr: *u8, map_cap: usize, /) {
 
 /| Resolves canonical physical path on Linux via `realpath` (`4 KiB` stack buffer).
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_resolve_path(path_bytes: &[u8], /) -> PathBuf!FsError {
+fn os_resolve_path(path_bytes: &[u8], /): PathBuf!FsError {
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(path_bytes, .Resolve)?;
     var resolved: [u8; 4_096] = [0_u8; 4_096];
     let res_ptr: *mut u8 = unsafe {
@@ -5601,7 +5616,7 @@ fn os_resolve_path(path_bytes: &[u8], /) -> PathBuf!FsError {
 
 /| Queries path `Metadata` on Linux (`AT_SYMLINK_NOFOLLOW` when `not follow_symlinks`).
 @cfg(target.os == "linux")
-fn os_path_metadata(path_bytes: &[u8], follow_symlinks: bool, /) -> Metadata!FsError {
+fn os_path_metadata(path_bytes: &[u8], follow_symlinks: bool, /): Metadata!FsError {
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(path_bytes, .Stat)?;
     let at_flags: i32 = if follow_symlinks => 0 else sys.linux.AT_SYMLINK_NOFOLLOW;
     let res: Metadata!FsError = linux_stat_at(
@@ -5616,7 +5631,7 @@ fn os_path_metadata(path_bytes: &[u8], follow_symlinks: bool, /) -> Metadata!FsE
 
 /| Creates a single directory on Linux via `mkdirat`.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_mkdir_single(path_bytes: &[u8], perms: FilePermissions, /) -> unit!FsError {
+fn os_mkdir_single(path_bytes: &[u8], perms: FilePermissions, /): unit!FsError {
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(path_bytes, .Mkdir)?;
     let rc: i32 = unsafe {
         sys.linux.linux_mkdirat(sys.linux.AT_FDCWD, cpath.as_ptr(), perms.posix_mode as u32)
@@ -5630,7 +5645,7 @@ fn os_mkdir_single(path_bytes: &[u8], perms: FilePermissions, /) -> unit!FsError
 
 /| Unlinks a regular file or symlink on Linux via `unlinkat(…, 0)`.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_remove_file(path_bytes: &[u8], /) -> unit!FsError {
+fn os_remove_file(path_bytes: &[u8], /): unit!FsError {
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(path_bytes, .Unlink)?;
     let rc: i32 = unsafe {
         sys.linux.linux_unlinkat(sys.linux.AT_FDCWD, cpath.as_ptr(), 0)
@@ -5644,7 +5659,7 @@ fn os_remove_file(path_bytes: &[u8], /) -> unit!FsError {
 
 /| Removes an empty directory on Linux via `unlinkat(…, AT_REMOVEDIR)`.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_remove_empty_dir(path_bytes: &[u8], /) -> unit!FsError {
+fn os_remove_empty_dir(path_bytes: &[u8], /): unit!FsError {
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(path_bytes, .Unlink)?;
     let rc: i32 = unsafe {
         sys.linux.linux_unlinkat(sys.linux.AT_FDCWD, cpath.as_ptr(), sys.linux.AT_REMOVEDIR)
@@ -5662,7 +5677,7 @@ fn os_staged_atomic_create(
     dst_bytes: &[u8],
     perms: FilePermissions,
     /,
-) -> StagedAtomicFile!FsError {
+): StagedAtomicFile!FsError {
     let dst_view = Path.from_bytes(dst_bytes);
     let (parent_dir, leaf_bytes) = split_parent_and_leaf(dst_view, .Open)?;
     let parent_fd = os_dir_open(parent_dir.as_bytes())? as i32;
@@ -5711,7 +5726,7 @@ fn os_staged_atomic_create(
                 ),
             );
         }
-        attempt = attempt +% 1_u32;
+        attempt +%= 1_u32;
     }
     unsafe {
         _ = sys.linux.linux_close(parent_fd);
@@ -5745,13 +5760,13 @@ fn linux_unlink_staged_at(parent_dir_fd: i32, tmp_bytes: &[u8], /) {
     }
 }
 
-/| Publishes `StagedAtomicFile` on Linux (`fchmod` -> `fdatasync`/`fsync` -> `renameat` -> optional dir `fsync`).
+/| Publishes `StagedAtomicFile` on Linux (`fchmod` → `fdatasync`/`fsync` → `renameat` → optional dir `fsync`).
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn os_staged_atomic_publish(
     staged: own StagedAtomicFile,
     durability: DurabilityMode,
     /,
-) -> unit!FsError {
+): unit!FsError {
     let StagedAtomicFile { file, parent_dir_fd: parent_bits, tmp_path, dst_path, perms } = staged;
     let parent_dir_fd = parent_bits as i32;
     let File { raw_fd: file_raw } = file;
@@ -5851,7 +5866,7 @@ fn os_publish_staged_path(
     dst_bytes: &[u8],
     durability: DurabilityMode,
     /,
-) -> unit!FsError {
+): unit!FsError {
     if durability != .FastLocal {
         var f_staged: File = File.open_with(
             Path.from_bytes(staged_bytes),
@@ -5907,7 +5922,7 @@ fn os_publish_staged_path(
     .Ok(())
 }
 
-/| Executes 3-tier `FICLONE -> linkat -> copy_file_range / 64 KiB` materialization on Linux (`STD-02` §3.4A).
+/| Executes 3-tier `FICLONE → linkat → copy_file_range / 64 KiB` materialization on Linux (`STD-02` §3.4A).
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn os_materialize_file(
     src_bytes: &[u8],
@@ -5915,7 +5930,7 @@ fn os_materialize_file(
     src_meta: Metadata,
     policy: MaterializePolicy,
     /,
-) -> MaterializeMethod!FsError {
+): MaterializeMethod!FsError {
     var src_file: File = File.open(Path.from_bytes(src_bytes))?;
     var staged: StagedAtomicFile = os_staged_atomic_create(dst_bytes, src_meta.permissions) catch |se| {
         src_file.close();
@@ -6012,7 +6027,7 @@ fn os_materialize_file(
             )
         };
         if cfr_rc > 0_isize {
-            copied_bytes = copied_bytes +% (cfr_rc as u64);
+            copied_bytes +%= (cfr_rc as u64);
         } else if cfr_rc == 0_isize {
             break;
         } else {
@@ -6045,14 +6060,14 @@ fn os_materialize_file(
     .Ok(.Copied)
 }
 
-/| Acquires an advisory `flock` lock on Linux (`EAGAIN` -> `.FileLockConflict`, never unlinked on release).
+/| Acquires an advisory `flock` lock on Linux (`EAGAIN` → `.FileLockConflict`, never unlinked on release).
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn os_file_lock_acquire(
     path_bytes: &[u8],
     mode: LockMode,
     nonblocking: bool,
     /,
-) -> FileLock!FsError {
+): FileLock!FsError {
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(path_bytes, .Lock)?;
     let fd: i32 = unsafe {
         sys.linux.linux_openat_mode(
@@ -6114,7 +6129,8 @@ fn os_file_lock_release(lock: own FileLock, /) {
 }
 
 /| Builds an `inotify` event mask from `WatchMask`.
-fn linux_inotify_mask_bits(mask: WatchMask, /) -> u32 {
+@cfg(target.os == "linux")
+fn linux_inotify_mask_bits(mask: WatchMask, /): u32 {
     var bits = 0_u32;
     if mask.create {
         bits |= sys.linux.IN_CREATE;
@@ -6142,7 +6158,7 @@ fn linux_inotify_mask_bits(mask: WatchMask, /) -> u32 {
 }
 
 /| Registers `dir_path` (and recursive subdirectories up to `MAX_DIR_WALK_DEPTH`) with `inotify`.
-@std_cap_boundary(clears: [ffi, unsafe_op, may_panic])
+@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op, may_panic])
 fn linux_add_watch_tree(
     state: &mut LinuxWatcherState,
     watch_id: u32,
@@ -6150,7 +6166,7 @@ fn linux_add_watch_tree(
     mask: WatchMask,
     depth: usize,
     /,
-) -> unit!FsError {
+): unit!FsError {
     if state.nodes.len() >= MAX_WATCH_ENTRIES {
         return .Err(FsError.from_kind(.OutOfMemory, op: .Watch));
     }
@@ -6207,7 +6223,7 @@ fn linux_add_watch_tree(
 
 /| Allocates a `LinuxWatcherState` backed by `inotify_init1(IN_NONBLOCK | IN_CLOEXEC)`.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_watcher_new() -> (*mut opaque)!FsError {
+fn os_watcher_new(): (*mut opaque)!FsError {
     let ifd: i32 = unsafe {
         sys.linux.linux_inotify_init1(sys.linux.IN_NONBLOCK | sys.linux.IN_CLOEXEC)
     };
@@ -6245,7 +6261,7 @@ fn os_watcher_watch(
     path_bytes: &[u8],
     mask: WatchMask,
     /,
-) -> WatchId!FsError {
+): WatchId!FsError {
     let state_ptr = backend_state as *mut LinuxWatcherState;
     if state_ptr.is_null() {
         return .Err(FsError.from_kind(.InvalidInput, op: .Watch));
@@ -6254,14 +6270,14 @@ fn os_watcher_watch(
         &mut state_ptr.*
     };
     let wid: u32 = state.next_watch_id;
-    state.next_watch_id = state.next_watch_id +% 1_u32;
+    state.next_watch_id +%= 1_u32;
     linux_add_watch_tree(state, wid, Path.from_bytes(path_bytes), mask, 0_usize)?;
     .Ok(wid as WatchId)
 }
 
 /| Unwatches all `inotify` descriptors associated with `id`.
 @cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op, may_panic])
-fn os_watcher_unwatch(backend_state: *mut opaque, id: WatchId, /) -> unit!FsError {
+fn os_watcher_unwatch(backend_state: *mut opaque, id: WatchId, /): unit!FsError {
     let state_ptr = backend_state as *mut LinuxWatcherState;
     if state_ptr.is_null() {
         return .Err(FsError.from_kind(.InvalidInput, op: .Watch));
@@ -6281,7 +6297,7 @@ fn os_watcher_unwatch(backend_state: *mut opaque, id: WatchId, /) -> unit!FsErro
             _ = state.nodes.swap_remove(idx);
             removed_any = true;
         } else {
-            idx = idx +% 1_usize;
+            idx +%= 1_usize;
         }
     }
     if not removed_any {
@@ -6297,7 +6313,7 @@ fn os_watcher_poll(
     out_events: &mut Vec[WatchEvent],
     timeout: Duration?,
     /,
-) -> usize!FsError {
+): usize!FsError {
     let state_ptr = backend_state as *mut LinuxWatcherState;
     if state_ptr.is_null() {
         return .Ok(0_usize);
@@ -6380,8 +6396,8 @@ fn os_watcher_poll(
                     rename_cookie: 0_u32,
                 },
             );
-            count = count +% 1_usize;
-            pos = pos +% rec_len;
+            count +%= 1_usize;
+            pos +%= rec_len;
             continue;
         }
 
@@ -6392,7 +6408,7 @@ fn os_watcher_poll(
                 matched_idx = .Some(scan_idx);
                 break;
             }
-            scan_idx = scan_idx +% 1_usize;
+            scan_idx +%= 1_usize;
         }
         if matched_idx is .Some(nidx) {
             let wid = state.nodes[nidx].watch_id as WatchId;
@@ -6441,9 +6457,9 @@ fn os_watcher_poll(
                     rename_cookie: cookie_val,
                 },
             );
-            count = count +% 1_usize;
+            count +%= 1_usize;
         }
-        pos = pos +% rec_len;
+        pos +%= rec_len;
     }
     .Ok(count)
 }
@@ -6477,15 +6493,16 @@ fn os_watcher_close(backend_state: *mut opaque, /) {
 
 // ----------------- macOS Host Implementation ------------------
 /| Reads thread-local `errno` on macOS Darwin (`__error`).
-@std_cap_boundary(clears: [ffi, unsafe_op])
-fn darwin_errno() -> i32 {
+@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
+fn darwin_errno(): i32 {
     unsafe {
         sys.macos.darwin_errno_location().read()
     }
 }
 
 /| Builds `FsError` from `darwin_errno()` with optional `failed_bytes` context.
-fn darwin_last_fs_error(op: IoOp, failed_bytes: &[u8], /) -> FsError {
+@cfg(target.os == "macos")
+fn darwin_last_fs_error(op: IoOp, failed_bytes: &[u8], /): FsError {
     attach_failed_path(
         FsError.from_raw_os(darwin_errno(), domain: .PosixErrno, op: op),
         failed_bytes,
@@ -6493,7 +6510,8 @@ fn darwin_last_fs_error(op: IoOp, failed_bytes: &[u8], /) -> FsError {
 }
 
 /| Converts `DarwinStat64` (`144 B`) into `Metadata`.
-fn metadata_from_darwin_stat(st: &sys.macos.DarwinStat64, /) -> Metadata {
+@cfg(target.os == "macos")
+fn metadata_from_darwin_stat(st: &sys.macos.DarwinStat64, /): Metadata {
     let clamped_size: u64 = if st.st_size < 0_i64 => 0_u64 else st.st_size as u64;
     let created_opt: SystemTime? = if st.st_birthtimespec.tv_sec <= 0_i64
         and st.st_birthtimespec.tv_nsec == 0_i64 {
@@ -6516,7 +6534,7 @@ fn metadata_from_darwin_stat(st: &sys.macos.DarwinStat64, /) -> Metadata {
 
 /| Applies optional advisory `flock` flags (`lock_shared` / `lock_exclusive`) to `raw_fd` on macOS, closing `raw_fd` on failure.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn darwin_apply_open_flock(raw_fd: i32, flags: OpenFlags, failed_bytes: &[u8], /) -> unit!FsError {
+fn darwin_apply_open_flock(raw_fd: i32, flags: OpenFlags, failed_bytes: &[u8], /): unit!FsError {
     if not flags.lock_shared and not flags.lock_exclusive {
         return .Ok(());
     }
@@ -6555,7 +6573,7 @@ fn darwin_apply_open_flock(raw_fd: i32, flags: OpenFlags, failed_bytes: &[u8], /
 
 /| Opens a macOS `File` descriptor with `O_CLOEXEC` and optional `flock`.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_open(path_bytes: &[u8], opts: OpenOptions, /) -> isize!FsError {
+fn os_file_open(path_bytes: &[u8], opts: OpenOptions, /): isize!FsError {
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(path_bytes, .Open)?;
     var flags: i32 = sys.macos.O_CLOEXEC;
     if opts.flags.append {
@@ -6611,7 +6629,7 @@ fn os_file_open(path_bytes: &[u8], opts: OpenOptions, /) -> isize!FsError {
 
 /| Closes a macOS descriptor if non-negative.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_close_fd(fd_bits: isize, /) -> unit!FsError {
+fn os_close_fd(fd_bits: isize, /): unit!FsError {
     let raw_fd = fd_bits as i32;
     if raw_fd < 0 {
         return .Ok(());
@@ -6630,7 +6648,7 @@ fn os_close_fd(fd_bits: isize, /) -> unit!FsError {
 
 /| Reads sequentially from a macOS descriptor.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_read(fd_bits: isize, dst_ptr: *mut u8, cap: usize, /) -> usize!IoError {
+fn os_file_read(fd_bits: isize, dst_ptr: *mut u8, cap: usize, /): usize!IoError {
     let raw_fd = fd_bits as i32;
     let rc: isize = unsafe {
         sys.macos.darwin_read(raw_fd, dst_ptr, cap)
@@ -6643,7 +6661,7 @@ fn os_file_read(fd_bits: isize, dst_ptr: *mut u8, cap: usize, /) -> usize!IoErro
 
 /| Reads positionally at `offset` from a macOS descriptor via `pread`.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_pread(fd_bits: isize, dst_ptr: *mut u8, cap: usize, offset: u64, /) -> usize!IoError {
+fn os_file_pread(fd_bits: isize, dst_ptr: *mut u8, cap: usize, offset: u64, /): usize!IoError {
     let raw_fd = fd_bits as i32;
     if offset > (i64.MAX as u64) {
         return .Err(IoError.from_kind(.InvalidInput, op: .Read));
@@ -6659,7 +6677,7 @@ fn os_file_pread(fd_bits: isize, dst_ptr: *mut u8, cap: usize, offset: u64, /) -
 
 /| Writes sequentially to a macOS descriptor.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_write(fd_bits: isize, buf: &[u8], /) -> usize!IoError {
+fn os_file_write(fd_bits: isize, buf: &[u8], /): usize!IoError {
     let raw_fd = fd_bits as i32;
     if buf.is_empty() {
         return .Ok(0_usize);
@@ -6675,7 +6693,7 @@ fn os_file_write(fd_bits: isize, buf: &[u8], /) -> usize!IoError {
 
 /| Writes positionally at `offset` to a macOS descriptor via `pwrite`.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_pwrite(fd_bits: isize, buf: &[u8], offset: u64, /) -> usize!IoError {
+fn os_file_pwrite(fd_bits: isize, buf: &[u8], offset: u64, /): usize!IoError {
     let raw_fd = fd_bits as i32;
     if buf.is_empty() {
         return .Ok(0_usize);
@@ -6694,7 +6712,7 @@ fn os_file_pwrite(fd_bits: isize, buf: &[u8], offset: u64, /) -> usize!IoError {
 
 /| Writes scatter-gather `IoSlice`s via `writev` clamped to `POSIX_IOV_MAX = 1024`.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_write_vectored(fd_bits: isize, bufs: &[IoSlice], /) -> usize!IoError {
+fn os_file_write_vectored(fd_bits: isize, bufs: &[IoSlice], /): usize!IoError {
     let raw_fd = fd_bits as i32;
     if bufs.is_empty() {
         return .Ok(0_usize);
@@ -6711,7 +6729,7 @@ fn os_file_write_vectored(fd_bits: isize, bufs: &[IoSlice], /) -> usize!IoError 
 
 /| Seeks a macOS descriptor via `lseek`.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_seek(fd_bits: isize, pos: SeekFrom, /) -> u64!IoError {
+fn os_file_seek(fd_bits: isize, pos: SeekFrom, /): u64!IoError {
     let raw_fd = fd_bits as i32;
     let (delta, whence) = match pos {
         .Start(abs_off) => {
@@ -6734,7 +6752,7 @@ fn os_file_seek(fd_bits: isize, pos: SeekFrom, /) -> u64!IoError {
 
 /| Truncates or extends a macOS descriptor via `ftruncate`.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_set_len(fd_bits: isize, size: u64, /) -> unit!FsError {
+fn os_file_set_len(fd_bits: isize, size: u64, /): unit!FsError {
     let raw_fd = fd_bits as i32;
     if size > (i64.MAX as u64) {
         return .Err(FsError.from_kind(.InvalidInput, op: .Write));
@@ -6750,7 +6768,7 @@ fn os_file_set_len(fd_bits: isize, size: u64, /) -> unit!FsError {
 
 /| Sets POSIX mode bits on a macOS descriptor via `fchmod`.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_set_permissions(fd_bits: isize, perms: FilePermissions, /) -> unit!FsError {
+fn os_file_set_permissions(fd_bits: isize, perms: FilePermissions, /): unit!FsError {
     let raw_fd = fd_bits as i32;
     let rc: i32 = unsafe {
         sys.macos.darwin_fchmod(raw_fd, perms.posix_mode)
@@ -6763,7 +6781,7 @@ fn os_file_set_permissions(fd_bits: isize, perms: FilePermissions, /) -> unit!Fs
 
 /| Flushes a macOS descriptor (`F_BARRIERFSYNC` for `CrashSafe`, `F_FULLFSYNC` for `PowerSafe`, `STD-02` §3.3).
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_sync(fd_bits: isize, mode: DurabilityMode, /) -> unit!FsError {
+fn os_file_sync(fd_bits: isize, mode: DurabilityMode, /): unit!FsError {
     let raw_fd = fd_bits as i32;
     if mode == .FastLocal {
         return .Ok(());
@@ -6790,7 +6808,7 @@ fn os_file_sync(fd_bits: isize, mode: DurabilityMode, /) -> unit!FsError {
 
 /| Queries `Metadata` from an open macOS descriptor via `fstat`.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_metadata(fd_bits: isize, /) -> Metadata!FsError {
+fn os_file_metadata(fd_bits: isize, /): Metadata!FsError {
     let raw_fd = fd_bits as i32;
     var st = @default_init[sys.macos.DarwinStat64]();
     let rc: i32 = unsafe {
@@ -6804,7 +6822,7 @@ fn os_file_metadata(fd_bits: isize, /) -> Metadata!FsError {
 
 /| Opens a directory descriptor on macOS (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`).
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_dir_open(path_bytes: &[u8], /) -> isize!FsError {
+fn os_dir_open(path_bytes: &[u8], /): isize!FsError {
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(path_bytes, .Open)?;
     let fd: i32 = unsafe {
         sys.macos.darwin_openat_mode(
@@ -6822,7 +6840,7 @@ fn os_dir_open(path_bytes: &[u8], /) -> isize!FsError {
 }
 
 /| Opens a descriptor strictly beneath `dir_fd` on macOS (`validate_beneath_lexical` + `O_NOFOLLOW_ANY`, `STD-02` §3.4B).
-@std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn darwin_open_beneath(
     dir_fd: i32,
     rel_bytes: &[u8],
@@ -6830,7 +6848,7 @@ fn darwin_open_beneath(
     mode_bits: u32,
     op: IoOp,
     /,
-) -> i32!FsError {
+): i32!FsError {
     validate_beneath_lexical(rel_bytes, op)?;
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(rel_bytes, op)?;
     let fast_fd: i32 = unsafe {
@@ -6862,12 +6880,12 @@ fn darwin_open_beneath(
     while pos < total {
         var seg_end: usize = pos;
         while seg_end < total and byte_at(rel_bytes, seg_end) != b'/' {
-            seg_end = seg_end +% 1_usize;
+            seg_end +%= 1_usize;
         }
         let seg: &[u8] = subslice_u8(rel_bytes, pos, seg_end);
         var next_pos: usize = seg_end;
         while next_pos < total and byte_at(rel_bytes, next_pos) == b'/' {
-            next_pos = next_pos +% 1_usize;
+            next_pos +%= 1_usize;
         }
         pos = next_pos;
         if seg.is_empty() or (seg.len() == 1_usize and byte_at(seg, 0_usize) == b'.') {
@@ -6934,12 +6952,13 @@ fn darwin_open_beneath(
 }
 
 /| Opens a confined parent directory + leaf name beneath `dir_fd` on macOS.
+@cfg(target.os == "macos")
 fn darwin_open_parent_beneath(
     dir_fd: i32,
     rel_bytes: &[u8],
     op: IoOp,
     /,
-) -> (i32, bool, PosixCStrBuf)!FsError {
+): (i32, bool, PosixCStrBuf)!FsError {
     validate_beneath_lexical(rel_bytes, op)?;
     let rel_view = Path.from_bytes(rel_bytes);
     let (parent_view, leaf_bytes) = split_parent_and_leaf(rel_view, op)?;
@@ -6963,7 +6982,7 @@ fn darwin_open_parent_beneath(
 
 /| Opens a file strictly beneath `dir_fd` on macOS.
 @cfg(target.os == "macos")
-fn os_open_file_beneath(dir_bits: isize, rel_bytes: &[u8], opts: OpenOptions, /) -> isize!FsError {
+fn os_open_file_beneath(dir_bits: isize, rel_bytes: &[u8], opts: OpenOptions, /): isize!FsError {
     let dir_fd = dir_bits as i32;
     var flags: i32 = 0;
     if opts.flags.append {
@@ -7000,7 +7019,7 @@ fn os_open_file_beneath(dir_bits: isize, rel_bytes: &[u8], opts: OpenOptions, /)
 
 /| Opens a subdirectory strictly beneath `dir_fd` on macOS.
 @cfg(target.os == "macos")
-fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> isize!FsError {
+fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /): isize!FsError {
     let dir_fd = dir_bits as i32;
     let fd: i32 = darwin_open_beneath(
         dir_fd,
@@ -7014,7 +7033,7 @@ fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> isize!FsError {
 
 /| Creates a directory strictly beneath `dir_fd` on macOS.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissions, /) -> unit!FsError {
+fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissions, /): unit!FsError {
     let dir_fd = dir_bits as i32;
     var (parent_fd, owns_parent, leaf_cstr) = darwin_open_parent_beneath(dir_fd, rel_bytes, .Mkdir)?;
     let rc: i32 = unsafe {
@@ -7035,7 +7054,7 @@ fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissio
 
 /| Unlinks a non-symlink file strictly beneath `dir_fd` on macOS.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_unlink_file_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> unit!FsError {
+fn os_unlink_file_beneath(dir_bits: isize, rel_bytes: &[u8], /): unit!FsError {
     let dir_fd = dir_bits as i32;
     var (parent_fd, owns_parent, leaf_cstr) = darwin_open_parent_beneath(dir_fd, rel_bytes, .Unlink)?;
     var st = @default_init[sys.macos.DarwinStat64]();
@@ -7079,7 +7098,7 @@ fn os_metadata_beneath(
     rel_bytes: &[u8],
     follow_symlinks: bool,
     /,
-) -> Metadata!FsError {
+): Metadata!FsError {
     let dir_fd = dir_bits as i32;
     if not follow_symlinks {
         var (parent_fd, owns_parent, leaf_cstr) = darwin_open_parent_beneath(
@@ -7193,14 +7212,14 @@ fn os_metadata_beneath(
         if cur_rel.as_bytes().is_empty() {
             return os_file_metadata(dir_fd as isize);
         }
-        hops = hops +% 1_usize;
+        hops +%= 1_usize;
     }
     .Err(attach_failed_path(FsError.from_kind(.FilesystemLoop, op: .Stat), rel_bytes))
 }
 
 /| Opens an independent `DarwinDirIterState` (`openat(dir_fd, ".")` + `__getdirentries64`).
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_dir_entries(dir_bits: isize, /) -> (*mut opaque)!FsError {
+fn os_dir_entries(dir_bits: isize, /): (*mut opaque)!FsError {
     let dir_fd = dir_bits as i32;
     let dot_nul: [u8; 2] = [b'.', 0_u8];
     let dup_fd: i32 = unsafe {
@@ -7246,7 +7265,7 @@ fn os_dir_entries(dir_bits: isize, /) -> (*mut opaque)!FsError {
 
 /| Advances `DarwinDirIterState` via `__getdirentries64` (`d_name` at byte offset `21`).
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op, may_panic])
-fn os_dir_iter_next(raw_state: *mut opaque, /) -> DirEntry?!FsError {
+fn os_dir_iter_next(raw_state: *mut opaque, /): DirEntry?!FsError {
     let state_ptr = raw_state as *mut DarwinDirIterState;
     if state_ptr.is_null() {
         return .Ok(.None);
@@ -7298,7 +7317,7 @@ fn os_dir_iter_next(raw_state: *mut opaque, /) -> DirEntry?!FsError {
         };
         let safe_namlen: usize = if 21_usize +% namlen <= reclen => namlen
             else cstr_len_bounded(name_ptr, reclen -% 21_usize);
-        state.buf_pos = state.buf_pos +% reclen;
+        state.buf_pos +%= reclen;
 
         if ino_val == 0_u64 or safe_namlen == 0_usize {
             continue;
@@ -7370,7 +7389,7 @@ fn os_mmap_open_read_only(
     len_bytes: usize,
     require_nul_sentinel: bool,
     /,
-) -> Mmap!FsError {
+): Mmap!FsError {
     let raw_fd = fd_bits as i32;
     if require_nul_sentinel and (len_bytes & 4_095_usize) == 0_usize {
         return .Err(FsError.from_kind(.Unsupported, op: .Mmap));
@@ -7420,7 +7439,7 @@ fn os_mmap_close(ptr: *u8, map_cap: usize, /) {
 
 /| Resolves canonical physical path on macOS via `open` + `fcntl(F_GETPATH)` with `realpath` fallback (`STD-02` §1.2).
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_resolve_path(path_bytes: &[u8], /) -> PathBuf!FsError {
+fn os_resolve_path(path_bytes: &[u8], /): PathBuf!FsError {
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(path_bytes, .Resolve)?;
     var out_buf: [u8; 1_024] = [0_u8; 1_024];
     var fd: i32 = unsafe {
@@ -7471,7 +7490,7 @@ fn os_resolve_path(path_bytes: &[u8], /) -> PathBuf!FsError {
 
 /| Queries path `Metadata` on macOS (`stat` vs. `lstat`).
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_path_metadata(path_bytes: &[u8], follow_symlinks: bool, /) -> Metadata!FsError {
+fn os_path_metadata(path_bytes: &[u8], follow_symlinks: bool, /): Metadata!FsError {
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(path_bytes, .Stat)?;
     var st = @default_init[sys.macos.DarwinStat64]();
     let rc: i32 = unsafe {
@@ -7487,7 +7506,7 @@ fn os_path_metadata(path_bytes: &[u8], follow_symlinks: bool, /) -> Metadata!FsE
 
 /| Creates a single directory on macOS via `mkdirat`.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_mkdir_single(path_bytes: &[u8], perms: FilePermissions, /) -> unit!FsError {
+fn os_mkdir_single(path_bytes: &[u8], perms: FilePermissions, /): unit!FsError {
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(path_bytes, .Mkdir)?;
     let rc: i32 = unsafe {
         sys.macos.darwin_mkdirat(sys.macos.AT_FDCWD, cpath.as_ptr(), perms.posix_mode)
@@ -7501,7 +7520,7 @@ fn os_mkdir_single(path_bytes: &[u8], perms: FilePermissions, /) -> unit!FsError
 
 /| Unlinks a file or symlink on macOS via `unlinkat(…, 0)`.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_remove_file(path_bytes: &[u8], /) -> unit!FsError {
+fn os_remove_file(path_bytes: &[u8], /): unit!FsError {
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(path_bytes, .Unlink)?;
     let rc: i32 = unsafe {
         sys.macos.darwin_unlinkat(sys.macos.AT_FDCWD, cpath.as_ptr(), 0)
@@ -7515,7 +7534,7 @@ fn os_remove_file(path_bytes: &[u8], /) -> unit!FsError {
 
 /| Removes an empty directory on macOS via `unlinkat(…, AT_REMOVEDIR)`.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_remove_empty_dir(path_bytes: &[u8], /) -> unit!FsError {
+fn os_remove_empty_dir(path_bytes: &[u8], /): unit!FsError {
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(path_bytes, .Unlink)?;
     let rc: i32 = unsafe {
         sys.macos.darwin_unlinkat(sys.macos.AT_FDCWD, cpath.as_ptr(), sys.macos.AT_REMOVEDIR)
@@ -7533,7 +7552,7 @@ fn os_staged_atomic_create(
     dst_bytes: &[u8],
     perms: FilePermissions,
     /,
-) -> StagedAtomicFile!FsError {
+): StagedAtomicFile!FsError {
     let dst_view = Path.from_bytes(dst_bytes);
     let (parent_dir, leaf_bytes) = split_parent_and_leaf(dst_view, .Open)?;
     let parent_fd = os_dir_open(parent_dir.as_bytes())? as i32;
@@ -7582,7 +7601,7 @@ fn os_staged_atomic_create(
                 ),
             );
         }
-        attempt = attempt +% 1_u32;
+        attempt +%= 1_u32;
     }
     unsafe {
         _ = sys.macos.darwin_close(parent_fd);
@@ -7616,13 +7635,13 @@ fn darwin_unlink_staged_at(parent_dir_fd: i32, tmp_bytes: &[u8], /) {
     }
 }
 
-/| Publishes `StagedAtomicFile` on macOS (`fchmod` -> `F_BARRIERFSYNC`/`F_FULLFSYNC` -> `renameat` -> optional dir sync).
+/| Publishes `StagedAtomicFile` on macOS (`fchmod` → `F_BARRIERFSYNC`/`F_FULLFSYNC` → `renameat` → optional dir sync).
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn os_staged_atomic_publish(
     staged: own StagedAtomicFile,
     durability: DurabilityMode,
     /,
-) -> unit!FsError {
+): unit!FsError {
     let StagedAtomicFile { file, parent_dir_fd: parent_bits, tmp_path, dst_path, perms } = staged;
     let parent_dir_fd = parent_bits as i32;
     let File { raw_fd: file_raw } = file;
@@ -7722,7 +7741,7 @@ fn os_publish_staged_path(
     dst_bytes: &[u8],
     durability: DurabilityMode,
     /,
-) -> unit!FsError {
+): unit!FsError {
     if durability != .FastLocal {
         var f_staged: File = File.open_with(
             Path.from_bytes(staged_bytes),
@@ -7778,7 +7797,7 @@ fn os_publish_staged_path(
     .Ok(())
 }
 
-/| Executes 3-tier `clonefileat -> linkat -> fcopyfile / 64 KiB` materialization on macOS (`STD-02` §3.4A).
+/| Executes 3-tier `clonefileat → linkat → fcopyfile / 64 KiB` materialization on macOS (`STD-02` §3.4A).
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn os_materialize_file(
     src_bytes: &[u8],
@@ -7786,7 +7805,7 @@ fn os_materialize_file(
     src_meta: Metadata,
     policy: MaterializePolicy,
     /,
-) -> MaterializeMethod!FsError {
+): MaterializeMethod!FsError {
     let dst_view = Path.from_bytes(dst_bytes);
     let (parent_dir, leaf_bytes) = split_parent_and_leaf(dst_view, .Clone)?;
     let par_fd = os_dir_open(parent_dir.as_bytes())? as i32;
@@ -7904,14 +7923,14 @@ fn os_materialize_file(
     .Ok(.Copied)
 }
 
-/| Acquires an advisory `flock` lock on macOS (`EAGAIN = 35` -> `.FileLockConflict`).
+/| Acquires an advisory `flock` lock on macOS (`EAGAIN = 35` → `.FileLockConflict`).
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn os_file_lock_acquire(
     path_bytes: &[u8],
     mode: LockMode,
     nonblocking: bool,
     /,
-) -> FileLock!FsError {
+): FileLock!FsError {
     var cpath: PosixCStrBuf = PosixCStrBuf.encode(path_bytes, .Lock)?;
     let fd: i32 = unsafe {
         sys.macos.darwin_openat_mode(
@@ -7973,7 +7992,7 @@ fn os_file_lock_release(lock: own FileLock, /) {
 }
 
 /| Registers an `EVFILT_VNODE` descriptor (and recursive children when `mask.recursive`) on `DarwinWatcherState`.
-@std_cap_boundary(clears: [ffi, unsafe_op, may_panic])
+@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op, may_panic])
 fn darwin_add_watch_tree(
     state: &mut DarwinWatcherState,
     watch_id: u32,
@@ -7981,7 +8000,7 @@ fn darwin_add_watch_tree(
     mask: WatchMask,
     depth: usize,
     /,
-) -> unit!FsError {
+): unit!FsError {
     if state.nodes.len() >= MAX_WATCH_ENTRIES {
         return .Err(FsError.from_kind(.OutOfMemory, op: .Watch));
     }
@@ -8076,7 +8095,7 @@ fn darwin_add_watch_tree(
 
 /| Allocates a `DarwinWatcherState` backed by `kqueue()`.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_watcher_new() -> (*mut opaque)!FsError {
+fn os_watcher_new(): (*mut opaque)!FsError {
     let kq_fd: i32 = unsafe {
         sys.macos.darwin_kqueue()
     };
@@ -8117,7 +8136,7 @@ fn os_watcher_watch(
     path_bytes: &[u8],
     mask: WatchMask,
     /,
-) -> WatchId!FsError {
+): WatchId!FsError {
     let state_ptr = backend_state as *mut DarwinWatcherState;
     if state_ptr.is_null() {
         return .Err(FsError.from_kind(.InvalidInput, op: .Watch));
@@ -8126,14 +8145,14 @@ fn os_watcher_watch(
         &mut state_ptr.*
     };
     let wid: u32 = state.next_watch_id;
-    state.next_watch_id = state.next_watch_id +% 1_u32;
+    state.next_watch_id +%= 1_u32;
     darwin_add_watch_tree(state, wid, Path.from_bytes(path_bytes), mask, 0_usize)?;
     .Ok(wid as WatchId)
 }
 
 /| Unwatches all `O_EVTONLY` descriptors associated with `id` on macOS.
 @cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op, may_panic])
-fn os_watcher_unwatch(backend_state: *mut opaque, id: WatchId, /) -> unit!FsError {
+fn os_watcher_unwatch(backend_state: *mut opaque, id: WatchId, /): unit!FsError {
     let state_ptr = backend_state as *mut DarwinWatcherState;
     if state_ptr.is_null() {
         return .Err(FsError.from_kind(.InvalidInput, op: .Watch));
@@ -8153,7 +8172,7 @@ fn os_watcher_unwatch(backend_state: *mut opaque, id: WatchId, /) -> unit!FsErro
             _ = state.nodes.swap_remove(idx);
             removed_any = true;
         } else {
-            idx = idx +% 1_usize;
+            idx +%= 1_usize;
         }
     }
     if not removed_any {
@@ -8169,7 +8188,7 @@ fn os_watcher_poll(
     out_events: &mut Vec[WatchEvent],
     timeout: Duration?,
     /,
-) -> usize!FsError {
+): usize!FsError {
     let state_ptr = backend_state as *mut DarwinWatcherState;
     if state_ptr.is_null() {
         return .Ok(0_usize);
@@ -8222,7 +8241,7 @@ fn os_watcher_poll(
                 matched_idx = .Some(scan_idx);
                 break;
             }
-            scan_idx = scan_idx +% 1_usize;
+            scan_idx +%= 1_usize;
         }
         if matched_idx is .Some(nidx) {
             let is_ren: bool = (fflags & sys.macos.NOTE_RENAME) != 0_u32;
@@ -8248,9 +8267,9 @@ fn os_watcher_poll(
                     rename_cookie: 0_u32,
                 },
             );
-            emitted = emitted +% 1_usize;
+            emitted +%= 1_usize;
         }
-        idx = idx +% 1_usize;
+        idx +%= 1_usize;
     }
     .Ok(emitted)
 }
@@ -8273,7 +8292,7 @@ fn os_watcher_close(backend_state: *mut opaque, /) {
                 _ = sys.macos.darwin_close(efd);
             }
         }
-        idx = idx +% 1_usize;
+        idx +%= 1_usize;
     }
     if state.kq_fd >= 0 {
         unsafe {
@@ -8295,8 +8314,9 @@ fn os_watcher_close(backend_state: *mut opaque, /) {
 }
 
 // ------------------ WASI Host Implementation ------------------
-/| Maps a WASI `u16` errno to `FsError` (`NOTCAPABLE = 76` and `LOOP = 32` -> `.FilesystemLoop`, `STD-02` §3.4B).
-fn wasi_err_to_fs(errno_u16: u16, op: IoOp, failed_bytes: &[u8], /) -> FsError {
+/| Maps a WASI `u16` errno to `FsError` (`NOTCAPABLE = 76` and `LOOP = 32` → `.FilesystemLoop`, `STD-02` §3.4B).
+@cfg(target.os == "wasi")
+fn wasi_err_to_fs(errno_u16: u16, op: IoOp, failed_bytes: &[u8], /): FsError {
     if errno_u16 == sys.wasi.WASI_ERRNO_NOTCAPABLE or errno_u16 == sys.wasi.WASI_ERRNO_LOOP {
         return attach_failed_path(FsError.from_kind(.FilesystemLoop, op: op), failed_bytes);
     }
@@ -8307,12 +8327,14 @@ fn wasi_err_to_fs(errno_u16: u16, op: IoOp, failed_bytes: &[u8], /) -> FsError {
 }
 
 /| Maps a WASI `u16` errno to `IoError`.
-fn wasi_err_to_io(errno_u16: u16, op: IoOp, /) -> IoError {
+@cfg(target.os == "wasi")
+fn wasi_err_to_io(errno_u16: u16, op: IoOp, /): IoError {
     IoError.from_raw_os(errno_u16 as i32, domain: .WasiErrno, op: op)
 }
 
 /| Classifies WASI `WASI_FILETYPE_*` into `FileType`.
-fn classify_wasi_filetype(ft: u8, /) -> FileType {
+@cfg(target.os == "wasi")
+fn classify_wasi_filetype(ft: u8, /): FileType {
     if ft == sys.wasi.WASI_FILETYPE_REGULAR_FILE {
         return .RegularFile;
     }
@@ -8335,7 +8357,8 @@ fn classify_wasi_filetype(ft: u8, /) -> FileType {
 }
 
 /| Converts WASI `u64` nanoseconds since the Unix epoch into `SystemTime?`.
-fn wasi_ns_to_systime(ns: u64, /) -> SystemTime? {
+@cfg(target.os == "wasi")
+fn wasi_ns_to_systime(ns: u64, /): SystemTime? {
     if ns == 0_u64 {
         return .None;
     }
@@ -8345,7 +8368,8 @@ fn wasi_ns_to_systime(ns: u64, /) -> SystemTime? {
 }
 
 /| Converts `WasiFilestat` (`64 B`) into `Metadata`.
-fn metadata_from_wasi_stat(fst: &sys.wasi.WasiFilestat, /) -> Metadata {
+@cfg(target.os == "wasi")
+fn metadata_from_wasi_stat(fst: &sys.wasi.WasiFilestat, /): Metadata {
     let ftype: FileType = classify_wasi_filetype(fst.filetype);
     let perms: FilePermissions = if ftype == .Directory => FilePermissions.DEFAULT_DIR
         else FilePermissions.DEFAULT_FILE;
@@ -8364,8 +8388,8 @@ fn metadata_from_wasi_stat(fst: &sys.wasi.WasiFilestat, /) -> Metadata {
 }
 
 /| Discovers the matching WASI preopened directory descriptor (`fd >= 3`) and capability-relative slice.
-@std_cap_boundary(clears: [ffi, unsafe_op, may_panic])
-fn wasi_resolve_preopen(path_bytes: &[u8], op: IoOp, /) -> (i32, &[u8])!FsError {
+@cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op, may_panic])
+fn wasi_resolve_preopen(path_bytes: &[u8], op: IoOp, /): (i32, &[u8])!FsError {
     if path_bytes.is_empty() {
         return .Err(FsError.from_kind(.NotFound, op: op));
     }
@@ -8397,7 +8421,7 @@ fn wasi_resolve_preopen(path_bytes: &[u8], op: IoOp, /) -> (i32, &[u8])!FsError 
                     and unsafe {
                         (&raw pr_buf[0]).add(name_len -% 1_usize).read() == 0_u8
                     } {
-                    name_len = name_len -% 1_usize;
+                    name_len -%= 1_usize;
                 }
                 let pr_slice: &[u8] = unsafe {
                     @slice_from_raw_parts(&raw pr_buf[0], name_len)
@@ -8429,7 +8453,7 @@ fn wasi_resolve_preopen(path_bytes: &[u8], op: IoOp, /) -> (i32, &[u8])!FsError 
                     var trim_pr_len: usize = pr_slice.len();
                     while trim_pr_len > 1_usize
                         and byte_at(pr_slice, trim_pr_len -% 1_usize) == b'/' {
-                        trim_pr_len = trim_pr_len -% 1_usize;
+                        trim_pr_len -%= 1_usize;
                     }
                     let clean_pr: &[u8] = subslice_u8(pr_slice, 0_usize, trim_pr_len);
                     if path_bytes.len() >= clean_pr.len()
@@ -8453,7 +8477,7 @@ fn wasi_resolve_preopen(path_bytes: &[u8], op: IoOp, /) -> (i32, &[u8])!FsError 
                 }
             }
         }
-        cand_fd = cand_fd +% 1;
+        cand_fd +%= 1;
     }
 
     if not is_abs {
@@ -8471,7 +8495,7 @@ fn wasi_resolve_preopen(path_bytes: &[u8], op: IoOp, /) -> (i32, &[u8])!FsError 
                 == b'/' {
             rel_off = 2_usize;
             while rel_off < path_bytes.len() and byte_at(path_bytes, rel_off) == b'/' {
-                rel_off = rel_off +% 1_usize;
+                rel_off +%= 1_usize;
             }
         }
         let rel_slice: &[u8] = subslice_u8(path_bytes, rel_off, path_bytes.len());
@@ -8486,7 +8510,7 @@ fn wasi_resolve_preopen(path_bytes: &[u8], op: IoOp, /) -> (i32, &[u8])!FsError 
     }
     var rem_off: usize = best_prefix_len;
     while rem_off < path_bytes.len() and byte_at(path_bytes, rem_off) == b'/' {
-        rem_off = rem_off +% 1_usize;
+        rem_off +%= 1_usize;
     }
     let rem_slice: &[u8] = subslice_u8(path_bytes, rem_off, path_bytes.len());
     if rem_slice.is_empty() {
@@ -8497,7 +8521,7 @@ fn wasi_resolve_preopen(path_bytes: &[u8], op: IoOp, /) -> (i32, &[u8])!FsError 
 
 /| Opens a WASI `File` capability handle via `wasi_path_open`.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_open(path_bytes: &[u8], opts: OpenOptions, /) -> isize!FsError {
+fn os_file_open(path_bytes: &[u8], opts: OpenOptions, /): isize!FsError {
     let (pre_fd, rel_slice) = wasi_resolve_preopen(path_bytes, .Open)?;
     let dirflags: u32 = if opts.flags.no_follow => 0_u32
         else sys.wasi.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW;
@@ -8560,7 +8584,7 @@ fn os_file_open(path_bytes: &[u8], opts: OpenOptions, /) -> isize!FsError {
 
 /| Closes a WASI descriptor via `wasi_fd_close`.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_close_fd(fd_bits: isize, /) -> unit!FsError {
+fn os_close_fd(fd_bits: isize, /): unit!FsError {
     let raw_fd = fd_bits as i32;
     if raw_fd < 0 {
         return .Ok(());
@@ -8576,7 +8600,7 @@ fn os_close_fd(fd_bits: isize, /) -> unit!FsError {
 
 /| Reads sequentially from a WASI descriptor via `wasi_fd_read`.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_read(fd_bits: isize, dst_ptr: *mut u8, cap: usize, /) -> usize!IoError {
+fn os_file_read(fd_bits: isize, dst_ptr: *mut u8, cap: usize, /): usize!IoError {
     let raw_fd = fd_bits as i32;
     let iov = sys.wasi.WasiIovec { buf_ptr: dst_ptr, buf_len: cap };
     var nread = 0_usize;
@@ -8591,7 +8615,7 @@ fn os_file_read(fd_bits: isize, dst_ptr: *mut u8, cap: usize, /) -> usize!IoErro
 
 /| Reads positionally at `offset` from a WASI descriptor via `wasi_fd_pread`.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_pread(fd_bits: isize, dst_ptr: *mut u8, cap: usize, offset: u64, /) -> usize!IoError {
+fn os_file_pread(fd_bits: isize, dst_ptr: *mut u8, cap: usize, offset: u64, /): usize!IoError {
     let raw_fd = fd_bits as i32;
     let iov = sys.wasi.WasiIovec { buf_ptr: dst_ptr, buf_len: cap };
     var nread = 0_usize;
@@ -8606,7 +8630,7 @@ fn os_file_pread(fd_bits: isize, dst_ptr: *mut u8, cap: usize, offset: u64, /) -
 
 /| Writes sequentially to a WASI descriptor via `wasi_fd_write`.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_write(fd_bits: isize, buf: &[u8], /) -> usize!IoError {
+fn os_file_write(fd_bits: isize, buf: &[u8], /): usize!IoError {
     let raw_fd = fd_bits as i32;
     if buf.is_empty() {
         return .Ok(0_usize);
@@ -8624,7 +8648,7 @@ fn os_file_write(fd_bits: isize, buf: &[u8], /) -> usize!IoError {
 
 /| Writes positionally at `offset` to a WASI descriptor via `wasi_fd_pwrite`.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_pwrite(fd_bits: isize, buf: &[u8], offset: u64, /) -> usize!IoError {
+fn os_file_pwrite(fd_bits: isize, buf: &[u8], offset: u64, /): usize!IoError {
     let raw_fd = fd_bits as i32;
     if buf.is_empty() {
         return .Ok(0_usize);
@@ -8642,7 +8666,7 @@ fn os_file_pwrite(fd_bits: isize, buf: &[u8], offset: u64, /) -> usize!IoError {
 
 /| Writes scatter-gather `IoSlice`s via `wasi_fd_write` clamped to `WASI_IOV_MAX = 128`.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_write_vectored(fd_bits: isize, bufs: &[IoSlice], /) -> usize!IoError {
+fn os_file_write_vectored(fd_bits: isize, bufs: &[IoSlice], /): usize!IoError {
     let raw_fd = fd_bits as i32;
     if bufs.is_empty() {
         return .Ok(0_usize);
@@ -8665,7 +8689,7 @@ fn os_file_write_vectored(fd_bits: isize, bufs: &[IoSlice], /) -> usize!IoError 
 
 /| Seeks a WASI descriptor via `wasi_fd_seek`.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_seek(fd_bits: isize, pos: SeekFrom, /) -> u64!IoError {
+fn os_file_seek(fd_bits: isize, pos: SeekFrom, /): u64!IoError {
     let raw_fd = fd_bits as i32;
     let (delta, whence) = match pos {
         .Start(abs_off) => {
@@ -8689,7 +8713,7 @@ fn os_file_seek(fd_bits: isize, pos: SeekFrom, /) -> u64!IoError {
 
 /| Truncates or extends a WASI descriptor via `wasi_fd_filestat_set_size`.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_set_len(fd_bits: isize, size: u64, /) -> unit!FsError {
+fn os_file_set_len(fd_bits: isize, size: u64, /): unit!FsError {
     let raw_fd = fd_bits as i32;
     let rc: u16 = unsafe {
         sys.wasi.wasi_fd_filestat_set_size(raw_fd, size)
@@ -8702,7 +8726,7 @@ fn os_file_set_len(fd_bits: isize, size: u64, /) -> unit!FsError {
 
 /| No-op permission update on WASI Preview 1 (capability model lacks `fchmod`).
 @cfg(target.os == "wasi")
-fn os_file_set_permissions(fd_bits: isize, perms: FilePermissions, /) -> unit!FsError {
+fn os_file_set_permissions(fd_bits: isize, perms: FilePermissions, /): unit!FsError {
     let raw_fd = fd_bits as i32;
     _ = raw_fd;
     _ = perms;
@@ -8711,7 +8735,7 @@ fn os_file_set_permissions(fd_bits: isize, perms: FilePermissions, /) -> unit!Fs
 
 /| Flushes a WASI descriptor via `wasi_fd_datasync` or `wasi_fd_sync`.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_sync(fd_bits: isize, mode: DurabilityMode, /) -> unit!FsError {
+fn os_file_sync(fd_bits: isize, mode: DurabilityMode, /): unit!FsError {
     let raw_fd = fd_bits as i32;
     if mode == .FastLocal {
         return .Ok(());
@@ -8730,7 +8754,7 @@ fn os_file_sync(fd_bits: isize, mode: DurabilityMode, /) -> unit!FsError {
 
 /| Queries `Metadata` from an open WASI descriptor via `wasi_fd_filestat_get`.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_file_metadata(fd_bits: isize, /) -> Metadata!FsError {
+fn os_file_metadata(fd_bits: isize, /): Metadata!FsError {
     let raw_fd = fd_bits as i32;
     var fst = @default_init[sys.wasi.WasiFilestat]();
     let rc: u16 = unsafe {
@@ -8744,7 +8768,7 @@ fn os_file_metadata(fd_bits: isize, /) -> Metadata!FsError {
 
 /| Opens a fresh capability directory descriptor on WASI (never returning raw preopen `fd = 3` directly).
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_dir_open(path_bytes: &[u8], /) -> isize!FsError {
+fn os_dir_open(path_bytes: &[u8], /): isize!FsError {
     let (pre_fd, rel_slice) = wasi_resolve_preopen(path_bytes, .Open)?;
     var opened_fd: i32 = -1;
     let rc: u16 = unsafe {
@@ -8766,9 +8790,9 @@ fn os_dir_open(path_bytes: &[u8], /) -> isize!FsError {
     .Ok(opened_fd as isize)
 }
 
-/| Opens a file strictly beneath `dir_fd` on WASI (`dirflags = 0` rejects symlinks; `NOTCAPABLE` -> `.FilesystemLoop`).
+/| Opens a file strictly beneath `dir_fd` on WASI (`dirflags = 0` rejects symlinks; `NOTCAPABLE` → `.FilesystemLoop`).
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_open_file_beneath(dir_bits: isize, rel_bytes: &[u8], opts: OpenOptions, /) -> isize!FsError {
+fn os_open_file_beneath(dir_bits: isize, rel_bytes: &[u8], opts: OpenOptions, /): isize!FsError {
     let dir_fd = dir_bits as i32;
     validate_beneath_lexical(rel_bytes, .Open)?;
     var oflags = 0_u16;
@@ -8830,7 +8854,7 @@ fn os_open_file_beneath(dir_bits: isize, rel_bytes: &[u8], opts: OpenOptions, /)
 
 /| Opens a subdirectory strictly beneath `dir_fd` on WASI (`dirflags = 0`).
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> isize!FsError {
+fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /): isize!FsError {
     let dir_fd = dir_bits as i32;
     validate_beneath_lexical(rel_bytes, .Open)?;
     var opened_fd: i32 = -1;
@@ -8855,7 +8879,7 @@ fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> isize!FsError {
 
 /| Creates a directory strictly beneath `dir_fd` on WASI.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissions, /) -> unit!FsError {
+fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissions, /): unit!FsError {
     let dir_fd = dir_bits as i32;
     _ = perms;
     validate_beneath_lexical(rel_bytes, .Mkdir)?;
@@ -8870,7 +8894,7 @@ fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissio
 
 /| Unlinks a non-symlink file strictly beneath `dir_fd` on WASI.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_unlink_file_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> unit!FsError {
+fn os_unlink_file_beneath(dir_bits: isize, rel_bytes: &[u8], /): unit!FsError {
     let dir_fd = dir_bits as i32;
     validate_beneath_lexical(rel_bytes, .Unlink)?;
     var fst = @default_init[sys.wasi.WasiFilestat]();
@@ -8902,7 +8926,7 @@ fn os_metadata_beneath(
     rel_bytes: &[u8],
     follow_symlinks: bool,
     /,
-) -> Metadata!FsError {
+): Metadata!FsError {
     let dir_fd = dir_bits as i32;
     validate_beneath_lexical(rel_bytes, .Stat)?;
     let flags: u32 = if follow_symlinks => sys.wasi.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW else 0_u32;
@@ -8924,7 +8948,7 @@ fn os_metadata_beneath(
 
 /| Opens an independent `WasiDirIterState` (`path_open(dir_fd, ".")` + `fd_readdir`).
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_dir_entries(dir_bits: isize, /) -> (*mut opaque)!FsError {
+fn os_dir_entries(dir_bits: isize, /): (*mut opaque)!FsError {
     let dir_fd = dir_bits as i32;
     let dot_byte: [u8; 1] = [b'.'];
     var dup_fd: i32 = -1;
@@ -8974,7 +8998,7 @@ fn os_dir_entries(dir_bits: isize, /) -> (*mut opaque)!FsError {
 
 /| Advances `WasiDirIterState` via `wasi_fd_readdir`, handling truncated boundary entries (`STD-02` §1.2).
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op, may_panic])
-fn os_dir_iter_next(raw_state: *mut opaque, /) -> DirEntry?!FsError {
+fn os_dir_iter_next(raw_state: *mut opaque, /): DirEntry?!FsError {
     let state_ptr = raw_state as *mut WasiDirIterState;
     if state_ptr.is_null() {
         return .Ok(.None);
@@ -9106,7 +9130,7 @@ fn os_mmap_open_read_only(
     len_bytes: usize,
     require_nul_sentinel: bool,
     /,
-) -> Mmap!FsError {
+): Mmap!FsError {
     let raw_fd = fd_bits as i32;
     _ = raw_fd;
     _ = len_bytes;
@@ -9123,7 +9147,7 @@ fn os_mmap_close(ptr: *u8, map_cap: usize, /) {
 
 /| Resolves canonical path on WASI via `path_filestat_get` + `path_readlink` (`<= 40` hops) + `normalize_lexical`.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_resolve_path(path_bytes: &[u8], /) -> PathBuf!FsError {
+fn os_resolve_path(path_bytes: &[u8], /): PathBuf!FsError {
     var cur_pb: PathBuf = Path.from_bytes(path_bytes).normalize_lexical();
     var link_buf: [u8; 1_024] = [0_u8; 1_024];
     var hops = 0_usize;
@@ -9170,14 +9194,14 @@ fn os_resolve_path(path_bytes: &[u8], /) -> PathBuf!FsError {
         } else {
             cur_pb = target_view.normalize_lexical();
         }
-        hops = hops +% 1_usize;
+        hops +%= 1_usize;
     }
     .Err(attach_failed_path(FsError.from_kind(.FilesystemLoop, op: .Resolve), path_bytes))
 }
 
 /| Queries path `Metadata` on WASI via `wasi_path_filestat_get`.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_path_metadata(path_bytes: &[u8], follow_symlinks: bool, /) -> Metadata!FsError {
+fn os_path_metadata(path_bytes: &[u8], follow_symlinks: bool, /): Metadata!FsError {
     let (pre_fd, rel_slice) = wasi_resolve_preopen(path_bytes, .Stat)?;
     let flags: u32 = if follow_symlinks => sys.wasi.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW else 0_u32;
     var fst = @default_init[sys.wasi.WasiFilestat]();
@@ -9198,7 +9222,7 @@ fn os_path_metadata(path_bytes: &[u8], follow_symlinks: bool, /) -> Metadata!FsE
 
 /| Creates a single directory on WASI via `wasi_path_create_directory`.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_mkdir_single(path_bytes: &[u8], perms: FilePermissions, /) -> unit!FsError {
+fn os_mkdir_single(path_bytes: &[u8], perms: FilePermissions, /): unit!FsError {
     _ = perms;
     let (pre_fd, rel_slice) = wasi_resolve_preopen(path_bytes, .Mkdir)?;
     let rc: u16 = unsafe {
@@ -9212,7 +9236,7 @@ fn os_mkdir_single(path_bytes: &[u8], perms: FilePermissions, /) -> unit!FsError
 
 /| Unlinks a file or symlink on WASI via `wasi_path_unlink_file`.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_remove_file(path_bytes: &[u8], /) -> unit!FsError {
+fn os_remove_file(path_bytes: &[u8], /): unit!FsError {
     let (pre_fd, rel_slice) = wasi_resolve_preopen(path_bytes, .Unlink)?;
     let rc: u16 = unsafe {
         sys.wasi.wasi_path_unlink_file(pre_fd, rel_slice.as_ptr(), rel_slice.len())
@@ -9225,7 +9249,7 @@ fn os_remove_file(path_bytes: &[u8], /) -> unit!FsError {
 
 /| Removes an empty directory on WASI via `wasi_path_remove_directory`.
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
-fn os_remove_empty_dir(path_bytes: &[u8], /) -> unit!FsError {
+fn os_remove_empty_dir(path_bytes: &[u8], /): unit!FsError {
     let (pre_fd, rel_slice) = wasi_resolve_preopen(path_bytes, .Unlink)?;
     let rc: u16 = unsafe {
         sys.wasi.wasi_path_remove_directory(pre_fd, rel_slice.as_ptr(), rel_slice.len())
@@ -9242,7 +9266,7 @@ fn os_staged_atomic_create(
     dst_bytes: &[u8],
     perms: FilePermissions,
     /,
-) -> StagedAtomicFile!FsError {
+): StagedAtomicFile!FsError {
     let dst_view = Path.from_bytes(dst_bytes);
     let (parent_dir, leaf_bytes) = split_parent_and_leaf(dst_view, .Open)?;
     var attempt = 0_u32;
@@ -9282,18 +9306,18 @@ fn os_staged_atomic_create(
         if open_res is .Err(open_err) and open_err.kind() != .AlreadyExists {
             return .Err(open_err);
         }
-        attempt = attempt +% 1_u32;
+        attempt +%= 1_u32;
     }
     .Err(attach_failed_path(FsError.from_kind(.AlreadyExists, op: .Open), dst_bytes))
 }
 
-/| Publishes `StagedAtomicFile` on WASI (`fd_datasync`/`fd_sync` -> `fd_close` -> `path_rename`).
+/| Publishes `StagedAtomicFile` on WASI (`fd_datasync`/`fd_sync` → `fd_close` → `path_rename`).
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn os_staged_atomic_publish(
     staged: own StagedAtomicFile,
     durability: DurabilityMode,
     /,
-) -> unit!FsError {
+): unit!FsError {
     let StagedAtomicFile { file, parent_dir_fd, tmp_path, dst_path, perms } = staged;
     _ = parent_dir_fd;
     _ = perms;
@@ -9358,7 +9382,7 @@ fn os_publish_staged_path(
     dst_bytes: &[u8],
     durability: DurabilityMode,
     /,
-) -> unit!FsError {
+): unit!FsError {
     if durability != .FastLocal {
         var f_staged: File = File.open(Path.from_bytes(staged_bytes))?;
         let sync_res: unit!FsError = f_staged.sync(durability);
@@ -9383,7 +9407,7 @@ fn os_publish_staged_path(
     .Ok(())
 }
 
-/| Executes `path_link -> 64 KiB Copy` materialization on WASI (`STD-02` §3.4A).
+/| Executes `path_link → 64 KiB Copy` materialization on WASI (`STD-02` §3.4A).
 @cfg(target.os == "wasi") @std_cap_boundary(clears: [ffi, unsafe_op])
 fn os_materialize_file(
     src_bytes: &[u8],
@@ -9391,7 +9415,7 @@ fn os_materialize_file(
     src_meta: Metadata,
     policy: MaterializePolicy,
     /,
-) -> MaterializeMethod!FsError {
+): MaterializeMethod!FsError {
     if policy == .ImmutableCas and src_meta.hardlink_count < MAX_SAFE_HARDLINKS {
         let dst_view = Path.from_bytes(dst_bytes);
         let (parent_dir, leaf_bytes) = split_parent_and_leaf(dst_view, .Clone)?;
@@ -9442,7 +9466,7 @@ fn os_file_lock_acquire(
     mode: LockMode,
     nonblocking: bool,
     /,
-) -> FileLock!FsError {
+): FileLock!FsError {
     if mode == .Shared {
         return .Err(attach_failed_path(FsError.from_kind(.Unsupported, op: .Lock), path_bytes));
     }
@@ -9519,7 +9543,7 @@ fn os_file_lock_acquire(
             unsafe {
                 _ = sys.wasi.wasi_poll_oneoff(&raw sub, &raw mut ev, 1_usize, &raw mut nev);
             }
-            attempt = attempt +% 1_u32;
+            attempt +%= 1_u32;
             continue;
         }
     }
@@ -9557,7 +9581,7 @@ fn os_file_lock_release(lock: own FileLock, /) {
 
 /| Returns `.Err(.Unsupported)` for `FsWatcher.new` on WASI (`STD-02` §1.2).
 @cfg(target.os == "wasi")
-fn os_watcher_new() -> (*mut opaque)!FsError {
+fn os_watcher_new(): (*mut opaque)!FsError {
     .Err(FsError.from_kind(.Unsupported, op: .Watch))
 }
 
@@ -9568,7 +9592,7 @@ fn os_watcher_watch(
     path_bytes: &[u8],
     mask: WatchMask,
     /,
-) -> WatchId!FsError {
+): WatchId!FsError {
     _ = backend_state;
     _ = path_bytes;
     _ = mask;
@@ -9577,7 +9601,7 @@ fn os_watcher_watch(
 
 /| Returns `.Err(.Unsupported)` for `FsWatcher.unwatch` on WASI.
 @cfg(target.os == "wasi")
-fn os_watcher_unwatch(backend_state: *mut opaque, id: WatchId, /) -> unit!FsError {
+fn os_watcher_unwatch(backend_state: *mut opaque, id: WatchId, /): unit!FsError {
     _ = backend_state;
     _ = id;
     .Err(FsError.from_kind(.Unsupported, op: .Watch))
@@ -9590,7 +9614,7 @@ fn os_watcher_poll(
     out_events: &mut Vec[WatchEvent],
     timeout: Duration?,
     /,
-) -> usize!FsError {
+): usize!FsError {
     _ = backend_state;
     _ = out_events;
     _ = timeout;
@@ -9608,7 +9632,7 @@ fn os_watcher_close(backend_state: *mut opaque, /) {
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_file_open(path_bytes: &[u8], opts: OpenOptions, /) -> isize!FsError {
+fn os_file_open(path_bytes: &[u8], opts: OpenOptions, /): isize!FsError {
     _ = path_bytes;
     _ = opts;
     .Err(FsError.from_kind(.Unsupported, op: .Open))
@@ -9618,7 +9642,7 @@ fn os_file_open(path_bytes: &[u8], opts: OpenOptions, /) -> isize!FsError {
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_close_fd(fd_bits: isize, /) -> unit!FsError {
+fn os_close_fd(fd_bits: isize, /): unit!FsError {
     _ = fd_bits;
     .Ok(())
 }
@@ -9627,7 +9651,7 @@ fn os_close_fd(fd_bits: isize, /) -> unit!FsError {
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_file_read(fd_bits: isize, dst_ptr: *mut u8, cap: usize, /) -> usize!IoError {
+fn os_file_read(fd_bits: isize, dst_ptr: *mut u8, cap: usize, /): usize!IoError {
     _ = fd_bits;
     _ = dst_ptr;
     _ = cap;
@@ -9638,7 +9662,7 @@ fn os_file_read(fd_bits: isize, dst_ptr: *mut u8, cap: usize, /) -> usize!IoErro
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_file_pread(fd_bits: isize, dst_ptr: *mut u8, cap: usize, offset: u64, /) -> usize!IoError {
+fn os_file_pread(fd_bits: isize, dst_ptr: *mut u8, cap: usize, offset: u64, /): usize!IoError {
     _ = fd_bits;
     _ = dst_ptr;
     _ = cap;
@@ -9650,7 +9674,7 @@ fn os_file_pread(fd_bits: isize, dst_ptr: *mut u8, cap: usize, offset: u64, /) -
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_file_write(fd_bits: isize, buf: &[u8], /) -> usize!IoError {
+fn os_file_write(fd_bits: isize, buf: &[u8], /): usize!IoError {
     _ = fd_bits;
     _ = buf;
     .Err(IoError.from_kind(.Unsupported, op: .Write))
@@ -9660,7 +9684,7 @@ fn os_file_write(fd_bits: isize, buf: &[u8], /) -> usize!IoError {
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_file_pwrite(fd_bits: isize, buf: &[u8], offset: u64, /) -> usize!IoError {
+fn os_file_pwrite(fd_bits: isize, buf: &[u8], offset: u64, /): usize!IoError {
     _ = fd_bits;
     _ = buf;
     _ = offset;
@@ -9671,7 +9695,7 @@ fn os_file_pwrite(fd_bits: isize, buf: &[u8], offset: u64, /) -> usize!IoError {
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_file_write_vectored(fd_bits: isize, bufs: &[IoSlice], /) -> usize!IoError {
+fn os_file_write_vectored(fd_bits: isize, bufs: &[IoSlice], /): usize!IoError {
     _ = fd_bits;
     _ = bufs;
     .Err(IoError.from_kind(.Unsupported, op: .Write))
@@ -9681,7 +9705,7 @@ fn os_file_write_vectored(fd_bits: isize, bufs: &[IoSlice], /) -> usize!IoError 
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_file_seek(fd_bits: isize, pos: SeekFrom, /) -> u64!IoError {
+fn os_file_seek(fd_bits: isize, pos: SeekFrom, /): u64!IoError {
     _ = fd_bits;
     _ = pos;
     .Err(IoError.from_kind(.Unsupported, op: .Seek))
@@ -9691,7 +9715,7 @@ fn os_file_seek(fd_bits: isize, pos: SeekFrom, /) -> u64!IoError {
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_file_set_len(fd_bits: isize, size: u64, /) -> unit!FsError {
+fn os_file_set_len(fd_bits: isize, size: u64, /): unit!FsError {
     _ = fd_bits;
     _ = size;
     .Err(FsError.from_kind(.Unsupported, op: .Write))
@@ -9701,7 +9725,7 @@ fn os_file_set_len(fd_bits: isize, size: u64, /) -> unit!FsError {
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_file_set_permissions(fd_bits: isize, perms: FilePermissions, /) -> unit!FsError {
+fn os_file_set_permissions(fd_bits: isize, perms: FilePermissions, /): unit!FsError {
     _ = fd_bits;
     _ = perms;
     .Err(FsError.from_kind(.Unsupported, op: .Stat))
@@ -9711,7 +9735,7 @@ fn os_file_set_permissions(fd_bits: isize, perms: FilePermissions, /) -> unit!Fs
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_file_sync(fd_bits: isize, mode: DurabilityMode, /) -> unit!FsError {
+fn os_file_sync(fd_bits: isize, mode: DurabilityMode, /): unit!FsError {
     _ = fd_bits;
     _ = mode;
     .Err(FsError.from_kind(.Unsupported, op: .Flush))
@@ -9721,7 +9745,7 @@ fn os_file_sync(fd_bits: isize, mode: DurabilityMode, /) -> unit!FsError {
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_file_metadata(fd_bits: isize, /) -> Metadata!FsError {
+fn os_file_metadata(fd_bits: isize, /): Metadata!FsError {
     _ = fd_bits;
     .Err(FsError.from_kind(.Unsupported, op: .Stat))
 }
@@ -9730,7 +9754,7 @@ fn os_file_metadata(fd_bits: isize, /) -> Metadata!FsError {
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_dir_open(path_bytes: &[u8], /) -> isize!FsError {
+fn os_dir_open(path_bytes: &[u8], /): isize!FsError {
     _ = path_bytes;
     .Err(FsError.from_kind(.Unsupported, op: .Open))
 }
@@ -9739,7 +9763,7 @@ fn os_dir_open(path_bytes: &[u8], /) -> isize!FsError {
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_open_file_beneath(dir_bits: isize, rel_bytes: &[u8], opts: OpenOptions, /) -> isize!FsError {
+fn os_open_file_beneath(dir_bits: isize, rel_bytes: &[u8], opts: OpenOptions, /): isize!FsError {
     _ = dir_bits;
     _ = rel_bytes;
     _ = opts;
@@ -9750,7 +9774,7 @@ fn os_open_file_beneath(dir_bits: isize, rel_bytes: &[u8], opts: OpenOptions, /)
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> isize!FsError {
+fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /): isize!FsError {
     _ = dir_bits;
     _ = rel_bytes;
     .Err(FsError.from_kind(.Unsupported, op: .Open))
@@ -9760,7 +9784,7 @@ fn os_open_dir_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> isize!FsError {
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissions, /) -> unit!FsError {
+fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissions, /): unit!FsError {
     _ = dir_bits;
     _ = rel_bytes;
     _ = perms;
@@ -9771,7 +9795,7 @@ fn os_create_dir_beneath(dir_bits: isize, rel_bytes: &[u8], perms: FilePermissio
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_unlink_file_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> unit!FsError {
+fn os_unlink_file_beneath(dir_bits: isize, rel_bytes: &[u8], /): unit!FsError {
     _ = dir_bits;
     _ = rel_bytes;
     .Err(FsError.from_kind(.Unsupported, op: .Unlink))
@@ -9786,7 +9810,7 @@ fn os_metadata_beneath(
     rel_bytes: &[u8],
     follow_symlinks: bool,
     /,
-) -> Metadata!FsError {
+): Metadata!FsError {
     _ = dir_bits;
     _ = rel_bytes;
     _ = follow_symlinks;
@@ -9797,7 +9821,7 @@ fn os_metadata_beneath(
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_dir_entries(dir_bits: isize, /) -> (*mut opaque)!FsError {
+fn os_dir_entries(dir_bits: isize, /): (*mut opaque)!FsError {
     _ = dir_bits;
     .Err(FsError.from_kind(.Unsupported, op: .Readdir))
 }
@@ -9806,7 +9830,7 @@ fn os_dir_entries(dir_bits: isize, /) -> (*mut opaque)!FsError {
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_dir_iter_next(raw_state: *mut opaque, /) -> DirEntry?!FsError {
+fn os_dir_iter_next(raw_state: *mut opaque, /): DirEntry?!FsError {
     _ = raw_state;
     .Ok(.None)
 }
@@ -9828,7 +9852,7 @@ fn os_mmap_open_read_only(
     len_bytes: usize,
     require_nul_sentinel: bool,
     /,
-) -> Mmap!FsError {
+): Mmap!FsError {
     _ = fd_bits;
     _ = len_bytes;
     _ = require_nul_sentinel;
@@ -9848,7 +9872,7 @@ fn os_mmap_close(ptr: *u8, map_cap: usize, /) {
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_resolve_path(path_bytes: &[u8], /) -> PathBuf!FsError {
+fn os_resolve_path(path_bytes: &[u8], /): PathBuf!FsError {
     _ = path_bytes;
     .Err(FsError.from_kind(.Unsupported, op: .Resolve))
 }
@@ -9857,7 +9881,7 @@ fn os_resolve_path(path_bytes: &[u8], /) -> PathBuf!FsError {
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_path_metadata(path_bytes: &[u8], follow_symlinks: bool, /) -> Metadata!FsError {
+fn os_path_metadata(path_bytes: &[u8], follow_symlinks: bool, /): Metadata!FsError {
     _ = path_bytes;
     _ = follow_symlinks;
     .Err(FsError.from_kind(.Unsupported, op: .Stat))
@@ -9867,7 +9891,7 @@ fn os_path_metadata(path_bytes: &[u8], follow_symlinks: bool, /) -> Metadata!FsE
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_mkdir_single(path_bytes: &[u8], perms: FilePermissions, /) -> unit!FsError {
+fn os_mkdir_single(path_bytes: &[u8], perms: FilePermissions, /): unit!FsError {
     _ = path_bytes;
     _ = perms;
     .Err(FsError.from_kind(.Unsupported, op: .Mkdir))
@@ -9877,7 +9901,7 @@ fn os_mkdir_single(path_bytes: &[u8], perms: FilePermissions, /) -> unit!FsError
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_remove_file(path_bytes: &[u8], /) -> unit!FsError {
+fn os_remove_file(path_bytes: &[u8], /): unit!FsError {
     _ = path_bytes;
     .Err(FsError.from_kind(.Unsupported, op: .Unlink))
 }
@@ -9886,7 +9910,7 @@ fn os_remove_file(path_bytes: &[u8], /) -> unit!FsError {
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_remove_empty_dir(path_bytes: &[u8], /) -> unit!FsError {
+fn os_remove_empty_dir(path_bytes: &[u8], /): unit!FsError {
     _ = path_bytes;
     .Err(FsError.from_kind(.Unsupported, op: .Unlink))
 }
@@ -9899,7 +9923,7 @@ fn os_staged_atomic_create(
     dst_bytes: &[u8],
     perms: FilePermissions,
     /,
-) -> StagedAtomicFile!FsError {
+): StagedAtomicFile!FsError {
     _ = dst_bytes;
     _ = perms;
     .Err(FsError.from_kind(.Unsupported, op: .Open))
@@ -9913,7 +9937,7 @@ fn os_staged_atomic_publish(
     staged: own StagedAtomicFile,
     durability: DurabilityMode,
     /,
-) -> unit!FsError {
+): unit!FsError {
     let StagedAtomicFile { file, parent_dir_fd, tmp_path, dst_path, perms } = staged;
     let File { raw_fd } = file;
     _ = raw_fd;
@@ -9948,7 +9972,7 @@ fn os_publish_staged_path(
     dst_bytes: &[u8],
     durability: DurabilityMode,
     /,
-) -> unit!FsError {
+): unit!FsError {
     _ = staged_bytes;
     _ = dst_bytes;
     _ = durability;
@@ -9965,7 +9989,7 @@ fn os_materialize_file(
     src_meta: Metadata,
     policy: MaterializePolicy,
     /,
-) -> MaterializeMethod!FsError {
+): MaterializeMethod!FsError {
     _ = src_bytes;
     _ = dst_bytes;
     _ = src_meta;
@@ -9982,7 +10006,7 @@ fn os_file_lock_acquire(
     mode: LockMode,
     nonblocking: bool,
     /,
-) -> FileLock!FsError {
+): FileLock!FsError {
     _ = path_bytes;
     _ = mode;
     _ = nonblocking;
@@ -10003,7 +10027,7 @@ fn os_file_lock_release(lock: own FileLock, /) {
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_watcher_new() -> (*mut opaque)!FsError {
+fn os_watcher_new(): (*mut opaque)!FsError {
     .Err(FsError.from_kind(.Unsupported, op: .Watch))
 }
 
@@ -10016,7 +10040,7 @@ fn os_watcher_watch(
     path_bytes: &[u8],
     mask: WatchMask,
     /,
-) -> WatchId!FsError {
+): WatchId!FsError {
     _ = backend_state;
     _ = path_bytes;
     _ = mask;
@@ -10027,7 +10051,7 @@ fn os_watcher_watch(
 @cfg(not (
     target.os == "windows" or target.os == "linux" or target.os == "macos" or target.os == "wasi"
 ))
-fn os_watcher_unwatch(backend_state: *mut opaque, id: WatchId, /) -> unit!FsError {
+fn os_watcher_unwatch(backend_state: *mut opaque, id: WatchId, /): unit!FsError {
     _ = backend_state;
     _ = id;
     .Err(FsError.from_kind(.Unsupported, op: .Watch))
@@ -10042,7 +10066,7 @@ fn os_watcher_poll(
     out_events: &mut Vec[WatchEvent],
     timeout: Duration?,
     /,
-) -> usize!FsError {
+): usize!FsError {
     _ = backend_state;
     _ = out_events;
     _ = timeout;
@@ -10059,7 +10083,7 @@ fn os_watcher_close(backend_state: *mut opaque, /) {
 
 // ------------- Recursive Create & Remove Helpers --------------
 /| Ensures `dir_view` and all missing ancestor directories exist (iterative/bounded, `MAX_DIR_WALK_DEPTH`).
-fn create_dir_all_inner(dir_view: Path, perms: FilePermissions, depth: usize, /) -> unit!FsError {
+fn create_dir_all_inner(dir_view: Path, perms: FilePermissions, depth: usize, /): unit!FsError {
     if dir_view.is_empty() or is_single_dot(dir_view.as_bytes()) {
         return .Ok(());
     }
@@ -10094,7 +10118,7 @@ fn create_dir_all_inner(dir_view: Path, perms: FilePermissions, depth: usize, /)
 }
 
 /| Recursively deletes a directory tree without following symlinks/junctions (`MAX_DIR_WALK_DEPTH`).
-fn remove_dir_all_inner(target_view: Path, depth: usize, /) -> unit!FsError {
+fn remove_dir_all_inner(target_view: Path, depth: usize, /): unit!FsError {
     if depth > MAX_DIR_WALK_DEPTH {
         return .Err(
             attach_failed_path(FsError.from_kind(.InvalidInput, op: .Unlink), target_view.as_bytes()),
@@ -10152,7 +10176,7 @@ fn stream_file_into_arena(
     nul_sentinel: bool,
     path_bytes: &[u8],
     /,
-) -> LoadedFile!FsError {
+): LoadedFile!FsError {
     let extra_nul: usize = if nul_sentinel => 1_usize else 0_usize;
     let base_hint: usize = if initial_hint > prefix.len() => initial_hint else prefix.len();
     if base_hint > (usize.MAX -% 2_usize) {
@@ -10214,7 +10238,7 @@ fn stream_file_into_arena(
         if got_n == 0_usize {
             break;
         }
-        total_read = total_read +% got_n;
+        total_read +%= got_n;
     }
     if nul_sentinel {
         unsafe {
@@ -10235,7 +10259,7 @@ fn stream_file_into_arena(
 impl FsError {
     /| Wraps an `IoError` as an `FsError` (`0` allocations; overrides `op` when `op != .None`).
     @no_alloc @no_panic
-    pub fn from_io(err: IoError, /, *, op: IoOp = .None) -> FsError {
+    pub fn from_io(err: IoError, /, *, op: IoOp = .None): FsError {
         var bits = @bit_cast[IoErrorBits](err.packed_repr as u64);
         if op != .None {
             let op_donor = @bit_cast[IoErrorBits](
@@ -10248,19 +10272,19 @@ impl FsError {
 
     /| Constructs a synthetic `FsError` from `kind` and optional `op` (`ErrDomain.Generic`).
     @no_alloc @no_panic
-    pub fn from_kind(kind: IoErrorKind, /, *, op: IoOp = .None) -> FsError {
+    pub fn from_kind(kind: IoErrorKind, /, *, op: IoOp = .None): FsError {
         FsError.from_io(IoError.from_kind(kind, op: op))
     }
 
     /| Classifies a raw OS/WASI/NT/Sim status code into an 8-byte `FsError`.
     @no_alloc @no_panic
-    pub fn from_raw_os(raw_code: i32, /, *, domain: ErrDomain, op: IoOp = .None) -> FsError {
+    pub fn from_raw_os(raw_code: i32, /, *, domain: ErrDomain, op: IoOp = .None): FsError {
         FsError.from_io(IoError.from_raw_os(raw_code, domain: domain, op: op))
     }
 
     /| Converts `self` losslessly into the isomorphic 8-byte `IoError`.
     @no_alloc @no_panic
-    pub fn into_io_error(self) -> IoError {
+    pub fn into_io_error(self): IoError {
         IoError {
             packed_repr: self.packed_repr,
         }
@@ -10268,27 +10292,27 @@ impl FsError {
 
     /| Returns the normalized `IoErrorKind` classification of `self`.
     @no_alloc @no_panic
-    pub fn kind(self) -> IoErrorKind = self.into_io_error().kind();
+    pub fn kind(self): IoErrorKind => self.into_io_error().kind();
 
     /| Returns the `IoOp` tag recorded when `self` was created.
     @no_alloc @no_panic
-    pub fn op(self) -> IoOp = self.into_io_error().op();
+    pub fn op(self): IoOp => self.into_io_error().op();
 
     /| Returns the originating `ErrDomain` of `self`.
     @no_alloc @no_panic
-    pub fn domain(self) -> ErrDomain = self.into_io_error().domain();
+    pub fn domain(self): ErrDomain => self.into_io_error().domain();
 
     /| Returns the raw OS status code when `domain() != .Generic`, or `.None`.
     @no_alloc @no_panic
-    pub fn os_error(self) -> i32? = self.into_io_error().os_error();
+    pub fn os_error(self): i32? => self.into_io_error().os_error();
 
     /| Returns `true` when `self.kind() == .Interrupted` (`EINTR`).
     @no_alloc @no_panic
-    pub fn is_interrupted(self) -> bool = self.kind() == .Interrupted;
+    pub fn is_interrupted(self): bool => self.kind() == .Interrupted;
 
     /| Returns the captured failed `Path` from `context.diagnostics` (`FsDiagPathRing`) when attached, or `.None`.
     @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
-    pub fn failed_path(self) -> Path? {
+    pub fn failed_path(self): Path? {
         let bits = @bit_cast[IoErrorBits](self.packed_repr as u64);
         if bits.diag_slot == 0_u8 or bits.diag_slot > 8_u8 {
             return .None;
@@ -10331,7 +10355,7 @@ impl FsError {
 
     /| Returns a static human-readable description of `self.kind()`.
     @no_alloc @no_panic
-    pub fn message(self) -> str = self.into_io_error().message();
+    pub fn message(self): str => self.into_io_error().message();
 }
 
 impl TrivialDrop for FsError {}
@@ -10339,19 +10363,19 @@ impl TrivialDrop for FsError {}
 impl FromError[IoError] for FsError {
     /| Upcasts `IoError` into `FsError` in `O(1)` (`0` allocations) for `?` propagation.
     @from @no_alloc @no_panic
-    pub fn from_error(src: IoError, /) -> FsError = FsError.from_io(src);
+    pub fn from_error(src: IoError, /): FsError => FsError.from_io(src);
 }
 
 impl FromError[FsError] for IoError {
     /| Upcasts `FsError` into `IoError` in `O(1)` (`0` allocations) for `?` propagation.
     @from @no_alloc @no_panic
-    pub fn from_error(src: FsError, /) -> IoError = src.into_io_error();
+    pub fn from_error(src: FsError, /): IoError => src.into_io_error();
 }
 
 impl Display for FsError {
     /| Formats `self` with optional `failed_path()` and `(os error <code>)` into `out`.
     @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         _ = spec;
         let err_val: FsError = self.*;
         let msg: str = err_val.message();
@@ -10373,7 +10397,7 @@ impl Display for FsError {
 impl Debug for FsError {
     /| Formats structural `FsError` fields (`kind`, `op`, `domain`, `os_error`) into `out`.
     @no_alloc
-    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         _ = spec;
         let err_val: FsError = self.*;
         @fmt_write(
@@ -10387,15 +10411,15 @@ impl Debug for FsError {
 impl FileType {
     /| Returns `true` when `self == .RegularFile`.
     @no_alloc @no_panic
-    pub fn is_file(self) -> bool = self == .RegularFile;
+    pub fn is_file(self): bool => self == .RegularFile;
 
     /| Returns `true` when `self == .Directory`.
     @no_alloc @no_panic
-    pub fn is_dir(self) -> bool = self == .Directory;
+    pub fn is_dir(self): bool => self == .Directory;
 
     /| Returns `true` when `self == .Symlink`.
     @no_alloc @no_panic
-    pub fn is_symlink(self) -> bool = self == .Symlink;
+    pub fn is_symlink(self): bool => self == .Symlink;
 }
 
 impl TrivialDrop for FileType {}
@@ -10427,7 +10451,7 @@ impl FilePermissions {
 
     /| Constructs `FilePermissions` from a 12-bit POSIX mode (`0o644`, `0o755`, etc.).
     @no_alloc @no_panic
-    pub fn from_posix_mode(mode: u16, /) -> FilePermissions {
+    pub fn from_posix_mode(mode: u16, /): FilePermissions {
         let masked: u16 = mode & 0o7777_u16;
         FilePermissions {
             posix_mode: masked,
@@ -10439,15 +10463,15 @@ impl FilePermissions {
 
     /| Returns `true` when write permissions are disabled on `self`.
     @no_alloc @no_panic
-    pub fn is_readonly(self) -> bool = self.readonly;
+    pub fn is_readonly(self): bool => self.readonly;
 
     /| Returns `true` when execute/search permissions are enabled on `self`.
     @no_alloc @no_panic
-    pub fn is_executable(self) -> bool = self.executable;
+    pub fn is_executable(self): bool => self.executable;
 
     /| Returns a copy of `self` with `readonly` updated and `posix_mode` write bits synchronized.
     @no_alloc @no_panic
-    pub fn with_readonly(self, is_ro: bool, /) -> FilePermissions {
+    pub fn with_readonly(self, is_ro: bool, /): FilePermissions {
         let next_mode: u16 = if is_ro => self.posix_mode & ~0o222_u16
             else (self.posix_mode | 0o200_u16);
         FilePermissions {
@@ -10464,37 +10488,35 @@ impl TrivialDrop for FilePermissions {}
 impl Metadata {
     /| Returns `true` when `self.file_type == .RegularFile`.
     @no_alloc @no_panic
-    pub fn is_file(&self) -> bool = self.file_type == .RegularFile;
+    pub fn is_file(&self): bool => self.file_type == .RegularFile;
 
     /| Returns `true` when `self.file_type == .Directory`.
     @no_alloc @no_panic
-    pub fn is_dir(&self) -> bool = self.file_type == .Directory;
+    pub fn is_dir(&self): bool => self.file_type == .Directory;
 
     /| Returns `true` when `self.file_type == .Symlink`.
     @no_alloc @no_panic
-    pub fn is_symlink(&self) -> bool = self.file_type == .Symlink;
+    pub fn is_symlink(&self): bool => self.file_type == .Symlink;
 
     /| Returns the logical byte length (`self.size`).
     @no_alloc @no_panic
-    pub fn len(&self) -> u64 = self.size;
+    pub fn len(&self): u64 => self.size;
 
     /| Returns `true` when `self.size == 0`.
     @no_alloc @no_panic
-    pub fn is_empty(&self) -> bool = self.size == 0_u64;
+    pub fn is_empty(&self): bool => self.size == 0_u64;
 }
 
-impl TrivialDrop for Metadata {}
-
-impl TrivialDrop for OpenFlags {}
+impl TrivialDrop for Metadata | OpenFlags {}
 
 impl OpenOptions {
     /| Returns read-only `OpenOptions` (`read: true`, `0o644`).
     @no_alloc @no_panic
-    pub fn read_only() -> OpenOptions = OpenOptions { .. };
+    pub fn read_only(): OpenOptions => OpenOptions { .. };
 
     /| Returns truncating write-create `OpenOptions` (`write: true, create: true, truncate: true`).
     @no_alloc @no_panic
-    pub fn write_create() -> OpenOptions {
+    pub fn write_create(): OpenOptions {
         OpenOptions {
             flags: OpenFlags {
                 read: false,
@@ -10516,7 +10538,7 @@ impl OpenOptions {
 
     /| Returns atomic append-create `OpenOptions` (`write: true, append: true, create: true`).
     @no_alloc @no_panic
-    pub fn append_create() -> OpenOptions {
+    pub fn append_create(): OpenOptions {
         OpenOptions {
             flags: OpenFlags {
                 read: false,
@@ -10537,49 +10559,43 @@ impl OpenOptions {
     }
 }
 
-impl TrivialDrop for OpenOptions {}
-
-impl TrivialDrop for DurabilityMode {}
-
-impl TrivialDrop for CreateTargetKind {}
-
-impl TrivialDrop for MaterializePolicy {}
-
-impl TrivialDrop for MaterializeMethod {}
-
-impl TrivialDrop for LockMode {}
+impl TrivialDrop for OpenOptions
+    | DurabilityMode
+    | CreateTargetKind
+    | MaterializePolicy
+    | MaterializeMethod
+    | LockMode {}
 
 // ---------------- Linear File, Dir & Iteration ----------------
 impl File {
     /| Wraps a raw OS descriptor into a `@linear` `File` (`cx` package internal).
-    pub(pkg) fn from_raw_fd(raw_fd: RawOsFd, /) -> File = File { raw_fd };
+    pub(pkg) fn from_raw_fd(raw_fd: RawOsFd, /): File => File { raw_fd };
 
     /| Transfers ownership out of `self` and returns the underlying `RawOsFd` without closing it (`cx` package internal).
-    @expect(unused-pkg-visibility, reason: "shared bridge contract with cx.env and cx.process in Phase 11.2a")
-    pub(pkg) fn into_raw_fd(own self) -> RawOsFd {
+    pub(pkg) fn into_raw_fd(own self): RawOsFd {
         let File { raw_fd } = self;
         raw_fd
     }
 
     /| Borrows the underlying `RawOsFd` without consuming `self`.
     @no_alloc @no_panic
-    pub fn as_raw_fd(&self) -> RawOsFd = self.raw_fd;
+    pub fn as_raw_fd(&self): RawOsFd => self.raw_fd;
 
     /| Opens `path` in read-only mode (`OpenOptions.read_only()`).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn open[P: str | Path](path: P, /) -> File!FsError {
+    pub fn open[P: str | Path](path: P, /): File!FsError {
         File.open_with(path, OpenOptions.read_only())
     }
 
     /| Creates or truncates `path` for writing (`OpenOptions.write_create()`).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn create[P: str | Path](path: P, /) -> File!FsError {
+    pub fn create[P: str | Path](path: P, /): File!FsError {
         File.open_with(path, OpenOptions.write_create())
     }
 
     /| Opens `path` with explicit `OpenOptions` (`FILE_SHARE_ALL` on Windows; `O_CLOEXEC` on POSIX).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn open_with[P: str | Path](path: P, opts: OpenOptions, /) -> File!FsError {
+    pub fn open_with[P: str | Path](path: P, opts: OpenOptions, /): File!FsError {
         let path_bytes: &[u8] = path.as_bytes();
         // [1] Consult `context.reactor` (`SIM_OP_FS_OPEN`) for deterministic `--sim` execution:
         var req = SimPathOpReq {
@@ -10630,7 +10646,7 @@ impl File {
 
     /| Flushes pending writes (`CrashSafe`) and closes `self`, surfacing any deferred writeback or close error.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn sync_close(own self) -> unit!FsError {
+    pub fn sync_close(own self): unit!FsError {
         let File { raw_fd } = self;
         if try_reactor_fs_submit(
             SIM_OP_FS_SYNC,
@@ -10663,7 +10679,7 @@ impl File {
 
     /| Reads available bytes into uninitialized `out` without `memset` (`0` = EOF).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn read_out(&mut self, out: &mut OutBuf, /) -> usize!IoError {
+    pub fn read_out(&mut self, out: &mut OutBuf, /): usize!IoError {
         let (dst_ptr, rem_cap) = out.unfilled_raw();
         if rem_cap == 0_usize or dst_ptr.is_null() {
             return .Ok(0_usize);
@@ -10695,14 +10711,14 @@ impl File {
 
     /| Reads available bytes into initialized slice `buf` (`0` = EOF).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn read(&mut self, buf: &mut [u8], /) -> usize!IoError {
+    pub fn read(&mut self, buf: &mut [u8], /): usize!IoError {
         var out = OutBuf.over_slice(buf);
         self.read_out(&mut out)
     }
 
     /| Reads positionally at `offset` into `out` without mutating the sequential file cursor.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn pread_out(&self, out: &mut OutBuf, offset: u64, /) -> usize!IoError {
+    pub fn pread_out(&self, out: &mut OutBuf, offset: u64, /): usize!IoError {
         let (dst_ptr, rem_cap) = out.unfilled_raw();
         if rem_cap == 0_usize or dst_ptr.is_null() {
             return .Ok(0_usize);
@@ -10734,7 +10750,7 @@ impl File {
 
     /| Writes a prefix of `buf` sequentially and returns the number of bytes accepted.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn write(&mut self, buf: &[u8], /) -> usize!IoError {
+    pub fn write(&mut self, buf: &[u8], /): usize!IoError {
         if buf.is_empty() {
             return .Ok(0_usize);
         }
@@ -10757,7 +10773,7 @@ impl File {
 
     /| Writes every byte of `buf` sequentially, retrying `Interrupted` and failing with `.WriteZero` on stall.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn write_all(&mut self, buf: &[u8], /) -> unit!IoError {
+    pub fn write_all(&mut self, buf: &[u8], /): unit!IoError {
         var written = 0_usize;
         let total: usize = buf.len();
         while written < total {
@@ -10771,14 +10787,14 @@ impl File {
             if n == 0_usize {
                 return .Err(IoError.from_kind(.WriteZero, op: .Write));
             }
-            written = written +% n;
+            written +%= n;
         }
         .Ok(())
     }
 
     /| Writes every byte of `buf` positionally starting at `offset` without mutating the sequential cursor.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn pwrite_all(&self, buf: &[u8], offset: u64, /) -> unit!IoError {
+    pub fn pwrite_all(&self, buf: &[u8], offset: u64, /): unit!IoError {
         var written = 0_usize;
         let total: usize = buf.len();
         while written < total {
@@ -10803,7 +10819,7 @@ impl File {
                 if sim_rc == 0_i64 {
                     return .Err(IoError.from_kind(.WriteZero, op: .Write));
                 }
-                written = written +% (sim_rc as usize);
+                written +%= (sim_rc as usize);
                 continue;
             }
             let n: usize = os_file_pwrite(raw_fd_to_bits(self.raw_fd), tail, cur_off) catch |err| {
@@ -10815,14 +10831,14 @@ impl File {
             if n == 0_usize {
                 return .Err(IoError.from_kind(.WriteZero, op: .Write));
             }
-            written = written +% n;
+            written +%= n;
         }
         .Ok(())
     }
 
     /| Writes scatter-gather `IoSlice`s (`IOV_MAX = 1024` POSIX, `128` WASI, skipping empty slices on Windows).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn write_vectored(&mut self, bufs: &[IoSlice], /) -> usize!IoError {
+    pub fn write_vectored(&mut self, bufs: &[IoSlice], /): usize!IoError {
         if try_reactor_fs_submit(
             SIM_OP_FS_RW,
             4_u8,
@@ -10842,7 +10858,7 @@ impl File {
 
     /| Repositions `self`'s sequential cursor and returns the new absolute byte offset.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn seek(&mut self, pos: SeekFrom, /) -> u64!IoError {
+    pub fn seek(&mut self, pos: SeekFrom, /): u64!IoError {
         let (whence_flag, raw_delta) = match pos {
             .Start(abs_off) => (0_u8, abs_off),
             .Current(rel_off) => (1_u8, @bit_cast[u64](rel_off)),
@@ -10867,7 +10883,7 @@ impl File {
 
     /| Truncates or zero-extends `self` to `size` bytes without disturbing the sequential cursor.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn set_len(&mut self, size: u64, /) -> unit!FsError {
+    pub fn set_len(&mut self, size: u64, /): unit!FsError {
         if try_reactor_fs_submit(
             SIM_OP_FS_RW,
             5_u8,
@@ -10887,7 +10903,7 @@ impl File {
 
     /| Updates file permissions on `self`.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn set_permissions(&mut self, perms: FilePermissions, /) -> unit!FsError {
+    pub fn set_permissions(&mut self, perms: FilePermissions, /): unit!FsError {
         if try_reactor_fs_submit(
             SIM_OP_FS_STAT,
             2_u8,
@@ -10907,7 +10923,7 @@ impl File {
 
     /| Flushes `self` to storage according to `mode` (`CrashSafe` by default).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn sync(&mut self, mode: DurabilityMode = .CrashSafe, /) -> unit!FsError {
+    pub fn sync(&mut self, mode: DurabilityMode = .CrashSafe, /): unit!FsError {
         if try_reactor_fs_submit(
             SIM_OP_FS_SYNC,
             mode as u8,
@@ -10927,7 +10943,7 @@ impl File {
 
     /| Queries normalized `Metadata` for `self`.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn metadata(&self) -> Metadata!FsError {
+    pub fn metadata(&self): Metadata!FsError {
         var sim_meta = Metadata {
             file_type: .RegularFile,
             size: 0_u64,
@@ -10958,7 +10974,7 @@ impl File {
 
     /| Borrows `self` as a zero-allocation `cx.io.Reader` stream handle (`READER_SENTINEL_FILE`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn as_reader(&mut self) -> Reader {
+    pub fn as_reader(&mut self): Reader {
         unsafe {
             Reader.from_raw((&raw mut self.*) as *mut opaque, READER_SENTINEL_FILE as *ReaderVTable)
         }
@@ -10966,7 +10982,7 @@ impl File {
 
     /| Borrows `self` as a zero-allocation `cx.io.Writer` stream handle (`WRITER_SENTINEL_FILE`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn as_writer(&mut self) -> Writer {
+    pub fn as_writer(&mut self): Writer {
         unsafe {
             Writer.from_raw((&raw mut self.*) as *mut opaque, WRITER_SENTINEL_FILE as *WriterVTable)
         }
@@ -10974,7 +10990,7 @@ impl File {
 
     /| Borrows `self` as a zero-allocation `cx.io.Seek` stream handle (`SEEK_SENTINEL_FILE`).
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn as_seeker(&mut self) -> Seek {
+    pub fn as_seeker(&mut self): Seek {
         unsafe {
             Seek.from_raw((&raw mut self.*) as *mut opaque, SEEK_SENTINEL_FILE as *SeekVTable)
         }
@@ -10984,7 +11000,7 @@ impl File {
 impl Dir {
     /| Opens a `@linear` capability `Dir` handle for `path`.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn open[P: str | Path](path: P, /) -> Dir!FsError {
+    pub fn open[P: str | Path](path: P, /): Dir!FsError {
         let path_bytes: &[u8] = path.as_bytes();
         var req = SimPathOpReq {
             path_ptr: path_bytes.as_ptr(),
@@ -11014,11 +11030,11 @@ impl Dir {
 
     /| Opens the process current working directory (`.` capability handle).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn cwd() -> Dir!FsError = Dir.open(".");
+    pub fn cwd(): Dir!FsError => Dir.open(".");
 
     /| Borrows the underlying `RawOsFd` directory descriptor.
     @no_alloc @no_panic
-    pub fn as_raw_fd(&self) -> RawOsFd = self.raw_fd;
+    pub fn as_raw_fd(&self): RawOsFd => self.raw_fd;
 
     /| Closes `self` and releases the underlying directory descriptor (`@linear` consumer).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
@@ -11045,7 +11061,7 @@ impl Dir {
         rel_path: P,
         opts: OpenOptions = OpenOptions { .. },
         /,
-    ) -> File!FsError {
+    ): File!FsError {
         let rel_bytes: &[u8] = rel_path.as_bytes();
         validate_beneath_lexical(rel_bytes, .Open)?;
         var req = SimPathOpReq {
@@ -11076,7 +11092,7 @@ impl Dir {
 
     /| Opens a child `Dir` strictly confined beneath `self`, rejecting symlinks/reparse points.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn open_dir_beneath[P: str | Path](&self, rel_path: P, /) -> Dir!FsError {
+    pub fn open_dir_beneath[P: str | Path](&self, rel_path: P, /): Dir!FsError {
         let rel_bytes: &[u8] = rel_path.as_bytes();
         validate_beneath_lexical(rel_bytes, .Open)?;
         var req = SimPathOpReq {
@@ -11113,7 +11129,7 @@ impl Dir {
         /,
         *,
         perms: FilePermissions = FilePermissions.DEFAULT_DIR,
-    ) -> unit!FsError {
+    ): unit!FsError {
         let rel_bytes: &[u8] = rel_path.as_bytes();
         validate_beneath_lexical(rel_bytes, .Mkdir)?;
         var req = SimPathOpReq {
@@ -11143,7 +11159,7 @@ impl Dir {
 
     /| Unlinks a non-symlink regular file strictly confined beneath `self`.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn unlink_file_beneath[P: str | Path](&self, rel_path: P, /) -> unit!FsError {
+    pub fn unlink_file_beneath[P: str | Path](&self, rel_path: P, /): unit!FsError {
         let rel_bytes: &[u8] = rel_path.as_bytes();
         validate_beneath_lexical(rel_bytes, .Unlink)?;
         var req = SimPathOpReq {
@@ -11179,7 +11195,7 @@ impl Dir {
         /,
         *,
         follow_symlinks: bool = false,
-    ) -> Metadata!FsError {
+    ): Metadata!FsError {
         let rel_bytes: &[u8] = rel_path.as_bytes();
         validate_beneath_lexical(rel_bytes, .Stat)?;
         var sim_meta = Metadata {
@@ -11212,7 +11228,7 @@ impl Dir {
 
     /| Returns a `@linear` streaming `DirIter` enumerating child entries of `self` (excluding `.` and `..`).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn entries(&self) -> DirIter!FsError {
+    pub fn entries(&self): DirIter!FsError {
         if try_reactor_fs_submit(
             SIM_OP_FS_DIR_OP,
             1_u8,
@@ -11233,7 +11249,7 @@ impl Dir {
 
     /| Synchronizes directory metadata updates inside `self` to stable storage.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn sync(&self) -> unit!FsError {
+    pub fn sync(&self): unit!FsError {
         if try_reactor_fs_submit(
             SIM_OP_FS_SYNC,
             DurabilityMode.PowerSafe as u8,
@@ -11255,7 +11271,7 @@ impl Dir {
 impl DirIter {
     /| Yields the next child `DirEntry` (skipping `.` and `..`), or `.Ok(.None)` at end-of-directory.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn next(&mut self) -> DirEntry?!FsError {
+    pub fn next(&mut self): DirEntry?!FsError {
         var sim_entry = DirEntry {
             name: PathBuf.new(),
             file_type: .RegularFile,
@@ -11309,7 +11325,7 @@ impl Mmap {
         /,
         *,
         require_nul_sentinel: bool = false,
-    ) -> Mmap!FsError {
+    ): Mmap!FsError {
         // [1] Consult `context.reactor` (`SIM_OP_FS_MMAP`) when running under `--sim`:
         var sim_req = SimMmapReq {
             mapped_ptr: @default_init[*u8](),
@@ -11367,7 +11383,7 @@ impl Mmap {
 
     /| Borrows the mapped read-only byte slice `&[u8]`.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    pub fn as_slice(&self) -> &[u8] {
+    pub fn as_slice(&self): &[u8] {
         if self.len_bytes == 0_usize {
             return subslice_u8(STATIC_NUL_SENTINEL, 0_usize, 0_usize);
         }
@@ -11378,11 +11394,11 @@ impl Mmap {
 
     /| Returns the logical byte length of `self`.
     @no_alloc @no_panic
-    pub fn len(&self) -> usize = self.len_bytes;
+    pub fn len(&self): usize => self.len_bytes;
 
     /| Returns `true` when `self.len_bytes == 0`.
     @no_alloc @no_panic
-    pub fn is_empty(&self) -> bool = self.len_bytes == 0_usize;
+    pub fn is_empty(&self): bool => self.len_bytes == 0_usize;
 
     /| Unmaps `self` (`@linear` consumer).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
@@ -11396,7 +11412,7 @@ impl Mmap {
 impl LoadedFile {
     /| Borrows the loaded file bytes `&[u8]` (guaranteed NUL-terminated at `ptr[len]` when `nul_sentinel: true`).
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    pub fn as_slice(&self) -> &[u8] {
+    pub fn as_slice(&self): &[u8] {
         match self {
             .ArenaBuf(slice_val) => slice_val,
             .Mapped(&mmap_ref) => {
@@ -11412,7 +11428,7 @@ impl LoadedFile {
 
     /| Validates and borrows `self` as UTF-8 `str`, returning `.Err(.InvalidData)` on non-UTF-8 bytes.
     @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
-    pub fn as_str(&self) -> str!FsError {
+    pub fn as_str(&self): str!FsError {
         let bytes: &[u8] = self.as_slice();
         if is_valid_utf8(bytes) {
             return .Ok(
@@ -11426,11 +11442,11 @@ impl LoadedFile {
 
     /| Returns the byte length of `self`.
     @no_alloc @no_panic
-    pub fn len(&self) -> usize = self.as_slice().len();
+    pub fn len(&self): usize => self.as_slice().len();
 
     /| Returns `true` when `self.len() == 0`.
     @no_alloc @no_panic
-    pub fn is_empty(&self) -> bool = self.as_slice().is_empty();
+    pub fn is_empty(&self): bool => self.as_slice().is_empty();
 
     /| Releases any backing `Mmap` (`ArenaBuf` is a zero-cost no-op; `@linear` consumer).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
@@ -11442,7 +11458,7 @@ impl LoadedFile {
     }
 }
 
-/| Loads `path` using the canonical `16 KiB` threshold (`< threshold` -> `Arena` + `\0`; `>= threshold` -> `Mmap`, `STD-02` §2.3).
+/| Loads `path` using the canonical `16 KiB` threshold (`< threshold` → `Arena` + `\0`; `>= threshold` → `Mmap`, `STD-02` §2.3).
 @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
 pub fn load_file_thresholded[P: str | Path](
     arena: &mut Arena,
@@ -11451,7 +11467,7 @@ pub fn load_file_thresholded[P: str | Path](
     *,
     threshold: usize = MMAP_THRESHOLD_BYTES,
     nul_sentinel: bool = true,
-) -> LoadedFile!FsError {
+): LoadedFile!FsError {
     let path_bytes: &[u8] = path.as_bytes();
     var file: File = File.open(path)?;
     let meta: Metadata = file.metadata() catch |meta_err| {
@@ -11533,7 +11549,7 @@ pub fn load_file_thresholded[P: str | Path](
 // ------------- Path Resolution & Convenience I/O --------------
 /| Resolves all symlinks, junctions, `.`, and `..` components of an existing `path` (`AGENTS.md` §6, `STD-02` §2.3).
 @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-pub fn resolve_path[P: str | Path](path: P, /) -> PathBuf!FsError {
+pub fn resolve_path[P: str | Path](path: P, /): PathBuf!FsError {
     let path_bytes: &[u8] = path.as_bytes();
     var sim_out: [u8; 1_024] = [0_u8; 1_024];
     var req = SimResolveReq {
@@ -11568,7 +11584,7 @@ pub fn resolve_path[P: str | Path](path: P, /) -> PathBuf!FsError {
 
 /| Resolves `path` directly into caller `arena`, returning a borrowed `Path` view (`AGENTS.md` §6, `STD-02` §2.3).
 @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-pub fn resolve_path_in[P: str | Path](arena: &mut Arena, path: P, /) -> Path!FsError {
+pub fn resolve_path_in[P: str | Path](arena: &mut Arena, path: P, /): Path!FsError {
     let path_bytes: &[u8] = path.as_bytes();
     var sim_out: [u8; 1_024] = [0_u8; 1_024];
     var req = SimResolveReq {
@@ -11625,7 +11641,7 @@ pub fn resolve_or_create_path[P: str | Path](
     *,
     kind: CreateTargetKind = .Dir,
     perms: FilePermissions = FilePermissions.DEFAULT_DIR,
-) -> PathBuf!FsError {
+): PathBuf!FsError {
     let path_bytes: &[u8] = path.as_bytes();
     let view = Path.from_bytes(path_bytes);
     if view.is_empty() {
@@ -11712,7 +11728,7 @@ pub fn read_to_bytes[P: str | Path](
     /,
     *,
     max_bytes: usize = 268_435_456,
-) -> Vec[u8]!FsError {
+): Vec[u8]!FsError {
     var file: File = File.open(path)?;
     var out_vec = Vec[u8].new();
     if file.metadata() is .Ok(meta) and meta.is_file() and meta.size > 0_u64 {
@@ -11745,7 +11761,7 @@ pub fn read_to_string[P: str | Path](
     /,
     *,
     max_bytes: usize = 268_435_456,
-) -> String!FsError {
+): String!FsError {
     let raw_vec: Vec[u8] = read_to_bytes(path, max_bytes: max_bytes)?;
     let owned_str: String = String.from_utf8(own raw_vec) catch {
         return .Err(attach_failed_path(FsError.from_kind(.InvalidData, op: .Read), path.as_bytes()));
@@ -11755,13 +11771,13 @@ pub fn read_to_string[P: str | Path](
 
 /| Returns `true` if `path` exists and is accessible (following symlinks).
 @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-pub fn exists[P: str | Path](path: P, /) -> bool {
+pub fn exists[P: str | Path](path: P, /): bool {
     metadata(path) is .Ok(_)
 }
 
 /| Queries `Metadata` for `path`, following symlinks.
 @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-pub fn metadata[P: str | Path](path: P, /) -> Metadata!FsError {
+pub fn metadata[P: str | Path](path: P, /): Metadata!FsError {
     let path_bytes: &[u8] = path.as_bytes();
     var sim_meta = Metadata {
         file_type: .RegularFile,
@@ -11793,7 +11809,7 @@ pub fn metadata[P: str | Path](path: P, /) -> Metadata!FsError {
 
 /| Queries `Metadata` for `path` without following terminal symlinks/reparse points (`lstat`).
 @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-pub fn symlink_metadata[P: str | Path](path: P, /) -> Metadata!FsError {
+pub fn symlink_metadata[P: str | Path](path: P, /): Metadata!FsError {
     let path_bytes: &[u8] = path.as_bytes();
     var sim_meta = Metadata {
         file_type: .RegularFile,
@@ -11830,7 +11846,7 @@ pub fn create_dir_all[P: str | Path](
     /,
     *,
     perms: FilePermissions = FilePermissions.DEFAULT_DIR,
-) -> unit!FsError {
+): unit!FsError {
     let path_bytes: &[u8] = path.as_bytes();
     var req = SimPathOpReq {
         path_ptr: path_bytes.as_ptr(),
@@ -11859,7 +11875,7 @@ pub fn create_dir_all[P: str | Path](
 
 /| Unlinks a regular file or symlink at `path` (`POSIX_SEMANTICS` on Windows 10 1709+).
 @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-pub fn remove_file[P: str | Path](path: P, /) -> unit!FsError {
+pub fn remove_file[P: str | Path](path: P, /): unit!FsError {
     let path_bytes: &[u8] = path.as_bytes();
     var req = SimPathOpReq {
         path_ptr: path_bytes.as_ptr(),
@@ -11888,7 +11904,7 @@ pub fn remove_file[P: str | Path](path: P, /) -> unit!FsError {
 
 /| Recursively deletes `path` and all children without following symlinks or NTFS junctions (`STD-02` §2.3).
 @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-pub fn remove_dir_all[P: str | Path](path: P, /) -> unit!FsError {
+pub fn remove_dir_all[P: str | Path](path: P, /): unit!FsError {
     let path_bytes: &[u8] = path.as_bytes();
     var req = SimPathOpReq {
         path_ptr: path_bytes.as_ptr(),
@@ -11924,7 +11940,7 @@ impl StagedAtomicFile {
         /,
         *,
         perms: FilePermissions = FilePermissions.DEFAULT_FILE,
-    ) -> StagedAtomicFile!FsError {
+    ): StagedAtomicFile!FsError {
         let dst_bytes: &[u8] = dst_path.as_bytes();
         var req = SimPathOpReq {
             path_ptr: dst_bytes.as_ptr(),
@@ -11961,15 +11977,15 @@ impl StagedAtomicFile {
 
     /| Borrows the underlying staged `File` mutably.
     @no_alloc @no_panic
-    pub fn file_mut(&mut self) -> &mut File = &mut self.file;
+    pub fn file_mut(&mut self): &mut File => &mut self.file;
 
     /| Borrows the staged file as a zero-allocation `cx.io.Writer`.
     @no_alloc @no_panic
-    pub fn as_writer(&mut self) -> Writer = self.file.as_writer();
+    pub fn as_writer(&mut self): Writer => self.file.as_writer();
 
     /| Flushes according to `durability` and atomically replaces `dst_path` (`@linear` consumer, `STD-02` §3.3).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn publish(own self, *, durability: DurabilityMode = .CrashSafe) -> unit!FsError {
+    pub fn publish(own self, *, durability: DurabilityMode = .CrashSafe): unit!FsError {
         let tmp_slice: &[u8] = self.tmp_path.as_bytes();
         let dst_slice: &[u8] = self.dst_path.as_bytes();
         var req = SimPathOpReq {
@@ -12037,7 +12053,7 @@ pub fn write_atomic[P: str | Path](
     *,
     perms: FilePermissions = FilePermissions.DEFAULT_FILE,
     durability: DurabilityMode = .CrashSafe,
-) -> unit!FsError {
+): unit!FsError {
     var staged: StagedAtomicFile = StagedAtomicFile.create(dst_path, perms: perms)?;
     if staged.file.write_all(bytes) is .Err(write_err) {
         staged.abort();
@@ -12054,7 +12070,7 @@ pub fn publish_staged_atomic[P1: str | Path, P2: str | Path](
     /,
     *,
     durability: DurabilityMode = .CrashSafe,
-) -> unit!FsError {
+): unit!FsError {
     let staged_bytes: &[u8] = staged_tmp_path.as_bytes();
     let dst_bytes: &[u8] = dst_path.as_bytes();
     var req = SimPathOpReq {
@@ -12082,7 +12098,7 @@ pub fn publish_staged_atomic[P1: str | Path, P2: str | Path](
     os_publish_staged_path(staged_bytes, dst_bytes, durability)
 }
 
-/| Materializes `src` at `dst` via 3-tier `Reflink -> Hardlink (ImmutableCas) -> Kernel/64 KiB Copy` (`STD-02` §3.4A).
+/| Materializes `src` at `dst` via 3-tier `Reflink → Hardlink (ImmutableCas) → Kernel/64 KiB Copy` (`STD-02` §3.4A).
 @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
 pub fn materialize_file[P1: str | Path, P2: str | Path](
     src: P1,
@@ -12091,7 +12107,7 @@ pub fn materialize_file[P1: str | Path, P2: str | Path](
     *,
     policy: MaterializePolicy = .ReflinkOrCopy,
     overwrite: bool = true,
-) -> MaterializeMethod!FsError {
+): MaterializeMethod!FsError {
     let src_bytes: &[u8] = src.as_bytes();
     let dst_bytes: &[u8] = dst.as_bytes();
     var req = SimPathOpReq {
@@ -12150,7 +12166,7 @@ impl FileLock {
         *,
         mode: LockMode = .Exclusive,
         nonblocking: bool = false,
-    ) -> FileLock!FsError {
+    ): FileLock!FsError {
         let path_bytes: &[u8] = lock_path.as_bytes();
         var req = SimPathOpReq {
             path_ptr: path_bytes.as_ptr(),
@@ -12210,15 +12226,11 @@ impl WatchMask {
     };
 }
 
-impl TrivialDrop for WatchMask {}
-
-impl TrivialDrop for WatchEventFlags {}
-
-impl TrivialDrop for WatchId {}
+impl TrivialDrop for WatchMask | WatchEventFlags | WatchId {}
 
 impl Clone for WatchEvent {
     /| Returns an owned duplicate of `self`.
-    pub fn clone(&self) -> WatchEvent {
+    pub fn clone(&self): WatchEvent {
         WatchEvent {
             watch_id: self.watch_id,
             path: self.path.clone(),
@@ -12231,7 +12243,7 @@ impl Clone for WatchEvent {
 impl Debug for WatchEvent {
     /| Formats `self` structurally into `out`.
     @no_alloc
-    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         _ = spec;
         let wid_u32 = self.watch_id as u32;
         @fmt_write(
@@ -12244,7 +12256,7 @@ impl Debug for WatchEvent {
 impl FsWatcher {
     /| Creates a new `@linear` filesystem watcher (`inotify` / `kqueue` / `ReadDirectoryChangesW`).
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn new() -> FsWatcher!FsError {
+    pub fn new(): FsWatcher!FsError {
         if try_reactor_fs_submit(
             SIM_OP_FS_WATCH_POLL,
             0_u8,
@@ -12271,7 +12283,7 @@ impl FsWatcher {
         /,
         *,
         mask: WatchMask = WatchMask.ALL_RECURSIVE,
-    ) -> WatchId!FsError {
+    ): WatchId!FsError {
         let path_bytes: &[u8] = path.as_bytes();
         var req = SimPathOpReq {
             path_ptr: path_bytes.as_ptr(),
@@ -12300,7 +12312,7 @@ impl FsWatcher {
 
     /| Removes an active watch subscription identified by `id`.
     @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
-    pub fn unwatch(&mut self, id: WatchId, /) -> unit!FsError {
+    pub fn unwatch(&mut self, id: WatchId, /): unit!FsError {
         if try_reactor_fs_submit(
             SIM_OP_FS_WATCH_POLL,
             2_u8,
@@ -12326,7 +12338,7 @@ impl FsWatcher {
         /,
         *,
         timeout: Duration? = .None,
-    ) -> usize!FsError {
+    ): usize!FsError {
         let timeout_ns: u64 = match timeout {
             .Some(dur) => dur.as_nanos(),
             .None => u64.MAX,
@@ -12389,13 +12401,13 @@ struct MockFsReactorVTable {
     /| Slot `2`: `fill_rng` (`0`).
     fill_rng: usize,
     /| Slot `3`: `submit_io` callback.
-    submit_io: (extern "C" fn(*mut opaque, *IoSubmission) -> i64)?,
+    submit_io: (extern "C" fn(*mut opaque, *IoSubmission): i64)?,
     /| Slots `4..7`: unused async proactor slots.
     tail_slots: [usize; 4],
 }
 
 /| Mock `ReactorVTable.submit_io` callback recording `SIM_OP_FS_*` opcodes.
-extern "C" fn mock_fs_submit_cb(ctx_raw: *mut opaque, sub_ptr: *IoSubmission) -> i64 {
+extern "C" fn mock_fs_submit_cb(ctx_raw: *mut opaque, sub_ptr: *IoSubmission): i64 {
     let st_ptr = ctx_raw as *mut MockSimFsState;
     if st_ptr.is_null() {
         return SIM_UNHANDLED_SENTINEL;
@@ -12409,13 +12421,13 @@ extern "C" fn mock_fs_submit_cb(ctx_raw: *mut opaque, sub_ptr: *IoSubmission) ->
     let st_ref: &mut MockSimFsState = unsafe {
         &mut st_ptr.*
     };
-    st_ref.call_count = st_ref.call_count +% 1_u32;
+    st_ref.call_count +%= 1_u32;
     st_ref.last_opcode = sub_val.kind;
     st_ref.next_rc
 }
 
 /| Helper testing `?` automatic `FromError[IoError] for FsError` upcasting.
-fn _test_upcast_io_to_fs(flag: bool, /) -> unit!FsError {
+fn _test_upcast_io_to_fs(flag: bool, /): unit!FsError {
     if flag {
         let io_res: unit!IoError = .Err(IoError.from_kind(.BrokenPipe, op: .Write));
         io_res?;
@@ -12424,7 +12436,7 @@ fn _test_upcast_io_to_fs(flag: bool, /) -> unit!FsError {
 }
 
 /| Helper testing `?` automatic `FromError[FsError] for IoError` upcasting.
-fn _test_upcast_fs_to_io(flag: bool, /) -> unit!IoError {
+fn _test_upcast_fs_to_io(flag: bool, /): unit!IoError {
     if flag {
         let fs_res: unit!FsError = .Err(FsError.from_kind(.NotFound, op: .Open));
         fs_res?;
@@ -12576,7 +12588,7 @@ test "Reactor SIM_OP_FS_* interception in zero host syscalls" {
             sim_state.next_rc = 0_i64;
             sim_dir.close();
 
-            // Simulated `SimFault` injection (`sim_rc = -13` -> `ErrDomain.SimFault`):
+            // Simulated `SimFault` injection (`sim_rc = -13` → `ErrDomain.SimFault`):
             sim_state.next_rc = -13_i64;
             let fault_res: File!FsError = File.open("virtual/denied.cx");
             match fault_res {
@@ -12672,7 +12684,7 @@ test "Host filesystem end-to-end: atomic replace over open reader, Dir beneath c
     };
     var entry_count = 0_usize;
     while (iter.next() catch .None) is .Some(_) {
-        entry_count = entry_count +% 1_usize;
+        entry_count +%= 1_usize;
     }
     iter.close();
     assert(entry_count == 2_usize);
@@ -12705,7 +12717,7 @@ test "Host filesystem end-to-end: atomic replace over open reader, Dir beneath c
     var fill_i = 0_usize;
     while fill_i < 20_000_usize {
         big_vec.push(b'A' +% ((fill_i % 26_usize) as u8));
-        fill_i = fill_i +% 1_usize;
+        fill_i +%= 1_usize;
     }
     write_atomic(big_path.as_path(), big_vec.as_slice(), durability: .FastLocal) catch {
         panic("big write_atomic failed");

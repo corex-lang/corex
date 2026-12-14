@@ -1,7 +1,7 @@
 /# Dashboard formatting showcase.
 
-use cx.io.{self, BufReader as Br, Read, Write};
-use cx.mem;
+use cx/io as io.{BufReader as Br, Read, Write};
+use cx/mem;
 
 const MIN_PORT: u16 = 80;
 const MAX_PORT: u16 = 65535;
@@ -13,17 +13,13 @@ pub struct Metric[T] {
     pub val: T,
 }
 
-pub fn render_dashboard[T](opt_val: T?, raw_score: i32) -> View {
-    let .Some(item) = opt_val else {
-        return Empty;
-    };
+pub fn render_dashboard[T](opt_val: T?, raw_score: i32): View {
+    let item = opt_val orelse return Empty;
     let table = [
           1,  20, 300,   4,  50, 600,   7,  80,
         900,  10,
     ];
-    let score = raw_score
-        |> compute_step()
-        |> clamp_score(0, 100);
+    let score = clamp_score(compute_step(raw_score), 0, 100);
     let total = table
         .iter()
         .sum_all();

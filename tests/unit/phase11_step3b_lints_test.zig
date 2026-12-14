@@ -20,6 +20,7 @@ const Span = mem.Span;
 const DiagnosticCode = diag.DiagnosticCode;
 const DiagnosticSink = diag.DiagnosticSink;
 const CompilerDb = query_db.CompilerDb;
+const VfsSourceMap = stage0.vfs_sourcemap.VfsSourceMap;
 
 // -------------------------------------- INTERNALS --------------------------------------
 
@@ -68,10 +69,10 @@ test "test_dr25_typecheck_lints_w0120_fmt_braces_w0204_shadow_w0205_bool_and_w02
             \\fn write_msg(args: FmtArgs) {
             \\    _ = args;
             \\}
-            \\fn keep_str(text: str) -> str {
+            \\fn keep_str(text: str): str {
             \\    text
             \\}
-            \\pub fn log_msg(val: i32) -> str {
+            \\pub fn log_msg(val: i32): str {
             \\    _ = val;
             \\    write_msg("value is {val}");
             \\    write_msg("
@@ -102,7 +103,7 @@ test "test_dr25_typecheck_lints_w0120_fmt_braces_w0204_shadow_w0205_bool_and_w02
     {
         const fid = FileId.fromInt(802);
         const src =
-            \\pub fn shadow_cases(raw_in: i32, maybe_num: i32?) -> i32 {
+            \\pub fn shadow_cases(raw_in: i32, maybe_num: i32?): i32 {
             \\    let raw_in = raw_in + 1;
             \\    let mut_step = if maybe_num is .Some(maybe_num) { maybe_num } else { 0 };
             \\    let outer_live = 10;
@@ -131,13 +132,13 @@ test "test_dr25_typecheck_lints_w0120_fmt_braces_w0204_shadow_w0205_bool_and_w02
     {
         const fid = FileId.fromInt(803);
         const src =
-            \\pub fn validate_utf8(input: str) -> bool {
+            \\pub fn validate_utf8(input: str): bool {
             \\    input.len() > 0
             \\}
-            \\pub fn is_valid_utf8(input: str) -> bool {
+            \\pub fn is_valid_utf8(input: str): bool {
             \\    input.len() > 0
             \\}
-            \\pub fn advance_slot(slot: &mut i32) -> bool {
+            \\pub fn advance_slot(slot: &mut i32): bool {
             \\    slot.* += 1;
             \\    slot.* > 0
             \\}
@@ -157,7 +158,7 @@ test "test_dr25_typecheck_lints_w0120_fmt_braces_w0204_shadow_w0205_bool_and_w02
             \\    pub lhs: i32,
             \\    pub rhs: i32,
             \\}
-            \\pub fn demo_types(raw_val: i32) -> u32 {
+            \\pub fn demo_types(raw_val: i32): u32 {
             \\    let explicit_unsuffixed: u32 = 27;
             \\    let suffixed_num: u32 = 10_u32;
             \\    let ready_flag: bool = true;
@@ -194,7 +195,7 @@ test "test_dr25_mvs_exclusivity_soundness_w0210_swap_aliasing_w0412_copy_and_w04
     {
         const fid = FileId.fromInt(805);
         const src =
-            \\pub fn swap_and_compound(items: &mut [i32], i: usize, j: usize, delta: i32) -> i32 {
+            \\pub fn swap_and_compound(items: &mut [i32], i: usize, j: usize, delta: i32): i32 {
             \\    var left_val = 1;
             \\    var right_val = 2;
             \\    let temp_disjoint = left_val;
@@ -236,7 +237,7 @@ test "test_dr25_mvs_exclusivity_soundness_w0210_swap_aliasing_w0412_copy_and_w04
             \\pub struct TagId {
             \\    pub raw: u32,
             \\}
-            \\pub fn copy_clones(owned_tag: TagId, borrowed_tag: &TagId) -> u32 {
+            \\pub fn copy_clones(owned_tag: TagId, borrowed_tag: &TagId): u32 {
             \\    let first_tag: TagId = owned_tag.clone();
             \\    let second_tag: TagId = borrowed_tag.clone();
             \\    first_tag.raw + second_tag.raw
@@ -262,11 +263,11 @@ test "test_dr25_mvs_exclusivity_soundness_w0210_swap_aliasing_w0412_copy_and_w04
     {
         const fid = FileId.fromInt(807);
         const src =
-            \\fn next_tick(state: &mut i32) -> i32 {
+            \\fn next_tick(state: &mut i32): i32 {
             \\    state.* += 1;
             \\    state.*
             \\}
-            \\pub fn check_ident_and_patterns(val: i32, flt: f64, maybe_x: i32?, state: &mut i32) -> bool {
+            \\pub fn check_ident_and_patterns(val: i32, flt: f64, maybe_x: i32?, state: &mut i32): bool {
             \\    let impure_ok = next_tick(state) == next_tick(state);
             \\    let nan_probe = flt != flt;
             \\    let same_cmp = val == val;
@@ -306,7 +307,7 @@ test "test_dr25_overlap_priorities_and_fusions_w0407_to_w0411_w0209_w0405_and_w0
             \\pub enum StepErr {
             \\    BadInput,
             \\}
-            \\fn wrap_ok(val: i32) -> i32!StepErr {
+            \\fn wrap_ok(val: i32): i32!StepErr {
             \\    .Ok(val)
             \\}
             \\pub fn simplify_all(
@@ -314,7 +315,7 @@ test "test_dr25_overlap_priorities_and_fusions_w0407_to_w0411_w0209_w0405_and_w0
             \\    flag_b: bool,
             \\    maybe_val: i32?,
             \\    res_val: i32!StepErr,
-            \\) -> i32!StepErr {
+            \\): i32!StepErr {
             \\    var acc: i32 = 0;
             \\    if flag_a {
             \\        if flag_b {
@@ -372,7 +373,7 @@ test "test_dr25_overlap_priorities_and_fusions_w0407_to_w0411_w0209_w0405_and_w0
             \\    pub x_pos: i32,
             \\    pub y_pos: i32,
             \\}
-            \\pub fn test_unused_mut(var unmut_param: i32, coord: Coord, out_ref: &mut i32) -> i32 {
+            \\pub fn test_unused_mut(var unmut_param: i32, coord: Coord, out_ref: &mut i32): i32 {
             \\    out_ref.* = unmut_param;
             \\    var unread_local = 10;
             \\    let Coord { var x_pos, y_pos } = coord;
@@ -418,14 +419,14 @@ test "test_dr25_mir_single_pass_lints_w0334_move_w0335_loop_str_w0329_w0332_and_
             \\    }
             \\}
             \\impl OwnedBuf {
-            \\    pub fn clone(&self) -> OwnedBuf {
+            \\    pub fn clone(&self): OwnedBuf {
             \\        OwnedBuf { tag: self.tag }
             \\    }
             \\}
-            \\fn sink_buf(item: own OwnedBuf) -> i32 {
+            \\fn sink_buf(item: own OwnedBuf): i32 {
             \\    item.tag
             \\}
-            \\pub fn move_instead_of_clone(flag: bool) -> i32 {
+            \\pub fn move_instead_of_clone(flag: bool): i32 {
             \\    let first_buf = OwnedBuf { tag: 7 };
             \\    let second_buf = OwnedBuf { tag: 9 };
             \\    let loop_buf = OwnedBuf { tag: 3 };
@@ -471,17 +472,17 @@ test "test_dr25_mir_single_pass_lints_w0334_move_w0335_loop_str_w0329_w0332_and_
             \\    pub len_val: usize,
             \\}
             \\impl String {
-            \\    pub fn new() -> String {
+            \\    pub fn new(): String {
             \\        String { len_val: 0 }
             \\    }
-            \\    pub fn with_capacity(cap: usize) -> String {
+            \\    pub fn with_capacity(cap: usize): String {
             \\        String { len_val: cap }
             \\    }
             \\    pub fn push_str(&mut self, piece: str) {
             \\        self.len_val += piece.len();
             \\    }
             \\}
-            \\pub fn build_strings(items: &[str]) -> usize {
+            \\pub fn build_strings(items: &[str]): usize {
             \\    var bad_str = String.new();
             \\    var good_str = String.with_capacity(64);
             \\    for chunk in items {
@@ -512,7 +513,7 @@ test "test_dr25_mir_single_pass_lints_w0334_move_w0335_loop_str_w0329_w0332_and_
             \\    pub items: [NonCopySlot; 2],
             \\}
             \\impl SlotPair {
-            \\    pub subscript(idx: usize) -> NonCopySlot {
+            \\    pub subscript(idx: usize): NonCopySlot {
             \\        inout {
             \\            yield &mut self.items[idx];
             \\        }
@@ -522,7 +523,7 @@ test "test_dr25_mir_single_pass_lints_w0334_move_w0335_loop_str_w0329_w0332_and_
             \\pub fn write_through_vacated_branch(
             \\    use_branch_a: bool,
             \\    lookup_idx: usize,
-            \\) -> usize {
+            \\): usize {
             \\    var slots = SlotPair {
             \\        items: [
             \\            NonCopySlot { buf: Vec { len: 1 } },
@@ -570,16 +571,16 @@ test "test_dr25_mir_single_pass_lints_w0334_move_w0335_loop_str_w0329_w0332_and_
     {
         const fid = FileId.fromInt(813);
         const src =
-            \\extern "C" fn getrandom(buf: *mut u8, len: usize, flags: u32) -> isize;
+            \\extern "C" fn getrandom(buf: *mut u8, len: usize, flags: u32): isize;
             \\@inline(always)
-            \\pub fn rec_always(n: i32) -> i32 {
+            \\pub fn rec_always(n: i32): i32 {
             \\    if n <= 0 {
             \\        0
             \\    } else {
             \\        rec_always(n - 1) + 1
             \\    }
             \\}
-            \\pub fn probe_rng(ptr: *mut u8) -> isize {
+            \\pub fn probe_rng(ptr: *mut u8): isize {
             \\    unsafe { getrandom(ptr, 0, 0) }
             \\}
         ;
@@ -590,8 +591,8 @@ test "test_dr25_mir_single_pass_lints_w0334_move_w0335_loop_str_w0329_w0332_and_
         try std.testing.expectEqual(@as(usize, 1), countDiagCode(sink, .w0501_inlining_budget_exceeded));
 
         const sim_src =
-            \\extern "C" fn clock_gettime(clk_id: i32, tp: *mut u8) -> i32;
-            \\pub fn run_sim_step(tp: *mut u8) -> i32 {
+            \\extern "C" fn clock_gettime(clk_id: i32, tp: *mut u8): i32;
+            \\pub fn run_sim_step(tp: *mut u8): i32 {
             \\    unsafe { clock_gettime(0, tp) }
             \\}
             \\test "sim_bypass" {
@@ -615,7 +616,6 @@ test "test_dr25_cross_file_call_site_rewrites_and_target_word_width_w0206_w0207_
     const allocator = std.testing.allocator;
 
     const fid_api = FileId.fromInt(820);
-    const fid_use = FileId.fromInt(821);
     const api_src =
         \\@derive(Copy, Clone)
         \\pub struct Span8 {
@@ -623,20 +623,20 @@ test "test_dr25_cross_file_call_site_rewrites_and_target_word_width_w0206_w0207_
         \\    pub hi: u32,
         \\}
         \\impl Span8 {
-        \\    pub fn get_width(&self) -> u32 {
+        \\    pub fn get_width(&self): u32 {
         \\        self.hi - self.lo
         \\    }
-        \\    pub fn to_bounds(&self) -> &Span8 {
+        \\    pub fn to_bounds(&self): &Span8 {
         \\        self
         \\    }
         \\}
-        \\pub(super) fn span_sum(target: &Span8) -> u32 {
+        \\pub(super) fn span_sum(target: &Span8): u32 {
         \\    target.*.lo + target.hi
         \\}
     ;
     const use_src =
-        \\pub mod api;
-        \\pub fn compute_total(item: api.Span8) -> u32 {
+        \\use ./api;
+        \\pub fn compute_total(item: api.Span8): u32 {
         \\    let view = item.to_bounds();
         \\    view.get_width() + api.span_sum(&item) + item.lo + item.hi
         \\}
@@ -647,6 +647,7 @@ test "test_dr25_cross_file_call_site_rewrites_and_target_word_width_w0206_w0207_
         var wasm_db = try CompilerDb.init(allocator);
         defer wasm_db.deinit();
         wasm_db.setTargetSpec(codegen_abi.TargetSpec.WASM32_FREESTANDING);
+        try wasm_db.setPackageSourceRoot(.root, "D:/ws/src");
         try wasm_db.setFilePackageId(fid_api, .root);
         try wasm_db.setFilePath(fid_api, "D:/ws/src/api.cx");
         _ = try wasm_db.setInput(fid_api, api_src, .low);
@@ -661,41 +662,47 @@ test "test_dr25_cross_file_call_site_rewrites_and_target_word_width_w0206_w0207_
     {
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(std.testing.io);
         db.setTargetSpec(codegen_abi.TargetSpec.X86_64_LINUX_GNU);
-        try db.setFilePackageId(fid_api, .root);
-        try db.setFilePackageId(fid_use, .root);
-        try db.setFilePath(fid_api, "D:/ws/src/api.cx");
-        try db.setFilePath(fid_use, "D:/ws/src/main.cx");
-        _ = try db.setInput(fid_api, api_src, .low);
-        _ = try db.setInput(fid_use, use_src, .low);
-        try db.bindExternalModule(fid_use, "api", fid_api);
+        try db.setPackageSourceRoot(.root, "D:/ws/src");
+        const mounted_api = try vfs_map.setOverlay("D:/ws/src/api.cx", api_src, .root);
+        const mounted_use = try vfs_map.setOverlay("D:/ws/src/main.cx", use_src, .root);
+        try db.setFilePackageId(mounted_api, .root);
+        try db.setFilePackageId(mounted_use, .root);
+        try db.setFilePath(mounted_api, "D:/ws/src/api.cx");
+        try db.setFilePath(mounted_use, "D:/ws/src/main.cx");
+        _ = try db.setInput(mounted_api, api_src, .low);
+        _ = try db.setInput(mounted_use, use_src, .low);
+        try db.registerPackageRootFile(.root, mounted_use);
+        try db.discoverAndMountReachableUseGraph(&.{ mounted_use, mounted_api }, .{ .vfs_map = &vfs_map });
         try db.setPackageLintSemanticSettings(.root, .{}, null);
         try db.setPackageLintFilterConfig(.root, "D:/ws", .{}, null);
 
-        const api_sink = try db.projectFileDiagnostics(fid_api);
+        const api_sink = try db.projectFileDiagnostics(mounted_api);
         try std.testing.expectEqual(@as(usize, 0), api_sink.error_count);
         try std.testing.expectEqual(@as(usize, 1), countDiagCode(api_sink, .w0206_getter_prefix_noise));
         try std.testing.expectEqual(@as(usize, 1), countDiagCode(api_sink, .w0207_conversion_prefix_mismatch));
         try std.testing.expectEqual(@as(usize, 1), countDiagCode(api_sink, .w0413_trivially_copy_pass_by_ref));
 
         _ = try check_audit.applyCheckFixesOnDb(allocator, &db, .{
-            .candidate_files = &.{ fid_api, fid_use },
+            .candidate_files = &.{ mounted_api, mounted_use },
             .allow_unsafe_fixes = true,
         });
-        const fixed_api = try db.getSourceText(fid_api);
-        const fixed_use = try db.getSourceText(fid_use);
+        const fixed_api = try db.getSourceText(mounted_api);
+        const fixed_use = try db.getSourceText(mounted_use);
 
-        try std.testing.expect(std.mem.indexOf(u8, fixed_api, "pub fn width(&self) -> u32") != null);
-        try std.testing.expect(std.mem.indexOf(u8, fixed_api, "pub fn as_bounds(&self) -> &Span8") != null);
-        try std.testing.expect(std.mem.indexOf(u8, fixed_api, "pub(super) fn span_sum(target: Span8) -> u32") != null);
+        try std.testing.expect(std.mem.indexOf(u8, fixed_api, "pub fn width(&self): u32") != null);
+        try std.testing.expect(std.mem.indexOf(u8, fixed_api, "pub fn as_bounds(&self): &Span8") != null);
+        try std.testing.expect(std.mem.indexOf(u8, fixed_api, "pub(super) fn span_sum(target: Span8): u32") != null);
         try std.testing.expect(std.mem.indexOf(u8, fixed_api, "target.lo + target.hi") != null);
 
         try std.testing.expect(std.mem.indexOf(u8, fixed_use, "item.as_bounds()") != null);
         try std.testing.expect(std.mem.indexOf(u8, fixed_use, "view.width()") != null);
         try std.testing.expect(std.mem.indexOf(u8, fixed_use, "api.span_sum(item)") != null);
 
-        const post_api = try db.projectFileDiagnostics(fid_api);
-        const post_use = try db.projectFileDiagnostics(fid_use);
+        const post_api = try db.projectFileDiagnostics(mounted_api);
+        const post_use = try db.projectFileDiagnostics(mounted_use);
         try std.testing.expectEqual(@as(usize, 0), post_api.error_count);
         try std.testing.expectEqual(@as(usize, 0), post_use.error_count);
         try std.testing.expectEqual(@as(usize, 0), post_api.warning_count);

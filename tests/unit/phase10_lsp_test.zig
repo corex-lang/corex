@@ -384,8 +384,8 @@ test "test_lsp_lifecycle_utf16_vs_utf8_encoding_and_surrogate_positions" {
 
         const astral_uri = "file:///D%3A/virt/astral_probe.cx";
         const astral_src =
-            "pub fn id_fn(val_in: i32) -> i32 { return val_in; }\n" ++
-            "pub fn astral_probe() -> i32 {\n" ++
+            "pub fn id_fn(val_in: i32): i32 { return val_in; }\n" ++
+            "pub fn astral_probe(): i32 {\n" ++
             "    let glyph_pair = \"𐍈𝐀\"; let target_num: i32 = 100; let out_v = id_fn(target_num);\n" ++
             "    _ = glyph_pair;\n" ++
             "    return out_v;\n" ++
@@ -460,7 +460,7 @@ test "test_lsp_lifecycle_utf16_vs_utf8_encoding_and_surrogate_positions" {
         else
             "\"range\":{\"start\":{\"line\":2,\"character\":68},\"end\":{\"line\":2,\"character\":73}}";
         try std.testing.expect(
-            std.mem.indexOf(u8, hover_resp, "pub fn id_fn(val_in: i32) -> i32") != null,
+            std.mem.indexOf(u8, hover_resp, "pub fn id_fn(val_in: i32): i32") != null,
         );
         try std.testing.expect(std.mem.indexOf(u8, hover_resp, expected_hover_range) != null);
 
@@ -492,18 +492,18 @@ test "test_lsp_did_change_coalescing_cancellation_and_diagnostics" {
         "pub struct LeaseHandle {\n" ++
         "    pub id_num: i32,\n" ++
         "}\n" ++
-        "pub fn consume_lease(lease: own LeaseHandle) -> i32 {\n" ++
+        "pub fn consume_lease(lease: own LeaseHandle): i32 {\n" ++
         "    let LeaseHandle { id_num } = lease;\n" ++
         "    return id_num;\n" ++
         "}\n" ++
         "@deprecated(since: \"0.1.0\", reason: \"use modern_inc\", upgrade: \"modern_inc($0)\")\n" ++
-        "pub fn legacy_inc(val: i32) -> i32 {\n" ++
+        "pub fn legacy_inc(val: i32): i32 {\n" ++
         "    return val + 1;\n" ++
         "}\n" ++
-        "pub fn modern_inc(val: i32) -> i32 {\n" ++
+        "pub fn modern_inc(val: i32): i32 {\n" ++
         "    return val + 2;\n" ++
         "}\n" ++
-        "pub fn trigger_all(lease: own LeaseHandle) -> i32 {\n" ++
+        "pub fn trigger_all(lease: own LeaseHandle): i32 {\n" ++
         "    let unused_local = 10;\n" ++
         "    let first_use = consume_lease(own lease);\n" ++
         "    let second_use = consume_lease(own lease);\n" ++
@@ -706,14 +706,14 @@ test "test_lsp_semantic_tokens_delta_hover_and_dr17_contracts" {
         "@no_alloc\n" ++
         "@no_panic\n" ++
         "@max_stack(256)\n" ++
-        "pub fn clamp_sample(sample: i32, ceiling: i32) -> i32 {\n" ++
+        "pub fn clamp_sample(sample: i32, ceiling: i32): i32 {\n" ++
         "    if sample > ceiling {\n" ++
         "        return ceiling;\n" ++
         "    }\n" ++
         "    return sample;\n" ++
         "}\n" ++
         "/| Reads raw MMIO status word.\n" ++
-        "pub fn read_mmio_word(reg_addr: *i32) -> i32 {\n" ++
+        "pub fn read_mmio_word(reg_addr: *i32): i32 {\n" ++
         "    return unsafe { reg_addr.* };\n" ++
         "}\n";
 
@@ -863,7 +863,7 @@ test "test_lsp_semantic_tokens_delta_hover_and_dr17_contracts" {
     // [3] Verify `DR-17` contract verification, stack budget, pure vs `[unsafe_op]` capabilities, and `/|` docs:
     const clamp_hover = findFrameByIdFragment(outcome.frames, "\"id\":7").?;
     try std.testing.expect(
-        std.mem.indexOf(u8, clamp_hover, "pub fn clamp_sample(sample: i32, ceiling: i32) -> i32") != null,
+        std.mem.indexOf(u8, clamp_hover, "pub fn clamp_sample(sample: i32, ceiling: i32): i32") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, clamp_hover, "✓") == null);
     try std.testing.expect(std.mem.indexOf(u8, clamp_hover, "⚠") == null);
@@ -880,7 +880,7 @@ test "test_lsp_semantic_tokens_delta_hover_and_dr17_contracts" {
 
     const mmio_hover = findFrameByIdFragment(outcome.frames, "\"id\":8").?;
     try std.testing.expect(
-        std.mem.indexOf(u8, mmio_hover, "pub fn read_mmio_word(reg_addr: *i32) -> i32") != null,
+        std.mem.indexOf(u8, mmio_hover, "pub fn read_mmio_word(reg_addr: *i32): i32") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, mmio_hover, "**caps:** `[unsafe_op]`") != null);
     try std.testing.expect(std.mem.indexOf(u8, mmio_hover, "Reads raw MMIO status word.") != null);
@@ -911,15 +911,15 @@ test "test_lsp_navigation_visibility_references_symbols_and_inlay_hints" {
         "    secret_tag: i32 = 0,\n" ++
         "}\n" ++
         "impl Vec2 {\n" ++
-        "    pub fn length_sq(&self) -> i32 {\n" ++
+        "    pub fn length_sq(&self): i32 {\n" ++
         "        return self.x_coord * self.x_coord + self.y_coord * self.y_coord + self.secret_tag;\n" ++
         "    }\n" ++
         "}\n" ++
-        "fn internal_bias(raw_v: i32) -> i32 {\n" ++
+        "fn internal_bias(raw_v: i32): i32 {\n" ++
         "    return raw_v + 1;\n" ++
         "}\n" ++
         "@no_alloc\n" ++
-        "pub fn make_vec2(px: i32, py: i32) -> Vec2 {\n" ++
+        "pub fn make_vec2(px: i32, py: i32): Vec2 {\n" ++
         "    return Vec2 { x_coord: internal_bias(px), y_coord: py };\n" ++
         "}\n" ++
         "pub fn shift_vec2(target: &mut Vec2, delta_x: i32) {\n" ++
@@ -928,19 +928,19 @@ test "test_lsp_navigation_visibility_references_symbols_and_inlay_hints" {
     try writeWorkspaceFile(allocator, io, ws_dir, "src/geom.cx", geom_cx);
 
     const peer_cx =
-        "fn internal_bias(other_v: i32) -> i32 {\n" ++
+        "fn internal_bias(other_v: i32): i32 {\n" ++
         "    return other_v - 1;\n" ++
         "}\n" ++
-        "pub fn peer_metric() -> i32 {\n" ++
+        "pub fn peer_metric(): i32 {\n" ++
         "    return internal_bias(9);\n" ++
         "}\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "src/peer.cx", peer_cx);
 
     const main_cx =
-        "mod geom;\n" ++
-        "mod peer;\n" ++
-        "use geom.{Vec2, make_vec2, shift_vec2};\n" ++
-        "pub fn run_demo() -> i32 {\n" ++
+        "/# Demo Entrypoint\n" ++
+        "use ./peer;\n" ++
+        "use ./geom.{Vec2, make_vec2, shift_vec2};\n" ++
+        "pub fn run_demo(): i32 {\n" ++
         "    var origin = make_vec2(3, 4);\n" ++
         "    shift_vec2(&mut origin, 5);\n" ++
         "    let norm_val = origin.length_sq();\n" ++
@@ -1188,32 +1188,32 @@ test "test_lsp_hygienic_rename_code_action_and_range_formatting" {
         "    pub left_v: i32,\n" ++
         "    pub right_v: i32,\n" ++
         "}\n" ++
-        "pub fn compute_delta(base_v: i32, step_v: i32) -> i32 {\n" ++
+        "pub fn compute_delta(base_v: i32, step_v: i32): i32 {\n" ++
         "    let inner_local = step_v * SCALE_FACTOR;\n" ++
         "    return base_v + inner_local;\n" ++
         "}\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "src/math_ops.cx", math_ops_cx);
 
     const main_cx =
-        "mod math_ops;\n" ++
-        "use cx.mem.size_of_type;\n" ++
-        "use math_ops.{PairBox, SCALE_FACTOR, compute_delta};\n" ++
+        "/# Math Consumer Entrypoint\n" ++
+        "use cx/mem.as_bytes;\n" ++
+        "use ./math_ops.{PairBox, SCALE_FACTOR, compute_delta};\n" ++
         "@deprecated(since: \"0.2.0\", reason: \"use modern_double\", upgrade: \"modern_double($0)\")\n" ++
-        "pub fn legacy_double(input_v: i32) -> i32 {\n" ++
+        "pub fn legacy_double(input_v: i32): i32 {\n" ++
         "    return input_v * 2;\n" ++
         "}\n" ++
-        "pub fn modern_double(input_v: i32) -> i32 {\n" ++
+        "pub fn modern_double(input_v: i32): i32 {\n" ++
         "    return input_v + input_v;\n" ++
         "}\n" ++
-        "pub fn check_flag(flag: bool) -> bool {\n" ++
+        "pub fn check_flag(flag: bool): bool {\n" ++
         "    if flag { return true; } else { return false; }\n" ++
         "}\n" ++
-        "pub fn entry_calc() -> i32 {\n" ++
+        "pub fn entry_calc(): i32 {\n" ++
         "    let shadow_guard = 1;\n" ++
         "    let delta = compute_delta(10, 20);\n" ++
         "    let dep_val = legacy_double(delta);\n" ++
         "    let boxed = PairBox { left_v: dep_val, right_v: SCALE_FACTOR };\n" ++
-        "    return boxed.left_v + boxed.right_v + shadow_guard + (size_of_type[i32]() as i32);\n" ++
+        "    return boxed.left_v + boxed.right_v + shadow_guard + (as_bytes(&shadow_guard).len() as i32);\n" ++
         "}\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "src/main.cx", main_cx);
 
@@ -1235,8 +1235,8 @@ test "test_lsp_hygienic_rename_code_action_and_range_formatting" {
 
     const messy_uri = "file:///D%3A/virt/messy_fmt.cx";
     const messy_cx =
-        "pub fn keep_messy( a_in:i32,b_in:i32 )->i32{return a_in+b_in;}\n\n" ++
-        "pub fn format_target( c_in:i32,d_in:i32 )->i32{return c_in*d_in;}\n";
+        "pub fn keep_messy( a_in:i32,b_in:i32 ):i32{return a_in+b_in;}\n\n" ++
+        "pub fn format_target( c_in:i32,d_in:i32 ):i32{return c_in*d_in;}\n";
 
     var inbound: std.ArrayListUnmanaged(u8) = .empty;
     defer inbound.deinit(allocator);
@@ -1402,13 +1402,13 @@ test "test_lsp_hygienic_rename_code_action_and_range_formatting" {
     const range_fmt_resp = findFrameByIdFragment(outcome.frames, "\"id\":10").?;
     try std.testing.expect(std.mem.indexOf(u8, range_fmt_resp, "\"start\":{\"line\":2,\"character\":21}") != null);
     try std.testing.expect(
-        std.mem.indexOf(u8, range_fmt_resp, "c_in: i32, d_in: i32) -> i32 {\\n    return c_in * d_in;\\n") != null,
+        std.mem.indexOf(u8, range_fmt_resp, "c_in: i32, d_in: i32): i32 {\\n    return c_in * d_in;\\n") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, range_fmt_resp, "keep_messy") == null);
 
     const full_fmt_resp = findFrameByIdFragment(outcome.frames, "\"id\":11").?;
-    try std.testing.expect(std.mem.indexOf(u8, full_fmt_resp, "pub fn keep_messy(a_in: i32, b_in: i32) -> i32") != null);
-    try std.testing.expect(std.mem.indexOf(u8, full_fmt_resp, "pub fn format_target(c_in: i32, d_in: i32) -> i32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, full_fmt_resp, "pub fn keep_messy(a_in: i32, b_in: i32): i32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, full_fmt_resp, "pub fn format_target(c_in: i32, d_in: i32): i32") != null);
 }
 
 test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core_fmt" {
@@ -1439,16 +1439,16 @@ test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core
         "corex.toml",
         "[package]\nname = \"hardening_pkg\"\nversion = \"0.1.0\"\n",
     );
-    const initial_main_disk = "pub mod helper;\npub fn entry_val() -> i32 {\n    helper.base_num()\n}\n";
-    const initial_helper_disk = "pub fn base_num() -> i32 {\n    10\n}\n";
+    const initial_main_disk = "pub use ./helper;\npub fn entry_val(): i32 {\n    helper.base_num()\n}\n";
+    const initial_helper_disk = "pub fn base_num(): i32 {\n    10\n}\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "SrcMixed/main.cx", initial_main_disk);
     try writeWorkspaceFile(allocator, io, ws_dir, "SrcMixed/helper.cx", initial_helper_disk);
     try writeWorkspaceFile(
         allocator,
         io,
         ws_dir,
-        "core/root.cx",
-        "   pub fn   core_helper ( ) -> i32 { return 5; }\n",
+        "core/lib.cx",
+        "   pub fn   core_helper ( ): i32 { return 5; }\n",
     );
 
     const watched_total: usize = corex.MAX_OPEN_OVERLAYS + 8;
@@ -1466,7 +1466,7 @@ test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core
             io,
             ws_dir,
             rel_watched,
-            "pub fn watched_item() -> i32 {\n    return 1;\n}\n",
+            "pub fn watched_item(): i32 {\n    return 1;\n}\n",
         );
         const full_watched = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ ws_dir, rel_watched });
         defer allocator.free(full_watched);
@@ -1482,7 +1482,7 @@ test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core
     defer allocator.free(main_disk_path);
     const helper_disk_path = try std.fmt.allocPrint(allocator, "{s}/SrcMixed/helper.cx", .{ws_dir});
     defer allocator.free(helper_disk_path);
-    const core_disk_path = try std.fmt.allocPrint(allocator, "{s}/core/root.cx", .{ws_dir});
+    const core_disk_path = try std.fmt.allocPrint(allocator, "{s}/core/lib.cx", .{ws_dir});
     defer allocator.free(core_disk_path);
 
     const helper_uri = try resolvePathToFileUri(allocator, io, helper_disk_path);
@@ -1535,7 +1535,7 @@ test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core
     try session.recordMountedFile(mounted_helper_fid);
 
     // Mount read-only `/cx/std/ro_core.cx` (`.std_core`) and `/cx/ext@1.0.0/src/lib.cx` (`PackageId >= 2`):
-    const ro_core_src = "   pub fn   ro_core_fn ( ) -> i32 { return 1; }\n";
+    const ro_core_src = "   pub fn   ro_core_fn ( ): i32 { return 1; }\n";
     const ro_core_fid = try session.vfs.setEditorOverlay(io, "/cx/std/ro_core.cx", ro_core_src, .std_core, false);
     _ = try session.db.setInput(ro_core_fid, ro_core_src, .high);
     try session.db.setFilePackageId(ro_core_fid, .std_core);
@@ -1543,7 +1543,7 @@ test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core
     try session.recordMountedFile(ro_core_fid);
 
     const ext_pkg = corex.PackageId.fromInt(2);
-    const ext_dep_src = "pub fn ext_dep_fn() -> i32 {\n    return 2;\n}\n";
+    const ext_dep_src = "pub fn ext_dep_fn(): i32 {\n    return 2;\n}\n";
     const ext_dep_fid = try session.vfs.setEditorOverlay(io, "/cx/ext@1.0.0/src/lib.cx", ext_dep_src, ext_pkg, false);
     _ = try session.db.setInput(ext_dep_fid, ext_dep_src, .high);
     try session.db.setFilePackageId(ext_dep_fid, ext_pkg);
@@ -1572,7 +1572,7 @@ test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core
         &phase_a_in,
         alt_main_uri,
         1,
-        "pub mod helper;\npub fn entry_val() -> i32 {\n    let delta_v = 1;\n    helper.base_num() + delta_v\n}\n",
+        "pub use ./helper;\npub fn entry_val(): i32 {\n    let delta_v = 1;\n    helper.base_num() + delta_v\n}\n",
     );
     try appendDidOpenFrame(allocator, &phase_a_in, helper_uri, 1, initial_helper_disk);
 
@@ -1646,7 +1646,7 @@ test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core
         try appendLspFrame(allocator, &phase_a_in, watched_buf.written());
     }
 
-    // [4] `--internal-core` formatting on workspace `core/root.cx` (`id: 4`) vs read-only `/cx/std/ro_core.cx` (`id: 5`):
+    // [4] `--internal-core` formatting on workspace `core/lib.cx` (`id: 4`) vs read-only `/cx/std/ro_core.cx` (`id: 5`):
     {
         var fmt_core_buf = std.Io.Writer.Allocating.init(allocator);
         defer fmt_core_buf.deinit();
@@ -1671,8 +1671,8 @@ test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core
 
     // Verify [1]: `alt_main_uri` reused `mounted_main_fid` and spliced ranged edits with zero `LineIndex` drift:
     const expected_unsaved_main =
-        "pub mod helper;\n" ++
-        "pub fn entry_val() -> i32 {\n" ++
+        "pub use ./helper;\n" ++
+        "pub fn entry_val(): i32 {\n" ++
         "    let delta_v = 100;\n" ++
         "    let extra_v = 22;\n" ++
         "    helper.base_num() + delta_v + extra_v\n" ++
@@ -1698,12 +1698,12 @@ test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core
     try std.testing.expectEqualStrings(expected_unsaved_main, session.vfs.getFileSource(mounted_main_fid).?);
     try std.testing.expect(session.vfs.overlay_cache.entry_count <= corex.MAX_OPEN_OVERLAYS);
 
-    // Verify [4]: `--internal-core` formats `core/root.cx` while `/cx/std/ro_core.cx` returns `"result":[]`:
+    // Verify [4]: `--internal-core` formats `core/lib.cx` while `/cx/std/ro_core.cx` returns `"result":[]`:
     try std.testing.expect(
         std.mem.indexOf(
             u8,
             findFrameByIdFragment(out_a.frames, "\"id\":4").?,
-            "pub fn core_helper() -> i32",
+            "pub fn core_helper(): i32",
         ) != null,
     );
     try std.testing.expect(
@@ -1714,20 +1714,20 @@ test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core
     _ = try session.db.parseCst(mounted_main_fid);
     if (session.db.parsed_artifacts.getPtr(mounted_main_fid.asInt())) |main_parsed| {
         const sink_alloc = main_parsed.diagnostics.arena.asAllocator();
-        const main_repl = try session.db.interner.intern("pub mod helper;");
-        const helper_repl = try session.db.interner.intern("pub fn base_num() -> i32");
+        const main_repl = try session.db.interner.intern("pub use ./helper;");
+        const helper_repl = try session.db.interner.intern("pub fn base_num(): i32");
 
         const multi_edits = try sink_alloc.alloc(corex.diagnostic.TextEdit, 2);
         multi_edits[0] = .{
             .file_id = mounted_main_fid,
             .start_byte = 0,
-            .end_byte = 15,
+            .end_byte = 17,
             .replacement_id = main_repl,
         };
         multi_edits[1] = .{
             .file_id = mounted_helper_fid,
             .start_byte = 0,
-            .end_byte = 24,
+            .end_byte = 22,
             .replacement_id = helper_repl,
         };
 
@@ -1757,7 +1757,7 @@ test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core
         const synthetic_diag: corex.diagnostic.Diagnostic = .{
             .code = .w0202_non_idiomatic_construct,
             .severity = .warning,
-            .primary_span = corex.Span.init(mounted_main_fid, 0, 15),
+            .primary_span = corex.Span.init(mounted_main_fid, 0, 17),
             .message = "synthetic multi-file quickfix probe",
             .suggestions = fixes,
         };
@@ -1782,7 +1782,7 @@ test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core
         );
         try writeEscapedJsonString(&ca_buf.writer, alt_main_uri);
         try ca_buf.writer.writeAll(
-            "},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":15}}}}",
+            "},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":17}}}}",
         );
         try appendLspFrame(allocator, &phase_b_in, ca_buf.written());
     }
@@ -1819,7 +1819,7 @@ test "test_lsp_windows_case_uri_watched_eviction_multifile_fix_and_internal_core
     );
     try std.testing.expect(std.mem.indexOf(u8, ca_resp, alt_main_uri) != null);
     try std.testing.expect(std.mem.indexOf(u8, ca_resp, helper_uri) != null);
-    try std.testing.expect(std.mem.indexOf(u8, ca_resp, "\"newText\":\"pub fn base_num() -> i32\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ca_resp, "\"newText\":\"pub fn base_num(): i32\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ca_resp, "Blocked half-readonly fix") == null);
     try std.testing.expect(std.mem.indexOf(u8, ca_resp, "/cx/ext@1.0.0") == null);
 
@@ -1842,7 +1842,7 @@ test "test_lsp_windows_large_mounted_disk_file_remains_writable_and_replaceable"
     try large_buf.writer.writeAll("/# Large Workspace Module\n/#\n/# Exercises >= 16 KiB disk mounts inside LspSession.\n\n");
     var idx: usize = 0;
     while (large_buf.written().len < 20 * 1024) : (idx += 1) {
-        try large_buf.writer.print("/| Helper {d}.\npub fn helper_{d}() -> i32 = {d};\n", .{ idx, idx, idx });
+        try large_buf.writer.print("/| Helper {d}.\npub fn helper_{d}(): i32 => {d};\n", .{ idx, idx, idx });
     }
     try writeWorkspaceFile(allocator, io, ws_dir, "large_mod.cx", large_buf.written());
 
@@ -1857,7 +1857,7 @@ test "test_lsp_windows_large_mounted_disk_file_remains_writable_and_replaceable"
     try std.testing.expectEqual(large_buf.written().len, session.vfs.getFileSource(fid).?.len);
 
     // Verify in-place truncating editor saves succeed while `LspSession` holds `fid` mounted on Windows:
-    const updated_src = "/# Updated Module\n/#\n/# Saved in-place by editor.\n\npub fn saved_ok() -> i32 = 42;\n";
+    const updated_src = "/# Updated Module\n/#\n/# Saved in-place by editor.\n\npub fn saved_ok(): i32 => 42;\n";
     const truncated_file = try std.Io.Dir.cwd().createFile(io, full_large_path, .{ .truncate = true });
     defer truncated_file.close(io);
     try truncated_file.writeStreamingAll(io, updated_src);
@@ -1883,16 +1883,16 @@ test "test_lsp_std_core_tab_switch_epoch_stability_hovers_semantic_tokens_and_sp
         "impl ByteBuf {\n" ++
         "    /| Returns current byte length.\n" ++
         "    @no_alloc @no_panic\n" ++
-        "    pub fn byte_len(&self) -> usize {\n" ++
+        "    pub fn byte_len(&self): usize {\n" ++
         "        let mask = 27_usize;\n" ++
         "        _ = mask;\n" ++
         "        return self.len;\n" ++
         "    }\n" ++
         "}\n";
-    try writeWorkspaceFile(allocator, io, ws_dir, "core/root.cx", core_src);
+    try writeWorkspaceFile(allocator, io, ws_dir, "core/lib.cx", core_src);
 
     const broken_src =
-        "pub fn broken_fn(flag: bool) -> usize {\n" ++
+        "pub fn broken_fn(flag: bool): usize {\n" ++
         "    let total_bytes: usize = 16;\n" ++
         "    let bad_lit = MissingStruct { size: total_bytes };\n" ++
         "    _ = bad_lit;\n" ++
@@ -1903,7 +1903,7 @@ test "test_lsp_std_core_tab_switch_epoch_stability_hovers_semantic_tokens_and_sp
         "@secret type BadSecretAlias = u64;\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "src/broken.cx", broken_src);
 
-    const core_path = try std.fmt.allocPrint(allocator, "{s}/core/root.cx", .{ws_dir});
+    const core_path = try std.fmt.allocPrint(allocator, "{s}/core/lib.cx", .{ws_dir});
     defer allocator.free(core_path);
     const core_uri = try resolvePathToFileUri(allocator, io, core_path);
     defer allocator.free(core_uri);
@@ -1913,7 +1913,7 @@ test "test_lsp_std_core_tab_switch_epoch_stability_hovers_semantic_tokens_and_sp
     const broken_uri = try resolvePathToFileUri(allocator, io, broken_path);
     defer allocator.free(broken_uri);
 
-    const ws_uri = core_uri[0 .. core_uri.len - "/core/root.cx".len];
+    const ws_uri = core_uri[0 .. core_uri.len - "/core/lib.cx".len];
 
     var session = try lsp_server.LspSession.init(allocator, io, null, null, .{ .is_internal_core = true });
     defer session.deinit();
@@ -2036,7 +2036,7 @@ test "test_lsp_std_core_tab_switch_epoch_stability_hovers_semantic_tokens_and_sp
     const self_def = findFrameByIdFragment(out_1.frames, "\"id\":6").?;
     try std.testing.expect(std.mem.indexOf(u8, self_def, "\"line\":3,") != null);
 
-    // [2] Tab close + re-open on `core/root.cx` preserves `stdlib_privilege_epoch` & `SemanticTokensCache` delta `"edits":[]`:
+    // [2] Tab close + re-open on `core/lib.cx` preserves `stdlib_privilege_epoch` & `SemanticTokensCache` delta `"edits":[]`:
     var turn_2: std.ArrayListUnmanaged(u8) = .empty;
     defer turn_2.deinit(allocator);
     {
@@ -2107,12 +2107,12 @@ test "test_lsp_dr24_doc_markers_fmt_string_holes_rename_and_attr_completion" {
         "    pub x_val: i32,\n" ++
         "    pub y_val: i32,\n" ++
         "}\n" ++
-        "pub fn format_pair(pt: Pair, x: i32) -> str {\n" ++
+        "pub fn format_pair(pt: Pair, x: i32): str {\n" ++
         "    let scaled = pt.x_val * x;\n" ++
         "    _ = scaled;\n" ++
         "    return f\"pair({x=}, {pt.x_val:04})\";\n" ++
         "}\n" ++
-        "pub fn complete_in_hole(pt: Pair) -> str {\n" ++
+        "pub fn complete_in_hole(pt: Pair): str {\n" ++
         "    return f\"val={pt.}\";\n" ++
         "}\n";
 
@@ -2285,13 +2285,13 @@ test "test_lsp_nested_fmt_string_holes_cursor_guard_semantic_monotonicity_and_st
         "    pub x: i32,\n" ++
         "    pub y: i32,\n" ++
         "}\n" ++
-        "pub fn format_nested(pt: Point, val: i32) -> str {\n" ++
+        "pub fn format_nested(pt: Point, val: i32): str {\n" ++
         "    _ = pt;\n" ++
         "    let field_msg = f\"{Point { x: 1, y: 2 }.x}\";\n" ++
         "    _ = field_msg;\n" ++
         "    return f\"outer {f\"inner {val}\"}\";\n" ++
         "}\n" ++
-        "pub fn complete_nested(pt: Point) -> str {\n" ++
+        "pub fn complete_nested(pt: Point): str {\n" ++
         "    return f\"outer {f\"inner {pt.}\"}\";\n" ++
         "}\n";
 
@@ -2449,19 +2449,19 @@ test "test_lsp_document_symbol_multi_impl_hierarchy_and_early_cutoff_shift" {
         "    pub cap: usize,\n" ++
         "}\n" ++
         "impl Buffer {\n" ++
-        "    pub fn len(self: &Buffer) -> usize { return self.cap; }\n" ++
+        "    pub fn len(self: &Buffer): usize { return self.cap; }\n" ++
         "}\n" ++
         "impl Buffer {\n" ++
         "    pub fn clear(self: &mut Buffer) { self.cap = 0; }\n" ++
         "}\n" ++
-        "pub mod nested {\n" ++
-        "    pub fn helper(seed: i32) -> i32 { return seed + 1; }\n" ++
+        "pub trait Nested {\n" ++
+        "    fn helper(seed: i32): i32 { return seed + 1; }\n" ++
         "}\n" ++
-        "pub fn scale_step(val: f64) -> f64 {\n" ++
+        "pub fn scale_step(val: f64): f64 {\n" ++
         "    let t_val: f64 = 3.0 - val;\n" ++
         "    return val * t_val;\n" ++
         "}\n" ++
-        "pub fn run_calc(x: f64) -> f64 {\n" ++
+        "pub fn run_calc(x: f64): f64 {\n" ++
         "    return scale_step(x);\n" ++
         "}\n";
 
@@ -2554,7 +2554,7 @@ test "test_lsp_document_symbol_multi_impl_hierarchy_and_early_cutoff_shift" {
     const buf_pos = std.mem.indexOf(u8, doc_sym_initial, "\"kind\":23").?;
     const impl1_pos = std.mem.indexOfPos(u8, doc_sym_initial, buf_pos + 1, "\"kind\":5").?;
     const impl2_pos = std.mem.indexOfPos(u8, doc_sym_initial, impl1_pos + 1, "\"kind\":5").?;
-    const nested_pos = std.mem.indexOfPos(u8, doc_sym_initial, impl2_pos + 1, "\"name\":\"nested\"").?;
+    const nested_pos = std.mem.indexOfPos(u8, doc_sym_initial, impl2_pos + 1, "\"name\":\"Nested\"").?;
     const ptr_pos = std.mem.indexOf(u8, doc_sym_initial, "\"name\":\"ptr\"").?;
     const len_pos = std.mem.indexOf(u8, doc_sym_initial, "\"name\":\"len\"").?;
     const clear_pos = std.mem.indexOf(u8, doc_sym_initial, "\"name\":\"clear\"").?;
@@ -2607,22 +2607,22 @@ test "test_lsp_stdlib_cx_signature_syntax_error_and_recovery_no_cycle" {
     }
 
     const core_root_src =
-        "pub fn identity_f64(val: f64) -> f64 {\n" ++
+        "pub fn identity_f64(val: f64): f64 {\n" ++
         "    val\n" ++
         "}\n";
-    const cx_mod_src =
-        "pub mod math;\n";
+    const cx_lib_src =
+        "pub use ./math;\n";
     const math_src =
-        "fn helper_step(r1: f64, hfx: f64) -> f64 {\n" ++
+        "fn helper_step(r1: f64, hfx: f64): f64 {\n" ++
         "    let t_val: f64 = 3.0 - r1 * hfx;\n" ++
         "    0.0 + r1 * t_val\n" ++
         "}\n" ++
-        "pub fn ln_f64(x: f64, /) -> f64 {\n" ++
+        "pub fn ln_f64(x: f64, /): f64 {\n" ++
         "    helper_step(x, 0.5)\n" ++
         "}\n";
 
-    try writeWorkspaceFile(allocator, io, ws_dir, "core/root.cx", core_root_src);
-    try writeWorkspaceFile(allocator, io, ws_dir, "stdlib/cx/mod.cx", cx_mod_src);
+    try writeWorkspaceFile(allocator, io, ws_dir, "core/lib.cx", core_root_src);
+    try writeWorkspaceFile(allocator, io, ws_dir, "stdlib/cx/lib.cx", cx_lib_src);
     try writeWorkspaceFile(allocator, io, ws_dir, "stdlib/cx/math.cx", math_src);
 
     const root_uri = try resolvePathToFileUri(allocator, io, ws_dir);
@@ -2752,11 +2752,11 @@ test "test_lsp_dr25_manifest_config_w0xxx_slug_codelens_expect_hover_and_live_re
 
     const main_cx =
         "@expect(unused-binding, reason: \"verified hover target\")\n" ++
-        "pub fn compute_sum(lhs_v: i32, rhs_v: i32) -> i32 {\n" ++
+        "pub fn compute_sum(lhs_v: i32, rhs_v: i32): i32 {\n" ++
         "    let kept_unused = 42;\n" ++
         "    lhs_v + rhs_v\n" ++
         "}\n" ++
-        "pub fn call_demo() -> i32 {\n" ++
+        "pub fn call_demo(): i32 {\n" ++
         "    let live_unused = 99;\n" ++
         "    let inferred_loc = compute_sum(10, 20);\n" ++
         "    inferred_loc + 1\n" ++
@@ -3002,9 +3002,9 @@ test "test_lsp_dr25_suppress_quickfix_roundtrip_single_and_multiline_zero_errors
         "edition = \"2026\"\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "corex.toml", toml_src);
 
-    // Line 1 has single-line `W0402`; line 4 (interior of multiline `r"..."`) has raw U+202E (`W0102`):
+    // Line 1 has single-line `W0402`; line 4 (interior of multiline `r"…"`) has raw U+202E (`W0102`):
     const main_cx =
-        "pub fn demo_suppress() -> str {\n" ++
+        "pub fn demo_suppress(): str {\n" ++
         "    let unused_single = 42;\n" ++
         "    let raw_multi = r\"\n" ++
         "        clean header\n" ++
@@ -3180,19 +3180,18 @@ test "test_lsp_dr25_end_to_end_tags_is_preferred_stdlib_nav_rename_and_sub_2ms_m
             "[package]\nname = \"lsp-dr25-tags\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
         );
 
-        const helper_cx = "pub fn active_op(val_in: u32) -> u32 {\n    val_in + 1_u32\n}\n" ++
-            "pub fn unused_op() -> u32 {\n    7_u32\n}\n";
+        const helper_cx = "pub fn active_op(val_in: u32): u32 {\n    val_in + 1_u32\n}\n" ++
+            "pub fn unused_op(): u32 {\n    7_u32\n}\n";
         try writeWorkspaceFile(allocator, io, ws_dir, "src/helper.cx", helper_cx);
 
         const main_cx =
-            "mod helper;\n" ++
-            "use helper.{active_op, unused_op};\n" ++
+            "use ./helper.{active_op, unused_op};\n" ++
             "@deprecated(since: \"0.2.0\", reason: \"use active_op\", upgrade: \"active_op($0)\")\n" ++
-            "pub fn legacy_op(val_in: u32) -> u32 {\n" ++
+            "pub fn legacy_op(val_in: u32): u32 {\n" ++
             "    active_op(val_in)\n" ++
             "}\n" ++
             "@expect(single-char-ident, reason: \"stale selector probe\")\n" ++
-            "pub fn verify_lint_surface(seed_val: u32) -> str {\n" ++
+            "pub fn verify_lint_surface(seed_val: u32): str {\n" ++
             "    let unused_slot = 0xdead_beef_u32;\n" ++
             "    let _call_res = legacy_op(seed_val);\n" ++
             "    \"\u{0421}ache\"\n" ++
@@ -3274,11 +3273,11 @@ test "test_lsp_dr25_end_to_end_tags_is_preferred_stdlib_nav_rename_and_sub_2ms_m
     }
 
     // [3] & [4] Live `stdlib/cx/str.cx` (`is_internal_core = true`) navigation (`hover`, `definition`, `references`,
-    // `prepareRename` + `rename` `F2` on `is_valid_utf8` and `@expect(...)`) + ranged `didChange` break/restore:
+    // `prepareRename` + `rename` `F2` on `is_valid_utf8` and `@expect(…)`) + ranged `didChange` break/restore:
     {
-        const root_uri = try resolvePathToFileUri(allocator, io, "core/root.cx");
+        const root_uri = try resolvePathToFileUri(allocator, io, "core/lib.cx");
         defer allocator.free(root_uri);
-        const repo_ws_uri = root_uri[0 .. root_uri.len - "/core/root.cx".len];
+        const repo_ws_uri = root_uri[0 .. root_uri.len - "/core/lib.cx".len];
 
         const str_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/str.cx");
         defer allocator.free(str_uri);
@@ -3496,18 +3495,18 @@ test "test_lsp_dr25_end_to_end_tags_is_preferred_stdlib_nav_rename_and_sub_2ms_m
         try db.setFilePackageId(fid, .root);
         try db.setFilePath(fid, "D:/ws/src/hot_loop.cx");
         const clean_src =
-            "pub fn helper_add(lhs: u32, rhs: u32) -> u32 {\n" ++
+            "pub fn helper_add(lhs: u32, rhs: u32): u32 {\n" ++
             "    lhs + rhs\n" ++
             "}\n\n" ++
-            "pub fn hot_mask(word_in: u32) -> u32 {\n" ++
+            "pub fn hot_mask(word_in: u32): u32 {\n" ++
             "    let mask_val = 0xDEAD_BEEF_u32;\n" ++
             "    helper_add(word_in, mask_val)\n" ++
             "}\n";
         const dirty_src =
-            "pub fn helper_add(lhs: u32, rhs: u32) -> u32 {\n" ++
+            "pub fn helper_add(lhs: u32, rhs: u32): u32 {\n" ++
             "    lhs + rhs\n" ++
             "}\n\n" ++
-            "pub fn hot_mask(word_in: u32) -> u32 {\n" ++
+            "pub fn hot_mask(word_in: u32): u32 {\n" ++
             "    let mask_val = 0xDEAD_BEEf_u32;\n" ++
             "    helper_add(word_in, mask_val)\n" ++
             "}\n";
@@ -3540,7 +3539,7 @@ test "test_lsp_dr25_end_to_end_tags_is_preferred_stdlib_nav_rename_and_sub_2ms_m
             try std.testing.expectEqual(@as(usize, if (is_disabled) 0 else 1), sink.countDiagnostics());
             if (round_i >= 4) toml_samples[round_i - 4] = elapsed_ns;
         }
-        // Early-Cutoff firewall invariant: `0` upstream `typecheck_body` executions across all 35 toggles!
+        // Early-Cutoff firewall invariant: `0` upstream `typecheck_body` executions across all 35 toggles:
         try std.testing.expectEqual(typecheck_before, db.telemetry.stage_executions[tc_stage_idx]);
         std.mem.sort(u64, &toml_samples, {}, std.sort.asc(u64));
         const max_toml_median_ns: u64 = if (builtin.mode == .debug) 10_000_000 else 2_000_000;
@@ -3593,11 +3592,11 @@ test "test_lsp_dogfood_regressions_default_param_shrink_operator_hover_and_deriv
     );
 
     const sibling_cx =
-        "pub(pkg) fn mix_seed(word: u64) -> u64 {\n" ++
+        "pub(pkg) fn mix_seed(word: u64): u64 {\n" ++
         "    word ^ 0x9E37_79B9_7F4A_7C15_u64\n" ++
         "}\n";
     const root_v1_cx =
-        "mod helper;\n\n" ++
+        "use ./helper;\n\n" ++
         "@repr(C) @derive(Copy, Equatable, Clone, Debug)\n" ++
         "pub struct AllocatorHandle {\n" ++
         "    pub raw_tagged_ptr: usize,\n" ++
@@ -3605,7 +3604,7 @@ test "test_lsp_dogfood_regressions_default_param_shrink_operator_hover_and_deriv
         "pub fn padded_with_defaults(\n" ++
         "    alpha: u64 = 10_u64 + 20_u64,\n" ++
         "    beta: u64 = 30_u64 + 40_u64,\n" ++
-        ") -> u64 {\n" ++
+        "): u64 {\n" ++
         "    let combined = alpha + beta;\n" ++
         "    let extra_a = combined ^ 0x1111_u64;\n" ++
         "    let extra_b = extra_a +% 0x2222_u64;\n" ++
@@ -3613,22 +3612,22 @@ test "test_lsp_dogfood_regressions_default_param_shrink_operator_hover_and_deriv
         "}\n";
     // Shrinking live edit removing lines so AST node count shrinks well below archived pre-edit default AST nodes:
     const root_v2_shrunk_cx =
-        "mod helper;\n\n" ++
+        "use ./helper;\n\n" ++
         "@repr(C) @derive(Copy, Equatable, Clone, Debug)\n" ++
         "pub struct AllocatorHandle {\n" ++
         "    pub raw_tagged_ptr: usize,\n" ++
         "}\n\n" ++
-        "pub fn padded_with_defaults(word: u64 = 1_u64) -> u64 {\n" ++
+        "pub fn padded_with_defaults(word: u64 = 1_u64): u64 {\n" ++
         "    let mixed = word ^ 0x55_u64;\n" ++
         "    helper.mix_seed(mixed +% 1_u64)\n" ++
         "}\n";
 
     try writeWorkspaceFile(allocator, io, ws_dir, "src/helper.cx", sibling_cx);
-    try writeWorkspaceFile(allocator, io, ws_dir, "src/root.cx", root_v1_cx);
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/lib.cx", root_v1_cx);
 
     const ws_uri = try resolvePathToFileUri(allocator, io, ws_dir);
     defer allocator.free(ws_uri);
-    const root_path = try std.fs.path.join(allocator, &.{ ws_dir, "src", "root.cx" });
+    const root_path = try std.fs.path.join(allocator, &.{ ws_dir, "src", "lib.cx" });
     defer allocator.free(root_path);
     const root_uri = try resolvePathToFileUri(allocator, io, root_path);
     defer allocator.free(root_uri);
@@ -3779,6 +3778,8 @@ test "test_lsp_dogfood_regressions_default_param_shrink_operator_hover_and_deriv
     {
         var db = try corex.CompilerDb.init(allocator);
         defer db.deinit();
+        var vfs_map = corex.VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
         const fid_root = corex.FileId.fromInt(1100);
         const fid_inner = corex.FileId.fromInt(1101);
         const fid_col = corex.FileId.fromInt(1102);
@@ -3786,30 +3787,32 @@ test "test_lsp_dogfood_regressions_default_param_shrink_operator_hover_and_deriv
         try db.setFilePackageId(fid_inner, .root);
         try db.setFilePackageId(fid_col, .root);
         try db.package_root_files.put(db.allocator, .root, fid_root);
-        try db.setFilePath(fid_root, "D:/ws/src/root.cx");
+        try db.setFilePath(fid_root, "D:/ws/src/lib.cx");
         try db.setFilePath(fid_inner, "D:/ws/src/inner.cx");
         try db.setFilePath(fid_col, "D:/ws/src/inner/col.cx");
-        try db.bindExternalModule(fid_root, "inner", fid_inner);
-        try db.bindExternalModule(fid_inner, "col", fid_col);
 
         const root_src =
-            "pub mod inner;\n\n" ++
-            "pub fn entry_hash(val: u64) -> u64 {\n" ++
+            "pub use ./inner;\n\n" ++
+            "pub fn entry_hash(val: u64): u64 {\n" ++
             "    inner.col.wy_step(val)\n" ++
             "}\n";
-        const inner_src = "pub(pkg) mod col;\n";
+        const inner_src = "pub(pkg) use ./inner/col;\n";
         const col_clean =
-            "pub(pkg) fn wy_step(seed: u64) -> u64 {\n" ++
+            "pub(pkg) fn wy_step(seed: u64): u64 {\n" ++
             "    if seed > 0_u64 and seed < 100_u64 => seed ^ 1_u64 else seed\n" ++
             "}\n";
         const col_typo =
-            "pub(pkg) fn wy_step(seed: u64) -> u64 {\n" ++
+            "pub(pkg) fn wy_step(seed: u64): u64 {\n" ++
             "    if seed > 0_u64 an seed < 100_u64 => seed ^ 1_u64 else seed\n" ++
             "}\n";
 
         _ = try db.setInput(fid_root, root_src, .low);
         _ = try db.setInput(fid_inner, inner_src, .low);
         _ = try db.setInput(fid_col, col_clean, .low);
+        try db.discoverAndMountReachableUseGraph(
+            &.{ fid_root, fid_inner, fid_col },
+            .{ .vfs_map = &vfs_map },
+        );
         try db.setPackageLintSemanticSettings(.root, .{}, null);
         try db.setPackageLintFilterConfig(.root, "D:/ws", .{}, null);
 
@@ -3949,19 +3952,19 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
         "/#\n" ++
         "/# Mounts the `STD-02` verification module `app`.\n\n" ++
         "/| End-to-end `STD-02` application probe module.\n" ++
-        "pub mod app;\n";
-    try writeWorkspaceFile(allocator, io, ws_dir, "src/root.cx", ws_root_cx);
+        "pub use ./app;\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/lib.cx", ws_root_cx);
 
     const app_cx =
         "/# Phase 11.2a STD-02 Workspace Integration Fixture\n" ++
         "/#\n" ++
-        "/# Exercises `cx.io`, `cx.path`, `cx.fs`, `cx.time`, `cx.env`, and `cx.process` under `corex lsp`.\n\n" ++
-        "use cx.env;\n" ++
-        "use cx.fs.{Dir, File};\n" ++
-        "use cx.io.{BufReader, BufWriter, IoError, OutBuf, SliceWriter};\n" ++
-        "use cx.path.{Path, PathBuf};\n" ++
-        "use cx.process.{Command, Stdio};\n" ++
-        "use cx.time.{Duration, Instant};\n\n" ++
+        "/# Exercises `cx/io`, `cx/path`, `cx/fs`, `cx/time`, `cx/env`, and `cx/process` under `corex lsp`.\n\n" ++
+        "use cx/env;\n" ++
+        "use cx/fs.{Dir, File};\n" ++
+        "use cx/io.{BufReader, BufWriter, IoError, OutBuf, SliceWriter};\n" ++
+        "use cx/path.{Path, PathBuf};\n" ++
+        "use cx/process.{Command, Stdio};\n" ++
+        "use cx/time.{Duration, Instant};\n\n" ++
         "// ---------------------------------------- TYPES ----------------------------------------\n" ++
         "/| Execution mode for staged workspace synchronization.\n" ++
         "@derive(Copy, Equatable, Clone, Debug)\n" ++
@@ -3981,22 +3984,22 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
         "}\n\n" ++
         "// -------------------------------------- INTERNALS --------------------------------------\n" ++
         "/| Converts `budget_ms` into a non-zero `Duration` window.\n" ++
-        "fn compute_budget(budget_ms: u64, /) -> Duration {\n" ++
+        "fn compute_budget(budget_ms: u64, /): Duration {\n" ++
         "    Duration.from_millis(if budget_ms == 0_u64 => 1_u64 else budget_ms)\n" ++
         "}\n\n" ++
         "// ------------------------------------- PUBLIC API --------------------------------------\n" ++
         "/| Returns the default dry-run configuration.\n" ++
         "@no_alloc @no_panic\n" ++
-        "pub fn default_sync_config() -> SyncConfig {\n" ++
+        "pub fn default_sync_config(): SyncConfig {\n" ++
         "    SyncConfig { mode: .DryRun, retry_limit: 2_u32 }\n" ++
         "}\n\n" ++
         "/| Returns the default timeout window.\n" ++
         "@no_alloc @no_panic\n" ++
-        "pub fn default_budget() -> Duration {\n" ++
+        "pub fn default_budget(): Duration {\n" ++
         "    compute_budget(50_u64)\n" ++
         "}\n\n" ++
         "/| Runs an end-to-end `STD-02` probe across streams, paths, files, clocks, env, and processes.\n" ++
-        "pub fn run_std02_pipeline(cfg: SyncConfig, root_dir: Path, timeout_ms: u64, /) -> usize!IoError {\n" ++
+        "pub fn run_std02_pipeline(cfg: SyncConfig, root_dir: Path, timeout_ms: u64, /): usize!IoError {\n" ++
         "    let started = Instant.now();\n" ++
         "    let deadline_win = compute_budget(timeout_ms);\n" ++
         "    var target_buf = PathBuf.from(root_dir);\n" ++
@@ -4136,31 +4139,8 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
         try std.testing.expect(std.mem.indexOf(u8, frame, "-32603") == null);
     }
 
-    // Confirm `core/root.cx` and all 20 `stdlib/cx/*.cx` modules are mounted inside `session`:
-    const expected_mounted_std = [_][]const u8{
-        "core/root.cx",
-        "stdlib/cx/mod.cx",
-        "stdlib/cx/mem.cx",
-        "stdlib/cx/math.cx",
-        "stdlib/cx/col.cx",
-        "stdlib/cx/str.cx",
-        "stdlib/cx/io.cx",
-        "stdlib/cx/path.cx",
-        "stdlib/cx/time.cx",
-        "stdlib/cx/env.cx",
-        "stdlib/cx/fs.cx",
-        "stdlib/cx/process.cx",
-        "stdlib/cx/async.cx",
-        "stdlib/cx/crypto.cx",
-        "stdlib/cx/http.cx",
-        "stdlib/cx/net.cx",
-        "stdlib/cx/sync.cx",
-        "stdlib/cx/bench.cx",
-        "stdlib/cx/cli.cx",
-        "stdlib/cx/serde.cx",
-        "stdlib/cx/test.cx",
-    };
-    for (expected_mounted_std) |std_rel_path| {
+    // Confirm all `53` canonical `core/` and `stdlib/cx/` modules are mounted inside `session`:
+    for (corex.query_db.STD_CORE_CANONICAL_MODULES) |std_rel_path| {
         const std_fid = try session.vfs.resolveOrCreatePath(io, std_rel_path, .std_core);
         try std.testing.expect(session.mounted_file_set.contains(std_fid.asInt()));
     }
@@ -4314,7 +4294,7 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
     try std.testing.expect(std.mem.indexOf(u8, h_file_open, "fs") != null);
 
     const h_instant_now = findFrameByIdFragment(out_2.frames, "\"id\":24").?;
-    try std.testing.expect(std.mem.indexOf(u8, h_instant_now, "fn now() -> Instant") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_instant_now, "fn now(): Instant") != null);
     try std.testing.expect(std.mem.indexOf(u8, h_instant_now, "monotonic clock") != null);
     try std.testing.expect(std.mem.indexOf(u8, h_instant_now, "✓") == null);
     try std.testing.expect(std.mem.indexOf(u8, h_instant_now, "clock") != null);
@@ -4550,7 +4530,7 @@ test "test_lsp_phase11_std02_modules_hover_def_refs_rename_and_incremental_didch
     }
     try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":80").?, "\"items\":[{") != null);
     try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":81").?, "\"result\":{") != null);
-    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":82").?, "fn now() -> Instant") != null);
+    try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":82").?, "fn now(): Instant") != null);
     try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":83").?, std02_uris[5]) != null);
     try std.testing.expect(
         std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":84").?, "\"placeholder\":\"compute_budget\"") != null,
@@ -4568,30 +4548,30 @@ test "test_lsp_iss007_to_iss009_module_namespaces_literal_prefixes_and_lint_slug
         allocator.free(ws_dir);
     }
 
-    const core_sys_src =
-        "pub mod windows {\n" ++
-        "    pub struct Win32FindDataW {\n" ++
-        "        pub file_attr: u32,\n" ++
-        "    }\n" ++
+    const core_sys_win_src =
+        "pub struct Win32FindDataW {\n" ++
+        "    pub file_attr: u32,\n" ++
         "}\n";
-    const core_root_src = "pub mod sys;\n";
+    const core_sys_src = "pub use ./sys/windows;\n";
+    const core_root_src = "pub use ./sys;\n";
     const std_str_src =
         "pub struct String {\n" ++
         "    pub len_bytes: usize,\n" ++
         "    pub cap_bytes: usize,\n" ++
         "}\n";
-    const std_mod_initial_src = "pub mod str;\n";
+    const std_lib_initial_src = "pub use ./str;\n";
 
+    try writeWorkspaceFile(allocator, io, ws_dir, "core/sys/windows.cx", core_sys_win_src);
     try writeWorkspaceFile(allocator, io, ws_dir, "core/sys.cx", core_sys_src);
-    try writeWorkspaceFile(allocator, io, ws_dir, "core/root.cx", core_root_src);
+    try writeWorkspaceFile(allocator, io, ws_dir, "core/lib.cx", core_root_src);
     try writeWorkspaceFile(allocator, io, ws_dir, "stdlib/cx/str.cx", std_str_src);
-    try writeWorkspaceFile(allocator, io, ws_dir, "stdlib/cx/mod.cx", std_mod_initial_src);
+    try writeWorkspaceFile(allocator, io, ws_dir, "stdlib/cx/lib.cx", std_lib_initial_src);
 
-    const core_root_path = try std.fmt.allocPrint(allocator, "{s}/core/root.cx", .{ws_dir});
+    const core_root_path = try std.fmt.allocPrint(allocator, "{s}/core/lib.cx", .{ws_dir});
     defer allocator.free(core_root_path);
     const core_root_uri = try resolvePathToFileUri(allocator, io, core_root_path);
     defer allocator.free(core_root_uri);
-    const ws_uri = core_root_uri[0 .. core_root_uri.len - "/core/root.cx".len];
+    const ws_uri = core_root_uri[0 .. core_root_uri.len - "/core/lib.cx".len];
 
     var session = try lsp_server.LspSession.init(allocator, io, null, null, .{ .is_internal_core = true });
     defer session.deinit();
@@ -4617,23 +4597,27 @@ test "test_lsp_iss007_to_iss009_module_namespaces_literal_prefixes_and_lint_slug
     var out_1 = try executeSessionTranscript(allocator, &session, turn_1.items);
     defer out_1.deinit(allocator);
 
-    // [2] Create `stdlib/cx/async.cx`, update unopened `stdlib/cx/mod.cx`, and open new `stdlib/cx/fs.cx`:
+    // [2] Create `stdlib/cx/async.cx`, update unopened `stdlib/cx/lib.cx`, and open new `stdlib/cx/fs.cx`:
     const std_async_src =
         "pub struct TaskScope {\n" ++
         "    pub id: u32,\n" ++
         "}\n";
+    const std_fs_sub_src =
+        "pub fn inner_flag(): u32 {\n" ++
+        "    1_u32\n" ++
+        "}\n";
     const std_fs_src =
-        "pub mod sub_dir {\n" ++
-        "    pub fn inner_flag() -> u32 {\n" ++
-        "        1_u32\n" ++
-        "    }\n" ++
-        "}\n" ++
-        "use core.sys;\n" ++
-        "use cx.str.{String};\n" ++
-        "use cx.async.{TaskScope};\n" ++
+        "/# Virtual FS Test Module\n" ++
+        "/#\n" ++
+        "/# Verifies module namespaces, literal prefixes, and lint selector tokens.\n" ++
+        "\n" ++
+        "use core/sys;\n" ++
+        "use ./async.TaskScope;\n" ++
+        "use ./fs/sub_dir;\n" ++
+        "use ./str.String;\n" ++
         "\n" ++
         "@expect(unused-pkg-visibility, W0203, reason: \"test slug\")\n" ++
-        "pub(pkg) fn inspect_fs(s: &String, scope: TaskScope, info: sys.windows.Win32FindDataW) -> str {\n" ++
+        "pub(pkg) fn inspect_fs(s: &String, scope: TaskScope, info: sys.windows.Win32FindDataW): str {\n" ++
         "    let raw_m = r#\"\n" ++
         "        alpha \"q\"\n" ++
         "        \"#;\n" ++
@@ -4645,7 +4629,14 @@ test "test_lsp_iss007_to_iss009_module_namespaces_literal_prefixes_and_lint_slug
         "    \"ok\"\n" ++
         "}\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "stdlib/cx/async.cx", std_async_src);
-    try writeWorkspaceFile(allocator, io, ws_dir, "stdlib/cx/mod.cx", "pub mod str;\npub mod async;\npub mod fs;\n");
+    try writeWorkspaceFile(allocator, io, ws_dir, "stdlib/cx/fs/sub_dir.cx", std_fs_sub_src);
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "stdlib/cx/lib.cx",
+        "pub use ./async;\npub use ./fs;\npub use ./str;\n",
+    );
     try writeWorkspaceFile(allocator, io, ws_dir, "stdlib/cx/fs.cx", std_fs_src);
 
     const fs_path = try std.fmt.allocPrint(allocator, "{s}/stdlib/cx/fs.cx", .{ws_dir});
@@ -4670,18 +4661,18 @@ test "test_lsp_iss007_to_iss009_module_namespaces_literal_prefixes_and_lint_slug
                 "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
             .{fs_uri},
         ),
-        // Hover on `str` in `use cx.str.{String};` (line 6, col 8):
+        // Hover on `str` in `use ./str.String;` (line 7, col 7):
         try std.fmt.allocPrint(
             allocator,
             "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/hover\",\"params\":{{" ++
-                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":6,\"character\":8}}}}}}",
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":7,\"character\":7}}}}}}",
             .{fs_uri},
         ),
-        // Hover on `async` in `use cx.async.{TaskScope};` (line 7, col 8):
+        // Hover on `async` in `use ./async.TaskScope;` (line 5, col 7):
         try std.fmt.allocPrint(
             allocator,
             "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/hover\",\"params\":{{" ++
-                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":7,\"character\":8}}}}}}",
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":5,\"character\":7}}}}}}",
             .{fs_uri},
         ),
         // Hover on `unused-pkg-visibility` in `@expect(…)` (line 9, col 16):
@@ -4727,18 +4718,17 @@ test "test_lsp_iss007_to_iss009_module_namespaces_literal_prefixes_and_lint_slug
 
     const ExpectedTok = struct { line: u32, col: u32, len: u32, tok_type: u32, req_mod: u32 = 0 };
     const expected_tokens = [_]ExpectedTok{
-        .{ .line = 0, .col = 8, .len = 7, .tok_type = 0 }, // `pub mod sub_dir`
-        .{ .line = 5, .col = 4, .len = 4, .tok_type = 0 }, // `core` in `use core.sys;`
-        .{ .line = 5, .col = 9, .len = 3, .tok_type = 0 }, // leaf `sys` in `use core.sys;`
-        .{ .line = 6, .col = 4, .len = 2, .tok_type = 0 }, // `cx` in `use cx.str.{String};`
-        .{ .line = 6, .col = 7, .len = 3, .tok_type = 0 }, // `str` module in `use cx.str.{String};`
-        .{ .line = 7, .col = 4, .len = 2, .tok_type = 0 }, // `cx` in `use cx.async.{TaskScope};`
-        .{ .line = 7, .col = 7, .len = 5, .tok_type = 0 }, // `async` module in `use cx.async.{TaskScope};`
+        .{ .line = 4, .col = 4, .len = 4, .tok_type = 0 }, // `core` in `use core/sys;`
+        .{ .line = 4, .col = 9, .len = 3, .tok_type = 0 }, // leaf `sys` in `use core/sys;`
+        .{ .line = 5, .col = 6, .len = 5, .tok_type = 0 }, // `async` module in `use ./async.TaskScope;`
+        .{ .line = 6, .col = 6, .len = 2, .tok_type = 0 }, // `fs` dir segment in `use ./fs/sub_dir;`
+        .{ .line = 6, .col = 9, .len = 7, .tok_type = 0 }, // `sub_dir` in `use ./fs/sub_dir;`
+        .{ .line = 7, .col = 6, .len = 3, .tok_type = 0 }, // `str` module in `use ./str.String;`
         .{ .line = 9, .col = 8, .len = 21, .tok_type = 9, .req_mod = 1 << 13 }, // `unused-pkg-visibility`
         .{ .line = 9, .col = 31, .len = 5, .tok_type = 9, .req_mod = 1 << 13 }, // `W0203`
         .{ .line = 10, .col = 59, .len = 3, .tok_type = 0 }, // `sys` in `sys.windows.Win32FindDataW`
         .{ .line = 10, .col = 63, .len = 7, .tok_type = 0 }, // `windows` in `sys.windows.Win32FindDataW`
-        .{ .line = 10, .col = 90, .len = 3, .tok_type = 1 }, // primitive `str` return type
+        .{ .line = 10, .col = 88, .len = 3, .tok_type = 1 }, // primitive `str` return type
         .{ .line = 11, .col = 16, .len = 1, .tok_type = 18 }, // `r` prefix on multiline `r#"`
         .{ .line = 14, .col = 17, .len = 1, .tok_type = 18 }, // `b` prefix on multiline `b"`
         .{ .line = 17, .col = 16, .len = 1, .tok_type = 18 }, // `f` prefix on `f"len=…"`
@@ -4813,7 +4803,7 @@ test "test_lsp_live_lockfile_upgrade_and_dep_prune_via_watched_files" {
     try cache.ensureLayoutDirs(io);
 
     const publishTreeHelper = struct {
-        /// Publishes a single-file `src/root.cx` `.cxtree` package and returns its hex digest.
+        /// Publishes a single-file `src/lib.cx` `.cxtree` package and returns its hex digest.
         fn run(
             alloc: std.mem.Allocator,
             io_ctx: std.Io,
@@ -4825,7 +4815,7 @@ test "test_lsp_live_lockfile_upgrade_and_dep_prune_via_watched_files" {
             try pkg_c.publishBlob(io_ctx, root_src, blob_b3, null, corex.Span.init(.none, 0, 0));
             const entries = [_]corex.pkg_cache.CxTreeInputEntry{
                 .{
-                    .rel_path = "src/root.cx",
+                    .rel_path = "src/lib.cx",
                     .file_mode = 0x01,
                     .file_size = root_src.len,
                     .file_blake3 = blob_b3,
@@ -4854,13 +4844,13 @@ test "test_lsp_live_lockfile_upgrade_and_dep_prune_via_watched_files" {
         allocator,
         io,
         &cache,
-        "pub fn v1_only() -> i32 {\n    1_i32\n}\n",
+        "pub fn v1_only(): i32 => 1_i32;\n",
     );
     const tree_1_1_hex = try publishTreeHelper(
         allocator,
         io,
         &cache,
-        "pub fn v1_only() -> i32 {\n    1_i32\n}\npub fn v2_added() -> i32 {\n    42_i32\n}\n",
+        "pub fn v1_only(): i32 => 1_i32;\npub fn v2_added(): i32 => 42_i32;\n",
     );
 
     const app_toml_with_dep =
@@ -4868,9 +4858,8 @@ test "test_lsp_live_lockfile_upgrade_and_dep_prune_via_watched_files" {
         "[dependencies]\nnet-util = \"^1.0.0\"\n";
     const main_cx_src =
         "use net_util;\n" ++
-        "pub fn run_check() -> i32 {\n" ++
-        "    net_util.v2_added()\n" ++
-        "}\n";
+        "pub fn run_check(): i32 =>\n" ++
+        "    net_util.v2_added();\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "corex.toml", app_toml_with_dep);
     try writeWorkspaceFile(allocator, io, ws_dir, "src/main.cx", main_cx_src);
 
@@ -5068,18 +5057,18 @@ test "test_lsp_early_cutoff_unused_span_generic_hovers_cfg_sig_and_self_tokens" 
         "    pub val: i32,\n" ++
         "}\n\n" ++
         "impl BoxedVal {\n" ++
-        "    pub fn take(own self) -> i32 {\n" ++
+        "    pub fn take(own self): i32 {\n" ++
         "        self.val\n" ++
         "    }\n" ++
         "}\n\n" ++
-        "pub fn create[P: str | i32](path: P, /) -> P {\n" ++
+        "pub fn create[P: str | i32](path: P, /): P {\n" ++
         "    path\n" ++
         "}\n\n" ++
         "@cfg(target.os == \"wasi\")\n" ++
-        "fn os_unlink_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> unit!TestErr {\n" ++
+        "fn os_unlink_beneath(dir_bits: isize, rel_bytes: &[u8], /): unit!TestErr {\n" ++
         "    .Ok(())\n" ++
         "}\n\n" ++
-        "pub fn main() -> unit {}\n";
+        "pub fn main() {}\n";
 
     try writeWorkspaceFile(
         allocator,
@@ -5232,7 +5221,7 @@ test "test_lsp_early_cutoff_unused_span_generic_hovers_cfg_sig_and_self_tokens" 
     // [2] Verify generic signature & `type P: str | i32` hover + go-to-definition on right `P`:
     const h_create = findFrameByIdFragment(out_2.frames, "\"id\":4").?;
     try std.testing.expect(
-        std.mem.indexOf(u8, h_create, "pub fn create[P: str | i32](path: P, /) -> P") != null,
+        std.mem.indexOf(u8, h_create, "pub fn create[P: str | i32](path: P, /): P") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, h_create, "✓") == null);
     try std.testing.expect(std.mem.indexOf(u8, h_create, "---\\n\\n<sub>**stack:** 0 B own") != null);
@@ -5258,7 +5247,7 @@ test "test_lsp_early_cutoff_unused_span_generic_hovers_cfg_sig_and_self_tokens" 
         std.mem.indexOf(
             u8,
             h_cfg,
-            "fn os_unlink_beneath(dir_bits: isize, rel_bytes: &[u8], /) -> unit!TestErr",
+            "fn os_unlink_beneath(dir_bits: isize, rel_bytes: &[u8], /): unit!TestErr",
         ) != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, h_cfg, "<error>") == null);
@@ -5297,13 +5286,13 @@ test "test_lsp_multiline_wide_hover_sig_disjoint_fmt_hunks_and_viewport_sem_rang
     }
 
     const messy_src =
-        "pub fn top_dirty(a:i32,b:i32)->i32 {\n" ++
+        "pub fn top_dirty(a:i32,b:i32):i32 {\n" ++
         "    return a + b;\n" ++
         "}\n\n" ++
-        "pub fn keep_clean_one() -> i32 {\n" ++
+        "pub fn keep_clean_one(): i32 {\n" ++
         "    return 10;\n" ++
         "}\n\n" ++
-        "pub fn keep_clean_two() -> i32 {\n" ++
+        "pub fn keep_clean_two(): i32 {\n" ++
         "    return 20;\n" ++
         "}\n\n" ++
         "fn try_reactor_fs_submit(\n" ++
@@ -5315,7 +5304,7 @@ test "test_lsp_multiline_wide_hover_sig_disjoint_fmt_hunks_and_viewport_sem_rang
         "    buf_len: usize,\n" ++
         "    slot_index: u32,\n" ++
         "    /,\n" ++
-        ") -> i64? {\n" ++
+        "): i64? {\n" ++
         "    _ = kind;\n" ++
         "    _ = flags;\n" ++
         "    _ = fd_or_handle;\n" ++
@@ -5323,9 +5312,9 @@ test "test_lsp_multiline_wide_hover_sig_disjoint_fmt_hunks_and_viewport_sem_rang
         "    _ = buf_ptr;\n" ++
         "    _ = buf_len;\n" ++
         "    _ = slot_index;\n" ++
-        "    return null;\n" ++
+        "    return .None;\n" ++
         "}\n\n" ++
-        "pub fn bottom_dirty(c:i32,d:i32)->i32 {\n" ++
+        "pub fn bottom_dirty(c:i32,d:i32):i32 {\n" ++
         "    return c + d;\n" ++
         "}\n\n" ++
         "pub fn main() {}\n";
@@ -5411,13 +5400,13 @@ test "test_lsp_multiline_wide_hover_sig_disjoint_fmt_hunks_and_viewport_sem_rang
             h_wide,
             "fn try_reactor_fs_submit(\\n    kind: u8,\\n    flags: u8,\\n    fd_or_handle: i32," ++
                 "\\n    offset_or_ns: u64,\\n    buf_ptr: *mut u8,\\n    buf_len: usize," ++
-                "\\n    slot_index: u32,\\n    /,\\n) -> i64?",
+                "\\n    slot_index: u32,\\n    /,\\n): i64?",
         ) != null,
     );
 
     const fmt_frame = findFrameByIdFragment(out.frames, "\"id\":3").?;
-    try std.testing.expect(std.mem.indexOf(u8, fmt_frame, "pub fn top_dirty(a: i32, b: i32) -> i32") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fmt_frame, "pub fn bottom_dirty(c: i32, d: i32) -> i32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fmt_frame, "pub fn top_dirty(a: i32, b: i32): i32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fmt_frame, "pub fn bottom_dirty(c: i32, d: i32): i32") != null);
     try std.testing.expect(std.mem.indexOf(u8, fmt_frame, "keep_clean_one") == null);
     try std.testing.expect(std.mem.indexOf(u8, fmt_frame, "try_reactor_fs_submit") == null);
 
@@ -5442,18 +5431,18 @@ test "test_lsp_post_impl_test_body_hover_tokens_test_keyword_and_cfg_predicate_h
         "    pub count: u32,\n" ++
         "}\n\n" ++
         "impl CapBox {\n" ++
-        "    pub fn new() -> CapBox {\n" ++
+        "    pub fn new(): CapBox {\n" ++
         "        return CapBox { count: 0_u32 };\n" ++
         "    }\n\n" ++
-        "    pub fn step(&mut self, tag: str, /) -> u32!i32 {\n" ++
+        "    pub fn step(&mut self, tag: str, /): u32!i32 {\n" ++
         "        _ = tag;\n" ++
         "        self.count += 1_u32;\n" ++
         "        return .Ok(self.count);\n" ++
         "    }\n\n" ++
-        "    pub fn as_box(&self) -> &CapBox {\n" ++
+        "    pub fn as_box(&self): &CapBox {\n" ++
         "        return self;\n" ++
         "    }\n\n" ++
-        "    pub fn join_val(&self, bonus: u32, /) -> u32 {\n" ++
+        "    pub fn join_val(&self, bonus: u32, /): u32 {\n" ++
         "        return self.count + bonus;\n" ++
         "    }\n\n" ++
         "    pub fn close(&mut self) {\n" ++
@@ -5517,7 +5506,7 @@ test "test_lsp_post_impl_test_body_hover_tokens_test_keyword_and_cfg_predicate_h
     // Line 29: `test "post-impl chained method and f-string resolution" {`
     // Line 31: `    _ = cap_dir.step("nested/item.txt") catch |ue| {`
     // Line 33: `        let msg = f"step failed: {ue}";`
-    // Line 37: `    let total = cap_dir.as_box().join_val(4_u32);`
+    // Line 37: `    let total = cap_dir.as_box().join_val(4_u32);`:
     const hover_cfg_target = try std.fmt.allocPrint(
         allocator,
         "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{{" ++
@@ -5585,13 +5574,13 @@ test "test_lsp_post_impl_test_body_hover_tokens_test_keyword_and_cfg_predicate_h
 
     // [2] Post-`impl` `test "…"` body hovers resolve chained methods (`step`, `join_val`) and `{ue}` hole:
     const h_step = findFrameByIdFragment(out.frames, "\"id\":4").?;
-    try std.testing.expect(std.mem.indexOf(u8, h_step, "pub fn step(&mut self, tag: str, /) -> u32!i32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_step, "pub fn step(&mut self, tag: str, /): u32!i32") != null);
 
     const h_ue = findFrameByIdFragment(out.frames, "\"id\":5").?;
     try std.testing.expect(std.mem.indexOf(u8, h_ue, "ue: i32") != null);
 
     const h_join = findFrameByIdFragment(out.frames, "\"id\":6").?;
-    try std.testing.expect(std.mem.indexOf(u8, h_join, "pub fn join_val(&self, bonus: u32, /) -> u32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_join, "pub fn join_val(&self, bonus: u32, /): u32") != null);
 
     // [3] Verify semantic token types for `target` (`0` namespace), `os` (`8` property), `test` (`13` keyword),
     // `.step` / `.as_box` / `.join_val` (`11` method), and `{ue}` inside `f"…"` (`18` `{`, `7` `ue`, `18` `}`):
@@ -5652,7 +5641,7 @@ test "test_lsp_hover_renders_unicode_and_hex_character_escapes_and_retired_attri
         \\    pub val: u32,
         \\}
         \\
-        \\pub fn sample_escapes(n: u32, /) -> str {
+        \\pub fn sample_escapes(n: u32, /): str {
         \\    let plain = "greek \u{03BB} sp \u{2004} esc \x1B plain \n";
         \\    let msg = f"arrow \u{2192} {n}";
         \\    _ = msg;
@@ -5706,12 +5695,12 @@ test "test_lsp_hover_renders_unicode_and_hex_character_escapes_and_retired_attri
         .{ .id = 6, .line = 6, .col = 60 }, // `\n` skipped -> null hover
         .{ .id = 7, .line = 7, .col = 25 }, // `\u{2192}` inside `f"…"`
     };
-    for (queries) |q| {
+    for (queries) |query_item| {
         const req = try std.fmt.allocPrint(
             allocator,
             "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/hover\",\"params\":{{" ++
                 "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
-            .{ q.id, main_uri, q.line, q.col },
+            .{ query_item.id, main_uri, query_item.line, query_item.col },
         );
         defer allocator.free(req);
         try appendLspFrame(allocator, &inbound, req);
@@ -5755,8 +5744,8 @@ test "test_lsp_std_core_test_diagnostics_catch_binder_hover_and_numeric_unit_tok
     const base_dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(base_dir);
 
-    try writeWorkspaceFile(allocator, io, base_dir, "core/root.cx", "/# Minimal Core Root\n");
-    try writeWorkspaceFile(allocator, io, base_dir, "stdlib/cx/mod.cx", "/# Minimal Stdlib Root\npub mod probe;\n");
+    try writeWorkspaceFile(allocator, io, base_dir, "core/lib.cx", "/# Minimal Core Root\n");
+    try writeWorkspaceFile(allocator, io, base_dir, "stdlib/cx/lib.cx", "/# Minimal Stdlib Root\npub use ./probe;\n");
 
     const broken_std_src =
         \\/# Stdlib Probe Module
@@ -5776,7 +5765,7 @@ test "test_lsp_std_core_test_diagnostics_catch_binder_hover_and_numeric_unit_tok
         \\
         \\impl ProbeWatcher {
         \\    /| Creates a watcher or returns `ProbeErr`.
-        \\    pub fn new() -> ProbeWatcher!ProbeErr {
+        \\    pub fn new(): ProbeWatcher!ProbeErr {
         \\        .Ok(ProbeWatcher { fd: 7_i32 })
         \\    }
         \\}
@@ -5791,7 +5780,7 @@ test "test_lsp_std_core_test_diagnostics_catch_binder_hover_and_numeric_unit_tok
         \\        return;
         \\    };
         \\    _ = watcher;
-        \\    let mapper = |item_val: i32| -> i32 { return item_val + 1_i32; };
+        \\    let mapper = |item_val: i32|: i32 { return item_val + 1_i32; };
         \\    _ = mapper(3_i32);
         \\    let items = [10_i32, 20_i32];
         \\    for elem, idx_pos in items {
@@ -5813,7 +5802,7 @@ test "test_lsp_std_core_test_diagnostics_catch_binder_hover_and_numeric_unit_tok
     ;
     try writeWorkspaceFile(allocator, io, base_dir, "stdlib/cx/probe.cx", broken_std_src);
 
-    const core_root_path = try std.fmt.allocPrint(allocator, "{s}/core/root.cx", .{base_dir});
+    const core_root_path = try std.fmt.allocPrint(allocator, "{s}/core/lib.cx", .{base_dir});
     defer allocator.free(core_root_path);
     const probe_path = try std.fmt.allocPrint(allocator, "{s}/stdlib/cx/probe.cx", .{base_dir});
     defer allocator.free(probe_path);
@@ -5821,7 +5810,7 @@ test "test_lsp_std_core_test_diagnostics_catch_binder_hover_and_numeric_unit_tok
     defer allocator.free(core_root_uri);
     const probe_uri = try resolvePathToFileUri(allocator, io, probe_path);
     defer allocator.free(probe_uri);
-    const root_uri = core_root_uri[0 .. core_root_uri.len - "/core/root.cx".len];
+    const root_uri = core_root_uri[0 .. core_root_uri.len - "/core/lib.cx".len];
 
     var session = try lsp_server.LspSession.init(allocator, io, null, null, .{ .is_internal_core = true });
     defer session.deinit();
@@ -5926,7 +5915,7 @@ test "test_lsp_std_core_test_diagnostics_catch_binder_hover_and_numeric_unit_tok
         \\
         \\impl ProbeWatcher {
         \\    /| Creates a watcher or returns `ProbeErr`.
-        \\    pub fn new() -> ProbeWatcher!ProbeErr {
+        \\    pub fn new(): ProbeWatcher!ProbeErr {
         \\        .Ok(ProbeWatcher { fd: 7_i32 })
         \\    }
         \\}
@@ -6159,18 +6148,18 @@ test "test_lsp_phase11_std03_modules_hover_def_refs_rename_and_incremental_didch
         "/#\n" ++
         "/# Mounts the `STD-03` verification module `app`.\n\n" ++
         "/| End-to-end `STD-03` application probe module.\n" ++
-        "pub mod app;\n";
-    try writeWorkspaceFile(allocator, io, ws_dir, "src/root.cx", ws_root_cx);
+        "pub use ./app;\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/lib.cx", ws_root_cx);
 
     const app_cx =
         "/# Phase 11.2b STD-03 Workspace Integration Fixture\n" ++
         "/#\n" ++
-        "/# Exercises `cx.crypto`, `cx.sync`, `cx.async`, `cx.net`, and `cx.http` under `corex lsp`.\n\n" ++
-        "use cx.async;\n" ++
-        "use cx.crypto.blake3;\n" ++
-        "use cx.http.Client;\n" ++
-        "use cx.net.{AddrParseError, CertBundle, Ipv4Addr};\n" ++
-        "use cx.sync.Mutex;\n\n" ++
+        "/# Exercises `cx/crypto`, `cx/sync`, `cx/async`, `cx/net`, and `cx/http` under `corex lsp`.\n\n" ++
+        "use cx/async;\n" ++
+        "use cx/crypto/blake3;\n" ++
+        "use cx/http.Client;\n" ++
+        "use cx/net.{AddrParseError, CertBundle, Ipv4Addr};\n" ++
+        "use cx/sync.Mutex;\n\n" ++
         "// ---------------------------------------- TYPES ----------------------------------------\n" ++
         "/| Transport execution mode for verified package fetches.\n" ++
         "@derive(Copy, Equatable, Clone, Debug)\n" ++
@@ -6190,18 +6179,18 @@ test "test_lsp_phase11_std03_modules_hover_def_refs_rename_and_incremental_didch
         "}\n\n" ++
         "// -------------------------------------- INTERNALS --------------------------------------\n" ++
         "/| Normalizes zero port hints to standard HTTPS port 443.\n" ++
-        "fn clamp_port(raw_port: u16, /) -> u16 {\n" ++
+        "fn clamp_port(raw_port: u16, /): u16 {\n" ++
         "    if raw_port == 0_u16 => 443_u16 else raw_port\n" ++
         "}\n\n" ++
         "// ------------------------------------- PUBLIC API --------------------------------------\n" ++
         "/| Returns the default offline probe policy.\n" ++
         "@no_alloc @no_panic @no_block\n" ++
-        "pub fn default_probe_policy() -> ProbePolicy {\n" ++
+        "pub fn default_probe_policy(): ProbePolicy {\n" ++
         "    ProbePolicy { mode: .Hermetic, max_attempts: 3_u32 }\n" ++
         "}\n\n" ++
         "/| Returns the default loopback HTTPS port.\n" ++
         "@no_alloc @no_panic @no_block\n" ++
-        "pub fn default_https_port() -> u16 {\n" ++
+        "pub fn default_https_port(): u16 {\n" ++
         "    clamp_port(8443_u16)\n" ++
         "}\n\n" ++
         "/| Runs an end-to-end `STD-03` probe across crypto, sync, async, net, and http types.\n" ++
@@ -6211,7 +6200,7 @@ test "test_lsp_phase11_std03_modules_hover_def_refs_rename_and_incremental_didch
         "    payload: &[u8],\n" ++
         "    port_hint: u16,\n" ++
         "    /,\n" ++
-        ") -> usize!AddrParseError {\n" ++
+        "): usize!AddrParseError {\n" ++
         "    let host_ip: Ipv4Addr = Ipv4Addr.parse(endpoint)?;\n" ++
         "    let port_num: u16 = clamp_port(port_hint);\n" ++
         "    let workers: u32 = async.bounded_worker_count();\n" ++
@@ -6235,6 +6224,9 @@ test "test_lsp_phase11_std03_modules_hover_def_refs_rename_and_incremental_didch
     defer allocator.free(app_path);
     const app_uri = try resolvePathToFileUri(allocator, io, app_path);
     defer allocator.free(app_uri);
+
+    const blake3_uri = try resolvePathToFileUri(allocator, io, "stdlib/cx/crypto/blake3.cx");
+    defer allocator.free(blake3_uri);
 
     const std03_paths = [_][]const u8{
         "stdlib/cx/crypto.cx",
@@ -6465,11 +6457,11 @@ test "test_lsp_phase11_std03_modules_hover_def_refs_rename_and_incremental_didch
     try std.testing.expect(std.mem.indexOf(u8, h_blake3, "**stack:**") != null);
 
     const h_mutex = findFrameByIdFragment(out_2.frames, "\"id\":21").?;
-    try std.testing.expect(std.mem.indexOf(u8, h_mutex, "fn new() -> Mutex") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_mutex, "fn new(): Mutex") != null);
     try std.testing.expect(std.mem.indexOf(u8, h_mutex, "unlocked 4-byte") != null);
 
     const h_workers = findFrameByIdFragment(out_2.frames, "\"id\":22").?;
-    try std.testing.expect(std.mem.indexOf(u8, h_workers, "fn bounded_worker_count() -> u32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_workers, "fn bounded_worker_count(): u32") != null);
     try std.testing.expect(std.mem.indexOf(u8, h_workers, "worker thread count") != null);
 
     const h_ipv4 = findFrameByIdFragment(out_2.frames, "\"id\":23").?;
@@ -6483,8 +6475,15 @@ test "test_lsp_phase11_std03_modules_hover_def_refs_rename_and_incremental_didch
     const h_client_ty = findFrameByIdFragment(out_2.frames, "\"id\":25").?;
     try std.testing.expect(std.mem.indexOf(u8, h_client_ty, "@linear pub struct Client") != null);
 
-    // Assert `definition` jumps from `src/app.cx` directly into all 5 `stdlib/cx/{crypto,sync,async,net,http}.cx` URIs:
-    for (std03_uris, 0..) |expected_uri, d_i| {
+    // Assert `definition` jumps from `src/app.cx` directly into `stdlib/cx/crypto/blake3.cx` and `stdlib/cx/{sync,async,net,http}.cx`:
+    const expected_std03_def_uris = [_][]const u8{
+        blake3_uri,
+        std03_uris[1],
+        std03_uris[2],
+        std03_uris[3],
+        std03_uris[4],
+    };
+    for (expected_std03_def_uris, 0..) |expected_uri, d_i| {
         var id_buf: [24]u8 = undefined;
         const id_frag = try std.fmt.bufPrint(&id_buf, "\"id\":{d}", .{30 + d_i});
         const def_frame = findFrameByIdFragment(out_2.frames, id_frag).?;
@@ -6703,7 +6702,7 @@ test "test_lsp_phase11_std03_modules_hover_def_refs_rename_and_incremental_didch
     try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":80").?, "\"items\":[{") != null);
     try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":81").?, "\"result\":{") != null);
     try std.testing.expect(
-        std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":82").?, "fn bounded_worker_count() -> u32") != null,
+        std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":82").?, "fn bounded_worker_count(): u32") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, findFrameByIdFragment(out_4.frames, "\"id\":83").?, std03_uris[4]) != null);
     try std.testing.expect(

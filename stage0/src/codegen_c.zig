@@ -9554,6 +9554,7 @@ fn emitBinOpC(
     }
 
     const u_c = resolveUnsignedCTypeForBits(info.bits);
+    const wrap_u_c = if (info.bits < 32) "uint32_t" else u_c;
     const s_c = resolveSignedCTypeForBits(info.bits);
     const dst_c = try formatCType(emitter, res_ty);
     defer emitter.allocator.free(dst_c);
@@ -9616,18 +9617,36 @@ fn emitBinOpC(
                 .{ tmp_id, rhs_u128_e, tmp_id, tmp_id, info.bits, dst_raw, dst_c, lhs_c, l_raw, sh_tok, tmp_id },
             );
         },
-        .add_wrap => try emitter.print(
-            "    _v_{d} = ({s})((({s})_v_{d}) + (({s})_v_{d}));\n",
-            .{ dst_raw, dst_c, u_c, l_raw, u_c, r_raw },
-        ),
-        .sub_wrap => try emitter.print(
-            "    _v_{d} = ({s})((({s})_v_{d}) - (({s})_v_{d}));\n",
-            .{ dst_raw, dst_c, u_c, l_raw, u_c, r_raw },
-        ),
-        .mul_wrap => try emitter.print(
-            "    _v_{d} = ({s})((({s})_v_{d}) * (({s})_v_{d}));\n",
-            .{ dst_raw, dst_c, u_c, l_raw, u_c, r_raw },
-        ),
+        .add_wrap => if (info.bits < 32)
+            try emitter.print(
+                "    _v_{d} = ({s})((({s})(({s})_v_{d})) + (({s})(({s})_v_{d})));\n",
+                .{ dst_raw, dst_c, wrap_u_c, u_c, l_raw, wrap_u_c, u_c, r_raw },
+            )
+        else
+            try emitter.print(
+                "    _v_{d} = ({s})((({s})_v_{d}) + (({s})_v_{d}));\n",
+                .{ dst_raw, dst_c, u_c, l_raw, u_c, r_raw },
+            ),
+        .sub_wrap => if (info.bits < 32)
+            try emitter.print(
+                "    _v_{d} = ({s})((({s})(({s})_v_{d})) - (({s})(({s})_v_{d})));\n",
+                .{ dst_raw, dst_c, wrap_u_c, u_c, l_raw, wrap_u_c, u_c, r_raw },
+            )
+        else
+            try emitter.print(
+                "    _v_{d} = ({s})((({s})_v_{d}) - (({s})_v_{d}));\n",
+                .{ dst_raw, dst_c, u_c, l_raw, u_c, r_raw },
+            ),
+        .mul_wrap => if (info.bits < 32)
+            try emitter.print(
+                "    _v_{d} = ({s})((({s})(({s})_v_{d})) * (({s})(({s})_v_{d})));\n",
+                .{ dst_raw, dst_c, wrap_u_c, u_c, l_raw, wrap_u_c, u_c, r_raw },
+            )
+        else
+            try emitter.print(
+                "    _v_{d} = ({s})((({s})_v_{d}) * (({s})_v_{d}));\n",
+                .{ dst_raw, dst_c, u_c, l_raw, u_c, r_raw },
+            ),
         .shl_wrap, .ashr_wrap, .lshr_wrap => {
             const rhs_u128_e = try formatIntAsCxU128Expr(emitter, rhs_val, body.getInst(rhs_val).type_id);
             defer emitter.allocator.free(rhs_u128_e);
@@ -15008,8 +15027,8 @@ test "test_codegen_c_source_loc_fmt_atomics_variadics_and_bytes" {
 
     // [1] Variadic `extern "C" fn` + `*opaque` / `*mut opaque` C99 emission and `zig cc -c` object verification:
     const variadic_src =
-        \\extern "C" fn c_var_log(ctx: *mut opaque, tag: *opaque, fmt: *u8, ...) -> i32;
-        \\pub fn invoke_variadic(ctx: *mut opaque, tag: *opaque) -> i32 {
+        \\extern "C" fn c_var_log(ctx: *mut opaque, tag: *opaque, fmt: *u8, ...): i32;
+        \\pub fn invoke_variadic(ctx: *mut opaque, tag: *opaque): i32 {
         \\    let fmt_bytes: &[u8; 6] = b"%d-%x\x00";
         \\    let flag: bool = true;
         \\    let small: u8 = 7;
@@ -15071,14 +15090,14 @@ test "test_codegen_c_source_loc_fmt_atomics_variadics_and_bytes" {
         \\    pub val: u32,
         \\}
         \\impl AtomicBox {
-        \\    pub fn fetch_add(&self, delta: u32, order: MemoryOrder) -> u32 {
+        \\    pub fn fetch_add(&self, delta: u32, order: MemoryOrder): u32 {
         \\        return unsafe { @atomic_rmw_add((&raw self.val) as *mut u32, delta, order as u8) };
         \\    }
-        \\    pub fn load(&self, order: MemoryOrder) -> u32 {
+        \\    pub fn load(&self, order: MemoryOrder): u32 {
         \\        return unsafe { @atomic_load(&raw self.val, order as u8) };
         \\    }
         \\}
-        \\pub fn read_loc(loc: SourceLoc = @caller_location()) -> u32 {
+        \\pub fn read_loc(loc: SourceLoc = @caller_location()): u32 {
         \\    let fn_len: u32 = loc.fn_name.len() as u32;
         \\    return loc.line * 10 + (@caller_location().col) + fn_len;
         \\}
@@ -15086,11 +15105,11 @@ test "test_codegen_c_source_loc_fmt_atomics_variadics_and_bytes" {
         \\    Low = -5,
         \\    High = 9,
         \\}
-        \\pub fn static_fmt_msg() -> FmtArgs {
+        \\pub fn static_fmt_msg(): FmtArgs {
         \\    let msg: FmtArgs = "ok";
         \\    return msg;
         \\}
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let counter = AtomicBox { val: 10 };
         \\    let p0: u32 = counter.fetch_add(5, .Relaxed);
         \\    let p1: u32 = counter.fetch_add(7, .Consume);
@@ -15176,12 +15195,12 @@ test "test_codegen_c_zero_env_own_closure_cmpxchg_and_float_fmt" {
         \\    Low = 1,
         \\    High = 2,
         \\}
-        \\pub extern "C" fn bounce_mask128(mask_in: Mask128) -> Mask128 {
+        \\pub extern "C" fn bounce_mask128(mask_in: Mask128): Mask128 {
         \\    return mask_in;
         \\}
-        \\pub fn eval_zero_env_own_niche() -> i32 {
-        \\    let some_cb: (own |i32| -> i32)? = .Some(own |val: i32| -> i32 { return val + 40; });
-        \\    let none_cb: (own |i32| -> i32)? = .None;
+        \\pub fn eval_zero_env_own_niche(): i32 {
+        \\    let some_cb: (own |i32|: i32)? = .Some(own |val: i32|: i32 { return val + 40; });
+        \\    let none_cb: (own |i32|: i32)? = .None;
         \\    let hit_val: i32 = match some_cb {
         \\        .Some(cb_fn) => cb_fn(2),
         \\        .None => -100,
@@ -15192,7 +15211,7 @@ test "test_codegen_c_zero_env_own_closure_cmpxchg_and_float_fmt" {
         \\    };
         \\    return hit_val + miss_val;
         \\}
-        \\pub fn probe_cmpxchg_six_arg(weak_flag: u8) -> u32 {
+        \\pub fn probe_cmpxchg_six_arg(weak_flag: u8): u32 {
         \\    var cell: u32 = 10;
         \\    let (prev_val, is_ok) = unsafe {
         \\        @atomic_cmpxchg(&raw mut cell, 10_u32, 25_u32, 5_u8, 5_u8, weak_flag != 0)
@@ -15202,7 +15221,7 @@ test "test_codegen_c_zero_env_own_closure_cmpxchg_and_float_fmt" {
         \\    }
         \\    return cell;
         \\}
-        \\pub fn render_float_parity(seed_five: f64) -> str {
+        \\pub fn render_float_parity(seed_five: f64): str {
         \\    let f_tiny: f64 = 1.0e-13;
         \\    let f_small: f64 = 1.0e-5;
         \\    let f_big: f64 = 1.0e16;
@@ -15214,7 +15233,7 @@ test "test_codegen_c_zero_env_own_closure_cmpxchg_and_float_fmt" {
         \\    let part_b: str = f"{f_nan}|{f_nan:+}|{f_nan:E}|{f_inf}|{f_inf:+}|{f_ninf}|{f_inf:E}|{f_ninf:E}";
         \\    return f"{part_a}|{part_b}";
         \\}
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let niche_sum: i32 = eval_zero_env_own_niche();
         \\    let cx_res: u32 = probe_cmpxchg_six_arg(1);
         \\    let bounced: Mask128 = bounce_mask128(.High);
@@ -15284,10 +15303,10 @@ test "test_codegen_c_freestanding_wasm_and_sdkless_aarch64_msvc_obj" {
     // [1] Freestanding `wasm32-unknown-freestanding` (`< 10 KB` `.wasm`, zero hosted libc headers, `@wasm_import`/`@wasm_export`):
     const wasm_src =
         \\@wasm_import("host_env", "host_tick")
-        \\extern "C" fn host_tick(delta: i32) -> i32;
+        \\extern "C" fn host_tick(delta: i32): i32;
         \\
         \\@wasm_export("wasm_step")
-        \\pub fn wasm_step(seed: i32) -> i32 {
+        \\pub fn wasm_step(seed: i32): i32 {
         \\    if seed < 0 {
         \\        @panic("negative seed");
         \\    }
@@ -15342,7 +15361,7 @@ test "test_codegen_c_freestanding_wasm_and_sdkless_aarch64_msvc_obj" {
     const arm64_src =
         \\@export
         \\@link(name: "cx_arm64_add")
-        \\pub fn arm64_add(lhs_val: i32, rhs_val: i32) -> i32 {
+        \\pub fn arm64_add(lhs_val: i32, rhs_val: i32): i32 {
         \\    return lhs_val +% rhs_val;
         \\}
     ;
@@ -15402,9 +15421,9 @@ test "test_phase9_duplicate_link_name_main_emits_e0011" {
     const allocator = std.testing.allocator;
     const dup_main_src =
         \\@link(name: "main")
-        \\pub fn entry_one() -> i32 = 0;
+        \\pub fn entry_one(): i32 => 0;
         \\@link(name: "main")
-        \\pub fn entry_two() -> i32 = 1;
+        \\pub fn entry_two(): i32 => 1;
     ;
     var dup_bundle = try mir.lowerSourceToMir(
         allocator,
@@ -15453,11 +15472,11 @@ test "test_dr24_codegen_c_packed_cap_align_and_inline_modes" {
         \\    pub b: u32,
         \\}
         \\@inline(always)
-        \\pub fn force_inline_add(lhs_val: u32, rhs_val: u32) -> u32 {
+        \\pub fn force_inline_add(lhs_val: u32, rhs_val: u32): u32 {
         \\    return lhs_val + rhs_val;
         \\}
         \\@inline(never)
-        \\pub fn never_inline_probe(hdr1: PackedAligned64, hdr2: PackedCap2) -> u32 {
+        \\pub fn never_inline_probe(hdr1: PackedAligned64, hdr2: PackedCap2): u32 {
         \\    return force_inline_add(hdr1.b, hdr2.b);
         \\}
     ;

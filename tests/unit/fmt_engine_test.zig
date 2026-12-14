@@ -159,35 +159,34 @@ test "test_fmt_doc_renderer_line_suffix_flushing_and_zero_blank_line_whitespace"
 test "test_fmt_top_level_item_spacing_use_sorting_and_comment_preserving_use_trees" {
     // [1] Consecutive `use` items and single-line `const` items group tightly; functions/types have 1 blank line:
     const spacing_src =
-        "use cx.io.{Write, self, Read, BufReader as Br};\n" ++
-        "use cx.mem;\n" ++
+        "use cx/io as io.{Write, Read, BufReader as Br};\n" ++
+        "use cx/mem;\n" ++
         "const MIN_PORT: u16 = 80;\n" ++
         "const MAX_PORT: u16 = 8080;\n" ++
         "pub struct Endpoint {\n" ++
         "    pub port: u16,\n" ++
         "}\n" ++
-        "pub fn default_endpoint() -> Endpoint {\n" ++
+        "pub fn default_endpoint(): Endpoint {\n" ++
         "    return Endpoint { port: MIN_PORT };\n" ++
         "}\n";
 
     const spacing_expected =
-        "use cx.io.{self, BufReader as Br, Read, Write};\n" ++
-        "use cx.mem;\n\n" ++
+        "use cx/io as io.{BufReader as Br, Read, Write};\n" ++
+        "use cx/mem;\n\n" ++
         "const MIN_PORT: u16 = 80;\n" ++
         "const MAX_PORT: u16 = 8080;\n\n" ++
         "pub struct Endpoint {\n" ++
         "    pub port: u16,\n" ++
         "}\n\n" ++
-        "pub fn default_endpoint() -> Endpoint {\n" ++
+        "pub fn default_endpoint(): Endpoint {\n" ++
         "    return Endpoint { port: MIN_PORT };\n" ++
         "}\n";
     try expectCanonicalFormat(spacing_src, spacing_expected, .{});
 
-    // [2] Braced `use` tree with trailing comma forces vertical break and sorts `self` first:
-    const broken_use_src = "use cx.col.{HashSet, BTreeMap, self, Vec,};\n";
+    // [2] Braced `use` tree with trailing comma forces vertical break and sorts specifiers in ASCII order:
+    const broken_use_src = "use cx/col as col.{HashSet, BTreeMap, Vec,};\n";
     const broken_use_expected =
-        "use cx.col.{\n" ++
-        "    self,\n" ++
+        "use cx/col as col.{\n" ++
         "    BTreeMap,\n" ++
         "    HashSet,\n" ++
         "    Vec,\n" ++
@@ -196,7 +195,7 @@ test "test_fmt_top_level_item_spacing_use_sorting_and_comment_preserving_use_tre
 
     // [3] Braced `use` tree with attached comments preserves comments without losing trivia:
     const commented_use_src =
-        "use cx.io.{\n" ++
+        "use cx/io.{\n" ++
         "    Write,  // keep write comment\n" ++
         "    Read,\n" ++
         "};\n";
@@ -239,13 +238,11 @@ test "test_fmt_steerable_lists_and_columnar_grid_literal_arrays" {
 
 // ----------- Chains, Control Flow, Types & Patterns -----------
 
-test "test_fmt_pipe_chains_method_chains_control_flow_parens_and_semicolons" {
+test "test_fmt_method_chains_control_flow_parens_and_semicolons" {
     const src =
-        "fn pipeline(raw_input: i32, items: &[i32]) -> i32 {\n" ++
+        "fn pipeline(raw_input: i32, items: &[i32]): i32 {\n" ++
         "    ;\n" ++
-        "    let cleaned = raw_input\n" ++
-        "        |> validate_bounds()\n" ++
-        "        |> normalize_scale();\n" ++
+        "    let cleaned = normalize_scale(validate_bounds(raw_input));\n" ++
         "    let total = items\n" ++
         "        .iter()\n" ++
         "        .filter_positive()\n" ++
@@ -271,10 +268,8 @@ test "test_fmt_pipe_chains_method_chains_control_flow_parens_and_semicolons" {
         "}\n";
 
     const expected =
-        "fn pipeline(raw_input: i32, items: &[i32]) -> i32 {\n" ++
-        "    let cleaned = raw_input\n" ++
-        "        |> validate_bounds()\n" ++
-        "        |> normalize_scale();\n" ++
+        "fn pipeline(raw_input: i32, items: &[i32]): i32 {\n" ++
+        "    let cleaned = normalize_scale(validate_bounds(raw_input));\n" ++
         "    let total = items\n" ++
         "        .iter()\n" ++
         "        .filter_positive()\n" ++
@@ -304,18 +299,18 @@ test "test_fmt_pipe_chains_method_chains_control_flow_parens_and_semicolons" {
 test "test_fmt_advanced_declarations_function_types_unary_ops_and_patterns" {
     const src =
         "unsafe impl Sync for SharedBuffer {}\n\n" ++
-        "pub comptime fn compute_table_len(base: usize) -> usize {\n" ++
+        "pub comptime fn compute_table_len(base: usize): usize {\n" ++
         "    return base * 2;\n" ++
         "}\n\n" ++
-        "type UnsafeHandler = unsafe fn(code: i32, flags: u32) -> i32;\n" ++
-        "type AsyncWorker = async fn(task_id: u64) -> u32!IoError;\n\n" ++
+        "type UnsafeHandler = unsafe fn(code: i32, flags: u32): i32;\n" ++
+        "type AsyncWorker = async fn(task_id: u64): u32!IoError;\n\n" ++
         "impl Matrix {\n" ++
-        "    pub subscript(row_idx: usize, col_idx: usize) -> &[f64] {\n" ++
+        "    pub subscript(row_idx: usize, col_idx: usize): &[f64] {\n" ++
         "        let {\n" ++
         "            yield self.rows;\n" ++
         "        }\n" ++
         "    }\n\n" ++
-        "    pub subscript(idx: usize) -> f64 {\n" ++
+        "    pub subscript(idx: usize): f64 {\n" ++
         "        let {\n" ++
         "            yield 0.0;\n" ++
         "        }\n" ++
@@ -324,10 +319,11 @@ test "test_fmt_advanced_declarations_function_types_unary_ops_and_patterns" {
         "        }\n" ++
         "    }\n" ++
         "}\n\n" ++
-        "pub fn inspect_pattern(pt: Point, role: Role, flag: bool) -> i32 {\n" ++
+        "pub fn inspect_pattern(pt: Point, role: Role, flag: bool): i32 {\n" ++
         "    let inv_flag = not flag;\n" ++
         "    let neg_x = -pt.x;\n" ++
         "    let double_neg = - -neg_x;\n" ++
+        "    _ = inv_flag;\n" ++
         "    match pt {\n" ++
         "        Point { x, y, .. } => x + y,\n" ++
         "    }\n" ++
@@ -341,14 +337,14 @@ test "test_fmt_advanced_declarations_function_types_unary_ops_and_patterns" {
     try expectCanonicalFormat(src, src, .{});
 
     const dr21_fmt_src =
-        "pub fn is_empty_slice(buf: &[u8]) -> bool = buf.len() == 0;\n\n" ++
-        "pub fn scan_tail(frame: &[u8], hdr_len: usize, scratch: &mut Arena) -> u8 {\n" ++
+        "pub fn is_empty_slice(buf: &[u8]): bool => buf.len() == 0;\n\n" ++
+        "pub fn scan_tail(frame: &[u8], hdr_len: usize, scratch: &mut Arena): u8 {\n" ++
         "    if (rem := frame.len()) >= 4 {\n" ++
         "        let head = frame[..$-4];\n" ++
         "        let dyn_tail = frame[..$ - hdr_len];\n" ++
-        "        let found: u8 = search: for byte_val, idx in head {\n" ++
+        "        let found: u8 = ^search for byte_val, idx in head {\n" ++
         "            if idx > 0 and byte_val != dyn_tail[0] {\n" ++
-        "                break :search byte_val;\n" ++
+        "                break ^search byte_val;\n" ++
         "            }\n" ++
         "        } orelse return 0;\n" ++
         "        with context.allocator = &mut scratch {\n" ++
@@ -414,7 +410,7 @@ test "test_fmt_fix_mode_casing_helpers_role_isolation_and_missing_semicolons" {
         "    idle_state,\n" ++
         "    active_state(u32),\n" ++
         "}\n\n" ++
-        "pub fn SendPacket(packet: packet) -> u32 {\n" ++
+        "pub fn SendPacket(packet: packet): u32 {\n" ++
         "    let TotalWait = packet.PayloadLen + default_timeout\n" ++
         "    return TotalWait\n" ++
         "}\n";
@@ -428,7 +424,7 @@ test "test_fmt_fix_mode_casing_helpers_role_isolation_and_missing_semicolons" {
         "    IdleState,\n" ++
         "    ActiveState(u32),\n" ++
         "}\n\n" ++
-        "pub fn send_packet(packet: Packet) -> u32 {\n" ++
+        "pub fn send_packet(packet: Packet): u32 {\n" ++
         "    let total_wait = packet.payload_len + DEFAULT_TIMEOUT;\n" ++
         "    return total_wait;\n" ++
         "}\n";
@@ -513,7 +509,7 @@ test "test_fmt_cli_router_check_fix_and_error_handling" {
     // `corex fmt --fix` rewrites a file with non-standard casing & missing `;` and returns exit code `0`:
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = tmp_path,
-        .data = "const bad_const: i32 = 10\nfn BadFn( ) -> i32 { return bad_const }\n",
+        .data = "const bad_const: i32 = 10\nfn BadFn( ): i32 { return bad_const }\n",
     });
     out_writer = std.Io.Writer.fixed(&out_buf);
     err_writer = std.Io.Writer.fixed(&err_buf);
@@ -569,7 +565,7 @@ test "test_fmt_cli_router_check_fix_and_error_handling" {
 test "test_fmt_struct_payload_variant_cond_parens_and_columnar_grid_idempotency" {
     // [1] Preserve mandatory parens around brace-carrying `.variant_pat` and `.contextual_variant_expr`:
     const variant_brace_cond_src =
-        "fn handle_event(ev: Event) -> i32 {\n" ++
+        "fn handle_event(ev: Event): i32 {\n" ++
         "    if ev is (.Click { x }) {\n" ++
         "        return x;\n" ++
         "    }\n" ++
@@ -630,12 +626,12 @@ test "test_fmt_struct_payload_variant_cond_parens_and_columnar_grid_idempotency"
     try std.testing.expectEqualStrings(grid_pass1.formatted_text, grid_pass2.formatted_text);
 
     // [3] Expression-bodied functions with trailing comments and `.invalid_token` handling:
-    const expr_body_comment_src = "fn answer() -> i32 = 42;  // trailing answer comment\n";
+    const expr_body_comment_src = "fn answer(): i32 => 42;  // trailing answer comment\n";
     try expectCanonicalFormat(expr_body_comment_src, expr_body_comment_src, .{});
 
     var invalid_tok_res = try fmt_engine.formatSourceWithOptions(
         std.testing.allocator,
-        "fn broken() -> i32 = @;\n",
+        "fn broken(): i32 => @;\n",
         FileId.fromInt(0),
         .{},
     );
@@ -657,7 +653,7 @@ test "test_fmt_preserves_comments_across_slot14_coalesced_trivia" {
         "\n" ++
         "/| Triggers an immediate hardware trap without losing slot-14 coalesced comments.\n" ++
         "@cold\n" ++
-        "pub fn trap() -> never {\n" ++
+        "pub fn trap(): never {\n" ++
         "    @trap();\n" ++
         "}\n";
     const expected_canonical_src =
@@ -671,7 +667,7 @@ test "test_fmt_preserves_comments_across_slot14_coalesced_trivia" {
         "// ------------------------------------- PUBLIC API --------------------------------------\n" ++
         "/| Triggers an immediate hardware trap without losing slot-14 coalesced comments.\n" ++
         "@cold\n" ++
-        "pub fn trap() -> never {\n" ++
+        "pub fn trap(): never {\n" ++
         "    @trap();\n" ++
         "}\n";
     try expectCanonicalFormat(coalesced_header_src, expected_canonical_src, .{});
@@ -679,7 +675,7 @@ test "test_fmt_preserves_comments_across_slot14_coalesced_trivia" {
 
 test "test_fmt_dr22_type_canonicalization_multiline_strings_and_attributes" {
     const uncanonical_src =
-        "pub(pkg) extern \"c\" fn printf(fmt: *u8, ...) -> i32;\n\n" ++
+        "pub(pkg) extern \"c\" fn printf(fmt: *u8, ...): i32;\n\n" ++
         "@no_panic\n" ++
         "@cfg(os == \"windows\")\n" ++
         "@inline\n" ++
@@ -690,7 +686,7 @@ test "test_fmt_dr22_type_canonicalization_multiline_strings_and_attributes" {
         "    /,\n" ++
         "    *,\n" ++
         "    out_slot: &out u64,\n" ++
-        ") -> unit {\n" ++
+        "): unit {\n" ++
         "    let count = 42u64;\n" ++
         "    let ratio = 0.5f32;\n" ++
         "    let raw_p = &raw mut out_slot;\n" ++
@@ -701,8 +697,8 @@ test "test_fmt_dr22_type_canonicalization_multiline_strings_and_attributes" {
         "    line two\n" ++
         "  \";\n" ++
         "    _ = (opt_val, res_val, updated, msg);\n" ++
-        "    fsm: match state {\n" ++
-        "        0 => continue :fsm 1,\n" ++
+        "    ^fsm match state {\n" ++
+        "        0 => continue ^fsm 1,\n" ++
         "        _ => {},\n" ++
         "    }\n" ++
         "}\n";
@@ -710,7 +706,7 @@ test "test_fmt_dr22_type_canonicalization_multiline_strings_and_attributes" {
     var pass1 = try fmt_engine.formatSource(std.testing.allocator, uncanonical_src, FileId.fromInt(0));
     defer pass1.deinit(std.testing.allocator);
     try std.testing.expect(!pass1.has_syntax_errors);
-    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "pub(pkg) extern \"C\" fn printf(fmt: *u8, ...) -> i32;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "pub(pkg) extern \"C\" fn printf(fmt: *u8, ...): i32;") != null);
     try std.testing.expect(
         std.mem.indexOf(u8, pass1.formatted_text, "@cfg(os == \"windows\") @inline @no_alloc @no_panic\npub(super) fn normalize(") != null,
     );
@@ -731,7 +727,7 @@ test "test_fmt_dr22_type_canonicalization_multiline_strings_and_attributes" {
     // `@constructor` and `@builder_item` functions preserve `PascalCase` with zero `W0201` warnings (`SE-22`):
     const pascal_exempt_src =
         "@constructor\n" ++
-        "pub fn Button(label: str) -> i32 {\n" ++
+        "pub fn Button(label: str): i32 {\n" ++
         "    _ = label;\n" ++
         "    return 1;\n" ++
         "}\n\n" ++
@@ -776,7 +772,7 @@ test "test_fmt_dr23_doc_spacing_fenced_blocks_and_fix_healing" {
         "/|     \";\n" ++
         "/| _ = raw;\n" ++
         "/| ```\n" ++
-        "pub fn documented_api(seed: u32) -> u32 {\n" ++
+        "pub fn documented_api(seed: u32): u32 {\n" ++
         "    _ = seed;\n" ++
         "    return 42_u32;\n" ++
         "}\n";
@@ -794,7 +790,7 @@ test "test_fmt_dr23_doc_spacing_fenced_blocks_and_fix_healing" {
         "/|     \";\n" ++
         "/| _ = raw;\n" ++
         "/| ```\n" ++
-        "pub fn documented_api(seed: u32) -> u32 {\n" ++
+        "pub fn documented_api(seed: u32): u32 {\n" ++
         "    _ = seed;\n" ++
         "    return 42_u32;\n" ++
         "}\n";
@@ -811,7 +807,7 @@ test "test_fmt_dr23_doc_spacing_fenced_blocks_and_fix_healing" {
         "    pub count: u32,\n" ++
         "}\n\n" ++
         "/| Detached doc comment healed by removing blank line.\n\n" ++
-        "pub fn reset_counter(val: u32) -> u32 {\n" ++
+        "pub fn reset_counter(val: u32): u32 {\n" ++
         "    let _ = val;\n" ++
         "    return 0_u32;\n" ++
         "}\n";
@@ -867,7 +863,7 @@ test "test_fmt_dr24_horizontal_attr_packing_repr_link_inline_if_and_fmt_holes" {
         "@link(section: \".text.hot\", name: \"cx_classify_tier\")\n" ++
         "@cfg(target_os: \"linux\")\n" ++
         "@allow(W0202)\n" ++
-        "pub fn classify(byte_len: u32, flags: u16, healthy: bool) -> str {\n" ++
+        "pub fn classify(byte_len: u32, flags: u16, healthy: bool): str {\n" ++
         "    let tier = if byte_len == 0_u32 => 0_u16 else if (flags & 1_u16) != 0_u16 => 2_u16 else 1_u16;\n" ++
         "    return f\"st={if healthy =>  \"UP\"  else  \"DOWN\"} tier={ tier = :#06x}\";\n" ++
         "}\n";
@@ -914,7 +910,7 @@ test "test_fmt_dr24_horizontal_attr_packing_repr_link_inline_if_and_fmt_holes" {
 test "test_fmt_multiline_string_spaces_only_blank_lines_dedent_and_line_budget_guard" {
     // [1] Over-indented multiline string (`12`-space closing `"`) with a `2`-space blank middle line dedents to `+4` (`col 8`) with `""`:
     const overindented_multiline_src =
-        "pub fn build_banner() -> str {\n" ++
+        "pub fn build_banner(): str {\n" ++
         "            let banner = \"\n" ++
         "            header line\n" ++
         "  \n" ++
@@ -925,7 +921,7 @@ test "test_fmt_multiline_string_spaces_only_blank_lines_dedent_and_line_budget_g
         "}\n";
 
     const expected_multiline_src =
-        "pub fn build_banner() -> str {\n" ++
+        "pub fn build_banner(): str {\n" ++
         "    let banner = \"\n" ++
         "        header line\n" ++
         "\n" ++
@@ -939,7 +935,7 @@ test "test_fmt_multiline_string_spaces_only_blank_lines_dedent_and_line_budget_g
 
     // [2] `fitsInlineFatArrowIfLineBudget` rejects `> 100`-col inline arms (`4 + 11 + 86 == 101`) while allowing `<= 100`:
     const long_if_src =
-        "pub fn calc(flag: bool) -> i32 {\n" ++
+        "pub fn calc(flag: bool): i32 {\n" ++
         "    if flag {\n" ++
         "        compute_weighted_metric_value(alpha_factor, beta_factor, gamma_factor, delta_weight_0)\n" ++
         "    } else {\n" ++
@@ -973,25 +969,24 @@ test "test_fmt_multiline_string_spaces_only_blank_lines_dedent_and_line_budget_g
     ));
 }
 
-test "test_fmt_root_two_blank_lines_compact_doc_groups_and_three_tier_use_sorting" {
-    // [1] Module-root `/#` header stays pinned at top while `use` items sort into 3 tiers (`core`/`cx`, external/`"…"`,
-    // and `pkg`/`super`/`self`/local `mod`) with 1 blank line between tiers and 0 within tiers:
+test "test_fmt_root_two_blank_lines_compact_doc_groups_and_four_tier_use_sorting" {
+    // [1] Module-root `/#` header and `@cfg(expr);` stay pinned at top while `use` items sort into 4 tiers
+    // (`core`/`cx`, external/`"…"`, `pkg/…`, and `../` & `./`) with 1 blank line between tiers and 0 within tiers:
     const raw_src =
         "/# Blank-Line & Import-Sorting Showcase\n" ++
         "/#\n" ++
-        "/# Verifies 3-tier `use` auto-grouping, `0..=2` compact `const`/`type` groups, and `{ … }` clamping.\n" ++
+        "/# Verifies 4-tier `use` auto-grouping, `0..=2` compact `const`/`type` groups, and `{ … }` clamping.\n" ++
         "\n" ++
-        "pub mod wire;\n" ++
-        "pub mod codec;\n" ++
+        "@cfg(target.os != \"plan9\");\n" ++
         "\n\n\n\n" ++
-        "use pkg.config.Settings;\n" ++
+        "use ./wire.Frame;\n" ++
+        "use pkg/config.Settings;\n" ++
         "use serde_json.{Value, Deserializer};\n" ++
-        "use cx.str.String;\n" ++
-        "use wire.Frame;\n" ++
-        "use core.mem;\n" ++
+        "use cx/str.String;\n" ++
+        "use core/mem;\n" ++
         "use \"https://pkg.corex.dev/lz4@1.0\" as lz4;\n" ++
-        "use super.shared;\n" ++
-        "use cx.col.{Vec, Map};\n" ++
+        "use ../shared;\n" ++
+        "use cx/col.{Vec, Map};\n" ++
         "\n\n\n" ++
         "/| Minimum frame size.\n" ++
         "pub const MIN_FRAME: usize = 16;\n" ++
@@ -1007,7 +1002,7 @@ test "test_fmt_root_two_blank_lines_compact_doc_groups_and_three_tier_use_sortin
         "    pub len: u32,\n" ++
         "}\n" ++
         "\n\n" ++
-        "pub fn compute_limit(pkt: &Packet) -> usize {\n" ++
+        "pub fn compute_limit(pkt: &Packet): usize {\n" ++
         "    let base = pkt.len as usize;\n" ++
         "\n\n\n" ++
         "    return base + MIN_FRAME;\n" ++
@@ -1016,21 +1011,21 @@ test "test_fmt_root_two_blank_lines_compact_doc_groups_and_three_tier_use_sortin
     const expected_src =
         "/# Blank-Line & Import-Sorting Showcase\n" ++
         "/#\n" ++
-        "/# Verifies 3-tier `use` auto-grouping, `0..=2` compact `const`/`type` groups, and `{ … }` clamping.\n" ++
+        "/# Verifies 4-tier `use` auto-grouping, `0..=2` compact `const`/`type` groups, and `{ … }` clamping.\n" ++
         "\n" ++
-        "pub mod wire;\n" ++
-        "pub mod codec;\n" ++
-        "\n\n" ++
-        "use core.mem;\n" ++
-        "use cx.col.{Map, Vec};\n" ++
-        "use cx.str.String;\n" ++
+        "@cfg(target.os != \"plan9\");\n" ++
+        "\n" ++
+        "use core/mem;\n" ++
+        "use cx/col.{Map, Vec};\n" ++
+        "use cx/str.String;\n" ++
         "\n" ++
         "use \"https://pkg.corex.dev/lz4@1.0\" as lz4;\n" ++
         "use serde_json.{Deserializer, Value};\n" ++
         "\n" ++
-        "use pkg.config.Settings;\n" ++
-        "use super.shared;\n" ++
-        "use wire.Frame;\n" ++
+        "use pkg/config.Settings;\n" ++
+        "\n" ++
+        "use ../shared;\n" ++
+        "use ./wire.Frame;\n" ++
         "\n\n" ++
         "/| Minimum frame size.\n" ++
         "pub const MIN_FRAME: usize = 16;\n" ++
@@ -1046,7 +1041,7 @@ test "test_fmt_root_two_blank_lines_compact_doc_groups_and_three_tier_use_sortin
         "    pub len: u32,\n" ++
         "}\n" ++
         "\n\n" ++
-        "pub fn compute_limit(pkt: &Packet) -> usize {\n" ++
+        "pub fn compute_limit(pkt: &Packet): usize {\n" ++
         "    let base = pkt.len as usize;\n" ++
         "\n" ++
         "    return base + MIN_FRAME;\n" ++
@@ -1054,14 +1049,14 @@ test "test_fmt_root_two_blank_lines_compact_doc_groups_and_three_tier_use_sortin
 
     try expectCanonicalFormat(raw_src, expected_src, .{});
 
-    // [2] Verify `/#` module docstring at `TokenIndex(0)` stays at the top when `items[0]` sorts into Tier 2:
+    // [2] Verify `/#` module docstring at `TokenIndex(0)` stays at the top when `items[0]` sorts into Tier 3:
     const tok0_src =
         "/# Top Header Before Direct Use\n" ++
-        "use pkg.zeta;\n" ++
-        "use core.alpha;\n";
+        "use pkg/zeta;\n" ++
+        "use core/alpha;\n";
     const tok0_expected =
         "/# Top Header Before Direct Use\n\n" ++
-        "use core.alpha;\n\n" ++
-        "use pkg.zeta;\n";
+        "use core/alpha;\n\n" ++
+        "use pkg/zeta;\n";
     try expectCanonicalFormat(tok0_src, tok0_expected, .{});
 }

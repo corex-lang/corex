@@ -184,349 +184,411 @@ pub const DiagnosticCode = enum(u16) {
     e0019_invalid_lint_rule_or_glob = 18,
     /// Out-of-range `[lint.settings]` or `[lsp]` configuration value (`E0020`).
     e0020_tool_setting_out_of_range = 19,
+    /// Invalid `.cx` module filename, retired `mod.cx`/`index.cx` layout, or missing module file (`E0023`).
+    e0023_invalid_or_missing_module_file = 20,
+    /// Relative `../` import escapes `src/` package root or forms a cyclic `pub use` re-export chain (`E0024`).
+    e0024_module_root_escape_or_reexport_cycle = 21,
+    /// Import violates `**/internal/**` directory jailing or `[package].exports` visibility (`E0025`).
+    e0025_private_or_jailed_module_import = 22,
 
     // E01xx; Lexical Scanning, UTF-8 & Literal Rules:
     /// Invalid UTF-8 byte sequence in source file (`E0101`).
-    e0101_invalid_utf8_sequence = 20,
+    e0101_invalid_utf8_sequence = 23,
     /// Unterminated string or character literal (`E0102`).
-    e0102_unterminated_string_literal = 21,
+    e0102_unterminated_string_literal = 24,
     /// Malformed numeric literal or invalid digit separator (`E0103`).
-    e0103_invalid_numeric_literal = 22,
+    e0103_invalid_numeric_literal = 25,
     /// File token count exceeds `MAX_TOKENS_PER_FILE` (`E0104`).
-    e0104_token_limit_exceeded = 23,
+    e0104_token_limit_exceeded = 26,
     /// Retired `::` path separator (`E0112`).
-    e0112_retired_path_separator = 24,
+    e0112_retired_path_separator = 27,
     /// Retired `&&` logical AND operator (`E0113`).
-    e0113_retired_logical_and = 25,
+    e0113_retired_logical_and = 28,
     /// Unmatched `}` or invalid brace escape in interpolated `f"…"` string (`E0114`).
-    e0114_invalid_brace_escape = 26,
+    e0114_invalid_brace_escape = 29,
     /// Retired `"""` delimiter or non-whitespace before closing `"` on multiline string (`E0115`).
-    e0115_multiline_string_opening = 27,
+    e0115_multiline_string_opening = 30,
     /// Under-indented multiline string content line or forbidden hard `\t` tab (`E0116`).
-    e0116_multiline_string_indent = 28,
+    e0116_multiline_string_indent = 31,
     /// Non-ASCII byte (`> 0x7F`) in `b'…'` or `b"…"` byte literal (`E0117`).
-    e0117_non_ascii_byte_literal = 29,
+    e0117_non_ascii_byte_literal = 32,
     /// Retired block comment (`/* … */`) or 3-character doc prefix (`//!`, `///`) (`E0118`).
-    e0118_block_doc_comment_forbidden = 30,
+    e0118_block_doc_comment_forbidden = 33,
 
     // E02xx; Syntax Parsing, Recovery & Casing:
     /// Unexpected token in grammar production (`E0201`).
-    e0201_unexpected_token = 31,
+    e0201_unexpected_token = 34,
     /// Unclosed block, group, or generic delimiter (`E0202`).
-    e0202_unclosed_delimiter = 32,
+    e0202_unclosed_delimiter = 35,
     /// Parser recursion depth exceeded `MAX_PARSE_DEPTH` (`E0203`).
-    e0203_parse_depth_exceeded = 33,
+    e0203_parse_depth_exceeded = 36,
     /// Invalid pattern binding inside a negated, disjunctive, or non-condition `is` test (`E0214`).
-    e0214_invalid_condition_binding = 34,
+    e0214_invalid_condition_binding = 37,
     /// Condition `:=` binding outside a parenthesized positive `if`/`while` header (`E0215`).
-    e0215_invalid_walrus_position = 35,
+    e0215_invalid_walrus_position = 38,
     /// Retired `if let` or `while let` conditional destructuring syntax (`E0216`).
-    e0216_retired_if_while_let = 36,
+    e0216_retired_if_while_let = 39,
     /// Direct `core` kernel import or path outside `--internal-core` (`E0218`).
-    e0218_direct_core_import_forbidden = 37,
+    e0218_direct_core_import_forbidden = 40,
     /// Retired infix `||` logical OR operator (`E0219`).
-    e0219_retired_logical_or = 38,
+    e0219_retired_logical_or = 41,
     /// Retired prefix `!` negation operator (`E0220`).
-    e0220_retired_bang_prefix = 39,
+    e0220_retired_bang_prefix = 42,
     /// Retired local mutability or parameter mode spelling (`E0221`).
-    e0221_retired_mutability_or_param_mode = 40,
+    e0221_retired_mutability_or_param_mode = 43,
     /// Non-associative chained `A!B!C` result type (`E0222`).
-    e0222_chained_result_type = 41,
+    e0222_chained_result_type = 44,
     /// Retired `=` key-value separator inside `@attribute(…)` (`E0223`).
-    e0223_retired_attribute_eq = 42,
+    e0223_retired_attribute_eq = 45,
     /// Retired `;` member separator in `struct`, `union`, `enum`, or `bit_field` (`E0224`).
-    e0224_retired_semicolon_member_sep = 43,
+    e0224_retired_semicolon_member_sep = 46,
     /// Retired `@noalloc` attribute spelling (`E0225`).
-    e0225_retired_noalloc_attribute = 44,
+    e0225_retired_noalloc_attribute = 47,
     /// Retired `*const T` raw pointer syntax (`E0226`).
-    e0226_retired_const_raw_ptr = 45,
+    e0226_retired_const_raw_ptr = 48,
     /// Retired prefix `*ptr` dereference syntax (`E0227`).
-    e0227_retired_prefix_deref = 46,
+    e0227_retired_prefix_deref = 49,
     /// Invalid `/` positional-only or `*` keyword-only parameter zone separator (`E0228`).
-    e0228_invalid_param_zone_separator = 47,
+    e0228_invalid_param_zone_separator = 50,
     /// Misplaced `/#` module docstring outside top-of-file header (`E0229`).
-    e0229_misplaced_module_doc_comment = 48,
+    e0229_misplaced_module_doc_comment = 51,
     /// Unattached `/|` outer docstring not preceding a documentable declaration (`E0230`).
-    e0230_unattached_doc_comment = 49,
+    e0230_unattached_doc_comment = 52,
     /// Redundant visibility modifier on `impl` block (`E0231`).
-    e0231_visibility_on_impl_block = 50,
+    e0231_visibility_on_impl_block = 53,
     /// Inline `fn` or `subscript` inside `struct`, `union`, `bit_field`, or `enum` body (`E0232`).
-    e0232_inline_method_in_type_decl = 51,
+    e0232_inline_method_in_type_decl = 54,
     /// Invalid single-token `elif`, `elsif`, or `elseif` conditional keyword (`E0233`).
-    e0233_invalid_elif_keyword = 52,
+    e0233_invalid_elif_keyword = 55,
     /// Retired non-binding `let _ = …;` or `var _ = …;` wildcard declaration (`E0234`).
-    e0234_non_binding_wildcard_let_var = 53,
+    e0234_non_binding_wildcard_let_var = 56,
     /// Destructuring assignment where every target leaf is `_` or `..` (`E0235`).
-    e0235_all_wildcard_destructuring_assign = 54,
+    e0235_all_wildcard_destructuring_assign = 57,
     /// Missing `:` separator before type annotation (`E0236`).
-    e0236_missing_colon_before_type = 55,
+    e0236_missing_colon_before_type = 58,
     /// Inline `if cond => expr` missing mandatory `else expr` branch (`E0237`).
-    e0237_inline_if_missing_else = 56,
+    e0237_inline_if_missing_else = 59,
     /// Mixed `=>` and `{ … }` block branches in `if` expression (`E0238`).
-    e0238_mixed_if_arrow_and_block = 57,
+    e0238_mixed_if_arrow_and_block = 60,
     /// Retired standalone layout/linkage attribute or `@[…]`/`@(…)` wrapper (`E0239`).
-    e0239_retired_layout_or_link_attribute = 58,
+    e0239_retired_layout_or_link_attribute = 61,
     /// Invalid, empty, category-wide, or non-suppressible lint rule selector (`E0240`).
-    e0240_invalid_suppression_selector = 59,
+    e0240_invalid_suppression_selector = 62,
+    /// Retired `= expr;` single-expression function or method body (`E0241`).
+    e0241_retired_eq_fn_body = 63,
+    /// Braced `{ … }` block immediately following `=>` on a function or closure (`E0242`).
+    e0242_arrow_fn_with_block = 64,
+    /// Trailing `(args)` call or `[idx]` index attached to a statement-terminated braced control block (`E0243`).
+    e0243_braced_stmt_trailing_call_or_index = 65,
+    /// Retired `->` thin-arrow return-type syntax on declaration, callable type, or closure (`E0244`).
+    e0244_retired_arrow_return_type = 66,
+    /// Missing or redundant `=>` body delimiter on a closure expression (`E0245`).
+    e0245_malformed_closure_body_delimiter = 67,
+    /// Postfix `?` or `!ErrorType` applied directly to an unparenthesized callable type (`E0246`).
+    e0246_unparenthesized_postfix_callable_type = 68,
+    /// Retired `mod foo;` or `mod foo { … }` module declaration (`E0250`).
+    e0250_retired_mod_declaration = 69,
+    /// Forbidden wildcard `*` glob in `use` import (`E0251`).
+    e0251_glob_import_forbidden = 70,
+    /// Invalid non-header `use` placement, bare URL/keyword import, or mismatched alias casing (`E0252`).
+    e0252_invalid_use_placement_or_alias = 71,
+    /// Retired `{self, …}` specifier inside `use` symbol tree (`E0253`).
+    e0253_retired_use_tree_self_item = 72,
+    /// Retired `super.` prefix, missing `/` after `.`/`..`, or multi-dot module path in `use` (`E0254`).
+    e0254_retired_dot_or_super_module_path = 73,
+    /// Retired `#soa` token, misordered `@soa` modifier, or retired `bit_field` `| width` suffix (`E0257`).
+    e0257_retired_soa_syntax = 74,
+    /// Retired colon control-flow label (`label:` / `:label`), spaced `^ label`, or labeled `{ … }` block (`E0260`).
+    e0260_invalid_or_retired_control_label = 75,
+    /// Retired `ident @ subpat` or `sub @ ..` pattern binding (`E0261`).
+    e0261_retired_at_pattern_binding = 76,
+    /// Retired `Pat if cond =>` match arm guard (`E0262`).
+    e0262_retired_if_match_guard = 77,
+    /// Retired `let Pat = expr else { … };` diverging statement (`E0263`).
+    e0263_retired_let_else_stmt = 78,
+    /// Retired `|>` pipeline operator (`E0264`).
+    e0264_retired_pipeline_operator = 79,
 
     // E03xx; MIR SAST Memory, Ownership, Capabilities & Exclusivity:
     /// Use of deallocated or freed value (`E0301`).
-    e0301_use_after_free = 60,
+    e0301_use_after_free = 80,
     /// Use of moved value after ownership transfer (`E0302`).
-    e0302_use_after_move = 61,
+    e0302_use_after_move = 81,
     /// Read of possibly uninitialized memory or binding (`E0303`).
-    e0303_uninitialized_memory_read = 62,
+    e0303_uninitialized_memory_read = 82,
     /// Unconsumed `@linear` resource or memory leak (`E0304`).
-    e0304_resource_or_memory_leak = 63,
+    e0304_resource_or_memory_leak = 83,
     /// Mutable aliasing or MVS loan exclusivity violation (`E0305`).
-    e0305_exclusivity_violation = 64,
+    e0305_exclusivity_violation = 84,
     /// Value escapes lexical arena or stack region (`E0306`).
-    e0306_region_escape_violation = 65,
+    e0306_region_escape_violation = 85,
     /// Compile-time proven out-of-bounds buffer access (`E0307`).
-    e0307_static_buffer_overflow = 66,
+    e0307_static_buffer_overflow = 86,
     /// Non-NUL-terminated `str` or slice passed to `@null_terminated` C FFI parameter (`E0308`).
-    e0308_unterminated_cstr_ffi = 67,
+    e0308_unterminated_cstr_ffi = 87,
     /// Concurrent mutable aliasing, `@thread_local` capture, or borrow escape across `TaskGroup`/`async` (`E0309`).
-    e0309_concurrent_exclusivity_or_escape = 68,
+    e0309_concurrent_exclusivity_or_escape = 88,
     /// `@owned_by_caller @free_with(fn)` FFI pointer released with mismatched deallocator (`E0310`).
-    e0310_mismatched_ffi_deallocator = 69,
+    e0310_mismatched_ffi_deallocator = 89,
     /// Unchecked dereference or `@non_null` use of `@may_be_null` FFI pointer (`E0311`).
-    e0311_unchecked_nullable_ffi_ptr = 70,
+    e0311_unchecked_nullable_ffi_ptr = 90,
     /// Raw pointer and length passed to `@slice_len` / `@byte_len` FFI without proven capacity (`E0312`).
-    e0312_unproven_ffi_slice_len = 71,
+    e0312_unproven_ffi_slice_len = 91,
     /// Double free or duplicate `@linear` resource consumption (`E0313`).
-    e0313_double_free_or_close = 72,
+    e0313_double_free_or_close = 92,
     /// `FromBytes` / `IntoBytes` wire layout contract violation (`E0315`).
-    e0315_wire_layout_contract_violation = 73,
+    e0315_wire_layout_contract_violation = 93,
     /// Worst-case call stack exceeds `@max_stack` budget (`E0316`).
-    e0316_max_stack_budget_exceeded = 74,
+    e0316_max_stack_budget_exceeded = 94,
     /// Inline `async` state-machine frame subtree exceeds `16 KiB` cap or recurses unboxed (`E0317`).
-    e0317_async_inline_frame_exceeded = 75,
+    e0317_async_inline_frame_exceeded = 95,
     /// `@no_alloc` contract violated by heap allocation (`E0320`).
-    e0320_no_alloc_contract_violation = 76,
+    e0320_no_alloc_contract_violation = 96,
     /// `@no_panic` contract violated by residual trap path (`E0321`).
-    e0321_no_panic_contract_violation = 77,
+    e0321_no_panic_contract_violation = 97,
     /// `@no_block` contract violated by blocking operation (`E0322`).
-    e0322_no_block_contract_violation = 78,
+    e0322_no_block_contract_violation = 98,
     /// Trait `impl` method escalates signature contract (`E0323`).
-    e0323_trait_impl_effect_escalation = 79,
+    e0323_trait_impl_effect_escalation = 99,
     /// Package exceeds authorized capability policy (`E0324`).
-    e0324_package_capability_violation = 80,
+    e0324_package_capability_violation = 100,
     /// Forbidden capability in hermetic `comptime` context (`E0325`).
-    e0325_comptime_sandbox_violation = 81,
+    e0325_comptime_sandbox_violation = 101,
     /// `@embed_bytes` path escapes package sandbox root (`E0326`).
-    e0326_embed_path_escape = 82,
+    e0326_embed_path_escape = 102,
     /// Forbidden linker section or sandbox bypass attribute (`E0327`).
-    e0327_forbidden_sandbox_bypass_attribute = 83,
+    e0327_forbidden_sandbox_bypass_attribute = 103,
     /// Scratch arena rewind aliases caller output arena (`E0328`).
-    e0328_scratch_arena_ping_pong_conflict = 84,
+    e0328_scratch_arena_ping_pong_conflict = 104,
 
     // E04xx; Type System, Inference, Traits, Bounds & Error Semantics:
     /// Ambiguous overload call in explicit overload group (`E0400`).
-    e0400_ambiguous_overload = 85,
+    e0400_ambiguous_overload = 105,
     /// Mismatched types between expected and found expressions (`E0401`).
-    e0401_type_mismatch = 86,
+    e0401_type_mismatch = 106,
     /// Type does not satisfy constrained trait or type group bound (`E0402`).
-    e0402_unsatisfied_trait_bound = 87,
+    e0402_unsatisfied_trait_bound = 107,
     /// Unresolved identifier or symbol in scope (`E0403`).
-    e0403_unresolved_symbol = 88,
+    e0403_unresolved_symbol = 108,
     /// Conflicting concrete types for a Bind-Once Constrained Type Group (`E0404`).
-    e0404_bind_once_group_conflict = 89,
+    e0404_bind_once_group_conflict = 109,
     /// Distinct nominal type mixed with underlying representation without `as` or `~T` (`E0405`).
-    e0405_distinct_type_mixing = 90,
+    e0405_distinct_type_mixing = 110,
     /// Compile-time value or width violates range refinement or bit-field bounds (`E0406`).
-    e0406_range_refinement_violation = 91,
+    e0406_range_refinement_violation = 111,
     /// Contextual `.Variant` syntax cannot be resolved against expected type (`E0407`).
-    e0407_invalid_contextual_variant = 92,
+    e0407_invalid_contextual_variant = 112,
     /// Duplicate symbol definition in the same namespace and lexical scope (`E0408`).
-    e0408_duplicate_definition = 93,
+    e0408_duplicate_definition = 113,
     /// Access to a private item, field, or method outside its defining module (`E0409`).
-    e0409_private_symbol_access = 94,
+    e0409_private_symbol_access = 114,
     /// Postfix `?` operator used outside a fallible `T!E` or `T?` function (`E0410`).
-    e0410_try_outside_fallible_fn = 95,
+    e0410_try_outside_fallible_fn = 115,
     /// Propagated error type cannot be converted via `FromError` or `@from` (`E0411`).
-    e0411_missing_from_error_conversion = 96,
+    e0411_missing_from_error_conversion = 116,
     /// `let … else` guard block does not unconditionally diverge (`never`) (`E0412`).
-    e0412_let_else_not_diverging = 97,
+    e0412_let_else_not_diverging = 117,
     /// Unhandled `T!E` or `@must_use` value in expression statement (`E0413`).
-    e0413_unhandled_must_use_or_result = 98,
+    e0413_unhandled_must_use_or_result = 118,
     /// Forbidden bare `_ = fallible()` discard of a `T!E` without `catch` or `.ok()` (`E0414`).
-    e0414_bare_wildcard_result_discard = 99,
+    e0414_bare_wildcard_result_discard = 119,
     /// Non-exhaustive pattern arms in `match` expression (`E0415`).
-    e0415_non_exhaustive_match = 100,
+    e0415_non_exhaustive_match = 120,
     /// `$` length sentinel used outside indexable `[…]` brackets (`E0416`).
-    e0416_invalid_dollar_length_expr = 101,
+    e0416_invalid_dollar_length_expr = 121,
     /// Irrefutable bare identifier pattern in an `is` test (`E0418`).
-    e0418_irrefutable_is_binding = 102,
+    e0418_irrefutable_is_binding = 122,
     /// Invalid named or default call arguments at a call site (`E0419`).
-    e0419_invalid_call_arguments = 103,
+    e0419_invalid_call_arguments = 123,
     /// Missing active `own` marker at call site on named non-`Copy` binding (`E0420`).
-    e0420_missing_call_site_own = 104,
+    e0420_missing_call_site_own = 124,
     /// Bare by-value parameter `x: T` where `T` is non-`Copy` (`E0421`).
-    e0421_non_copy_value_parameter = 105,
+    e0421_non_copy_value_parameter = 125,
     /// `&out T` parameter contract violation at call site or function exit (`E0422`).
-    e0422_out_param_contract_violation = 106,
+    e0422_out_param_contract_violation = 126,
     /// `bit_field` width mismatch or invalid backed-enum, `bit_field`, or `bool` `as` cast (`E0423`).
-    e0423_invalid_bitfield_or_enum_cast = 107,
+    e0423_invalid_bitfield_or_enum_cast = 127,
     /// Retired `.len` or `.ptr` field access on slice, array, or `str` (`E0424`).
-    e0424_retired_slice_field_access = 108,
+    e0424_retired_slice_field_access = 128,
     /// Invalid `opaque` value usage or direct `*opaque` dereference (`E0425`).
-    e0425_invalid_opaque_type_usage = 109,
+    e0425_invalid_opaque_type_usage = 129,
     /// Non-defaulted generic parameter follows a defaulted generic parameter (`E0426`).
-    e0426_non_trailing_generic_default = 110,
+    e0426_non_trailing_generic_default = 130,
     /// Invalid `@derive(From)` enum layout or Type Group on error side of `T!Group` (`E0427`).
-    e0427_invalid_error_composition = 111,
+    e0427_invalid_error_composition = 131,
     /// Named argument passed to a `/` positional-only parameter (`E0428`).
-    e0428_named_arg_for_positional_only = 112,
+    e0428_named_arg_for_positional_only = 132,
     /// Positional argument passed to a `*` keyword-only parameter (`E0429`).
-    e0429_positional_arg_for_keyword_only = 113,
+    e0429_positional_arg_for_keyword_only = 133,
     /// Non-defaulted parameter follows a defaulted parameter before `*` (`E0430`).
-    e0430_non_default_after_default_param = 114,
+    e0430_non_default_after_default_param = 134,
     /// Invalid `FormatSpec` syntax or incompatible specifier for interpolated type or `@secret` (`E0431`).
-    e0431_invalid_format_specifier = 115,
+    e0431_invalid_format_specifier = 135,
     /// Missing non-defaulted struct field initializer without `..` or `..base` (`E0432`).
-    e0432_missing_struct_field_initializer = 116,
+    e0432_missing_struct_field_initializer = 136,
     /// Inaccessible private, `pub(super)`, or `pub(pkg)` symbol or struct field (`E0433`).
-    e0433_inaccessible_field_or_visibility = 117,
+    e0433_inaccessible_field_or_visibility = 137,
     /// Invalid non-place or immutable target in parallel destructuring assignment (`E0434`).
-    e0434_invalid_parallel_assign_target = 118,
+    e0434_invalid_parallel_assign_target = 138,
     /// Invalid, non-boolean, or undeclared feature predicate in `@cfg(…)` (`E0435`).
-    e0435_invalid_cfg_predicate = 119,
+    e0435_invalid_cfg_predicate = 139,
     /// `@builder_item` invoked outside an active `@builder` trailing block scope (`E0436`).
-    e0436_builder_item_outside_scope = 120,
+    e0436_builder_item_outside_scope = 140,
     /// Invalid labeled `match` `continue :label` target or state payload (`E0437`).
-    e0437_invalid_labeled_match_continue = 121,
+    e0437_invalid_labeled_match_continue = 141,
     /// Postfix `.await` used outside an `async fn`, `async` closure, or `async` block (`E0438`).
-    e0438_await_outside_async_context = 122,
+    e0438_await_outside_async_context = 142,
     /// Pointless `_ = expr;` discard of `unit` or already-used local/parameter (`E0439`).
-    e0439_pointless_unit_or_used_discard = 123,
+    e0439_pointless_unit_or_used_discard = 143,
     /// Invalid or conflicting `@repr`, `@link`, or `@inline` schema arguments (`E0440`).
-    e0440_invalid_repr_or_inline_attribute = 124,
+    e0440_invalid_repr_or_inline_attribute = 144,
     /// Safe `&` / `&mut` / `&out` borrow of misaligned packed struct field (`E0441`).
-    e0441_unaligned_packed_field_borrow = 125,
+    e0441_unaligned_packed_field_borrow = 145,
+    /// Open trait bound, unconstrained type parameter, or `~T` wildcard in multi-target `impl` (`E0442`).
+    e0442_invalid_multi_target_impl = 146,
+    /// Duplicate target type in multi-target `impl` header or expanded closed `TypeGroup` (`E0443`).
+    e0443_duplicate_impl_target = 147,
+    /// Undeclared, duplicate, or unused `^label`, value on `continue ^loop`, or unlabeled jump in `^fsm match` (`E0456`).
+    e0456_invalid_control_label_target = 148,
+    /// Refutable pattern in `let`/`var` binding or `where` guard moving/`&mut`-borrowing a pattern binding (`E0457`).
+    e0457_refutable_let_or_mutating_guard = 149,
+    /// Half-open range pattern, inverted `hi < lo` range, or multiple `..` rest elements in pattern (`E0458`).
+    e0458_invalid_range_or_rest_pattern = 150,
+    /// Invalid `errdefer`/`catch` error capture modifier, unparenthesized closure after `catch`, or `for own x` (`E0459`).
+    e0459_invalid_error_capture_or_for_own = 151,
 
     // E05xx; Comptime Virtual Machine & MIR Lowering:
     /// Compile-time execution exceeded step fuel budget (`E0501`).
-    e0501_comptime_step_limit_exceeded = 126,
+    e0501_comptime_step_limit_exceeded = 152,
     /// Compile-time integer arithmetic overflow (`E0502`).
-    e0502_integer_constant_overflow = 127,
+    e0502_integer_constant_overflow = 153,
     /// Forbidden non-deterministic, FFI, I/O, or raw pointer-to-integer operation in `comptime` (`E0503`).
-    e0503_forbidden_comptime_operation = 128,
+    e0503_forbidden_comptime_operation = 154,
     /// Out-of-bounds array, slice, or virtual allocation access in `comptime` (`E0504`).
-    e0504_comptime_out_of_bounds = 129,
+    e0504_comptime_out_of_bounds = 155,
     /// Read from uninitialized virtual memory bytes in `comptime` (`E0505`).
-    e0505_comptime_uninitialized_read = 130,
+    e0505_comptime_uninitialized_read = 156,
     /// Null, misaligned, or dangling virtual pointer dereference in `comptime` (`E0506`).
-    e0506_comptime_invalid_pointer = 131,
+    e0506_comptime_invalid_pointer = 157,
     /// Division by zero, remainder by zero, or invalid shift count in `comptime` (`E0507`).
-    e0507_comptime_arithmetic_trap = 132,
+    e0507_comptime_arithmetic_trap = 158,
     /// Virtual heap, call depth, loop unroll, or `@embed_bytes` cap exceeded in `comptime` (`E0508`).
-    e0508_comptime_resource_limit_exceeded = 133,
+    e0508_comptime_resource_limit_exceeded = 159,
     /// Cyclic dependency across `const` or `comptime` evaluations (`E0509`).
-    e0509_comptime_evaluation_cycle = 134,
+    e0509_comptime_evaluation_cycle = 160,
     /// Failed `@compile_assert` or reached `@compile_error` intrinsic (`E0510`).
-    e0510_compile_assertion_failed = 135,
+    e0510_compile_assertion_failed = 161,
 
-    // W00xx to W05xx; Subsystem Warnings & 44 Built-In Lint Rules (`DR-25`):
+    // W00xx to W05xx; Subsystem Warnings & 49 Active Built-In Lint Rules (`DR-25` & `Phase 11.4a`):
     /// Deprecated CLI invocation or option (`W0001`).
-    w0001_deprecated_cli_option = 136,
+    w0001_deprecated_cli_option = 162,
     /// Unfulfilled `@expect(…)` or stale/misplaced suppression directive (`W0002`).
-    w0002_unused_suppression = 137,
+    w0002_unused_suppression = 163,
     /// Missing or placeholder suppression rationale under `require_suppression_reason` (`W0003`).
-    w0003_missing_suppression_reason = 138,
+    w0003_missing_suppression_reason = 164,
     /// Unconditional `@allow` used where self-cleaning `@expect` fits (`W0004`).
-    w0004_prefer_expect_over_allow = 139,
+    w0004_prefer_expect_over_allow = 165,
     /// Redundant character escape sequence in literal (`W0101`).
-    w0101_redundant_escape_sequence = 140,
+    w0101_redundant_escape_sequence = 166,
     /// Bidirectional override, isolate, or zero-width Trojan Source codepoint (`W0102`).
-    w0102_unicode_trojan_control = 141,
+    w0102_unicode_trojan_control = 167,
     /// Mixed-script identifier or UTS #39 confusable identifier collision (`W0103`).
-    w0103_confusable_ident = 142,
+    w0103_confusable_ident = 168,
     /// Confusable homoglyph or standalone ASCII impostor in comment, docstring, or literal (`W0104`).
-    w0104_ambiguous_unicode_text = 143,
+    w0104_ambiguous_unicode_text = 169,
     /// Interpolated `f"…"` / `f#"…"#` string contains zero `{…}` holes (`W0119`).
-    w0119_useless_format_string = 144,
+    w0119_useless_format_string = 170,
     /// Plain `"…"` passed to `FmtArgs` sink contains `{ident}` matching an in-scope binding (`W0120`).
-    w0120_uninterpolated_fmt_placeholder = 145,
+    w0120_uninterpolated_fmt_placeholder = 171,
     /// Raw string literal `#"…"#` uses more `#` delimiters than required (`W0121`).
-    w0121_needless_raw_string_hashes = 146,
+    w0121_needless_raw_string_hashes = 172,
     /// Numeric literal with `>= 5` ungrouped digits or irregular `_` grouping (`W0122`).
-    w0122_ungrouped_numeric_literal = 147,
+    w0122_ungrouped_numeric_literal = 173,
     /// Hexadecimal literal `0x…` contains lowercase `a`–`f` digits (`W0123`).
-    w0123_non_upper_hex_literal = 148,
+    w0123_non_upper_hex_literal = 174,
     /// Identifier does not follow canonical CoreX casing (`W0201`).
-    w0201_non_canonical_identifier_case = 149,
+    w0201_non_canonical_identifier_case = 175,
     /// Non-idiomatic syntax or redundant expression construct (`W0202`).
-    w0202_non_idiomatic_construct = 150,
+    w0202_non_idiomatic_construct = 176,
     /// Cryptic single-character variable, parameter, or field identifier (`W0203`).
-    w0203_single_char_ident = 151,
+    w0203_single_char_ident = 177,
     /// Binding shadows an outer binding in the same function (`W0204`).
-    w0204_shadowed_binding = 152,
+    w0204_shadowed_binding = 178,
     /// `bool`-returning function or method lacks predicate prefix (`W0205`).
-    w0205_bool_predicate_naming = 153,
+    w0205_bool_predicate_naming = 179,
     /// Zero-parameter accessor uses redundant `get_` prefix (`W0206`).
-    w0206_getter_prefix_noise = 154,
+    w0206_getter_prefix_noise = 180,
     /// `as_*` / `to_*` / `into_*` method violates 3-tier receiver/allocation contract (`W0207`).
-    w0207_conversion_prefix_mismatch = 155,
+    w0207_conversion_prefix_mismatch = 181,
     /// Explicit local type annotation duplicates literal suffix or constructor type (`W0208`).
-    w0208_redundant_literal_type = 156,
+    w0208_redundant_literal_type = 182,
     /// Explicit `return expr;` at tail of function or closure body (`W0209`).
-    w0209_needless_trailing_return = 157,
+    w0209_needless_trailing_return = 183,
     /// Verbose `x = x op y` or 3-statement temporary swap (`W0210`).
-    w0210_manual_assign_or_swap = 158,
+    w0210_manual_assign_or_swap = 184,
+    /// `unit`-returning function, method, or typed closure uses `=> expr;` instead of `{ expr; }` (`W0211`).
+    w0211_unit_expression_body = 185,
+    /// Intra-package `use` uses `pkg/` for same-folder sibling or `../` across subsystem boundaries (`W0216`).
+    w0216_noncanonical_import_locality = 186,
+    /// Intra-package `use` imports via an internal barrel facade instead of the defining `.cx` module (`W0217`).
+    w0217_intra_package_barrel_import = 187,
+    /// Exclusive `..` range pattern over `char` or `u8` byte literals (`'a'..'z'`, `b'0'..b'9'`) (`W0220`).
+    w0220_exclusive_char_range_pattern = 188,
+    /// Multiline `|` pattern alternatives followed by `where` guard without outer `(A | B)` parentheses (`W0221`).
+    w0221_multiline_or_pattern_guard = 189,
     /// Unused region capability or linear binding (`W0308`).
-    w0308_unused_region_allocation = 159,
+    w0308_unused_region_allocation = 190,
     /// Slice or array bounds not statically proven under `--sast-strict` (`W0314`).
-    w0314_unproven_bounds_access = 160,
+    w0314_unproven_bounds_access = 191,
     /// Panic inside vacated non-`Copy` projection inserts abort guard (`W0329`).
-    w0329_vacated_projection_panic_abort = 161,
+    w0329_vacated_projection_panic_abort = 192,
     /// Unreachable high-risk capability exported by dependency (`W0330`).
-    w0330_ambient_dead_capability_in_dep = 162,
+    w0330_ambient_dead_capability_in_dep = 193,
     /// Non-seeded entropy, wall clock, or pointer-address hash in `corex test --sim` (`W0332`).
-    w0332_nondeterministic_sim_source = 163,
-    /// Redundant `@inline`, `@no_alloc`, `@no_panic`, or `@no_block` on private/generic/`= expr;` fn (`W0333`).
-    w0333_redundant_private_contract = 164,
+    w0332_nondeterministic_sim_source = 194,
+    /// Redundant `@inline`, `@no_alloc`, `@no_panic`, or `@no_block` on private/generic/`=> expr;` fn (`W0333`).
+    w0333_redundant_private_contract = 195,
     /// `.clone()` on non-`Copy` binding at provable last use (`W0334`).
-    w0334_redundant_move_clone = 165,
+    w0334_redundant_move_clone = 196,
     /// Repeated string concatenation or growth inside loop without `StringBuilder` (`W0335`).
-    w0335_string_concat_in_loop = 166,
+    w0335_string_concat_in_loop = 197,
     /// Unreachable pattern arm in `match` expression (`W0401`).
-    w0401_unreachable_pattern_arm = 167,
+    w0401_unreachable_pattern_arm = 198,
     /// Unused local variable binding or function parameter (`W0402`).
-    w0402_unused_binding = 168,
+    w0402_unused_binding = 199,
     /// Reference to symbol marked `@deprecated` (`W0403`).
-    w0403_deprecated_symbol = 169,
+    w0403_deprecated_symbol = 200,
     /// Unused `use` import item or alias (`W0404`).
-    w0404_unused_import = 170,
+    w0404_unused_import = 201,
     /// `var` binding or `&mut` parameter never mutated (`W0405`).
-    w0405_unused_mut_binding = 171,
+    w0405_unused_mut_binding = 202,
     /// `pub(pkg)` or `pub(super)` symbol never referenced outside its module (`W0406`).
-    w0406_unused_pkg_visibility = 172,
+    w0406_unused_pkg_visibility = 203,
     /// Redundant boolean literal comparison or `if cond => true else false` branch (`W0407`).
-    w0407_needless_bool_branch = 173,
+    w0407_needless_bool_branch = 204,
     /// Nested `if a { if b { … } }` without `else` branch (`W0408`).
-    w0408_collapsible_if = 174,
+    w0408_collapsible_if = 205,
     /// `match` with single substantive arm and `_ => {}` wildcard (`W0409`).
-    w0409_simplifiable_match = 175,
+    w0409_simplifiable_match = 206,
     /// Verbose `match` reimplementing `orelse` or postfix `?` (`W0410`).
-    w0410_manual_orelse_or_try = 176,
+    w0410_manual_orelse_or_try = 207,
     /// Single-use local temporary immediately consumed on the next line (`W0411`).
-    w0411_single_use_temp = 177,
+    w0411_single_use_temp = 208,
     /// Redundant `.clone()` on a `Copy` receiver (`W0412`).
-    w0412_clone_on_copy = 178,
+    w0412_clone_on_copy = 209,
     /// Immutable `&T` parameter where `T: Copy` and `sizeof(T) <= 16` (`W0413`).
-    w0413_trivially_copy_pass_by_ref = 179,
+    w0413_trivially_copy_pass_by_ref = 210,
     /// Identical LHS and RHS operands in comparison, logical, or bitwise operator (`W0414`).
-    w0414_identical_operands = 180,
+    w0414_identical_operands = 211,
     /// Function exceeds MIR inlining cost threshold (`W0501`).
-    w0501_inlining_budget_exceeded = 181,
+    w0501_inlining_budget_exceeded = 212,
 
     /// Ergonomic alias for undeclared `@cfg(cfg.feature.<name>)` predicates (`E0435`).
     pub const e0435_unknown_cfg_feature: DiagnosticCode = .e0435_invalid_cfg_predicate;
     /// Ergonomic alias for `.e0502_integer_constant_overflow`.
     pub const e0502_integer_overflow: DiagnosticCode = .e0502_integer_constant_overflow;
 
-    /// Returns the raw integer discriminant (`0..181`) of this `DiagnosticCode`.
+    /// Returns the raw integer discriminant (`0..212`) of this `DiagnosticCode`.
     pub inline fn asInt(self: DiagnosticCode) u16 {
         return @backingInt(self);
     }
@@ -546,7 +608,7 @@ pub const DiagnosticCode = enum(u16) {
         return self.asDescriptor().default_severity;
     }
 
-    /// Returns the bijective `RuleId` (`0..43`) if this `DiagnosticCode` is one of the 44 built-in lint rules.
+    /// Returns the bijective `RuleId` if this `DiagnosticCode` is one of the 49 active built-in lint rules.
     pub inline fn asLintRuleId(self: DiagnosticCode) ?RuleId {
         const mapped = DIAG_CODE_TO_RULE_ID[@backingInt(self)];
         return if (mapped == 0xFF) null else @fromBackingInt(@intCast(mapped));
@@ -558,10 +620,10 @@ pub const DiagnosticCode = enum(u16) {
     }
 };
 
-/// Dense 64-bit bitmask over all 44 CoreX v1.0 built-in lint rules (`RuleId` `0..43`).
+/// Fixed 64-bit bitmask over all CoreX v1.0 built-in lint rules (`RuleId` bit coordinates `0..62`).
 pub const RuleMask64 = u64;
 
-/// Strongly typed dense `0..43` rule identifier for the 44 CoreX v1.0 built-in lint rules (`DR-25` §4.2).
+/// Strongly typed v1.0 rule identifier at fixed `RuleMask64` bit coordinates (`49` active rules; `DR-25` §4.2).
 pub const RuleId = enum(u8) {
     /// Unfulfilled `@expect(…)` or stale/misplaced suppression (`W0002`).
     unused_suppression = 0,
@@ -615,7 +677,7 @@ pub const RuleId = enum(u8) {
     ambient_dead_capability = 24,
     /// Non-deterministic host source in `corex test --sim` (`W0332`).
     nondeterministic_sim_source = 25,
-    /// Redundant contract attribute on private/generic/`= expr;` fn (`W0333`).
+    /// Redundant contract attribute on private/generic/`=> expr;` fn (`W0333`).
     redundant_private_contract = 26,
     /// `.clone()` on non-`Copy` binding at provable last use (`W0334`).
     redundant_move_clone = 27,
@@ -651,11 +713,27 @@ pub const RuleId = enum(u8) {
     identical_operands = 42,
     /// Function exceeds MIR inlining instruction budget (`W0501`).
     inlining_budget_exceeded = 43,
+    /// `unit`-returning function, method, or typed closure uses `=> expr;` instead of `{ expr; }` (`W0211`).
+    unit_expression_body = 44,
+    /// Intra-package `use` violates `./`, `../`, or `pkg/` locality conventions (`W0216`).
+    noncanonical_import_locality = 57,
+    /// Intra-package `use` imports via an internal barrel facade instead of defining `.cx` file (`W0217`).
+    intra_package_barrel_import = 58,
+    /// Exclusive `..` range pattern over `char` or `u8` byte literals (`W0220`).
+    exclusive_char_range_pattern = 61,
+    /// Multiline `|` pattern alternatives before `where` guard lack outer `(A | B)` parentheses (`W0221`).
+    multiline_or_pattern_guard = 62,
 
-    /// Total count of CoreX v1.0 built-in lint rules (`44`).
-    pub const COUNT: usize = 44;
+    /// Total count of active CoreX v1.0 built-in lint rules (`49`).
+    pub const COUNT: usize = 49;
 
-    /// Returns the dense `0..43` integer index of this `RuleId`.
+    /// Alias for `COUNT` emphasizing active sparse bit count in `RuleMask64` (`49`).
+    pub const ACTIVE_COUNT: usize = 49;
+
+    /// Bitmask of `RuleMask64` coordinates reserved for upcoming `Phase 11.4b`–`11.4c` waves (`45..56`, `59..60`).
+    pub const RESERVED_MASK: RuleMask64 = ((@as(u64, 1) << 57) - (@as(u64, 1) << 45)) | (@as(u64, 0b11) << 59);
+
+    /// Returns the fixed `0..62` `RuleMask64` bit coordinate of this `RuleId`.
     pub inline fn asInt(self: RuleId) u8 {
         return @backingInt(self);
     }
@@ -667,7 +745,7 @@ pub const RuleId = enum(u8) {
 
     /// Returns the static `LintRuleMeta` catalog entry for this `RuleId` in $O(1)$ time.
     pub inline fn asMeta(self: RuleId) LintRuleMeta {
-        return DIAGNOSTIC_LINT_CATALOG[@backingInt(self)];
+        return DIAGNOSTIC_LINT_CATALOG[RULE_ID_TO_CATALOG_IDX[@backingInt(self)]];
     }
 
     /// Returns the corresponding `DiagnosticCode` (`W0xxx`) for this `RuleId`.
@@ -685,11 +763,11 @@ pub const RuleId = enum(u8) {
 pub const LintCategory = enum(u8) {
     /// Probable bug, Trojan Source hazard, unreachable code, or simulation nondeterminism (`4` rules).
     correctness = 0,
-    /// Dubious or confusing code that may mask subtle logic bugs (`11` rules).
+    /// Dubious or confusing code that may mask subtle logic bugs (`12` rules).
     suspicious = 1,
     /// Readability, self-documenting naming, and simplified control flow (`14` rules).
     clarity = 2,
-    /// Canonical CoreX surface conventions and hygiene (`10` rules).
+    /// Canonical CoreX surface conventions and hygiene (`14` rules).
     style = 3,
     /// Zero-cost ownership, copy, and allocation performance (`5` rules).
     perf = 4,
@@ -710,11 +788,11 @@ pub const LintCategory = enum(u8) {
 pub const LintPassStage = enum(u8) {
     /// Pass 1A lexical / `TokenBuffer` scan (`W0101`–`W0104`, `W0119`, `W0121`–`W0123`).
     token_buffer = 0,
-    /// Pass 1B `LosslessCstArena` + `AstArena` walk (`W0003`, `W0004`, `W0201`–`W0203`).
+    /// Pass 1B `LosslessCstArena` + `AstArena` walk (`W0003`, `W0004`, `W0201`–`W0203`, `W0220`, `W0221`).
     cst_ast = 1,
-    /// Pass 2 `SymbolResolver` scope/module graph (`W0103`, `W0204`, `W0404`, `W0406`).
+    /// Pass 2 `SymbolResolver` scope/module graph (`W0103`, `W0204`, `W0216`, `W0217`, `W0404`, `W0406`).
     resolve = 2,
-    /// Pass 3 `TypeSystem` / typed HIR (`W0120`, `W0205`–`W0206`, `W0208`–`W0210`, `W0401`–`W0403`, `W0405`, `W0407`–`W0412`, `W0414`).
+    /// Pass 3 `TypeSystem` / typed HIR (`W0120`, `W0205`–`W0206`, `W0208`–`W0211`, `W0401`–`W0403`, `W0405`, `W0407`–`W0412`, `W0414`).
     typecheck = 3,
     /// Pass 4 `MirSast` dataflow & ownership (`W0207`, `W0308`, `W0329`–`W0335`, `W0413`).
     mir_sast = 4,
@@ -724,9 +802,9 @@ pub const LintPassStage = enum(u8) {
     post_filter = 6,
 };
 
-/// Canonical metadata record for each of the 44 CoreX v1.0 built-in lint rules (`DR-25` §4.2).
+/// Canonical metadata record for each of the 49 active CoreX v1.0 built-in lint rules (`DR-25` §4.2).
 pub const LintRuleMeta = struct {
-    /// Dense `0..43` rule identifier.
+    /// Fixed `0..62` `RuleMask64` bit identifier.
     rule_id: RuleId,
     /// Bijective `W0xxx` `DiagnosticCode`.
     diag_code: DiagnosticCode,
@@ -744,7 +822,7 @@ pub const LintRuleMeta = struct {
 
 /// Classification outcome of `lookupLintRuleBySelector` (`0` heap allocations).
 pub const LintSelectorLookup = union(enum) {
-    /// Matched one of the 44 suppressible built-in lint rules.
+    /// Matched one of the 49 active suppressible built-in lint rules.
     rule: RuleId,
     /// Matched a forbidden blanket or category name (`*`, `all`, `warnings`, `style`, `clarity`, etc.).
     forbidden_category_or_wildcard: void,
@@ -960,6 +1038,30 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .default_severity = .err,
         .title = "tooling configuration threshold or setting value out of bounds",
         .explanation = "A `[lint.settings]` or `[lsp]` configuration value falls outside its allowed range or enum domain.",
+    },
+    .{
+        .code = .e0023_invalid_or_missing_module_file,
+        .code_str = "E0023",
+        .default_severity = .err,
+        .title = "invalid module filename, retired 'mod.cx' layout, or missing module file",
+        .explanation = "Every module maps 1-to-1 to a `snake_case` `src/<path>.cx` file (`src/lib.cx` or `src/main.cx` at root); " ++
+            "`mod.cx` and `index.cx` barrels are retired.",
+    },
+    .{
+        .code = .e0024_module_root_escape_or_reexport_cycle,
+        .code_str = "E0024",
+        .default_severity = .err,
+        .title = "relative '../' import escapes 'src/' root or cyclic 'pub use' re-export",
+        .explanation = "Relative `../` module paths cannot climb above the package `src/` root, " ++
+            "and `pub use` re-exports cannot form cycles.",
+    },
+    .{
+        .code = .e0025_private_or_jailed_module_import,
+        .code_str = "E0025",
+        .default_severity = .err,
+        .title = "import violates 'internal/' directory jailing or package export surface",
+        .explanation = "Modules inside `**/internal/**` are jailed to their owning directory prefix, " ++
+            "and external imports must satisfy `[package].exports`.",
     },
     .{
         .code = .e0101_invalid_utf8_sequence,
@@ -1245,6 +1347,131 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .default_severity = .err,
         .title = "invalid, empty, category-wide, or non-suppressible rule selector",
         .explanation = "`@expect`, `@allow`, and `// corex check:` require explicit `W0xxx` lint codes or `kebab-case` rule slugs.",
+    },
+    .{
+        .code = .e0241_retired_eq_fn_body,
+        .code_str = "E0241",
+        .default_severity = .err,
+        .title = "retired '= expr;' single-expression function body",
+        .explanation = "Single-expression functions and methods use `=> expr;` (or `{ expr; }` when returning `unit`); " ++
+            "`=` is reserved for bindings, defaults, and assignments.",
+    },
+    .{
+        .code = .e0242_arrow_fn_with_block,
+        .code_str = "E0242",
+        .default_severity = .err,
+        .title = "braced '{ … }' block after '=>' on function or closure",
+        .explanation = "Do not combine `=>` with `{ … }`; write `fn sig { … }` for block bodies or `fn sig: T => expr;` for single expressions.",
+    },
+    .{
+        .code = .e0243_braced_stmt_trailing_call_or_index,
+        .code_str = "E0243",
+        .default_severity = .err,
+        .title = "trailing call or index after statement-terminated braced block",
+        .explanation = "Braced control-flow statements end at `}`; wrap `(match … { … })(args)` to invoke or index the result.",
+    },
+    .{
+        .code = .e0244_retired_arrow_return_type,
+        .code_str = "E0244",
+        .default_severity = .err,
+        .title = "retired '->' thin-arrow return-type syntax",
+        .explanation = "Return types in CoreX use `:` (`fn f(): T`, `fn(A): B`, `|x|: T => expr`); replace `->` with `:`.",
+    },
+    .{
+        .code = .e0245_malformed_closure_body_delimiter,
+        .code_str = "E0245",
+        .default_severity = .err,
+        .title = "missing or redundant '=>' delimiter on closure body",
+        .explanation = "Return-typed closures require `=> expr` or `{ … }` (`|x|: T => expr`), while unannotated closures omit `=>` (`|x| expr`).",
+    },
+    .{
+        .code = .e0246_unparenthesized_postfix_callable_type,
+        .code_str = "E0246",
+        .default_severity = .err,
+        .title = "unparenthesized '?' or '!E' on callable type",
+        .explanation = "Wrap nullable or error-union callable types in parentheses (`(extern \"C\" fn())?`, `(fn(u32): bool)!Err`) " ++
+            "so return types and outer type operators never collide.",
+    },
+    .{
+        .code = .e0250_retired_mod_declaration,
+        .code_str = "E0250",
+        .default_severity = .err,
+        .title = "retired 'mod' declaration",
+        .explanation = "CoreX discovers `.cx` module files automatically (`1 file == 1 module`); `mod` declarations are retired.",
+    },
+    .{
+        .code = .e0251_glob_import_forbidden,
+        .code_str = "E0251",
+        .default_severity = .err,
+        .title = "wildcard '*' glob import is forbidden",
+        .explanation = "Wildcard `*` imports are retired to preserve lexical symbol provenance and SemVer safety; " ++
+            "list imported symbols explicitly in `.{SymA, SymB}`.",
+    },
+    .{
+        .code = .e0252_invalid_use_placement_or_alias,
+        .code_str = "E0252",
+        .default_severity = .err,
+        .title = "invalid 'use' placement, module specifier, or alias casing",
+        .explanation = "Place `use` items in the file header, bind URL or keyword modules with `as snake_alias` or `.{Symbols}`, " ++
+            "and match alias casing to the imported symbol kind.",
+    },
+    .{
+        .code = .e0253_retired_use_tree_self_item,
+        .code_str = "E0253",
+        .default_severity = .err,
+        .title = "retired 'self' entry inside 'use' symbol tree",
+        .explanation = "`self` inside `{…}` import trees is retired; bind the module before `.` via `use cx/fs as fs.{File};`.",
+    },
+    .{
+        .code = .e0254_retired_dot_or_super_module_path,
+        .code_str = "E0254",
+        .default_severity = .err,
+        .title = "retired 'super.' prefix or dotted module path in 'use'",
+        .explanation = "Navigate modules with `/` (`./`, `../`, `pkg/`, `cx/`) and project symbols after `.` (`use cx/fs.File;`).",
+    },
+    .{
+        .code = .e0257_retired_soa_syntax,
+        .code_str = "E0257",
+        .default_severity = .err,
+        .title = "retired '#soa' token, misordered '@soa', or retired 'bit_field' '| width'",
+        .explanation = "Replace `#soa` with `@soa` (`&mut @soa [T]`) and replace `field: T | W` with `T[W]` or auto-derived widths.",
+    },
+    .{
+        .code = .e0260_invalid_or_retired_control_label,
+        .code_str = "E0260",
+        .default_severity = .err,
+        .title = "invalid or retired control-flow label syntax",
+        .explanation = "Control-flow labels use flush `^label` on `for`, `while`, `loop`, and `match` (`^find for …`, `break ^find v`); " ++
+            "colon labels and labeled `{ … }` blocks are not supported.",
+    },
+    .{
+        .code = .e0261_retired_at_pattern_binding,
+        .code_str = "E0261",
+        .default_severity = .err,
+        .title = "retired '@' pattern sub-binding",
+        .explanation = "`@` is reserved for `@attributes` and `@intrinsics`; write `ident := subpat` (or `..&ident` inside slice patterns).",
+    },
+    .{
+        .code = .e0262_retired_if_match_guard,
+        .code_str = "E0262",
+        .default_severity = .err,
+        .title = "retired 'if' guard on 'match' arm",
+        .explanation = "`match` arm guards use `where` (`Pat where cond => expr`) so inline `if cond => a else b` stays unambiguous.",
+    },
+    .{
+        .code = .e0263_retired_let_else_stmt,
+        .code_str = "E0263",
+        .default_severity = .err,
+        .title = "retired 'let … else' diverging statement",
+        .explanation = "`let … else` is retired; use `orelse` on `T?`, `catch` on `T!E`, `if x is not Pat { … }`, " ++
+            "or `let v = if x is Pat => v else …;`.",
+    },
+    .{
+        .code = .e0264_retired_pipeline_operator,
+        .code_str = "E0264",
+        .default_severity = .err,
+        .title = "retired '|>' pipeline operator",
+        .explanation = "Pipeline operator `|>` is retired; call `.method()` directly or pass arguments explicitly (`f(x, …)`).",
     },
     .{
         .code = .e0301_use_after_free,
@@ -1710,6 +1937,53 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .explanation = "Borrowing an unaligned packed field via `&` or `&mut` is undefined; copy `s.field` by value or use `&raw s.field`.",
     },
     .{
+        .code = .e0442_invalid_multi_target_impl,
+        .code_str = "E0442",
+        .default_severity = .err,
+        .title = "open trait bound, unconstrained type parameter, or '~T' in multi-target 'impl'",
+        .explanation = "Multi-target `impl` requires closed concrete type constructors (`impl Trait for u16 | u32`); " ++
+            "open trait or `~T` targets violate coherence.",
+    },
+    .{
+        .code = .e0443_duplicate_impl_target,
+        .code_str = "E0443",
+        .default_severity = .err,
+        .title = "duplicate target type in multi-target 'impl'",
+        .explanation = "Each concrete target type in `impl [Trait for] T1 | T2 | …` (including expanded closed `TypeGroup` members) " ++
+            "must appear at most once.",
+    },
+    .{
+        .code = .e0456_invalid_control_label_target,
+        .code_str = "E0456",
+        .default_severity = .err,
+        .title = "invalid '^label' jump target, duplicate/unused label, or unlabeled jump in '^fsm match'",
+        .explanation = "`^label` jumps must target an enclosing labeled loop or `match`, `continue ^loop` cannot carry a value, " ++
+            "and jumps inside labeled `^fsm match` must name an explicit `^label`.",
+    },
+    .{
+        .code = .e0457_refutable_let_or_mutating_guard,
+        .code_str = "E0457",
+        .default_severity = .err,
+        .title = "refutable pattern in 'let'/'var' binding or mutating/moving 'where' guard",
+        .explanation = "`let` and `var` bindings require irrefutable patterns, and `match` `where` guards may only read pattern bindings immutably.",
+    },
+    .{
+        .code = .e0458_invalid_range_or_rest_pattern,
+        .code_str = "E0458",
+        .default_severity = .err,
+        .title = "invalid half-open/inverted range pattern or duplicate '..' rest capture",
+        .explanation = "Range patterns require ordered lower and upper bounds (`lo..hi` or `lo..=hi`), " ++
+            "and slice or struct patterns allow at most one `..` rest element.",
+    },
+    .{
+        .code = .e0459_invalid_error_capture_or_for_own,
+        .code_str = "E0459",
+        .default_severity = .err,
+        .title = "invalid 'errdefer'/'catch' error capture or misplaced 'own' in 'for' loop",
+        .explanation = "`errdefer |e|` is strictly read-only, `catch` accepts `|e|`, `|var e|`, or `|&e|`, " ++
+            "and consuming loops place `own` on the container (`for x in own c`).",
+    },
+    .{
         .code = .e0501_comptime_step_limit_exceeded,
         .code_str = "E0501",
         .default_severity = .err,
@@ -1944,6 +2218,44 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .explanation = "Use compound assignment (`x += y;`) instead of `x = x + y;` and parallel destructuring `(a, b) = (b, a);` for swaps.",
     },
     .{
+        .code = .w0211_unit_expression_body,
+        .code_str = "W0211",
+        .default_severity = .warning,
+        .title = "'unit'-returning function or closure uses '=> expr;' instead of '{ expr; }'",
+        .explanation = "`unit`-returning procedures perform side effects and must use `{ expr; }`; " ++
+            "reserve `=> expr;` for value-returning functions.",
+    },
+    .{
+        .code = .w0216_noncanonical_import_locality,
+        .code_str = "W0216",
+        .default_severity = .warning,
+        .title = "non-canonical intra-package 'use' path locality",
+        .explanation = "Use `./` for same-directory sibling modules, `../` within the same subsystem (`<= 2` levels), " ++
+            "and `pkg/` across top-level `src/<subsystem>/` directories.",
+    },
+    .{
+        .code = .w0217_intra_package_barrel_import,
+        .code_str = "W0217",
+        .default_severity = .warning,
+        .title = "intra-package 'use' routes through internal re-export barrel",
+        .explanation = "Intra-package barrel imports inflate incremental dependency edges; import directly from the defining `.cx` module.",
+    },
+    .{
+        .code = .w0220_exclusive_char_range_pattern,
+        .code_str = "W0220",
+        .default_severity = .warning,
+        .title = "exclusive '..' range pattern over character or byte literals",
+        .explanation = "Exclusive character or byte range `'a'..'z'` excludes the upper endpoint `'z'`; write inclusive `'a'..='z'`.",
+    },
+    .{
+        .code = .w0221_multiline_or_pattern_guard,
+        .code_str = "W0221",
+        .default_severity = .warning,
+        .title = "multiline '|' pattern alternatives before 'where' guard lack outer parentheses",
+        .explanation = "Wrap multiline `|` pattern alternatives in `(A | B)` before `where` " ++
+            "so it is visually explicit that `where` guards all arms.",
+    },
+    .{
         .code = .w0308_unused_region_allocation,
         .code_str = "W0308",
         .default_severity = .warning,
@@ -1984,7 +2296,7 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .default_severity = .warning,
         .title = "redundant '@inline', '@no_alloc', '@no_panic', or '@no_block' attribute",
         .explanation = "Inlining and effect contracts are inferred automatically on private, generic, " ++
-            "and `= expr;` functions; reserve for `pub` boundaries.",
+            "and `=> expr;` functions; reserve for `pub` boundaries.",
     },
     .{
         .code = .w0334_redundant_move_clone,
@@ -2109,10 +2421,7 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
     },
 };
 
-/// Mask with all 44 v1.0 built-in lint rule bits enabled (`(1 << 44) - 1`).
-pub const ALL_RULES_MASK: RuleMask64 = (@as(u64, 1) << RuleId.COUNT) - 1;
-
-/// Canonical 44-rule CoreX v1.0 Built-In Lint Catalog (`DR-25` §2.2 & Post-Critique Ruling 1.2).
+/// Canonical 49-rule active CoreX v1.0 Built-In Lint Catalog (`DR-25` §2.2 & `Phase 11.4a`).
 pub const DIAGNOSTIC_LINT_CATALOG = [RuleId.COUNT]LintRuleMeta{
     .{
         .rule_id = .unused_suppression,
@@ -2510,6 +2819,72 @@ pub const DIAGNOSTIC_LINT_CATALOG = [RuleId.COUNT]LintRuleMeta{
         .default_applicability = .unspecified,
         .is_unnecessary_tag = false,
     },
+    .{
+        .rule_id = .unit_expression_body,
+        .diag_code = .w0211_unit_expression_body,
+        .slug = "unit-expression-body",
+        .category = .style,
+        .stage = .typecheck,
+        .default_applicability = .machine_applicable,
+        .is_unnecessary_tag = false,
+    },
+    .{
+        .rule_id = .noncanonical_import_locality,
+        .diag_code = .w0216_noncanonical_import_locality,
+        .slug = "noncanonical-import-locality",
+        .category = .style,
+        .stage = .resolve,
+        .default_applicability = .machine_applicable,
+        .is_unnecessary_tag = false,
+    },
+    .{
+        .rule_id = .intra_package_barrel_import,
+        .diag_code = .w0217_intra_package_barrel_import,
+        .slug = "intra-package-barrel-import",
+        .category = .style,
+        .stage = .resolve,
+        .default_applicability = .machine_applicable,
+        .is_unnecessary_tag = false,
+    },
+    .{
+        .rule_id = .exclusive_char_range_pattern,
+        .diag_code = .w0220_exclusive_char_range_pattern,
+        .slug = "exclusive-char-range-pattern",
+        .category = .suspicious,
+        .stage = .cst_ast,
+        .default_applicability = .machine_applicable,
+        .is_unnecessary_tag = false,
+    },
+    .{
+        .rule_id = .multiline_or_pattern_guard,
+        .diag_code = .w0221_multiline_or_pattern_guard,
+        .slug = "multiline-or-pattern-guard",
+        .category = .style,
+        .stage = .cst_ast,
+        .default_applicability = .machine_applicable,
+        .is_unnecessary_tag = false,
+    },
+};
+
+/// Mask with all 49 active v1.0 built-in lint rule bits enabled (`0x6600_1FFF_FFFF_FFFF`).
+pub const ALL_RULES_MASK: RuleMask64 = blk: {
+    var mask: RuleMask64 = 0;
+    for (DIAGNOSTIC_LINT_CATALOG) |meta| {
+        mask |= meta.rule_id.bit();
+    }
+    break :blk mask;
+};
+
+/// $O(1)$ lookup table mapping `@backingInt(RuleId)` (`0..63`) to dense `DIAGNOSTIC_LINT_CATALOG` index (`0xFF` = unallocated bit).
+pub const RULE_ID_TO_CATALOG_IDX: [64]u8 = blk: {
+    var table: [64]u8 = @splat(0xFF);
+    for (DIAGNOSTIC_LINT_CATALOG, 0..) |meta, cat_idx| {
+        const bit_idx: usize = meta.rule_id.asInt();
+        std.debug.assert(bit_idx < 64);
+        std.debug.assert(table[bit_idx] == 0xFF);
+        table[bit_idx] = @intCast(cat_idx);
+    }
+    break :blk table;
 };
 
 /// $O(1)$ lookup table mapping `@backingInt(DiagnosticCode)` to `RuleId` (`0xFF` = non-lint code).
@@ -2535,14 +2910,14 @@ pub const W_NUMBER_TO_RULE_ID = blk: {
     break :blk table;
 };
 
-/// Open-addressed 64-slot `Wyhash(0)` linear-probing table mapping `kebab-case` slugs to `RuleId` (`0xFF` = empty).
-pub const LINT_SLUG_HASH_TABLE = blk: {
-    @setEvalBranchQuota(20_000);
-    var table: [64]u8 = @splat(0xFF);
-    for (DIAGNOSTIC_LINT_CATALOG, 0..) |meta, rule_idx| {
-        var slot: usize = @intCast(std.hash.Wyhash.hash(0, meta.slug) & 63);
-        while (table[slot] != 0xFF) : (slot = (slot + 1) & 63) {}
-        table[slot] = @intCast(rule_idx);
+/// Open-addressed 128-slot `Wyhash(0)` linear-probing table mapping `kebab-case` slugs to `DIAGNOSTIC_LINT_CATALOG` index (`0xFF` = empty).
+pub const LINT_SLUG_HASH_TABLE: [128]u8 = blk: {
+    @setEvalBranchQuota(30_000);
+    var table: [128]u8 = @splat(0xFF);
+    for (DIAGNOSTIC_LINT_CATALOG, 0..) |meta, cat_idx| {
+        var slot: usize = @intCast(std.hash.Wyhash.hash(0, meta.slug) & 127);
+        while (table[slot] != 0xFF) : (slot = (slot + 1) & 127) {}
+        table[slot] = @intCast(cat_idx);
     }
     break :blk table;
 };
@@ -2577,7 +2952,7 @@ const LEGACY_LINT_ALIAS_SUGGESTIONS = std.StaticStringMap([]const u8).initCompti
 
 /// Static $O(1)$ compile-time map resolving canonical 5-character code strings to `DiagnosticCode`.
 pub const DIAGNOSTIC_CODE_STR_MAP = blk: {
-    @setEvalBranchQuota(30_000);
+    @setEvalBranchQuota(50_000);
     var pairs: [DIAGNOSTIC_CATALOG.len]CodeKvPair = undefined;
     for (DIAGNOSTIC_CATALOG, 0..) |descriptor, i| {
         pairs[i] = .{ descriptor.code_str, descriptor.code };
@@ -2586,25 +2961,35 @@ pub const DIAGNOSTIC_CODE_STR_MAP = blk: {
 };
 
 comptime {
-    @setEvalBranchQuota(50_000);
-    std.debug.assert(DIAGNOSTIC_CATALOG.len == 182);
+    @setEvalBranchQuota(80_000);
+    std.debug.assert(DIAGNOSTIC_CATALOG.len == 213);
     std.debug.assert(DIAGNOSTIC_CODE_STR_MAP.keys().len == DIAGNOSTIC_CATALOG.len);
     std.debug.assert(@typeInfo(DiagnosticCode).@"enum".field_names.len == DIAGNOSTIC_CATALOG.len);
     std.debug.assert(@sizeOf(RuleId) == 1);
     std.debug.assert(@sizeOf(RuleMask64) == 8);
-    std.debug.assert(DIAGNOSTIC_LINT_CATALOG.len == 44);
+    std.debug.assert(RuleId.COUNT == 49);
+    std.debug.assert(RuleId.ACTIVE_COUNT == 49);
+    std.debug.assert(DIAGNOSTIC_LINT_CATALOG.len == 49);
+    std.debug.assert(ALL_RULES_MASK == 0x6600_1FFF_FFFF_FFFF);
+    std.debug.assert(@popCount(ALL_RULES_MASK) == RuleId.ACTIVE_COUNT);
+    std.debug.assert((ALL_RULES_MASK & RuleId.RESERVED_MASK) == 0);
     for (DIAGNOSTIC_CATALOG, 0..) |entry, i| {
         std.debug.assert(@backingInt(entry.code) == i);
     }
 
-    // Verify Post-Critique Ruling 1.2 fix-tier and category counts + bijective lookup round-trips:
+    // Verify fix-tier and category counts + sparse `RuleId` bijective lookup round-trips:
     var auto_count: usize = 0;
     var unsafe_count: usize = 0;
     var diag_only_count: usize = 0;
     var cat_counts: [5]usize = @splat(0);
 
     for (DIAGNOSTIC_LINT_CATALOG, 0..) |meta, idx| {
-        std.debug.assert(meta.rule_id.asInt() == idx);
+        if (idx > 0) {
+            std.debug.assert(meta.rule_id.asInt() > DIAGNOSTIC_LINT_CATALOG[idx - 1].rule_id.asInt());
+        }
+        std.debug.assert(RULE_ID_TO_CATALOG_IDX[meta.rule_id.asInt()] == idx);
+        std.debug.assert(meta.rule_id.asMeta().rule_id == meta.rule_id);
+        std.debug.assert((meta.rule_id.bit() & RuleId.RESERVED_MASK) == 0);
         std.debug.assert(meta.diag_code.defaultSeverity() == .warning);
         std.debug.assert(meta.diag_code.asLintRuleId().? == meta.rule_id);
         std.debug.assert(meta.slug.len >= 5 and meta.slug.len <= 40);
@@ -2622,13 +3007,13 @@ comptime {
         }
         cat_counts[@backingInt(meta.category)] += 1;
     }
-    std.debug.assert(auto_count == 26);
+    std.debug.assert(auto_count == 31);
     std.debug.assert(unsafe_count == 7);
     std.debug.assert(diag_only_count == 11);
     std.debug.assert(cat_counts[@backingInt(LintCategory.correctness)] == 4);
-    std.debug.assert(cat_counts[@backingInt(LintCategory.suspicious)] == 11);
+    std.debug.assert(cat_counts[@backingInt(LintCategory.suspicious)] == 12);
     std.debug.assert(cat_counts[@backingInt(LintCategory.clarity)] == 14);
-    std.debug.assert(cat_counts[@backingInt(LintCategory.style)] == 10);
+    std.debug.assert(cat_counts[@backingInt(LintCategory.style)] == 14);
     std.debug.assert(cat_counts[@backingInt(LintCategory.perf)] == 5);
     std.debug.assert(DiagnosticCode.w0001_deprecated_cli_option.asLintRuleId() == null);
     std.debug.assert(DiagnosticCode.w0314_unproven_bounds_access.asLintRuleId() == null);
@@ -3000,17 +3385,17 @@ pub fn lookupLintRuleBySelector(text: []const u8) LintSelectorLookup {
         }
     }
 
-    // [2] Open-addressed 64-slot `Wyhash(0)` probe for `kebab-case` rule slugs:
+    // [2] Open-addressed 128-slot `Wyhash(0)` probe for `kebab-case` rule slugs:
     if (text.len <= 48) {
-        var slot: usize = @intCast(std.hash.Wyhash.hash(0, text) & 63);
+        var slot: usize = @intCast(std.hash.Wyhash.hash(0, text) & 127);
         var probes: usize = 0;
-        while (probes < 64) : (probes += 1) {
-            const rule_idx = LINT_SLUG_HASH_TABLE[slot];
-            if (rule_idx == 0xFF) break;
-            if (std.mem.eql(u8, DIAGNOSTIC_LINT_CATALOG[rule_idx].slug, text)) {
-                return .{ .rule = @fromBackingInt(@intCast(rule_idx)) };
+        while (probes < 128) : (probes += 1) {
+            const cat_idx = LINT_SLUG_HASH_TABLE[slot];
+            if (cat_idx == 0xFF) break;
+            if (std.mem.eql(u8, DIAGNOSTIC_LINT_CATALOG[cat_idx].slug, text)) {
+                return .{ .rule = DIAGNOSTIC_LINT_CATALOG[cat_idx].rule_id };
             }
-            slot = (slot + 1) & 63;
+            slot = (slot + 1) & 127;
         }
     }
     return .unknown;
@@ -3157,10 +3542,33 @@ test "test_diagnostic_sink_error_cap_and_patcher" {
     try std.testing.expectEqual(@as(u32, 1), outcome.applied_count);
     try std.testing.expectEqualStrings("call(&socket);", outcome.patched_source);
 
-    try std.testing.expectEqual(@as(usize, 182), DIAGNOSTIC_CATALOG.len);
-    try std.testing.expectEqual(@as(usize, 44), DIAGNOSTIC_LINT_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 213), DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 49), DIAGNOSTIC_LINT_CATALOG.len);
+    try std.testing.expectEqual(@as(RuleMask64, 0x6600_1FFF_FFFF_FFFF), ALL_RULES_MASK);
     try std.testing.expectEqual(RuleId.single_char_ident, lookupLintRuleBySelector("single-char-ident").rule);
     try std.testing.expectEqual(RuleId.single_char_ident, lookupLintRuleBySelector("W0203").rule);
+    try std.testing.expectEqual(RuleId.unit_expression_body, lookupLintRuleBySelector("unit-expression-body").rule);
+    try std.testing.expectEqual(RuleId.unit_expression_body, lookupLintRuleBySelector("W0211").rule);
+    try std.testing.expectEqual(
+        RuleId.noncanonical_import_locality,
+        lookupLintRuleBySelector("noncanonical-import-locality").rule,
+    );
+    try std.testing.expectEqual(RuleId.noncanonical_import_locality, lookupLintRuleBySelector("W0216").rule);
+    try std.testing.expectEqual(
+        RuleId.intra_package_barrel_import,
+        lookupLintRuleBySelector("intra-package-barrel-import").rule,
+    );
+    try std.testing.expectEqual(RuleId.intra_package_barrel_import, lookupLintRuleBySelector("W0217").rule);
+    try std.testing.expectEqual(
+        RuleId.exclusive_char_range_pattern,
+        lookupLintRuleBySelector("exclusive-char-range-pattern").rule,
+    );
+    try std.testing.expectEqual(RuleId.exclusive_char_range_pattern, lookupLintRuleBySelector("W0220").rule);
+    try std.testing.expectEqual(
+        RuleId.multiline_or_pattern_guard,
+        lookupLintRuleBySelector("multiline-or-pattern-guard").rule,
+    );
+    try std.testing.expectEqual(RuleId.multiline_or_pattern_guard, lookupLintRuleBySelector("W0221").rule);
     try std.testing.expect(lookupLintRuleBySelector("style") == .forbidden_category_or_wildcard);
     try std.testing.expect(lookupLintRuleBySelector("*") == .forbidden_category_or_wildcard);
     try std.testing.expect(lookupLintRuleBySelector("E0302") == .non_suppressible_error_code);
@@ -3320,5 +3728,29 @@ test "test_diagnostic_sink_error_cap_and_patcher" {
     try std.testing.expectEqual(
         DiagnosticCode.e0438_await_outside_async_context,
         DiagnosticCode.fromCodeStr("E0438").?,
+    );
+    try std.testing.expectEqual(
+        DiagnosticCode.e0023_invalid_or_missing_module_file,
+        DiagnosticCode.fromCodeStr("E0023").?,
+    );
+    try std.testing.expectEqual(
+        DiagnosticCode.e0244_retired_arrow_return_type,
+        DiagnosticCode.fromCodeStr("E0244").?,
+    );
+    try std.testing.expectEqual(
+        DiagnosticCode.e0250_retired_mod_declaration,
+        DiagnosticCode.fromCodeStr("E0250").?,
+    );
+    try std.testing.expectEqual(
+        DiagnosticCode.e0264_retired_pipeline_operator,
+        DiagnosticCode.fromCodeStr("E0264").?,
+    );
+    try std.testing.expectEqual(
+        DiagnosticCode.e0442_invalid_multi_target_impl,
+        DiagnosticCode.fromCodeStr("E0442").?,
+    );
+    try std.testing.expectEqual(
+        DiagnosticCode.e0459_invalid_error_capture_or_for_own,
+        DiagnosticCode.fromCodeStr("E0459").?,
     );
 }

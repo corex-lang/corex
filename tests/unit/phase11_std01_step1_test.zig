@@ -8,7 +8,7 @@
 //! - `mir_sast` `E0328` on `with_scratch`/`restore` escape, 4-condition `ElaborateDrops` `0`-drop
 //!   arena elision vs `swap` non-elision, and Pentagon `dst < lhs` on `udiv_checked` / `lshr_checked`.
 //! - `CompilerDb.registerCxStdlibPreludeRoot` auto-imported `cx` prelude isolation and 4-tier
-//!   (`MirVm`, `--dev` C99, `--release` C99 `-O2`, `LLVM`) differential parity across `#soa Vec[S]`,
+//!   (`MirVm`, `--dev` C99, `--release` C99 `-O2`, `LLVM`) differential parity across `@soa Vec[S]`,
 //!   `@derive(Comparable, Default)`, `@implements[T, TrivialDrop]()`, inline `Type is low..=high`,
 //!   `for` `.next()`/`.as_slice()`, inherent `impl str`, streaming `@fmt_write`, `@ctx_next_rng_seed`,
 //!   `@tls_scratch_ptr`, `@tls_alloc_state`, `@inline(never)`, scalar/ptr/slice methods, and SIMD intrinsics.
@@ -81,8 +81,8 @@ test "test_step1_eq_ord_retired_e0403_std_cap_boundary_e0327_and_raw_ptr_arith_e
     // [1] Retired `Eq` and `Ord` emit `E0403` with `Equatable` / `Comparable` suggestions:
     {
         const retired_src =
-            "pub fn bad_eq[T: Eq](lhs: T, rhs: T) -> bool { return lhs == rhs; }\n" ++
-            "pub fn bad_ord[T: Ord](lhs: T, rhs: T) -> bool { return lhs < rhs; }\n";
+            "pub fn bad_eq[T: Eq](lhs: T, rhs: T): bool { return lhs == rhs; }\n" ++
+            "pub fn bad_ord[T: Ord](lhs: T, rhs: T): bool { return lhs < rhs; }\n";
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
         const fid = FileId.fromInt(0);
@@ -124,7 +124,7 @@ test "test_step1_eq_ord_retired_e0403_std_cap_boundary_e0327_and_raw_ptr_arith_e
     // [3] Raw pointer `+` / `-` emits `E0401` directing callers to `.add(n)` / `.sub(n)`:
     {
         const ptr_arith_src =
-            "pub fn bad_ptr_plus(ptr: *u8) -> *u8 {\n" ++
+            "pub fn bad_ptr_plus(ptr: *u8): *u8 {\n" ++
             "    return unsafe { ptr + 1 };\n" ++
             "}\n";
         var db = try CompilerDb.init(allocator);
@@ -159,12 +159,12 @@ test "test_step1_niche_layouts_ownptr_string_slotkey_and_swifterror_64_vs_wasm32
         "}\n" ++
         "pub type NonZeroU64 = u64 is 1..=u64.MAX;\n" ++
         "pub type NonZeroUsize = usize is 1..=usize.MAX;\n" ++
-        "pub fn probe_own_opt() -> OwnPtr[u64]? { return .None; }\n" ++
-        "pub fn probe_str_opt() -> String? { return .None; }\n" ++
-        "pub fn probe_str_opt_opt() -> String?? { return .None; }\n" ++
-        "pub fn probe_slot_opt() -> SlotKey[u64]? { return .None; }\n" ++
-        "pub fn fallible_u64(val: u32) -> u32!NonZeroU64 { return .Ok(val); }\n" ++
-        "pub fn fallible_usize(val: u32) -> u32!NonZeroUsize { return .Ok(val); }\n";
+        "pub fn probe_own_opt(): OwnPtr[u64]? { return .None; }\n" ++
+        "pub fn probe_str_opt(): String? { return .None; }\n" ++
+        "pub fn probe_str_opt_opt(): String?? { return .None; }\n" ++
+        "pub fn probe_slot_opt(): SlotKey[u64]? { return .None; }\n" ++
+        "pub fn fallible_u64(val: u32): u32!NonZeroU64 { return .Ok(val); }\n" ++
+        "pub fn fallible_usize(val: u32): u32!NonZeroUsize { return .Ok(val); }\n";
 
     const targets = [_]struct {
         spec: TargetSpec,
@@ -249,20 +249,20 @@ test "test_step1_sast_e0328_restore_escape_and_4_condition_arena_drop_elision" {
             "    pub pos: usize,\n" ++
             "}\n" ++
             "impl ScratchArena {\n" ++
-            "    pub fn save(&self) -> ArenaCheckpoint { return ArenaCheckpoint { pos: self.pos }; }\n" ++
+            "    pub fn save(&self): ArenaCheckpoint { return ArenaCheckpoint { pos: self.pos }; }\n" ++
             "    pub fn restore(&mut self, cp: ArenaCheckpoint) { self.pos = cp.pos; }\n" ++
-            "    pub fn alloc_slice(&mut self) -> &[u8] { return &self.backing; }\n" ++
+            "    pub fn alloc_slice(&mut self): &[u8] { return &self.backing; }\n" ++
             "}\n" ++
             "pub struct Context {\n" ++
             "    pub allocator: usize,\n" ++
             "    pub scratch: [ScratchArena; 2],\n" ++
             "}\n" ++
-            "pub fn restore_and_read(ctx: &mut Context, borrowed: &[u8]) -> usize {\n" ++
+            "pub fn restore_and_read(ctx: &mut Context, borrowed: &[u8]): usize {\n" ++
             "    let cp = ctx.scratch[0].save();\n" ++
             "    ctx.scratch[0].restore(cp);\n" ++
             "    return borrowed.len();\n" ++
             "}\n" ++
-            "pub fn caller_scratch_conflict(ctx: &mut Context) -> usize {\n" ++
+            "pub fn caller_scratch_conflict(ctx: &mut Context): usize {\n" ++
             "    let view = ctx.scratch[0].alloc_slice();\n" ++
             "    return restore_and_read(ctx, view);\n" ++
             "}\n";
@@ -298,8 +298,8 @@ test "test_step1_sast_e0328_restore_escape_and_4_condition_arena_drop_elision" {
             "    pub fn drop(&mut self) { @drop_trace(77); }\n" ++
             "}\n" ++
             "impl[T] Vec[T] {\n" ++
-            "    pub fn new() -> Vec[T] { return Vec[T] { ptr: 1, len: 0 }; }\n" ++
-            "    pub fn in_arena(arena: &mut Arena) -> Vec[T] {\n" ++
+            "    pub fn new(): Vec[T] { return Vec[T] { ptr: 1, len: 0 }; }\n" ++
+            "    pub fn in_arena(arena: &mut Arena): Vec[T] {\n" ++
             "        arena.pos = arena.pos +% 1;\n" ++
             "        return Vec[T] { ptr: 2, len: 0 };\n" ++
             "    }\n" ++
@@ -309,14 +309,14 @@ test "test_step1_sast_e0328_restore_escape_and_4_condition_arena_drop_elision" {
             "    lhs.ptr = rhs.ptr;\n" ++
             "    rhs.ptr = tmp_p;\n" ++
             "}\n" ++
-            "pub fn clean_arena_only() -> usize {\n" ++
+            "pub fn clean_arena_only(): usize {\n" ++
             "    var arena = Arena { pos: 0 };\n" ++
             "    let items = Vec[u64].in_arena(&mut arena);\n" ++
             "    let out = items.len;\n" ++
             "    (own arena).destroy();\n" ++
             "    return out;\n" ++
             "}\n" ++
-            "pub fn swapped_arena_and_heap() -> usize {\n" ++
+            "pub fn swapped_arena_and_heap(): usize {\n" ++
             "    var arena = Arena { pos: 0 };\n" ++
             "    var arena_items = Vec[u64].in_arena(&mut arena);\n" ++
             "    var heap_items = Vec[u64].new();\n" ++
@@ -368,20 +368,20 @@ test "test_step1_cx_prelude_auto_mount_and_4_tier_differential_parity" {
         "@derive(Copy)\n" ++
         "pub struct FmtWriter {\n" ++
         "    pub ctx: *mut opaque,\n" ++
-        "    pub write_fn: fn(*mut opaque, &[u8]) -> unit!FmtError,\n" ++
+        "    pub write_fn: fn(*mut opaque, &[u8]): unit!FmtError,\n" ++
         "}\n" ++
         "impl FmtWriter {\n" ++
-        "    pub fn write_str(&mut self, text: str) -> unit!FmtError {\n" ++
+        "    pub fn write_str(&mut self, text: str): unit!FmtError {\n" ++
         "        return (self.write_fn)(self.ctx, text.as_bytes());\n" ++
         "    }\n" ++
         "}\n" ++
         "impl FmtSpec {\n" ++
-        "    pub fn has_alt(&self) -> bool {\n" ++
+        "    pub fn has_alt(&self): bool {\n" ++
         "        return (self.flags_and_fill & (1_u32 << 25)) != 0;\n" ++
         "    }\n" ++
         "}\n" ++
         "impl str {\n" ++
-        "    pub fn byte_at_or_zero(&self, idx: usize) -> u8 {\n" ++
+        "    pub fn byte_at_or_zero(&self, idx: usize): u8 {\n" ++
         "        let raw = self.as_bytes();\n" ++
         "        if idx < raw.len() { return raw[idx]; }\n" ++
         "        return 0;\n" ++
@@ -401,7 +401,7 @@ test "test_step1_cx_prelude_auto_mount_and_4_tier_differential_parity" {
         "    pub stop: i32,\n" ++
         "}\n" ++
         "impl RangeIter {\n" ++
-        "    pub fn next(&mut self) -> i32? {\n" ++
+        "    pub fn next(&mut self): i32? {\n" ++
         "        if self.cur >= self.stop { return .None; }\n" ++
         "        let out = self.cur;\n" ++
         "        self.cur += 1;\n" ++
@@ -412,7 +412,7 @@ test "test_step1_cx_prelude_auto_mount_and_4_tier_differential_parity" {
         "    pub code: u32,\n" ++
         "}\n" ++
         "impl TagVal {\n" ++
-        "    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec) -> unit!FmtError {\n" ++
+        "    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec): unit!FmtError {\n" ++
         "        if spec.has_alt() { out.write_str(\"#\")?; }\n" ++
         "        out.write_str(\"T=\")?;\n" ++
         "        @fmt_write(out, f\"{self.code}\")\n" ++
@@ -422,7 +422,7 @@ test "test_step1_cx_prelude_auto_mount_and_4_tier_differential_parity" {
         "    pub buf: [u8; 16],\n" ++
         "    pub len: usize,\n" ++
         "}\n" ++
-        "pub fn sink_write_cb(ctx: *mut opaque, chunk: &[u8]) -> unit!FmtError {\n" ++
+        "pub fn sink_write_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {\n" ++
         "    if ctx.is_null() { return .Ok(()); }\n" ++
         "    let sink_ptr = ctx as *mut FixedSink;\n" ++
         "    if sink_ptr.is_null() { return .Ok(()); }\n" ++
@@ -437,16 +437,16 @@ test "test_step1_cx_prelude_auto_mount_and_4_tier_differential_parity" {
         "    .Ok(())\n" ++
         "}\n" ++
         "@inline(never)\n" ++
-        "pub fn unwrap_nonzero[T: Unsigned](val: T is 1..=T.MAX) -> T {\n" ++
+        "pub fn unwrap_nonzero[T: Unsigned](val: T is 1..=T.MAX): T {\n" ++
         "    val\n" ++
         "}\n" ++
-        "pub fn add_explicit_group(lhs: Integer, rhs: Integer) -> i32 {\n" ++
+        "pub fn add_explicit_group(lhs: Integer, rhs: Integer): i32 {\n" ++
         "    (lhs as i32) + (rhs as i32)\n" ++
         "}\n" ++
-        "pub fn add_any_group(lhs: any Integer, rhs: any Integer) -> i32 {\n" ++
+        "pub fn add_any_group(lhs: any Integer, rhs: any Integer): i32 {\n" ++
         "    (lhs as i32) + (rhs as i32)\n" ++
         "}\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    // [1] Prelude auto-import (`PairKey`), `@derive(Comparable, Default)`, `<` / `>`:\n" ++
         "    let def_k = PairKey.default();\n" ++
         "    let hi_k = PairKey { major: 1, minor: 9 };\n" ++
@@ -458,8 +458,8 @@ test "test_step1_cx_prelude_auto_mount_and_4_tier_differential_parity" {
         "    let nz_u = unwrap_nonzero[u32](nz_v) as i32;\n" ++
         "    let grp_sum: i32 = add_explicit_group[u16](10_u16, 2_u16) + add_any_group[u16, u8](2_u16, 1_u8);\n" ++
         "\n" ++
-        "    // [3] `#soa Vec[Particle]` push, element read, column slices, pop:\n" ++
-        "    var pvec = #soa Vec[Particle].new();\n" ++
+        "    // [3] `@soa Vec[Particle]` push, element read, column slices, pop:\n" ++
+        "    var pvec = @soa Vec[Particle].new();\n" ++
         "    pvec.push(Particle { x: 4, y: 10 });\n" ++
         "    pvec.push(Particle { x: 6, y: 20 });\n" ++
         "    pvec.x_mut()[0] = 8;\n" ++

@@ -21,140 +21,38 @@ const CompilerDb = corex.CompilerDb;
 const DiagnosticSink = corex.DiagnosticSink;
 const TargetSpec = corex.TargetSpec;
 
-// --------------------------------------- CONSTS ----------------------------------------
-
-/// Canonical Stage-1 `core` source file paths (`14` files).
-const CORE_MODULE_PATHS = [_][]const u8{
-    "core/root.cx",
-    "core/primitives.cx",
-    "core/mem.cx",
-    "core/atomic.cx",
-    "core/simd.cx",
-    "core/panic.cx",
-    "core/runtime.cx",
-    "core/sys/mod.cx",
-    "core/sys/linux.cx",
-    "core/sys/macos.cx",
-    "core/sys/windows.cx",
-    "core/sys/wasi.cx",
-    "core/ffi.cx",
-    "core/async.cx",
-};
-
-/// Canonical mounted `stdlib/cx/` source file paths (`20` files).
-const CX_STDLIB_PATHS = [_][]const u8{
-    "stdlib/cx/mod.cx",
-    "stdlib/cx/mem.cx",
-    "stdlib/cx/math.cx",
-    "stdlib/cx/col.cx",
-    "stdlib/cx/str.cx",
-    "stdlib/cx/io.cx",
-    "stdlib/cx/path.cx",
-    "stdlib/cx/time.cx",
-    "stdlib/cx/env.cx",
-    "stdlib/cx/fs.cx",
-    "stdlib/cx/process.cx",
-    "stdlib/cx/async.cx",
-    "stdlib/cx/crypto.cx",
-    "stdlib/cx/http.cx",
-    "stdlib/cx/net.cx",
-    "stdlib/cx/sync.cx",
-    "stdlib/cx/bench.cx",
-    "stdlib/cx/cli.cx",
-    "stdlib/cx/serde.cx",
-    "stdlib/cx/test.cx",
-};
-
 // -------------------------------------- INTERNALS --------------------------------------
 
-/// Normalizes CRLF line endings in `raw_bytes` to LF.
-fn normalizeLfAlloc(allocator: std.mem.Allocator, raw_bytes: []const u8) ![]u8 {
-    var out_buf = try std.ArrayList(u8).initCapacity(allocator, raw_bytes.len);
-    errdefer out_buf.deinit(allocator);
-    for (raw_bytes) |byte_val| {
-        if (byte_val != '\r') {
-            out_buf.appendAssumeCapacity(byte_val);
-        }
-    }
-    return out_buf.toOwnedSlice(allocator);
-}
-
-/// Mounts `core` and `stdlib/cx` into `db` as `.std_core`.
+/// Mounts all canonical `core` and `stdlib/cx` modules (`STD_CORE_CANONICAL_MODULES`) into `db` via `vfs_map`.
 fn mountStdCoreAndCxIntoDb(
-    allocator: std.mem.Allocator,
     io: std.Io,
     db: *CompilerDb,
-    base_file_id: u32,
-) !void {
-    var core_fids: [CORE_MODULE_PATHS.len]FileId = undefined;
-    for (CORE_MODULE_PATHS, 0..) |mod_path, i| {
-        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(io, mod_path, allocator, .limited(2 * 1024 * 1024));
-        defer allocator.free(raw_bytes);
-        const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
-        defer allocator.free(norm_bytes);
-
-        const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(i)));
-        core_fids[i] = fid;
+    vfs_map: *corex.VfsSourceMap,
+) ![corex.query_db.STD_CORE_CANONICAL_MODULES.len]FileId {
+    const canonical_modules = corex.query_db.STD_CORE_CANONICAL_MODULES;
+    var std_fids: [canonical_modules.len]FileId = undefined;
+    for (canonical_modules, 0..) |mod_path, idx| {
+        const fid = try vfs_map.resolveOrCreatePath(io, mod_path, .std_core);
+        _ = vfs_map.getLineIndex(fid) catch {};
+        const raw_bytes = vfs_map.getFileSource(fid) orelse return error.MissingStdCoreSource;
+        std_fids[idx] = fid;
         try db.setFilePackageId(fid, .std_core);
+        if (std.mem.startsWith(u8, mod_path, "core/")) {
+            try db.symbol_table.markCoreKernelFile(fid);
+        }
         try db.setFilePath(fid, mod_path);
-        _ = try db.setInput(fid, norm_bytes, .high);
+        _ = try db.setInput(fid, raw_bytes, .high);
     }
 
-    const core_root_fid = core_fids[0];
-    try db.registerRootModule("core", core_root_fid);
-    try db.bindExternalModule(core_root_fid, "primitives", core_fids[1]);
-    try db.bindExternalModule(core_root_fid, "mem", core_fids[2]);
-    try db.bindExternalModule(core_root_fid, "atomic", core_fids[3]);
-    try db.bindExternalModule(core_root_fid, "simd", core_fids[4]);
-    try db.bindExternalModule(core_root_fid, "panic", core_fids[5]);
-    try db.bindExternalModule(core_root_fid, "runtime", core_fids[6]);
-    try db.bindExternalModule(core_root_fid, "sys", core_fids[7]);
-    try db.bindExternalModule(core_root_fid, "ffi", core_fids[12]);
-    try db.bindExternalModule(core_root_fid, "async", core_fids[13]);
-
-    const sys_mod_fid = core_fids[7];
-    try db.bindExternalModule(sys_mod_fid, "linux", core_fids[8]);
-    try db.bindExternalModule(sys_mod_fid, "macos", core_fids[9]);
-    try db.bindExternalModule(sys_mod_fid, "windows", core_fids[10]);
-    try db.bindExternalModule(sys_mod_fid, "wasi", core_fids[11]);
-
-    const cx_base = base_file_id + @as(u32, CORE_MODULE_PATHS.len);
-    var cx_fids: [CX_STDLIB_PATHS.len]FileId = undefined;
-    for (CX_STDLIB_PATHS, 0..) |cx_path, i| {
-        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(io, cx_path, allocator, .limited(4 * 1024 * 1024));
-        defer allocator.free(raw_bytes);
-        const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
-        defer allocator.free(norm_bytes);
-
-        const fid = FileId.fromInt(cx_base + @as(u32, @intCast(i)));
-        cx_fids[i] = fid;
-        try db.setFilePackageId(fid, .std_core);
-        try db.setFilePath(fid, cx_path);
-        _ = try db.setInput(fid, norm_bytes, .high);
-    }
-
-    const cx_mod_fid = cx_fids[0];
-    try db.registerRootModule("cx", cx_mod_fid);
-    try db.registerCxStdlibPreludeRoot(cx_mod_fid);
-    try db.bindExternalModule(cx_mod_fid, "mem", cx_fids[1]);
-    try db.bindExternalModule(cx_mod_fid, "math", cx_fids[2]);
-    try db.bindExternalModule(cx_mod_fid, "col", cx_fids[3]);
-    try db.bindExternalModule(cx_mod_fid, "str", cx_fids[4]);
-    try db.bindExternalModule(cx_mod_fid, "io", cx_fids[5]);
-    try db.bindExternalModule(cx_mod_fid, "path", cx_fids[6]);
-    try db.bindExternalModule(cx_mod_fid, "time", cx_fids[7]);
-    try db.bindExternalModule(cx_mod_fid, "env", cx_fids[8]);
-    try db.bindExternalModule(cx_mod_fid, "fs", cx_fids[9]);
-    try db.bindExternalModule(cx_mod_fid, "process", cx_fids[10]);
-    try db.bindExternalModule(cx_mod_fid, "async", cx_fids[11]);
-    try db.bindExternalModule(cx_mod_fid, "crypto", cx_fids[12]);
-    try db.bindExternalModule(cx_mod_fid, "http", cx_fids[13]);
-    try db.bindExternalModule(cx_mod_fid, "net", cx_fids[14]);
-    try db.bindExternalModule(cx_mod_fid, "sync", cx_fids[15]);
-    try db.bindExternalModule(cx_mod_fid, "bench", cx_fids[16]);
-    try db.bindExternalModule(cx_mod_fid, "cli", cx_fids[17]);
-    try db.bindExternalModule(cx_mod_fid, "serde", cx_fids[18]);
-    try db.bindExternalModule(cx_mod_fid, "test", cx_fids[19]);
+    try db.registerRootModule("core", std_fids[0]);
+    try db.registerRootModule("cx", std_fids[14]);
+    try db.registerCxStdlibPreludeRoot(std_fids[14]);
+    try db.discoverAndMountReachableUseGraph(&std_fids, .{
+        .io = io,
+        .vfs_map = vfs_map,
+        .default_durability = .high,
+    });
+    return std_fids;
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -166,20 +64,22 @@ test "test_phase11_std01_fuzz_containers_sorting_and_slotmap_equivalence" {
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
-    try mountStdCoreAndCxIntoDb(allocator, io, &db, 10);
+    var vfs_map = corex.VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+    const std_fids = try mountStdCoreAndCxIntoDb(io, &db, &vfs_map);
 
     const fuzz_col_src =
-        "use cx.col.{Deque, SlotKey, SlotMap, SmallVec, sort, sort_unstable};\n" ++
+        "use cx/col.{Deque, SlotKey, SlotMap, SmallVec, sort, sort_unstable};\n" ++
         "\n" ++
-        "fn next_rng(state: &mut u64, /) -> u64 {\n" ++
-        "    state.* = state.* +% 0x9E37_79B9_7F4A_7C15_u64;\n" ++
-        "    var z: u64 = state.*;\n" ++
-        "    z = (z ^ (z >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
-        "    z = (z ^ (z >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
-        "    return z ^ (z >> 31_u64);\n" ++
+        "fn next_rng(state: &mut u64, /): u64 {\n" ++
+        "    state.* +%= 0x9E37_79B9_7F4A_7C15_u64;\n" ++
+        "    var mixed: u64 = state.*;\n" ++
+        "    mixed = (mixed ^ (mixed >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
+        "    mixed = (mixed ^ (mixed >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
+        "    return mixed ^ (mixed >> 31_u64);\n" ++
         "}\n" ++
         "\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    var rng: u64 = 0xC0DE_F00D_1101_2026_u64;\n" ++
         "\n" ++
         "    // [1] `Vec` vs `SmallVec[u64, 4]` state-machine equivalence across 300 transitions:\n" ++
@@ -301,12 +201,19 @@ test "test_phase11_std01_fuzz_containers_sorting_and_slotmap_equivalence" {
         "    return 0;\n" ++
         "}\n";
 
-    const app_fid = FileId.fromInt(0);
+    const app_fid = try vfs_map.setOverlay("src/main.cx", fuzz_col_src, .root);
+    try db.setPackageSourceRoot(.root, "src");
+    try db.setFilePackageId(app_fid, .root);
+    try db.setFilePath(app_fid, "src/main.cx");
     _ = try db.setInput(app_fid, fuzz_col_src, .low);
+    try db.discoverAndMountReachableUseGraph(&.{app_fid}, .{ .io = io, .vfs_map = &vfs_map });
+
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
     var report = try corex.runFourTierDiffOracleOnDb(allocator, &db, app_fid, .{
         .io = io,
+        .vfs_source_map = &vfs_map,
+        .extra_file_ids = &std_fids,
         .comptime_step_limit = 50_000_000,
         .diagnostic_sink = &sink,
     });
@@ -324,21 +231,23 @@ test "test_phase11_std01_fuzz_utf8_simd_vs_scalar_string_sso_and_numeric_roundtr
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
-    try mountStdCoreAndCxIntoDb(allocator, io, &db, 10);
+    var vfs_map = corex.VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+    const std_fids = try mountStdCoreAndCxIntoDb(io, &db, &vfs_map);
 
     const fuzz_str_src =
-        "use cx.mem.Arena;\n" ++
-        "use cx.str;\n" ++
+        "use cx/mem.Arena;\n" ++
+        "use cx/str;\n" ++
         "\n" ++
-        "fn next_rng(state: &mut u64, /) -> u64 {\n" ++
-        "    state.* = state.* +% 0x9E37_79B9_7F4A_7C15_u64;\n" ++
-        "    var z: u64 = state.*;\n" ++
-        "    z = (z ^ (z >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
-        "    z = (z ^ (z >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
-        "    return z ^ (z >> 31_u64);\n" ++
+        "fn next_rng(state: &mut u64, /): u64 {\n" ++
+        "    state.* +%= 0x9E37_79B9_7F4A_7C15_u64;\n" ++
+        "    var mixed: u64 = state.*;\n" ++
+        "    mixed = (mixed ^ (mixed >> 30_u64)) *% 0xBF58_476D_1CE4_E5B9_u64;\n" ++
+        "    mixed = (mixed ^ (mixed >> 27_u64)) *% 0x94D0_49BB_1331_11EB_u64;\n" ++
+        "    return mixed ^ (mixed >> 31_u64);\n" ++
         "}\n" ++
         "\n" ++
-        "fn scalar_utf8_oracle(bytes: &[u8], /) -> bool {\n" ++
+        "fn scalar_utf8_oracle(bytes: &[u8], /): bool {\n" ++
         "    let total: usize = bytes.len();\n" ++
         "    var idx: usize = 0_usize;\n" ++
         "    while idx < total {\n" ++
@@ -373,7 +282,7 @@ test "test_phase11_std01_fuzz_utf8_simd_vs_scalar_string_sso_and_numeric_roundtr
         "    return true;\n" ++
         "}\n" ++
         "\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    var rng: u64 = 0x7F8A_9123_4455_6677_u64;\n" ++
         "\n" ++
         "    // [1] `is_valid_utf8` Keiser–Lemire SIMD vs independent scalar oracle across 300 mutated buffers:\n" ++
@@ -409,7 +318,7 @@ test "test_phase11_std01_fuzz_utf8_simd_vs_scalar_string_sso_and_numeric_roundtr
         "        }\n" ++
         "        if (case_i & 1_usize) == 1_usize and len > 0_usize {\n" ++
         "            let mut_idx: usize = (next_rng(&mut rng) as usize) % len;\n" ++
-        "            raw_buf[mut_idx] = raw_buf[mut_idx] ^ ((next_rng(&mut rng) & 0xFF_u64) as u8);\n" ++
+        "            raw_buf[mut_idx] ^= (next_rng(&mut rng) & 0xFF_u64) as u8;\n" ++
         "        }\n" ++
         "        let slice_view: &[u8] = raw_buf[0..len];\n" ++
         "        let sut_valid: bool = str.is_valid_utf8(slice_view);\n" ++
@@ -478,12 +387,19 @@ test "test_phase11_std01_fuzz_utf8_simd_vs_scalar_string_sso_and_numeric_roundtr
         "    return 0;\n" ++
         "}\n";
 
-    const app_fid = FileId.fromInt(0);
+    const app_fid = try vfs_map.setOverlay("src/main.cx", fuzz_str_src, .root);
+    try db.setPackageSourceRoot(.root, "src");
+    try db.setFilePackageId(app_fid, .root);
+    try db.setFilePath(app_fid, "src/main.cx");
     _ = try db.setInput(app_fid, fuzz_str_src, .low);
+    try db.discoverAndMountReachableUseGraph(&.{app_fid}, .{ .io = io, .vfs_map = &vfs_map });
+
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
     var report = try corex.runFourTierDiffOracleOnDb(allocator, &db, app_fid, .{
         .io = io,
+        .vfs_source_map = &vfs_map,
+        .extra_file_ids = &std_fids,
         .comptime_step_limit = 50_000_000,
         .diagnostic_sink = &sink,
     });

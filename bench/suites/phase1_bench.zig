@@ -26,7 +26,7 @@ const BenchCase = corex.bench_harness.BenchCase;
 /// Representative 16-line `.cx` code block (`~512` bytes) repeated 128 times to form a 64 KiB (`2,048` LOC) module.
 const SYNTHETIC_BLOCK_16_LOC =
     "/| Computes bounded checksum across a borrowed slice of packet frames.\n" ++
-    "pub fn compute_frame_checksum(frames: &[PacketFrame], seed_val: u64, /) -> u64!FrameError {\n" ++
+    "pub fn compute_frame_checksum(frames: &[PacketFrame], seed_val: u64, /): u64!FrameError {\n" ++
     "    const PRIME_MULT: u64 = 0x9E37_79B9_7F4A_7C15_u64;\n" ++
     "    var acc_hash: u64 = seed_val +% 1_000_000_u64;\n" ++
     "    for idx in 0..frames.len() {\n" ++

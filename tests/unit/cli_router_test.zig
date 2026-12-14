@@ -202,7 +202,7 @@ test "test_run_cli_lifecycle_version_check_and_missing_file_error" {
     const valid_cx_path = ".zig-cache/test_cli_router_lifecycle_check.cx";
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = valid_cx_path,
-        .data = "pub fn add_pair(lhs: i32, rhs: i32) -> i32 {\n    return lhs + rhs;\n}\n",
+        .data = "pub fn add_pair(lhs: i32, rhs: i32): i32 {\n    return lhs + rhs;\n}\n",
     });
     defer std.Io.Dir.cwd().deleteFile(std.testing.io, valid_cx_path) catch {};
 
@@ -287,7 +287,7 @@ test "test_cli_router_internal_core_flag_on_fmt_and_upgrade" {
         defer scratch_file.close(std.testing.io);
         try scratch_file.writePositionalAll(
             std.testing.io,
-            "pub fn identity_byte(val: u8) -> u8 {\n    return val;\n}\n",
+            "pub fn identity_byte(val: u8): u8 {\n    return val;\n}\n",
             0,
         );
     }
@@ -600,7 +600,7 @@ test "test_cli_translate_c_arg_parsing_help_and_end_to_end_execution" {
         try std.testing.expectEqual(@as(u8, 0), exit_code);
         try std.testing.expectEqual(@as(usize, 0), err_writer.buffered().len);
         const stdout_cx = out_writer.buffered();
-        try std.testing.expect(std.mem.indexOf(u8, stdout_cx, "use cx.ffi.{") != null);
+        try std.testing.expect(std.mem.indexOf(u8, stdout_cx, "use cx/ffi.{") != null);
         try std.testing.expect(std.mem.indexOf(u8, stdout_cx, "pub const ACTIVE_PORT: i64 = 8080_i64;") != null);
         try std.testing.expect(std.mem.indexOf(u8, stdout_cx, "pub const EXTRA_SCALE: i64 = 8_i64;") != null);
         try std.testing.expect(std.mem.indexOf(u8, stdout_cx, "pub extern \"C\" fn open_channel(") != null);
@@ -640,7 +640,7 @@ test "test_cli_translate_c_arg_parsing_help_and_end_to_end_execution" {
             .limited(64 * 1024),
         );
         defer std.testing.allocator.free(disk_cx);
-        try std.testing.expect(std.mem.indexOf(u8, disk_cx, "use core.ffi.{") != null);
+        try std.testing.expect(std.mem.indexOf(u8, disk_cx, "use core/ffi.{") != null);
         try std.testing.expect(std.mem.indexOf(u8, disk_cx, "pub const ACTIVE_PORT: i64 = 80_i64;") != null);
     }
 

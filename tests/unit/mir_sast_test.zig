@@ -155,13 +155,13 @@ fn buildOver64SimultaneousLoansSource(allocator: std.mem.Allocator, has_conflict
 
     try src_buf.appendSlice(
         allocator,
-        "pub fn borrow_cell(cell: &[i64; 1]) -> &[i64; 1] {\n" ++
+        "pub fn borrow_cell(cell: &[i64; 1]): &[i64; 1] {\n" ++
             "    return cell;\n" ++
             "}\n" ++
             "pub fn mutate_cell(cell: &mut [i64; 1]) {\n" ++
             "    cell.*[0] = 777;\n" ++
             "}\n" ++
-            "pub fn stress_seventy_loans() -> i64 {\n",
+            "pub fn stress_seventy_loans(): i64 {\n",
     );
 
     var idx: usize = 0;
@@ -350,7 +350,7 @@ test "test_phase6_ownership_tiers_trivial_arena_drop_secret_context_and_wire_e03
         \\    pub kind: u8,
         \\    pub length: u32,
         \\}
-        \\pub fn check_context_and_wire(ctx: &Context, hdr: &WireHeader, raw: &[u8]) -> usize {
+        \\pub fn check_context_and_wire(ctx: &Context, hdr: &WireHeader, raw: &[u8]): usize {
         \\    let trace_ptr: (*mut u8)? = ctx.trace_sink;
         \\    let seed_val: u64 = ctx.rng_seed;
         \\    let encoded: &[u8] = hdr.as_bytes();
@@ -481,15 +481,15 @@ test "test_phase6_ownership_tiers_trivial_arena_drop_secret_context_and_wire_e03
         \\        @drop_trace(self.code);
         \\    }
         \\}
-        \\pub fn use_buf() -> usize {
+        \\pub fn use_buf(): usize {
         \\    let buf = ArenaBuffer { len: 16 };
         \\    return buf.len;
         \\}
-        \\pub fn use_note() -> i64 {
+        \\pub fn use_note(): i64 {
         \\    let note = RegionNote { code: 7 };
         \\    return note.code;
         \\}
-        \\pub fn use_vec() -> usize {
+        \\pub fn use_vec(): usize {
         \\    let items = Vec { len: 3 };
         \\    return items.len;
         \\}
@@ -601,7 +601,7 @@ test "test_phase6_ownership_tiers_trivial_arena_drop_secret_context_and_wire_e03
         \\    ptr_pkt: &PtrWire,
         \\    sec_env: &SecretEnvelope,
         \\    raw_bytes: &[u8],
-        \\) -> usize {
+        \\): usize {
         \\    let pad_bytes = padded.as_bytes();
         \\    let ptr_bytes = ptr_pkt.as_bytes();
         \\    let sec_bytes = sec_env.as_bytes();
@@ -643,7 +643,7 @@ test "test_phase6_typestate_uaf_e0301_partial_move_reinit_e0302_and_uninit_e0303
         \\        self.size = 0;
         \\    }
         \\}
-        \\pub fn read_after_free() -> usize {
+        \\pub fn read_after_free(): usize {
         \\    var blk = RawBlock { size: 64 };
         \\    blk.free();
         \\    return blk.size;
@@ -653,7 +653,7 @@ test "test_phase6_typestate_uaf_e0301_partial_move_reinit_e0302_and_uninit_e0303
 
     // [1b] `E0301` use-after-free dereferencing a dangling raw pointer after stack local scope ends:
     const uaf_dangling_ptr_src =
-        \\pub fn deref_dangling_stack_ptr() -> i64 {
+        \\pub fn deref_dangling_stack_ptr(): i64 {
         \\    var raw_ptr: *i64 = 0 as *i64;
         \\    {
         \\        let inner_slot: i64 = 99;
@@ -674,7 +674,7 @@ test "test_phase6_typestate_uaf_e0301_partial_move_reinit_e0302_and_uninit_e0303
         \\    pub right: Vec[i64],
         \\}
         \\pub fn consume_vec(buf: own Vec[i64]) {}
-        \\pub fn read_sibling_after_partial_move() -> usize {
+        \\pub fn read_sibling_after_partial_move(): usize {
         \\    var pair = DualBuffers {
         \\        left: Vec { len: 4 },
         \\        right: Vec { len: 9 },
@@ -717,10 +717,10 @@ test "test_phase6_typestate_uaf_e0301_partial_move_reinit_e0302_and_uninit_e0303
         \\    pub right: Vec[i64],
         \\}
         \\pub fn consume_vec(buf: own Vec[i64]) {}
-        \\pub fn consume_dual(whole: own DualBuffers) -> usize {
+        \\pub fn consume_dual(whole: own DualBuffers): usize {
         \\    return whole.left.len + whole.right.len;
         \\}
-        \\pub fn reinit_then_consume_whole() -> usize {
+        \\pub fn reinit_then_consume_whole(): usize {
         \\    var pair = DualBuffers {
         \\        left: Vec { len: 4 },
         \\        right: Vec { len: 9 },
@@ -735,7 +735,7 @@ test "test_phase6_typestate_uaf_e0301_partial_move_reinit_e0302_and_uninit_e0303
 
     // [3] `E0303` uninitialized variable read & `&out` (`E0422`) normal return vs `Result.Err` exemption:
     const uninit_local_src =
-        \\pub fn read_maybe_uninit(cond: bool) -> i64 {
+        \\pub fn read_maybe_uninit(cond: bool): i64 {
         \\    var pending: i64;
         \\    if cond {
         \\        pending = 17;
@@ -755,7 +755,7 @@ test "test_phase6_typestate_uaf_e0301_partial_move_reinit_e0302_and_uninit_e0303
     try expectSastDiagnostic(allocator, 207, uninit_set_src, .{}, .e0422_out_param_contract_violation);
 
     const fallible_set_ok_src =
-        \\pub fn init_set_or_err(out_val: &out i64, should_fail: bool) -> i64!i32 {
+        \\pub fn init_set_or_err(out_val: &out i64, should_fail: bool): i64!i32 {
         \\    if should_fail {
         \\        return .Err(500);
         \\    }
@@ -776,14 +776,14 @@ test "test_phase6_linear_completeness_e0304_defer_errdefer_and_double_close_e031
         \\pub struct SocketLease {
         \\    pub port: u16,
         \\}
-        \\pub fn may_fail(flag: bool) -> i32!i32 {
+        \\pub fn may_fail(flag: bool): i32!i32 {
         \\    if flag { return .Err(1); }
         \\    return .Ok(0);
         \\}
         \\pub fn close_lease(lease: own SocketLease) {
         \\    let SocketLease { port: _port } = lease;
         \\}
-        \\pub fn leak_on_try_unwind(flag: bool) -> i32!i32 {
+        \\pub fn leak_on_try_unwind(flag: bool): i32!i32 {
         \\    let lease = SocketLease { port: 8080 };
         \\    let step = may_fail(flag)?;
         \\    close_lease(own lease);
@@ -798,7 +798,7 @@ test "test_phase6_linear_completeness_e0304_defer_errdefer_and_double_close_e031
         \\pub struct TxSession {
         \\    pub tx_id: i64,
         \\}
-        \\pub fn step_op(should_err: bool) -> i64!i32 {
+        \\pub fn step_op(should_err: bool): i64!i32 {
         \\    if should_err { return .Err(7); }
         \\    return .Ok(100);
         \\}
@@ -808,13 +808,13 @@ test "test_phase6_linear_completeness_e0304_defer_errdefer_and_double_close_e031
         \\pub fn rollback_tx(session: own TxSession) {
         \\    let TxSession { tx_id: _tx_id } = session;
         \\}
-        \\pub fn run_with_defer(flag: bool) -> i64 {
+        \\pub fn run_with_defer(flag: bool): i64 {
         \\    let session = TxSession { tx_id: 1 };
         \\    defer { commit_tx(own session); }
         \\    if flag { return 10; }
         \\    return 20;
         \\}
-        \\pub fn run_with_errdefer(should_err: bool) -> i64!i32 {
+        \\pub fn run_with_errdefer(should_err: bool): i64!i32 {
         \\    let session = TxSession { tx_id: 2 };
         \\    errdefer { rollback_tx(own session); }
         \\    let val = step_op(should_err)?;
@@ -869,13 +869,13 @@ test "test_phase6_nll_exclusivity_e0305_over_64_loans_mut_move_out_and_set_drop_
 
     // [1] NLL shortened sequential view borrow passes (`0` errors); interleaved use emits `E0305`:
     const nll_seq_src =
-        \\pub fn head_slice(arr: &[i64]) -> &[i64] {
+        \\pub fn head_slice(arr: &[i64]): &[i64] {
         \\    return arr;
         \\}
         \\pub fn write_head(arr: &mut [i64; 4]) {
         \\    arr.*[0] = 55;
         \\}
-        \\pub fn ok_shortened_borrow() -> i64 {
+        \\pub fn ok_shortened_borrow(): i64 {
         \\    var arr: [i64; 4] = [1, 2, 3, 4];
         \\    let view = head_slice(&arr);
         \\    _ = view;
@@ -887,13 +887,13 @@ test "test_phase6_nll_exclusivity_e0305_over_64_loans_mut_move_out_and_set_drop_
     defer seq_ok_bundle.deinit();
 
     const nll_conflict_src =
-        \\pub fn head_slice(arr: &[i64]) -> &[i64] {
+        \\pub fn head_slice(arr: &[i64]): &[i64] {
         \\    return arr;
         \\}
         \\pub fn write_head(arr: &mut [i64; 4]) {
         \\    arr.*[0] = 55;
         \\}
-        \\pub fn bad_interleaved_borrow() -> usize {
+        \\pub fn bad_interleaved_borrow(): usize {
         \\    var arr: [i64; 4] = [1, 2, 3, 4];
         \\    let view = head_slice(&arr);
         \\    write_head(&mut arr);
@@ -924,7 +924,7 @@ test "test_phase6_nll_exclusivity_e0305_over_64_loans_mut_move_out_and_set_drop_
         \\pub fn bad_mut_ref_move_out(wrap_ref: &mut Wrapper) {
         \\    take_vec(own wrap_ref.inner);
         \\}
-        \\pub fn bad_inout_read_before_reinit(wrap_io: &mut Wrapper) -> usize {
+        \\pub fn bad_inout_read_before_reinit(wrap_io: &mut Wrapper): usize {
         \\    take_vec(own wrap_io.inner);
         \\    let bad_len = wrap_io.inner.len;
         \\    wrap_io.inner = Vec { len: 1 };
@@ -979,7 +979,7 @@ test "test_phase6_nll_exclusivity_e0305_over_64_loans_mut_move_out_and_set_drop_
         \\pub fn populate_box(out_box: &out TrackedBox, val: i64) {
         \\    out_box.* = TrackedBox { tag: val };
         \\}
-        \\pub fn run_conditional_set(should_init: bool) -> i64 {
+        \\pub fn run_conditional_set(should_init: bool): i64 {
         \\    var slot: TrackedBox;
         \\    if should_init {
         \\        populate_box(&out slot, 707);
@@ -1028,7 +1028,7 @@ test "test_phase6_w0308_per_arena_tracking_and_d04_scratch_ping_pong_e0328" {
         \\    pub cursor: usize,
         \\}
         \\impl BumpArena {
-        \\    pub fn alloc_bytes(&mut self, count: usize) -> usize {
+        \\    pub fn alloc_bytes(&mut self, count: usize): usize {
         \\        self.cursor = self.cursor +% count;
         \\        return self.cursor;
         \\    }
@@ -1039,7 +1039,7 @@ test "test_phase6_w0308_per_arena_tracking_and_d04_scratch_ping_pong_e0328" {
         \\        let BumpArena { cursor: _cursor } = self;
         \\    }
         \\}
-        \\pub fn loop_arenas_clean(iters: usize) -> usize {
+        \\pub fn loop_arenas_clean(iters: usize): usize {
         \\    var primary_arena = BumpArena { cursor: 0 };
         \\    var secondary_arena = BumpArena { cursor: 0 };
         \\    var step: usize = 0;
@@ -1066,7 +1066,7 @@ test "test_phase6_w0308_per_arena_tracking_and_d04_scratch_ping_pong_e0328" {
         \\    pub cursor: usize,
         \\}
         \\impl BumpArena {
-        \\    pub fn alloc_bytes(&mut self, count: usize) -> usize {
+        \\    pub fn alloc_bytes(&mut self, count: usize): usize {
         \\        self.cursor = self.cursor +% count;
         \\        return self.cursor;
         \\    }
@@ -1077,7 +1077,7 @@ test "test_phase6_w0308_per_arena_tracking_and_d04_scratch_ping_pong_e0328" {
         \\        let BumpArena { cursor: _cursor } = self;
         \\    }
         \\}
-        \\pub fn loop_with_one_unused_arena(iters: usize) -> usize {
+        \\pub fn loop_with_one_unused_arena(iters: usize): usize {
         \\    var active_arena = BumpArena { cursor: 0 };
         \\    var idle_arena = BumpArena { cursor: 0 };
         \\    var _intentionally_unused = BumpArena { cursor: 0 };
@@ -1108,7 +1108,7 @@ test "test_phase6_w0308_per_arena_tracking_and_d04_scratch_ping_pong_e0328" {
         \\    pub backing: [u8; 8],
         \\}
         \\impl ScratchArena {
-        \\    pub fn alloc_slice(&mut self) -> &[u8] {
+        \\    pub fn alloc_slice(&mut self): &[u8] {
         \\        return &self.backing;
         \\    }
         \\    pub fn reset(&mut self) {
@@ -1119,12 +1119,12 @@ test "test_phase6_w0308_per_arena_tracking_and_d04_scratch_ping_pong_e0328" {
         \\    pub allocator: usize,
         \\    pub scratch: [ScratchArena; 2],
         \\}
-        \\pub fn helper_using_slot_one(ctx: &mut Context) -> usize {
+        \\pub fn helper_using_slot_one(ctx: &mut Context): usize {
         \\    ctx.scratch[1].reset();
         \\    let sub_slice = ctx.scratch[1].alloc_slice();
         \\    return sub_slice.len();
         \\}
-        \\pub fn caller_ping_pong_ok(ctx: &mut Context) -> usize {
+        \\pub fn caller_ping_pong_ok(ctx: &mut Context): usize {
         \\    let live_zero = ctx.scratch[0].alloc_slice();
         \\    let sub_len = helper_using_slot_one(&mut ctx.*);
         \\    return live_zero.len() +% sub_len;
@@ -1138,7 +1138,7 @@ test "test_phase6_w0308_per_arena_tracking_and_d04_scratch_ping_pong_e0328" {
         \\    pub backing: [u8; 8],
         \\}
         \\impl ScratchArena {
-        \\    pub fn alloc_slice(&mut self) -> &[u8] {
+        \\    pub fn alloc_slice(&mut self): &[u8] {
         \\        return &self.backing;
         \\    }
         \\    pub fn reset(&mut self) {
@@ -1152,7 +1152,7 @@ test "test_phase6_w0308_per_arena_tracking_and_d04_scratch_ping_pong_e0328" {
         \\pub fn helper_rewinding_slot_zero(ctx: &mut Context) {
         \\    ctx.scratch[0].reset();
         \\}
-        \\pub fn caller_ping_pong_conflict(ctx: &mut Context) -> usize {
+        \\pub fn caller_ping_pong_conflict(ctx: &mut Context): usize {
         \\    let live_zero = ctx.scratch[0].alloc_slice();
         \\    helper_rewinding_slot_zero(&mut ctx.*);
         \\    return live_zero.len();
@@ -1183,7 +1183,7 @@ test "test_phase6_elaborate_drops_mir_vm_lifo_trace_and_comptime_drop_eval" {
         \\pub fn consume_early(item: own GuardItem) {
         \\    @drop_trace(1000 + item.id);
         \\}
-        \\pub fn run_lifo_and_branch(take_middle: bool) -> i64 {
+        \\pub fn run_lifo_and_branch(take_middle: bool): i64 {
         \\    let first = GuardItem { id: 10 };
         \\    let middle = GuardItem { id: 20 };
         \\    let third = GuardItem { id: 30 };
@@ -1246,10 +1246,10 @@ test "test_phase6_elaborate_drops_mir_vm_lifo_trace_and_comptime_drop_eval" {
         \\        @drop_trace(self.code);
         \\    }
         \\}
-        \\pub fn take_ct_guard(item: own CtGuard) -> i64 {
+        \\pub fn take_ct_guard(item: own CtGuard): i64 {
         \\    return item.code;
         \\}
-        \\pub fn compute_ct_value(cond: bool) -> i64 {
+        \\pub fn compute_ct_value(cond: bool): i64 {
         \\    let guard = CtGuard { code: 55 };
         \\    if cond {
         \\        return take_ct_guard(own guard) + 5;
@@ -1273,7 +1273,7 @@ test "test_phase6_region_escape_e0306_return_param_flow_wrapper_and_closures" {
 
     // [1] Stack & lexical `BumpArena` escape via `return` emits `E0306`:
     const ret_escape_src =
-        \\pub fn escape_stack_slice() -> &[i64] {
+        \\pub fn escape_stack_slice(): &[i64] {
         \\    let local_arr: [i64; 3] = [10, 20, 30];
         \\    return &local_arr;
         \\}
@@ -1285,7 +1285,7 @@ test "test_phase6_region_escape_e0306_return_param_flow_wrapper_and_closures" {
         \\pub fn assign_ref_slot(dst_slot: &mut &i64, src_ref: &i64) {
         \\    dst_slot.* = src_ref;
         \\}
-        \\pub fn outer_into_inner_is_sound(seed: &i64) -> i64 {
+        \\pub fn outer_into_inner_is_sound(seed: &i64): i64 {
         \\    let outer_val: i64 = 42;
         \\    let outer_ref: &i64 = &outer_val;
         \\    {
@@ -1319,7 +1319,7 @@ test "test_phase6_region_escape_e0306_return_param_flow_wrapper_and_closures" {
         \\pub fn assign_ref_slot(dst_slot: &mut &i64, src_ref: &i64) {
         \\    dst_slot.* = src_ref;
         \\}
-        \\pub fn inner_into_outer_escapes(seed: &i64) -> i64 {
+        \\pub fn inner_into_outer_escapes(seed: &i64): i64 {
         \\    var outer_slot: &i64 = seed;
         \\    {
         \\        let inner_val: i64 = 99;
@@ -1335,7 +1335,7 @@ test "test_phase6_region_escape_e0306_return_param_flow_wrapper_and_closures" {
         \\pub struct PacketView {
         \\    pub bytes: &[u8],
         \\}
-        \\pub fn make_dangling_view() -> PacketView {
+        \\pub fn make_dangling_view(): PacketView {
         \\    let stack_buf: [u8; 4] = [1, 2, 3, 4];
         \\    return PacketView { bytes: &stack_buf };
         \\}
@@ -1344,10 +1344,10 @@ test "test_phase6_region_escape_e0306_return_param_flow_wrapper_and_closures" {
 
     // [4] `@local` non-escaping closure borrow passes (`0` errors) vs escaping closure (`E0306`):
     const local_closure_ok_src =
-        \\pub fn eval_local_borrow_closure() -> i64 {
+        \\pub fn eval_local_borrow_closure(): i64 {
         \\    let base_num: i64 = 40;
         \\    let base_ref: &i64 = &base_num;
-        \\    @local let add_to_base = || -> i64 { base_ref.* +% 2 };
+        \\    @local let add_to_base = ||: i64 { base_ref.* +% 2 };
         \\    return add_to_base();
         \\}
     ;
@@ -1359,19 +1359,19 @@ test "test_phase6_region_escape_e0306_return_param_flow_wrapper_and_closures" {
         \\    pub buf: [u8; 8],
         \\}
         \\impl BumpArena {
-        \\    pub fn view_bytes(&mut self) -> &[u8] {
+        \\    pub fn view_bytes(&mut self): &[u8] {
         \\        return &self.buf;
         \\    }
         \\    pub fn deinit(own self) {
         \\        let BumpArena { buf: _buf } = self;
         \\    }
         \\}
-        \\pub fn escape_inner_region_via_closure(fallback: &[u8]) -> usize {
-        \\    var outer_clos = || -> usize { fallback.len() };
+        \\pub fn escape_inner_region_via_closure(fallback: &[u8]): usize {
+        \\    var outer_clos = ||: usize { fallback.len() };
         \\    {
         \\        var inner_arena = BumpArena { buf: [1, 2, 3, 4, 5, 6, 7, 8] };
         \\        let inner_view = inner_arena.view_bytes();
-        \\        outer_clos = || -> usize { inner_view.len() };
+        \\        outer_clos = ||: usize { inner_view.len() };
         \\        inner_arena.deinit();
         \\    }
         \\    return outer_clos();
@@ -1385,12 +1385,12 @@ test "test_phase6_max_stack_e0316_malformed_attr_and_contracts_e0320_to_e0323" {
 
     // [1] `D-02` `@max_stack(N)`: bounded tree passes; tight budget & recursion emit `E0316`:
     const max_stack_ok_src =
-        \\pub fn leaf_frame(val: i64) -> i64 {
+        \\pub fn leaf_frame(val: i64): i64 {
         \\    let scratch_pad: [i64; 4] = [val, val, val, val];
         \\    return scratch_pad[0];
         \\}
         \\@max_stack(512)
-        \\pub fn bounded_entry(val: i64) -> i64 {
+        \\pub fn bounded_entry(val: i64): i64 {
         \\    return leaf_frame(val);
         \\}
     ;
@@ -1398,16 +1398,16 @@ test "test_phase6_max_stack_e0316_malformed_attr_and_contracts_e0320_to_e0323" {
     defer stk_ok_bundle.deinit();
 
     const max_stack_exceed_src =
-        \\pub fn heavy_leaf(val: i64) -> i64 {
+        \\pub fn heavy_leaf(val: i64): i64 {
         \\    let big_buf: [i64; 16] = [val; 16];
         \\    return big_buf[0];
         \\}
         \\@max_stack(16)
-        \\pub fn tight_budget_caller(val: i64) -> i64 {
+        \\pub fn tight_budget_caller(val: i64): i64 {
         \\    return heavy_leaf(val);
         \\}
         \\@max_stack(256)
-        \\pub fn recursive_budget_caller(depth: i32) -> i32 {
+        \\pub fn recursive_budget_caller(depth: i32): i32 {
         \\    if depth <= 0 { return 0; }
         \\    return recursive_budget_caller(depth -% 1);
         \\}
@@ -1428,9 +1428,9 @@ test "test_phase6_max_stack_e0316_malformed_attr_and_contracts_e0320_to_e0323" {
     // Malformed `@max_stack(-8)` and `@max_stack()` emit `.e0406_range_refinement_violation`:
     const malformed_max_stack_src =
         \\@max_stack(-8)
-        \\pub fn neg_budget() -> i32 { return 0; }
+        \\pub fn neg_budget(): i32 { return 0; }
         \\@max_stack()
-        \\pub fn empty_budget() -> i32 { return 0; }
+        \\pub fn empty_budget(): i32 { return 0; }
     ;
     var malformed_bundle = try corex.lowerAndVerifySourceMirSast(
         allocator,
@@ -1447,35 +1447,35 @@ test "test_phase6_max_stack_e0316_malformed_attr_and_contracts_e0320_to_e0323" {
 
     // [2] Multi-hop `@no_alloc` (`E0320`), `@no_panic` (`E0321`), `@no_block` (`E0322`) + witness BFS:
     const multi_hop_contracts_src =
-        \\extern "C" fn blocking_os_call() -> i32;
+        \\extern "C" fn blocking_os_call(): i32;
         \\pub struct Context {
         \\    pub allocator: usize,
         \\}
-        \\pub fn leaf_alloc(ctx: &Context) -> usize {
+        \\pub fn leaf_alloc(ctx: &Context): usize {
         \\    return ctx.allocator;
         \\}
-        \\pub fn mid_alloc(ctx: &Context) -> usize {
+        \\pub fn mid_alloc(ctx: &Context): usize {
         \\    return leaf_alloc(ctx);
         \\}
         \\@no_alloc
-        \\pub fn root_no_alloc(ctx: &Context) -> usize {
+        \\pub fn root_no_alloc(ctx: &Context): usize {
         \\    return mid_alloc(ctx);
         \\}
-        \\pub fn leaf_panic(items: &[i64], idx: usize) -> i64 {
+        \\pub fn leaf_panic(items: &[i64], idx: usize): i64 {
         \\    return items[idx];
         \\}
-        \\pub fn mid_panic(items: &[i64], idx: usize) -> i64 {
+        \\pub fn mid_panic(items: &[i64], idx: usize): i64 {
         \\    return leaf_panic(items, idx);
         \\}
         \\@no_panic
-        \\pub fn root_no_panic(items: &[i64], idx: usize) -> i64 {
+        \\pub fn root_no_panic(items: &[i64], idx: usize): i64 {
         \\    return mid_panic(items, idx);
         \\}
-        \\pub fn mid_block() -> i32 {
+        \\pub fn mid_block(): i32 {
         \\    return unsafe { blocking_os_call() };
         \\}
         \\@no_block
-        \\pub fn root_no_block() -> i32 {
+        \\pub fn root_no_block(): i32 {
         \\    return mid_block();
         \\}
     ;
@@ -1511,15 +1511,15 @@ test "test_phase6_max_stack_e0316_malformed_attr_and_contracts_e0320_to_e0323" {
 
     // [3] Higher-order callback forwarding & mutable local `var` callable:
     const ho_pure_ok_src =
-        \\pub fn apply_step(val: i32, cb: fn(i32) -> i32) -> i32 {
+        \\pub fn apply_step(val: i32, cb: fn(i32): i32): i32 {
         \\    return cb(val);
         \\}
         \\@no_alloc
-        \\pub fn pure_inc(val: i32) -> i32 {
+        \\pub fn pure_inc(val: i32): i32 {
         \\    return val +% 1;
         \\}
         \\@no_alloc
-        \\pub fn caller_ho_pure(val: i32) -> i32 {
+        \\pub fn caller_ho_pure(val: i32): i32 {
         \\    return apply_step(val, pure_inc);
         \\}
     ;
@@ -1530,23 +1530,23 @@ test "test_phase6_max_stack_e0316_malformed_attr_and_contracts_e0320_to_e0323" {
         \\pub struct Context {
         \\    pub allocator: usize,
         \\}
-        \\pub fn apply_with_ctx(ctx: &Context, cb: fn(&Context) -> usize) -> usize {
+        \\pub fn apply_with_ctx(ctx: &Context, cb: fn(&Context): usize): usize {
         \\    return cb(ctx);
         \\}
-        \\pub fn pure_cb(ctx: &Context) -> usize {
+        \\pub fn pure_cb(ctx: &Context): usize {
         \\    _ = ctx;
         \\    return 0;
         \\}
-        \\pub fn alloc_cb(ctx: &Context) -> usize {
+        \\pub fn alloc_cb(ctx: &Context): usize {
         \\    return ctx.allocator;
         \\}
         \\@no_alloc
-        \\pub fn bad_ho_forwarding(ctx: &Context) -> usize {
+        \\pub fn bad_ho_forwarding(ctx: &Context): usize {
         \\    return apply_with_ctx(ctx, alloc_cb);
         \\}
         \\@no_alloc
-        \\pub fn bad_reassigned_local_fn_ptr(ctx: &Context, flag: bool) -> usize {
-        \\    var chosen_cb: fn(&Context) -> usize = pure_cb;
+        \\pub fn bad_reassigned_local_fn_ptr(ctx: &Context, flag: bool): usize {
+        \\    var chosen_cb: fn(&Context): usize = pure_cb;
         \\    if flag {
         \\        chosen_cb = alloc_cb;
         \\    }
@@ -1570,11 +1570,11 @@ test "test_phase6_max_stack_e0316_malformed_attr_and_contracts_e0320_to_e0323" {
     const inherent_same_name_ok_src =
         \\pub trait StrictCodec {
         \\    @no_panic
-        \\    fn decode_at(&self, data: &[i64], idx: usize) -> i64;
+        \\    fn decode_at(&self, data: &[i64], idx: usize): i64;
         \\}
         \\pub struct UnrelatedReader {}
         \\impl UnrelatedReader {
-        \\    pub fn decode_at(&self, data: &[i64], idx: usize) -> i64 {
+        \\    pub fn decode_at(&self, data: &[i64], idx: usize): i64 {
         \\        return data[idx];
         \\    }
         \\}
@@ -1585,12 +1585,12 @@ test "test_phase6_max_stack_e0316_malformed_attr_and_contracts_e0320_to_e0323" {
     const trait_impl_escalation_src =
         \\pub trait StrictCodec {
         \\    @no_panic
-        \\    fn decode_at(&self, data: &[i64], idx: usize) -> i64;
+        \\    fn decode_at(&self, data: &[i64], idx: usize): i64;
         \\}
         \\pub struct EscalatingReader {}
         \\impl StrictCodec for EscalatingReader {
         \\    @no_panic
-        \\    pub fn decode_at(&self, data: &[i64], idx: usize) -> i64 {
+        \\    pub fn decode_at(&self, data: &[i64], idx: usize): i64 {
         \\        return data[idx];
         \\    }
         \\}
@@ -1633,9 +1633,9 @@ test "test_phase6_fix17_gates_a_to_f_sandbox_policies_and_fix06b_vacated_w0329" 
     defer db.deinit();
     const std_file = FileId.fromInt(321);
     const std_firewall_src =
-        \\extern "C" fn sys_open_raw() -> i32;
+        \\extern "C" fn sys_open_raw(): i32;
         \\@std_cap_boundary(clears: [ffi_unsafe], emits: [fs])
-        \\pub fn std_fs_open() -> i32 {
+        \\pub fn std_fs_open(): i32 {
         \\    return unsafe { sys_open_raw() };
         \\}
     ;
@@ -1680,14 +1680,14 @@ test "test_phase6_fix17_gates_a_to_f_sandbox_policies_and_fix06b_vacated_w0329" 
     // [3] `Fix-17` Gate E (`DR-17` §3.1); `PackageCapPolicy` `.surface` vs `.all` (`E0324`),
     //     `TrueAmbientCaps` (`@export`) enforced under `.surface`, & dead `ffi` (`W0330`):
     const pkg_scope_src =
-        \\extern "C" fn raw_net_send() -> i32;
-        \\pub fn pure_surface_api(val: i32) -> i32 {
+        \\extern "C" fn raw_net_send(): i32;
+        \\pub fn pure_surface_api(val: i32): i32 {
         \\    return val +% 10;
         \\}
-        \\fn main() -> i32 {
+        \\fn main(): i32 {
         \\    return unsafe { raw_net_send() };
         \\}
-        \\fn dead_ambient_helper() -> i32 {
+        \\fn dead_ambient_helper(): i32 {
         \\    return unsafe { raw_net_send() };
         \\}
     ;
@@ -1707,9 +1707,9 @@ test "test_phase6_fix17_gates_a_to_f_sandbox_policies_and_fix06b_vacated_w0329" 
     defer surface_bundle.deinit();
 
     const export_ambient_src =
-        \\extern "C" fn raw_net_send() -> i32;
+        \\extern "C" fn raw_net_send(): i32;
         \\@export
-        \\fn internal_export_root() -> i32 {
+        \\fn internal_export_root(): i32 {
         \\    return unsafe { raw_net_send() };
         \\}
     ;
@@ -1732,11 +1732,11 @@ test "test_phase6_fix17_gates_a_to_f_sandbox_policies_and_fix06b_vacated_w0329" 
     );
 
     const dead_only_dep_src =
-        \\extern "C" fn hidden_c_hook() -> i32;
-        \\pub fn safe_math(val: i32) -> i32 {
+        \\extern "C" fn hidden_c_hook(): i32;
+        \\pub fn safe_math(val: i32): i32 {
         \\    return val +% 2;
         \\}
-        \\fn unreachable_c_wrapper() -> i32 {
+        \\fn unreachable_c_wrapper(): i32 {
         \\    return unsafe { hidden_c_hook() };
         \\}
     ;
@@ -1761,8 +1761,8 @@ test "test_phase6_fix17_gates_a_to_f_sandbox_policies_and_fix06b_vacated_w0329" 
 
     // [4] `Fix-17` Gate F: Hermetic `comptime` capability violation (`E0325`):
     const bad_comptime_src =
-        \\extern "C" fn host_entropy_u32() -> i32;
-        \\pub fn entropy_bridge() -> i32 {
+        \\extern "C" fn host_entropy_u32(): i32;
+        \\pub fn entropy_bridge(): i32 {
         \\    return unsafe { host_entropy_u32() };
         \\}
         \\pub const BAD_SEED: i32 = entropy_bridge();
@@ -1781,7 +1781,7 @@ test "test_phase6_fix17_gates_a_to_f_sandbox_policies_and_fix06b_vacated_w0329" 
         \\    pub items: [NonCopySlot; 2],
         \\}
         \\impl SlotPair {
-        \\    pub subscript(idx: usize) -> NonCopySlot {
+        \\    pub subscript(idx: usize): NonCopySlot {
         \\        inout {
         \\            yield &mut self.items[idx];
         \\        }
@@ -1790,7 +1790,7 @@ test "test_phase6_fix17_gates_a_to_f_sandbox_policies_and_fix06b_vacated_w0329" 
         \\pub fn write_through_vacated_branch(
         \\    use_branch_a: bool,
         \\    lookup_idx: usize,
-        \\) -> usize {
+        \\): usize {
         \\    var slots = SlotPair {
         \\        items: [
         \\            NonCopySlot { buf: Vec { len: 1 } },
@@ -1866,7 +1866,7 @@ test "test_phase6_fix17_gates_a_to_f_sandbox_policies_and_fix06b_vacated_w0329" 
         \\    pub items: [NonCopySlot; 2],
         \\}
         \\impl SlotPair {
-        \\    pub subscript(idx: usize) -> NonCopySlot {
+        \\    pub subscript(idx: usize): NonCopySlot {
         \\        inout {
         \\            yield &mut self.items[idx];
         \\        }
@@ -1895,13 +1895,13 @@ test "test_phase6_compiler_db_stage9_early_cutoff_and_mutual_recursion_sccs" {
     // [1] 34-byte `getSastSummaryProj` Early Cutoff stability across private body edits:
     const cutoff_file = FileId.fromInt(340);
     const cutoff_v1 =
-        \\pub fn helper_math(val: i64) -> i64 {
+        \\pub fn helper_math(val: i64): i64 {
         \\    let doubled = val +% val;
         \\    return doubled;
         \\}
         \\@no_alloc
         \\@no_panic
-        \\pub fn caller_entry(val: i64) -> i64 {
+        \\pub fn caller_entry(val: i64): i64 {
         \\    return helper_math(val);
         \\}
     ;
@@ -1913,13 +1913,13 @@ test "test_phase6_compiler_db_stage9_early_cutoff_and_mutual_recursion_sccs" {
     try std.testing.expect((try db.verifySastMir(caller_def)).is_verified_sound);
 
     const cutoff_v2 =
-        \\pub fn helper_math(val: i64) -> i64 {
+        \\pub fn helper_math(val: i64): i64 {
         \\    let doubled = (val *% 3) -% val;
         \\    return doubled;
         \\}
         \\@no_alloc
         \\@no_panic
-        \\pub fn caller_entry(val: i64) -> i64 {
+        \\pub fn caller_entry(val: i64): i64 {
         \\    return helper_math(val);
         \\}
     ;
@@ -1935,13 +1935,13 @@ test "test_phase6_compiler_db_stage9_early_cutoff_and_mutual_recursion_sccs" {
 
     // Increasing `max_subtree_bytes` changes the 34-byte observable projection and invalidates `proj_memo`:
     const cutoff_v3 =
-        \\pub fn helper_math(val: i64) -> i64 {
+        \\pub fn helper_math(val: i64): i64 {
         \\    let local_pad: [i64; 8] = [val; 8];
         \\    return (local_pad[0] *% 3) -% 1;
         \\}
         \\@no_alloc
         \\@no_panic
-        \\pub fn caller_entry(val: i64) -> i64 {
+        \\pub fn caller_entry(val: i64): i64 {
         \\    return helper_math(val);
         \\}
     ;
@@ -1955,13 +1955,13 @@ test "test_phase6_compiler_db_stage9_early_cutoff_and_mutual_recursion_sccs" {
     const scc_pure_src =
         \\@no_alloc
         \\@no_panic
-        \\pub fn ping_even(steps: u32) -> bool {
+        \\pub fn ping_even(steps: u32): bool {
         \\    if steps == 0 { return true; }
         \\    return pong_odd(steps -% 1);
         \\}
         \\@no_alloc
         \\@no_panic
-        \\pub fn pong_odd(steps: u32) -> bool {
+        \\pub fn pong_odd(steps: u32): bool {
         \\    if steps == 0 { return false; }
         \\    return ping_even(steps -% 1);
         \\}
@@ -1981,11 +1981,11 @@ test "test_phase6_compiler_db_stage9_early_cutoff_and_mutual_recursion_sccs" {
     const scc_stack_file = FileId.fromInt(342);
     const scc_stack_src =
         \\@max_stack(256)
-        \\pub fn alpha_rec(steps: u32) -> u32 {
+        \\pub fn alpha_rec(steps: u32): u32 {
         \\    if steps == 0 { return 0; }
         \\    return beta_rec(steps -% 1);
         \\}
-        \\pub fn beta_rec(steps: u32) -> u32 {
+        \\pub fn beta_rec(steps: u32): u32 {
         \\    if steps == 0 { return 1; }
         \\    return alpha_rec(steps -% 1);
         \\}
@@ -2040,7 +2040,7 @@ test "test_phase6_intv_lattice_pentagon_subrow_and_wasm32_usize_clamp" {
     // [3] Checked `+`, wrapping `+%`, bitwise `&` BCE, & `WASM32` 32-bit `usize` clamp vs `NATIVE_64`:
     const mask_and_wasm_src =
         \\@no_panic
-        \\pub fn masked_arith_and_wasm_usize(table: &[i64; 8], raw_idx: usize) -> u32 {
+        \\pub fn masked_arith_and_wasm_usize(table: &[i64; 8], raw_idx: usize): u32 {
         \\    let checked_idx = (raw_idx & 3) + 2;
         \\    let wrapped_idx = (raw_idx & 3) +% 1;
         \\    let sum_pair = table[checked_idx] +% table[wrapped_idx];
@@ -2067,7 +2067,7 @@ test "test_phase6_intv_lattice_pentagon_subrow_and_wasm32_usize_clamp" {
     // On `NATIVE_64`, `usize` is 64-bit, so unmasked `raw_usize.narrow[u32]()` retains `narrow_check` (`E0321` in `@no_panic`):
     const usize_to_u32_src =
         \\@no_panic
-        \\pub fn narrow_usize_to_u32(raw_usize: usize) -> u32 {
+        \\pub fn narrow_usize_to_u32(raw_usize: usize): u32 {
         \\    return raw_usize.narrow[u32]();
         \\}
     ;
@@ -2100,7 +2100,7 @@ test "test_phase6_pentagon_bce_for_range_rem_u_static_oob_e0307_and_strict_w0314
 
     // [1] Static out-of-bounds `E0307` on constant & interval-proven OOB index:
     const static_oob_src =
-        \\pub fn bad_interval_oob(flag: bool) -> i64 {
+        \\pub fn bad_interval_oob(flag: bool): i64 {
         \\    let items: [i64; 4] = [10, 20, 30, 40];
         \\    let bad_idx: usize = if flag { 4 } else { 6 };
         \\    return items[bad_idx];
@@ -2111,7 +2111,7 @@ test "test_phase6_pentagon_bce_for_range_rem_u_static_oob_e0307_and_strict_w0314
     // [2] Pentagon relational BCE (`if idx < slice.len()`, `for i in 0..slice.len()`, and `raw % slice.len()`):
     const pentagon_bce_src =
         \\@no_panic
-        \\pub fn sum_verified_patterns(slice: &[i64], idx: usize, raw: usize) -> i64 {
+        \\pub fn sum_verified_patterns(slice: &[i64], idx: usize, raw: usize): i64 {
         \\    var total: i64 = 0;
         \\    if idx < slice.len() {
         \\        total = total +% slice[idx];
@@ -2138,7 +2138,7 @@ test "test_phase6_pentagon_bce_for_range_rem_u_static_oob_e0307_and_strict_w0314
 
     // [3] `--sast-strict` (`is_sast_strict = true`) emits `W0314` on unproven dynamic bounds access:
     const unproven_bounds_src =
-        \\pub fn unchecked_dynamic_read(slice: &[i64], dyn_idx: usize) -> i64 {
+        \\pub fn unchecked_dynamic_read(slice: &[i64], dyn_idx: usize): i64 {
         \\    return slice[dyn_idx];
         \\}
     ;
@@ -2160,7 +2160,7 @@ test "test_phase6_critical01_mutable_slice_reassignment_zero_mod_and_d11_narrow_
     // [1] Reassigning mutable `var cur_slice` after `if idx < cur_slice.len()` MUST NOT elide BCE:
     const mut_slice_reassign_src =
         \\@no_panic
-        \\pub fn bad_reassigned_slice_bce(long_s: &[i64], short_s: &[i64], idx: usize) -> i64 {
+        \\pub fn bad_reassigned_slice_bce(long_s: &[i64], short_s: &[i64], idx: usize): i64 {
         \\    var cur_slice: &[i64] = long_s;
         \\    if idx < cur_slice.len() {
         \\        cur_slice = short_s;
@@ -2168,7 +2168,7 @@ test "test_phase6_critical01_mutable_slice_reassignment_zero_mod_and_d11_narrow_
         \\    }
         \\    return 0;
         \\}
-        \\pub fn warn_reassigned_slice_bce(long_s: &[i64], short_s: &[i64], idx: usize) -> i64 {
+        \\pub fn warn_reassigned_slice_bce(long_s: &[i64], short_s: &[i64], idx: usize): i64 {
         \\    var cur_slice: &[i64] = long_s;
         \\    if idx < cur_slice.len() {
         \\        cur_slice = short_s;
@@ -2196,7 +2196,7 @@ test "test_phase6_critical01_mutable_slice_reassignment_zero_mod_and_d11_narrow_
     // [2] `raw % divisor` when `0` is in `Intv(divisor)` MUST NOT elide panic/bounds checks:
     const unguarded_mod_src =
         \\@no_panic
-        \\pub fn bad_zero_possible_modulo(slice: &[i64], raw: usize) -> i64 {
+        \\pub fn bad_zero_possible_modulo(slice: &[i64], raw: usize): i64 {
         \\    return slice[raw % slice.len()];
         \\}
     ;
@@ -2216,7 +2216,7 @@ test "test_phase6_critical01_mutable_slice_reassignment_zero_mod_and_d11_narrow_
     // [3] `D-11` `.narrow[u8]()`: interval-proven narrowing elides `narrow_check`; static OOR emits `E0406`:
     const proven_narrow_src =
         \\@no_panic
-        \\pub fn narrow_proven_byte(val: i32) -> u8 {
+        \\pub fn narrow_proven_byte(val: i32): u8 {
         \\    if val >= 0 and val <= 255 {
         \\        return val.narrow[u8]();
         \\    }
@@ -2228,11 +2228,11 @@ test "test_phase6_critical01_mutable_slice_reassignment_zero_mod_and_d11_narrow_
     try std.testing.expectEqual(@as(u32, 1), narrow_ok_bundle.sast_result.eliminated_narrow_checks);
 
     const static_bad_narrow_src =
-        \\pub fn narrow_negative_to_u8() -> u8 {
+        \\pub fn narrow_negative_to_u8(): u8 {
         \\    let neg: i32 = -5;
         \\    return neg.narrow[u8]();
         \\}
-        \\pub fn narrow_overflow_to_u8() -> u8 {
+        \\pub fn narrow_overflow_to_u8(): u8 {
         \\    let big: i32 = 400;
         \\    return big.narrow[u8]();
         \\}
@@ -2257,7 +2257,7 @@ test "test_phase6_audit_regressions_overflow_params_drops_and_cross_file_caps" {
     // [1] Pass 4 `u64 * u64` overflow safety; checked `*` emits `E0321` without `i128` panic, `*%` passes:
     const checked_u64_mul_src =
         \\@no_panic
-        \\pub fn checked_u64_mul(lhs: u64, rhs: u64) -> u64 {
+        \\pub fn checked_u64_mul(lhs: u64, rhs: u64): u64 {
         \\    return lhs * rhs;
         \\}
     ;
@@ -2271,7 +2271,7 @@ test "test_phase6_audit_regressions_overflow_params_drops_and_cross_file_caps" {
 
     const wrapping_u64_mul_src =
         \\@no_panic
-        \\pub fn wrapping_u64_mul(lhs: u64, rhs: u64) -> u64 {
+        \\pub fn wrapping_u64_mul(lhs: u64, rhs: u64): u64 {
         \\    return lhs *% rhs;
         \\}
     ;
@@ -2281,7 +2281,7 @@ test "test_phase6_audit_regressions_overflow_params_drops_and_cross_file_caps" {
     // [2] Pass 4 conditional formal-parameter overwrite & `&mut [T]` deref slice length soundness:
     const mut_param_overwrite_src =
         \\@no_panic
-        \\pub fn bad_mut_param(var idx: usize, should_clobber: bool, arr: &[i64; 4]) -> i64 {
+        \\pub fn bad_mut_param(var idx: usize, should_clobber: bool, arr: &[i64; 4]): i64 {
         \\    if idx < 2 {
         \\        if should_clobber {
         \\            idx = 9;
@@ -2309,7 +2309,7 @@ test "test_phase6_audit_regressions_overflow_params_drops_and_cross_file_caps" {
         \\    slot.* = empty;
         \\}
         \\@no_panic
-        \\pub fn bad_deref_slice_len(slot: &mut &[i64], empty: &[i64], idx: usize) -> i64 {
+        \\pub fn bad_deref_slice_len(slot: &mut &[i64], empty: &[i64], idx: usize): i64 {
         \\    if idx < slot.*.len() {
         \\        shrink_slice(slot, empty);
         \\        return slot.*[idx];
@@ -2348,7 +2348,7 @@ test "test_phase6_audit_regressions_overflow_params_drops_and_cross_file_caps" {
         \\    pub first: TrackedBuf,
         \\    pub second: TrackedBuf,
         \\}
-        \\pub fn take_first_or_explicit_deinit(pair: own BufPair, is_explicit: bool) -> i64 {
+        \\pub fn take_first_or_explicit_deinit(pair: own BufPair, is_explicit: bool): i64 {
         \\    var local_buf = TrackedBuf { id: 7 };
         \\    if is_explicit {
         \\        local_buf.deinit();
@@ -2356,7 +2356,7 @@ test "test_phase6_audit_regressions_overflow_params_drops_and_cross_file_caps" {
         \\    let moved_first = pair.first;
         \\    return moved_first.id;
         \\}
-        \\pub fn entry_sink_partial(is_explicit: bool) -> i64 {
+        \\pub fn entry_sink_partial(is_explicit: bool): i64 {
         \\    let pair = BufPair {
         \\        first: TrackedBuf { id: 1 },
         \\        second: TrackedBuf { id: 2 },
@@ -2436,7 +2436,7 @@ test "test_phase6_audit_regressions_overflow_params_drops_and_cross_file_caps" {
         \\    pub backing: [u8; 8],
         \\}
         \\impl ScratchArena {
-        \\    pub fn alloc_slice(&mut self) -> &[u8] {
+        \\    pub fn alloc_slice(&mut self): &[u8] {
         \\        return &self.backing;
         \\    }
         \\    pub fn reset(&mut self) {
@@ -2447,11 +2447,11 @@ test "test_phase6_audit_regressions_overflow_params_drops_and_cross_file_caps" {
         \\    pub allocator: usize,
         \\    pub scratch: [ScratchArena; 2],
         \\}
-        \\pub fn rewind_and_read(ctx: &mut Context, borrowed: &[u8]) -> usize {
+        \\pub fn rewind_and_read(ctx: &mut Context, borrowed: &[u8]): usize {
         \\    ctx.scratch[0].reset();
         \\    return borrowed.len();
         \\}
-        \\pub fn pass_scratch_into_rewinder(ctx: &mut Context) -> usize {
+        \\pub fn pass_scratch_into_rewinder(ctx: &mut Context): usize {
         \\    let scratch_view = ctx.scratch[0].alloc_slice();
         \\    return rewind_and_read(ctx, scratch_view);
         \\}
@@ -2470,9 +2470,9 @@ test "test_phase6_audit_regressions_overflow_params_drops_and_cross_file_caps" {
 
     const std_env_file = FileId.fromInt(437);
     const std_env_src =
-        \\extern "C" fn host_getenv_raw() -> i32;
+        \\extern "C" fn host_getenv_raw(): i32;
         \\@std_cap_boundary(clears: [ffi, unsafe_op], emits: [env])
-        \\pub fn read_env_flag() -> i32 {
+        \\pub fn read_env_flag(): i32 {
         \\    return unsafe { host_getenv_raw() };
         \\}
     ;
@@ -2486,7 +2486,7 @@ test "test_phase6_audit_regressions_overflow_params_drops_and_cross_file_caps" {
     const app_file = FileId.fromInt(438);
     const app_src =
         \\use std_env.read_env_flag;
-        \\pub fn app_probe_env() -> i32 {
+        \\pub fn app_probe_env(): i32 {
         \\    return read_env_flag();
         \\}
     ;
@@ -2501,7 +2501,7 @@ test "test_phase6_audit_regressions_overflow_params_drops_and_cross_file_caps" {
 
     const invalid_sast_file = FileId.fromInt(439);
     const invalid_sast_src =
-        \\pub fn uninit_in_release(cond: bool) -> i64 {
+        \\pub fn uninit_in_release(cond: bool): i64 {
         \\    var slot: i64;
         \\    if cond {
         \\        slot = 10;
@@ -2532,16 +2532,16 @@ test "test_phase75_cond_scope_pre_else_drop_elaboration_and_linear_e0304_se01_se
         \\        @drop_trace(self.tag_id);
         \\    }
         \\}
-        \\pub fn make_guard(tag_id: i64) -> TraceGuard {
+        \\pub fn make_guard(tag_id: i64): TraceGuard {
         \\    return TraceGuard { tag_id: tag_id };
         \\}
-        \\pub fn maybe_guard(is_present: bool, tag_id: i64) -> TraceGuard? {
+        \\pub fn maybe_guard(is_present: bool, tag_id: i64): TraceGuard? {
         \\    if is_present {
         \\        return .Some(TraceGuard { tag_id: tag_id });
         \\    }
         \\    return .None;
         \\}
-        \\pub fn run_cond_drops(is_present: bool, is_passing_guard: bool) -> i64 {
+        \\pub fn run_cond_drops(is_present: bool, is_passing_guard: bool): i64 {
         \\    if maybe_guard(is_present, 10) is .Some(bound_g) and
         \\        (extra_g := make_guard(20)).tag_id > (if is_passing_guard { 0 as i64 } else { 99 as i64 })
         \\    {
@@ -2607,17 +2607,17 @@ test "test_phase75_cond_scope_pre_else_drop_elaboration_and_linear_e0304_se01_se
         \\pub struct LinearToken {
         \\    pub id_num: i64,
         \\}
-        \\pub fn release_token(tok_in: own LinearToken) -> i64 {
+        \\pub fn release_token(tok_in: own LinearToken): i64 {
         \\    let LinearToken { id_num } = tok_in;
         \\    return id_num;
         \\}
-        \\pub fn maybe_token(is_ready: bool) -> LinearToken? {
+        \\pub fn maybe_token(is_ready: bool): LinearToken? {
         \\    if is_ready {
         \\        return .Some(LinearToken { id_num: 7 });
         \\    }
         \\    return .None;
         \\}
-        \\pub fn consume_if_some(is_ready: bool) -> i64 {
+        \\pub fn consume_if_some(is_ready: bool): i64 {
         \\    if maybe_token(is_ready) is .Some(live_tok) {
         \\        return release_token(own live_tok);
         \\    }
@@ -2633,17 +2633,17 @@ test "test_phase75_cond_scope_pre_else_drop_elaboration_and_linear_e0304_se01_se
         \\pub struct LinearToken {
         \\    pub id_num: i64,
         \\}
-        \\pub fn release_token(tok_in: own LinearToken) -> i64 {
+        \\pub fn release_token(tok_in: own LinearToken): i64 {
         \\    let LinearToken { id_num } = tok_in;
         \\    return id_num;
         \\}
-        \\pub fn maybe_token(is_ready: bool) -> LinearToken? {
+        \\pub fn maybe_token(is_ready: bool): LinearToken? {
         \\    if is_ready {
         \\        return .Some(LinearToken { id_num: 7 });
         \\    }
         \\    return .None;
         \\}
-        \\pub fn leak_on_guard_false(is_ready: bool, is_allowed: bool) -> i64 {
+        \\pub fn leak_on_guard_false(is_ready: bool, is_allowed: bool): i64 {
         \\    if maybe_token(is_ready) is .Some(live_tok) and is_allowed {
         \\        return release_token(own live_tok);
         \\    }
@@ -2659,7 +2659,7 @@ test "test_phase75_pentagon_dollar_bce_static_e0307_and_unreachable_e0321_se04_s
     // [1] `SE-04` & `SE-05` Pentagon `$` backward-offset transfer rule proves `@no_panic` with zero `W0314`:
     const pentagon_dollar_ok_src =
         \\@no_panic
-        \\pub fn sum_tail_and_trim(items: &[i64]) -> i64 {
+        \\pub fn sum_tail_and_trim(items: &[i64]): i64 {
         \\    if items.len() >= 3 {
         \\        let sub_mid: &[i64] = items[1..$ - 1];
         \\        let sub_incl: &[i64] = items[0..=1];
@@ -2677,7 +2677,7 @@ test "test_phase75_pentagon_dollar_bce_static_e0307_and_unreachable_e0321_se04_s
 
     // [2] Static `$` underflow (`arr[$ - 4]` on `[i64; 3]`) emits `E0307`:
     const dollar_underflow_src =
-        \\pub fn static_dollar_underflow() -> i64 {
+        \\pub fn static_dollar_underflow(): i64 {
         \\    let fixed_arr: [i64; 3] = [10, 20, 30];
         \\    return fixed_arr[$ - 4];
         \\}
@@ -2686,7 +2686,7 @@ test "test_phase75_pentagon_dollar_bce_static_e0307_and_unreachable_e0321_se04_s
 
     // [3] Static `$` OOB (`arr[$ - 0]` == `arr[len]` on `[i64; 3]`) emits `E0307`:
     const dollar_oob_zero_src =
-        \\pub fn static_dollar_zero_oob() -> i64 {
+        \\pub fn static_dollar_zero_oob(): i64 {
         \\    let fixed_arr: [i64; 3] = [10, 20, 30];
         \\    return fixed_arr[$ - 0];
         \\}
@@ -2698,7 +2698,7 @@ test "test_phase75_pentagon_dollar_bce_static_e0307_and_unreachable_e0321_se04_s
     defer db.deinit();
     const ct_dollar_file = FileId.fromInt(513);
     const ct_dollar_src =
-        \\pub fn read_from_end(back_off: usize) -> i64 {
+        \\pub fn read_from_end(back_off: usize): i64 {
         \\    let fixed_arr: [i64; 3] = [10, 20, 30];
         \\    return fixed_arr[$ - back_off];
         \\}
@@ -2719,7 +2719,7 @@ test "test_phase75_pentagon_dollar_bce_static_e0307_and_unreachable_e0321_se04_s
     // [5] Reachable `unreachable` inside `@no_panic` emits `E0321`:
     const reachable_unreach_src =
         \\@no_panic
-        \\pub fn bad_no_panic_unreach(is_flagged: bool) -> i32 {
+        \\pub fn bad_no_panic_unreach(is_flagged: bool): i32 {
         \\    if is_flagged {
         \\        return 1;
         \\    }
@@ -2753,14 +2753,14 @@ test "test_phase75_context_layout_80b_40b_and_with_allocator_escape_e0306_se08" 
         \\impl OwnedBuffer {
         \\    pub fn drop(&mut self) {}
         \\}
-        \\pub fn alloc_buffer(size_n: usize) -> OwnedBuffer {
+        \\pub fn alloc_buffer(size_n: usize): OwnedBuffer {
         \\    let active_alloc: Allocator = context.allocator;
         \\    return OwnedBuffer { raw_handle: active_alloc._handle, len: size_n };
         \\}
-        \\pub fn caller_owned_ok() -> OwnedBuffer {
+        \\pub fn caller_owned_ok(): OwnedBuffer {
         \\    return alloc_buffer(16);
         \\}
-        \\pub fn scoped_scalar_ok() -> usize {
+        \\pub fn scoped_scalar_ok(): usize {
         \\    let scratch_alloc = Allocator { _handle: 4096 };
         \\    return with context.allocator = scratch_alloc {
         \\        let temp_buf = alloc_buffer(32);
@@ -2780,11 +2780,11 @@ test "test_phase75_context_layout_80b_40b_and_with_allocator_escape_e0306_se08" 
         \\impl OwnedBuffer {
         \\    pub fn drop(&mut self) {}
         \\}
-        \\pub fn alloc_buffer(size_n: usize) -> OwnedBuffer {
+        \\pub fn alloc_buffer(size_n: usize): OwnedBuffer {
         \\    let active_alloc: Allocator = context.allocator;
         \\    return OwnedBuffer { raw_handle: active_alloc._handle, len: size_n };
         \\}
-        \\pub fn escape_via_return() -> OwnedBuffer {
+        \\pub fn escape_via_return(): OwnedBuffer {
         \\    let scratch_alloc = Allocator { _handle: 4096 };
         \\    with context.allocator = scratch_alloc {
         \\        return alloc_buffer(64);
@@ -2802,11 +2802,11 @@ test "test_phase75_context_layout_80b_40b_and_with_allocator_escape_e0306_se08" 
         \\impl OwnedBuffer {
         \\    pub fn drop(&mut self) {}
         \\}
-        \\pub fn alloc_temp_buffer(size_n: usize) -> OwnedBuffer {
+        \\pub fn alloc_temp_buffer(size_n: usize): OwnedBuffer {
         \\    let active_temp: Allocator = context.temp_allocator;
         \\    return OwnedBuffer { raw_handle: active_temp._handle, len: size_n };
         \\}
-        \\pub fn escape_via_outer_var() -> usize {
+        \\pub fn escape_via_outer_var(): usize {
         \\    var outer_buf = alloc_temp_buffer(8);
         \\    let local_temp = Allocator { _handle: 8192 };
         \\    with context.temp_allocator = local_temp {
@@ -2826,7 +2826,7 @@ test "test_phase75_context_layout_80b_40b_and_with_allocator_escape_e0306_se08" 
         \\impl OwnedBuffer {
         \\    pub fn drop(&mut self) {}
         \\}
-        \\pub fn alloc_buffer(size_n: usize) -> OwnedBuffer {
+        \\pub fn alloc_buffer(size_n: usize): OwnedBuffer {
         \\    let active_alloc: Allocator = context.allocator;
         \\    return OwnedBuffer { raw_handle: active_alloc._handle, len: size_n };
         \\}
@@ -2835,7 +2835,7 @@ test "test_phase75_context_layout_80b_40b_and_with_allocator_escape_e0306_se08" 
         \\    buf_ref.raw_handle = active_alloc._handle;
         \\    buf_ref.len = buf_ref.len + extra_n;
         \\}
-        \\pub fn escape_via_inout_mutation() -> usize {
+        \\pub fn escape_via_inout_mutation(): usize {
         \\    var outer_buf = alloc_buffer(4);
         \\    let local_alloc = Allocator { _handle: 16384 };
         \\    with context.allocator = local_alloc {
@@ -2870,11 +2870,11 @@ test "test_regression_linear_complement_scalar_and_multi_autodrop_discharge" {
         \\    Msg(DropGuard),
         \\    Code(usize),
         \\}
-        \\pub fn consume_token(tok_in: own LinearToken) -> i64 {
+        \\pub fn consume_token(tok_in: own LinearToken): i64 {
         \\    let LinearToken { id_num } = tok_in;
         \\    return id_num;
         \\}
-        \\pub fn handle_outcome(mode: i64) -> i64 {
+        \\pub fn handle_outcome(mode: i64): i64 {
         \\    let out_val: Outcome = if mode == 0 {
         \\        .Ok(LinearToken { id_num: 10 })
         \\    } else if mode == 1 {
@@ -2941,11 +2941,11 @@ test "test_regression_linear_complement_scalar_and_multi_autodrop_discharge" {
         \\    PathErr(DropGuard),
         \\    PairErr(DropGuard, DropGuard),
         \\}
-        \\pub fn consume_token(tok_in: own LinearToken) -> i64 {
+        \\pub fn consume_token(tok_in: own LinearToken): i64 {
         \\    let LinearToken { id_num } = tok_in;
         \\    return id_num;
         \\}
-        \\pub fn handle_open(mode: i64) -> i64 {
+        \\pub fn handle_open(mode: i64): i64 {
         \\    let res_val: OpenRes = if mode == 0 {
         \\        .Ok(LinearToken { id_num: 5 })
         \\    } else if mode == 1 {
@@ -3012,7 +3012,7 @@ test "test_regression_partial_enum_variant_move_wildcard_autodrop" {
         \\    Both(DropGuard, DropGuard),
         \\    Empty,
         \\}
-        \\pub fn run_partial_move_wildcard() -> i64 {
+        \\pub fn run_partial_move_wildcard(): i64 {
         \\    let pair_val: GuardPair = .Both(DropGuard { tag: 10 }, DropGuard { tag: 20 });
         \\    if pair_val is .Both(first_guard, _) {
         \\        @drop_trace(100);
@@ -3020,7 +3020,7 @@ test "test_regression_partial_enum_variant_move_wildcard_autodrop" {
         \\    }
         \\    return 0;
         \\}
-        \\pub fn run_pure_ref_wildcard() -> i64 {
+        \\pub fn run_pure_ref_wildcard(): i64 {
         \\    let pair_val: GuardPair = .Both(DropGuard { tag: 40 }, DropGuard { tag: 50 });
         \\    if pair_val is .Both(&first_ref, _) {
         \\        @drop_trace(200);
@@ -3075,9 +3075,9 @@ test "test_regression_context_handle_escape_e0306_and_allocator_slot_isolation" 
         \\    pub level: u32,
         \\}
         \\impl LocalLog {
-        \\    pub fn as_handle(&self) -> usize = 0;
+        \\    pub fn as_handle(&self): usize => 0;
         \\}
-        \\pub fn escape_logger() -> Logger {
+        \\pub fn escape_logger(): Logger {
         \\    let local_log = LocalLog { level: 1 };
         \\    with context.logger = &local_log {
         \\        return context.logger;
@@ -3092,9 +3092,9 @@ test "test_regression_context_handle_escape_e0306_and_allocator_slot_isolation" 
         \\    pub count: u32,
         \\}
         \\impl LocalDiag {
-        \\    pub fn as_handle(&self) -> usize = 0;
+        \\    pub fn as_handle(&self): usize => 0;
         \\}
-        \\pub fn escape_diagnostics() -> DiagSink {
+        \\pub fn escape_diagnostics(): DiagSink {
         \\    var local_diag = LocalDiag { count: 0 };
         \\    with context.diagnostics = &mut local_diag {
         \\        return context.diagnostics;
@@ -3109,9 +3109,9 @@ test "test_regression_context_handle_escape_e0306_and_allocator_slot_isolation" 
         \\    pub is_canceled: bool,
         \\}
         \\impl LocalCancel {
-        \\    pub fn as_handle(&self) -> usize = 0;
+        \\    pub fn as_handle(&self): usize => 0;
         \\}
-        \\pub fn escape_cancel_token() -> CancelToken {
+        \\pub fn escape_cancel_token(): CancelToken {
         \\    let local_tok = LocalCancel { is_canceled: false };
         \\    with context.cancel_token = &local_tok {
         \\        return context.cancel_token;
@@ -3125,11 +3125,11 @@ test "test_regression_context_handle_escape_e0306_and_allocator_slot_isolation" 
         \\pub struct Arena {
         \\    pub cap: usize,
         \\}
-        \\pub fn alloc_raw_bytes() -> *mut u8 {
+        \\pub fn alloc_raw_bytes(): *mut u8 {
         \\    let active_alloc = context.allocator;
         \\    return unsafe { active_alloc._handle as *mut u8 };
         \\}
-        \\pub fn escape_raw_ptr() -> *mut u8 {
+        \\pub fn escape_raw_ptr(): *mut u8 {
         \\    var local_arena = Arena { cap: 64 };
         \\    with context.allocator = &mut local_arena {
         \\        return alloc_raw_bytes();
@@ -3148,15 +3148,15 @@ test "test_regression_context_handle_escape_e0306_and_allocator_slot_isolation" 
         \\impl OwnedBuffer {
         \\    pub fn drop(&mut self) {}
         \\}
-        \\pub fn alloc_primary(size_n: usize) -> OwnedBuffer {
+        \\pub fn alloc_primary(size_n: usize): OwnedBuffer {
         \\    let primary_alloc: Allocator = context.allocator;
         \\    return OwnedBuffer { raw_handle: primary_alloc._handle, len: size_n };
         \\}
-        \\pub fn alloc_temp(size_n: usize) -> OwnedBuffer {
+        \\pub fn alloc_temp(size_n: usize): OwnedBuffer {
         \\    let temp_alloc: Allocator = context.temp_allocator;
         \\    return OwnedBuffer { raw_handle: temp_alloc._handle, len: size_n };
         \\}
-        \\pub fn outer_primary_inside_inner_temp_ok() -> OwnedBuffer {
+        \\pub fn outer_primary_inside_inner_temp_ok(): OwnedBuffer {
         \\    let inner_temp = Allocator { _handle: 8192 };
         \\    with context.temp_allocator = inner_temp {
         \\        let scratch_only = alloc_temp(16);
@@ -3177,12 +3177,12 @@ test "test_regression_context_handle_escape_e0306_and_allocator_slot_isolation" 
         \\    pub level: u32,
         \\}
         \\impl LocalLog {
-        \\    pub fn as_handle(&self) -> usize = 0;
+        \\    pub fn as_handle(&self): usize => 0;
         \\}
-        \\pub fn capture_logger_holder() -> Holder[Logger] {
+        \\pub fn capture_logger_holder(): Holder[Logger] {
         \\    return Holder { inner: context.logger };
         \\}
-        \\pub fn escape_generic_logger_holder() -> Holder[Logger] {
+        \\pub fn escape_generic_logger_holder(): Holder[Logger] {
         \\    let local_log = LocalLog { level: 1 };
         \\    with context.logger = &local_log {
         \\        return capture_logger_holder();
@@ -3210,12 +3210,12 @@ test "test_regression_context_handle_escape_e0306_and_allocator_slot_isolation" 
         \\    pub level: u32,
         \\}
         \\impl LocalLog {
-        \\    pub fn as_handle(&self) -> usize = 0;
+        \\    pub fn as_handle(&self): usize => 0;
         \\}
-        \\pub fn capture_enum_logger() -> MaybeLogger {
+        \\pub fn capture_enum_logger(): MaybeLogger {
         \\    return .Active(context.logger);
         \\}
-        \\pub fn escape_enum_logger() -> MaybeLogger {
+        \\pub fn escape_enum_logger(): MaybeLogger {
         \\    let local_log = LocalLog { level: 2 };
         \\    with context.logger = &local_log {
         \\        return capture_enum_logger();
@@ -3239,13 +3239,13 @@ test "test_regression_context_handle_escape_e0306_and_allocator_slot_isolation" 
         \\    pub level: u32,
         \\}
         \\impl LocalLog {
-        \\    pub fn as_handle(&self) -> usize = 0;
+        \\    pub fn as_handle(&self): usize => 0;
         \\}
-        \\pub fn capture_logger_ptr() -> *Logger {
+        \\pub fn capture_logger_ptr(): *Logger {
         \\    let active_log = context.logger;
         \\    return unsafe { active_log._handle as *Logger };
         \\}
-        \\pub fn escape_logger_ptr() -> *Logger {
+        \\pub fn escape_logger_ptr(): *Logger {
         \\    let local_log = LocalLog { level: 3 };
         \\    with context.logger = &local_log {
         \\        return capture_logger_ptr();
@@ -3274,13 +3274,13 @@ test "test_regression_dollar_shared_read_and_autoderef_mut_slice" {
         \\pub struct ViewMut {
         \\    pub buf: &mut [i32],
         \\}
-        \\pub fn read_dollar_while_shared_borrowed() -> i64 {
+        \\pub fn read_dollar_while_shared_borrowed(): i64 {
         \\    var holder = ArrHolder { arr: [10, 20, 30, 40] };
         \\    let shared_ref = &holder;
         \\    let last_elem = holder.arr[$ - 1];
         \\    return shared_ref.arr[0] + last_elem;
         \\}
-        \\pub fn write_dollar_through_view_mut() -> i64 {
+        \\pub fn write_dollar_through_view_mut(): i64 {
         \\    var backing: [i32; 3] = [1, 2, 3];
         \\    let view = ViewMut { buf: &mut backing };
         \\    view.buf[$ - 1] = 9;
@@ -3329,13 +3329,13 @@ test "test_regression_hir_if_condition_autodrop_scope_and_inclusive_slice_e0307"
         \\        @drop_trace(self.tag);
         \\    }
         \\}
-        \\pub fn make_opt_guard(is_some: bool, tag: i64) -> DropGuard? {
+        \\pub fn make_opt_guard(is_some: bool, tag: i64): DropGuard? {
         \\    if is_some {
         \\        return .Some(DropGuard { tag: tag });
         \\    }
         \\    return .None;
         \\}
-        \\pub fn run_if_cond_scope(is_inverted: bool) -> i64 {
+        \\pub fn run_if_cond_scope(is_inverted: bool): i64 {
         \\    if is_inverted {
         \\        if not (make_opt_guard(true, 5) is not .None) {
         \\            @drop_trace(10);
@@ -3389,7 +3389,7 @@ test "test_regression_hir_if_condition_autodrop_scope_and_inclusive_slice_e0307"
 
     // [2] `items[0..=usize.MAX]` (`18446744073709551615`) emits `E0307` directly (not `E0502`):
     const incl_max_src =
-        \\pub fn bad_inclusive_usize_max(items: &[i32]) -> &[i32] {
+        \\pub fn bad_inclusive_usize_max(items: &[i32]): &[i32] {
         \\    return items[0..=18446744073709551615];
         \\}
     ;
@@ -3434,7 +3434,7 @@ test "test_regression_const_initializer_cond_if_is_match_sast_gate_f" {
         \\    total_acc
         \\};
         \\
-        \\pub fn read_const_pair() -> i64 {
+        \\pub fn read_const_pair(): i64 {
         \\    return COND_IF_CONST + COND_WHILE_CONST;
         \\}
     ;
@@ -3452,7 +3452,7 @@ test "test_regression_const_initializer_cond_if_is_match_sast_gate_f" {
         \\        fixed_arr[7]
         \\    }
         \\};
-        \\pub fn use_bad_else() -> i64 {
+        \\pub fn use_bad_else(): i64 {
         \\    return BAD_ELSE_CONST;
         \\}
     ;
@@ -3468,7 +3468,7 @@ test "test_regression_const_initializer_cond_if_is_match_sast_gate_f" {
         \\        0
         \\    }
         \\};
-        \\pub fn use_bad_guard() -> i64 {
+        \\pub fn use_bad_guard(): i64 {
         \\    return BAD_GUARD_CONST;
         \\}
     ;
@@ -3487,7 +3487,7 @@ test "test_phase76_dr22_sast_raw_uninit_out_leak_e0422_struct_move_and_parallel_
         \\    pub tag: u32,
         \\    pub payload: Vec[u8],
         \\}
-        \\pub fn raw_and_struct_move(left: &mut u32, right: &mut u32) -> u32 {
+        \\pub fn raw_and_struct_move(left: &mut u32, right: &mut u32): u32 {
         \\    var uninit_buf: [u8; 8];
         \\    let raw_mut_ptr = &raw mut uninit_buf;
         \\    unsafe {
@@ -3522,7 +3522,7 @@ test "test_phase76_dr22_sast_raw_uninit_out_leak_e0422_struct_move_and_parallel_
 
     // [3] Overlapping LHS places in parallel destructuring assignment `(val, val) = (1, 2)` emit `E0305`:
     const overlap_swap_src =
-        \\pub fn bad_overlap_assign() -> i64 {
+        \\pub fn bad_overlap_assign(): i64 {
         \\    var val: i64 = 0;
         \\    (val, val) = (1, 2);
         \\    return val;
@@ -3543,7 +3543,7 @@ test "test_phase76_dr22_sast_raw_uninit_out_leak_e0422_struct_move_and_parallel_
         \\    pub guard_keep: DropHandle,
         \\}
         \\@no_alloc
-        \\pub fn check_code_no_alloc(code: u32, label: str) -> u32 {
+        \\pub fn check_code_no_alloc(code: u32, label: str): u32 {
         \\    if code == 0 {
         \\        @panic(f"invalid {code=:#06x} in {label}");
         \\    }
@@ -3552,7 +3552,7 @@ test "test_phase76_dr22_sast_raw_uninit_out_leak_e0422_struct_move_and_parallel_
         \\    }
         \\    return code;
         \\}
-        \\pub fn move_field_with_copy_spread() -> u32 {
+        \\pub fn move_field_with_copy_spread(): u32 {
         \\    let pkt_1 = PacketMixed { code: 42, guard_keep: DropHandle { id: 9 } };
         \\    let pkt_2 = PacketMixed { guard_keep: own pkt_1.guard_keep, ..pkt_1 };
         \\    return pkt_2.code + pkt_2.guard_keep.id;
@@ -3576,25 +3576,25 @@ test "test_mir_sast_dr24_w0333_redundant_private_contracts_and_inline_if_loans" 
         \\@no_alloc
         \\@no_panic
         \\@no_block
-        \\fn redundant_private_helper(val: i32) -> i32 {
+        \\fn redundant_private_helper(val: i32): i32 {
         \\    return val +% 1;
         \\}
         \\
         \\@allow(W0333)
         \\@no_alloc
-        \\fn suppressed_private_helper(val: i32) -> i32 {
+        \\fn suppressed_private_helper(val: i32): i32 {
         \\    return val +% 2;
         \\}
         \\
         \\@no_alloc
-        \\fn reified_private_cb(val: i32) -> i32 {
+        \\fn reified_private_cb(val: i32): i32 {
         \\    return val +% 3;
         \\}
         \\
         \\@no_alloc @no_panic
-        \\pub fn verify_dr24_contracts(slot: &AlignedPackedSlot, opt_ref: (&i32)?, fallback: i32) -> i32 {
+        \\pub fn verify_dr24_contracts(slot: &AlignedPackedSlot, opt_ref: (&i32)?, fallback: i32): i32 {
         \\    let aligned_loan: &u64 = &slot.aligned_word;
-        \\    let cb: @no_alloc fn(i32) -> i32 = reified_private_cb;
+        \\    let cb: @no_alloc fn(i32): i32 = reified_private_cb;
         \\    let chosen = if opt_ref is .Some(loan) => loan.* else fallback;
         \\    return (aligned_loan.* as i32) +% chosen +% redundant_private_helper(1) +% suppressed_private_helper(2) +% cb(3);
         \\}
@@ -3621,7 +3621,7 @@ test "test_mir_sast_lower_if_indirect_call_nll_ghost_borrows_and_gpu_kernel_w033
 
     // [1] Conflicting mutation `val_a = 99` while `loan` returned from `fp(if flag => &mut val_a else &mut val_b)` is live (`E0305`):
     const conflict_if_loan_src =
-        \\pub fn conflicting_if_loan(fp: fn(&mut i32) -> &mut i32, flag: bool) -> i32 {
+        \\pub fn conflicting_if_loan(fp: fn(&mut i32): &mut i32, flag: bool): i32 {
         \\    var val_a: i32 = 10;
         \\    var val_b: i32 = 20;
         \\    let loan = fp(if flag => &mut val_a else &mut val_b);
@@ -3635,11 +3635,11 @@ test "test_mir_sast_lower_if_indirect_call_nll_ghost_borrows_and_gpu_kernel_w033
     const nll_clean_and_gpu_src =
         \\@gpu_kernel
         \\@no_alloc
-        \\fn device_saxpy_kernel(scale: i32, elem: i32) -> i32 {
+        \\fn device_saxpy_kernel(scale: i32, elem: i32): i32 {
         \\    return scale *% elem;
         \\}
         \\
-        \\pub fn nll_after_last_use(fp: fn(&mut i32) -> &mut i32, flag: bool) -> i32 {
+        \\pub fn nll_after_last_use(fp: fn(&mut i32): &mut i32, flag: bool): i32 {
         \\    var val_a: i32 = 10;
         \\    var val_b: i32 = 20;
         \\    let loan = fp(if flag => &mut val_a else &mut val_b);

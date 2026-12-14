@@ -810,12 +810,12 @@ fn hasBraceInPatternSubtree(
     return false;
 }
 
-/// Returns `true` if `pat_id` binds any local pattern variable (`.bind_pat` / `.at_pat`), excluding `const_sym` constants.
+/// Returns `true` if `pat_id` binds any local pattern variable (`.bind_pat` / `.bind_sub_pat`), excluding `const_sym` constants.
 fn hasBindingInPatternAst(checker: *const TypeChecker, pat_id: NodeIndex, depth: u32) bool {
     if (depth > 64 or pat_id.isNone() or pat_id.asInt() >= checker.ast_arena.countNodes()) return true;
     const pat_node = checker.ast_arena.getNode(pat_id);
     switch (pat_node.tag) {
-        .at_pat => return true,
+        .bind_sub_pat => return true,
         .bind_pat => {
             if (pat_id.asInt() < checker.node_symbols.len) {
                 const sym_idx = checker.node_symbols[pat_id.asInt()];
@@ -2339,7 +2339,7 @@ fn isRefutableNonOrIsPattern(
         .contextual_variant,
         .path_expr,
         => !hasOrPatInAstSubtree(checker, pat_ast_id, depth + 1),
-        .at_pat => if (pat_node.rhs.tag == .node)
+        .bind_sub_pat => if (pat_node.rhs.tag == .node)
             isRefutableNonOrIsPattern(checker, NodeIndex.fromInt(pat_node.rhs.payload), depth + 1)
         else
             false,
@@ -3646,7 +3646,7 @@ fn collectUniqueCondBoundNames(
     if (depth > 32 or cond_id.isNone() or cond_id.asInt() >= checker.ast_arena.countNodes()) return true;
     const node = checker.ast_arena.getNode(cond_id);
     switch (node.tag) {
-        .walrus_expr, .bind_pat, .at_pat => {
+        .walrus_expr, .bind_pat, .bind_sub_pat => {
             if (cond_id.asInt() < checker.node_symbols.len) {
                 const sym_idx = checker.node_symbols[cond_id.asInt()];
                 if (!sym_idx.isNone() and sym_idx.asInt() < checker.sym_table.countSymbols()) {
@@ -4848,7 +4848,6 @@ fn lintConditionalIfHierarchy(
 /// Returns `true` if `kind` is an item declaration CST node gated by `@cfg(…)`.
 fn isCfgGateableItemCstKind(kind: CstNodeKind) bool {
     return switch (kind) {
-        .mod_item,
         .use_item,
         .const_item,
         .type_alias_item,
@@ -4872,6 +4871,673 @@ fn isCfgGateableItemCstKind(kind: CstNodeKind) bool {
         => true,
         else => false,
     };
+}
+
+/// Emits `W0211` (`unit-expression-body`, `Auto`) when a `unit`-returning `fn` / `impl` method uses `=> expr;`.
+fn lintUnitExprBodyFnW0211(
+    checker: *TypeChecker,
+    expr_body_cst: CstNodeIndex,
+    callable_ret_ty: TypeId,
+    sink_opt: ?*DiagnosticSink,
+) !void {
+    if (callable_ret_ty.isError() or checker.pool.unwrapUnderlyingType(callable_ret_ty) != .unit_ty) return;
+    if (expr_body_cst.isNone() or expr_body_cst.asInt() >= checker.cst_arena.countNodes()) return;
+    if (hasSyntaxErrorInSubtree(checker.cst_arena, checker.token_buffer, expr_body_cst)) return;
+
+    var parts: std.ArrayListUnmanaged(CstNodeIndex) = .empty;
+    defer parts.deinit(checker.allocator);
+    try collectDirectCstChildren(checker.allocator, checker.cst_arena, expr_body_cst, &parts);
+    if (parts.items.len < 2) return;
+
+    var arrow_tok: TokenIndex = .none;
+    var semi_tok: TokenIndex = .none;
+    var expr_cst: CstNodeIndex = .none;
+    for (parts.items) |part_id| {
+        const part = checker.cst_arena.getNode(part_id);
+        if (part.subtree_size <= 1 and !part.flags.is_bracketed and !part.flags.is_missing_or_injected and
+            !part.token.isNone() and part.token.asInt() < checker.token_buffer.countTokens())
+        {
+            const tk = checker.token_buffer.getToken(part.token).kind;
+            if (arrow_tok.isNone() and tk == .fat_arrow) {
+                arrow_tok = part.token;
+                continue;
+            }
+            if (!arrow_tok.isNone() and tk == .semi) {
+                semi_tok = part.token;
+                continue;
+            }
+        }
+        if (!arrow_tok.isNone() and expr_cst.isNone()) {
+            expr_cst = part_id;
+        }
+    }
+    if (arrow_tok.isNone() or semi_tok.isNone() or expr_cst.isNone()) return;
+    if (checker.cst_arena.getNode(expr_cst).kind == .block) return;
+
+    const arrow_span = checker.token_buffer.getTokenSpan(checker.file_id, arrow_tok);
+    const semi_span = checker.token_buffer.getTokenSpan(checker.file_id, semi_tok);
+    const expr_span = getCstSubtreeSpan(checker.file_id, checker.cst_arena, checker.token_buffer, expr_cst) orelse return;
+    if (expr_span.start_byte < arrow_span.end_byte or semi_span.start_byte < expr_span.end_byte) return;
+
+    const report_span = Span.init(checker.file_id, arrow_span.start_byte, semi_span.end_byte);
+    var edits_buf: [1]TextEdit = undefined;
+    var edits_slice: []const TextEdit = &.{};
+    if (!hasCommentsInByteRange(checker.source, checker.token_buffer, arrow_span.start_byte, expr_span.start_byte) and
+        !hasCommentsInByteRange(checker.source, checker.token_buffer, expr_span.end_byte, semi_span.end_byte))
+    {
+        const expr_slice = std.mem.trim(u8, checker.source[expr_span.start_byte..expr_span.end_byte], " \t\r\n");
+        if (expr_slice.len > 0) {
+            var repl_buf: std.ArrayListUnmanaged(u8) = .empty;
+            defer repl_buf.deinit(checker.allocator);
+            try repl_buf.appendSlice(checker.allocator, "{ ");
+            try repl_buf.appendSlice(checker.allocator, expr_slice);
+            try repl_buf.appendSlice(checker.allocator, "; }");
+            edits_buf[0] = .{
+                .file_id = checker.file_id,
+                .start_byte = arrow_span.start_byte,
+                .end_byte = semi_span.end_byte,
+                .replacement_id = try checker.interner.intern(repl_buf.items),
+            };
+            edits_slice = edits_buf[0..1];
+        }
+    }
+
+    try emitAuditLintWarning(
+        sink_opt,
+        .w0211_unit_expression_body,
+        if (edits_slice.len > 0) .machine_applicable else .maybe_incorrect,
+        report_span,
+        "`unit`-returning function uses `=> expr;`; write `{ expr; }` block body instead",
+        "use `{ expr; }` block body for `unit`-returning function",
+        "rewrite `=> expr;` to `{ expr; }`",
+        edits_slice,
+    );
+}
+
+/// Emits `W0211` (`unit-expression-body`, `Auto`) when a `unit`-returning closure uses `=> expr`.
+fn lintUnitExprBodyClosureW0211(
+    checker: *TypeChecker,
+    clos_cst: CstNodeIndex,
+    clos_ast: NodeIndex,
+    clos_ret_ty: TypeId,
+    sink_opt: ?*DiagnosticSink,
+) !void {
+    if (clos_ret_ty.isError() or checker.pool.unwrapUnderlyingType(clos_ret_ty) != .unit_ty) return;
+    if (clos_cst.isNone() or clos_ast.isNone() or clos_ast.asInt() >= checker.ast_arena.countNodes()) return;
+    if (hasSyntaxErrorInSubtree(checker.cst_arena, checker.token_buffer, clos_cst)) return;
+
+    const clos_node = checker.ast_arena.getNode(clos_ast);
+    if (clos_node.rhs.tag != .node) return;
+    const body_ast = NodeIndex.fromInt(clos_node.rhs.payload);
+    if (body_ast.isNone() or body_ast.asInt() >= checker.ast_arena.countNodes()) return;
+    if (checker.ast_arena.getNode(body_ast).tag == .block) return;
+
+    const body_cst = checker.ast_arena.getCstOrigin(body_ast);
+    if (body_cst.isNone()) return;
+
+    var parts: std.ArrayListUnmanaged(CstNodeIndex) = .empty;
+    defer parts.deinit(checker.allocator);
+    try collectDirectCstChildren(checker.allocator, checker.cst_arena, clos_cst, &parts);
+
+    var arrow_tok: TokenIndex = .none;
+    for (parts.items) |part_id| {
+        if (part_id == body_cst) break;
+        const part = checker.cst_arena.getNode(part_id);
+        if (part.subtree_size <= 1 and !part.flags.is_bracketed and !part.flags.is_missing_or_injected and
+            !part.token.isNone() and part.token.asInt() < checker.token_buffer.countTokens() and
+            checker.token_buffer.getToken(part.token).kind == .fat_arrow)
+        {
+            arrow_tok = part.token;
+        }
+    }
+    if (arrow_tok.isNone()) return;
+
+    const arrow_span = checker.token_buffer.getTokenSpan(checker.file_id, arrow_tok);
+    const body_span = getCstSubtreeSpan(checker.file_id, checker.cst_arena, checker.token_buffer, body_cst) orelse return;
+    if (body_span.start_byte < arrow_span.end_byte) return;
+
+    const report_span = Span.init(checker.file_id, arrow_span.start_byte, body_span.end_byte);
+    var edits_buf: [1]TextEdit = undefined;
+    var edits_slice: []const TextEdit = &.{};
+    if (!hasCommentsInByteRange(checker.source, checker.token_buffer, arrow_span.start_byte, body_span.start_byte)) {
+        const body_slice = std.mem.trim(u8, checker.source[body_span.start_byte..body_span.end_byte], " \t\r\n");
+        if (body_slice.len > 0) {
+            var repl_buf: std.ArrayListUnmanaged(u8) = .empty;
+            defer repl_buf.deinit(checker.allocator);
+            try repl_buf.appendSlice(checker.allocator, "{ ");
+            try repl_buf.appendSlice(checker.allocator, body_slice);
+            try repl_buf.appendSlice(checker.allocator, "; }");
+            edits_buf[0] = .{
+                .file_id = checker.file_id,
+                .start_byte = arrow_span.start_byte,
+                .end_byte = body_span.end_byte,
+                .replacement_id = try checker.interner.intern(repl_buf.items),
+            };
+            edits_slice = edits_buf[0..1];
+        }
+    }
+
+    try emitAuditLintWarning(
+        sink_opt,
+        .w0211_unit_expression_body,
+        if (edits_slice.len > 0) .machine_applicable else .maybe_incorrect,
+        report_span,
+        "`unit`-returning closure uses `=> expr`; write `{ expr; }` block body instead",
+        "use `{ expr; }` block body for `unit`-returning closure",
+        "rewrite `=> expr` to `{ expr; }`",
+        edits_slice,
+    );
+}
+
+/// Emits `W0220` (`exclusive-char-range-pattern`, `Auto`) on `'a'..'z'` or `b'0'..b'9'` pattern ranges.
+fn lintExclusiveCharRangePatW0220(
+    checker: *TypeChecker,
+    range_pat_cst: CstNodeIndex,
+    sink_opt: ?*DiagnosticSink,
+) !void {
+    if (range_pat_cst.isNone() or range_pat_cst.asInt() >= checker.cst_arena.countNodes()) return;
+    if (hasSyntaxErrorInSubtree(checker.cst_arena, checker.token_buffer, range_pat_cst)) return;
+
+    const start_idx: usize = range_pat_cst.asInt();
+    const root_rec = checker.cst_arena.getNode(range_pat_cst);
+    const end_idx: usize = @min(
+        start_idx + @max(@as(usize, root_rec.subtree_size), 1),
+        checker.cst_arena.countNodes(),
+    );
+
+    var dotdot_tok: TokenIndex = .none;
+    var has_char_or_byte_lit = false;
+    var cursor: usize = start_idx + 1;
+    while (cursor < end_idx) : (cursor += 1) {
+        const sub = checker.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cursor)));
+        if (sub.subtree_size <= 1 and !sub.flags.is_missing_or_injected and
+            !sub.token.isNone() and sub.token.asInt() < checker.token_buffer.countTokens())
+        {
+            const tok_rec = checker.token_buffer.getToken(sub.token);
+            if (tok_rec.flags.is_synthesized) continue;
+            if (tok_rec.kind == .dotdot and dotdot_tok.isNone()) {
+                dotdot_tok = sub.token;
+            } else if (tok_rec.kind == .char_lit or tok_rec.kind == .byte_lit) {
+                has_char_or_byte_lit = true;
+            }
+        }
+    }
+    if (dotdot_tok.isNone() or !has_char_or_byte_lit) return;
+
+    const pat_span = getCstSubtreeSpan(checker.file_id, checker.cst_arena, checker.token_buffer, range_pat_cst) orelse return;
+    const dotdot_span = checker.token_buffer.getTokenSpan(checker.file_id, dotdot_tok);
+    try emitAuditLintWarning(
+        sink_opt,
+        .w0220_exclusive_char_range_pattern,
+        .machine_applicable,
+        pat_span,
+        "exclusive `..` range pattern over character or byte literals excludes its upper endpoint; write inclusive `..=`",
+        "exclusive `..` excludes upper bound; use `..=`",
+        "replace `..` with inclusive `..=`",
+        &.{.{
+            .file_id = checker.file_id,
+            .start_byte = dotdot_span.start_byte,
+            .end_byte = dotdot_span.end_byte,
+            .replacement_id = try checker.interner.intern("..="),
+        }},
+    );
+}
+
+/// Emits `W0221` (`multiline-or-pattern-guard`, `Auto`) on unparenthesized multiline `A | B where cond =>` match arms.
+fn lintMultilineOrPatGuardW0221(
+    checker: *TypeChecker,
+    arm_cst: CstNodeIndex,
+    sink_opt: ?*DiagnosticSink,
+) !void {
+    if (arm_cst.isNone() or arm_cst.asInt() >= checker.cst_arena.countNodes()) return;
+    var parts: std.ArrayListUnmanaged(CstNodeIndex) = .empty;
+    defer parts.deinit(checker.allocator);
+    try collectDirectCstChildren(checker.allocator, checker.cst_arena, arm_cst, &parts);
+
+    var pat_cst: CstNodeIndex = .none;
+    var guard_cst: CstNodeIndex = .none;
+    for (parts.items) |part_id| {
+        const part = checker.cst_arena.getNode(part_id);
+        if (part.kind == .attribute) continue;
+        if (pat_cst.isNone()) {
+            pat_cst = part_id;
+            continue;
+        }
+        if (part.kind == .match_guard) {
+            guard_cst = part_id;
+            break;
+        }
+        break;
+    }
+    if (pat_cst.isNone() or guard_cst.isNone()) return;
+    if (checker.cst_arena.getNode(pat_cst).kind != .or_pat) return;
+    if (hasSyntaxErrorInSubtree(checker.cst_arena, checker.token_buffer, pat_cst) or
+        hasSyntaxErrorInSubtree(checker.cst_arena, checker.token_buffer, guard_cst))
+    {
+        return;
+    }
+
+    const pat_span = getCstSubtreeSpan(checker.file_id, checker.cst_arena, checker.token_buffer, pat_cst) orelse return;
+    const guard_span = getCstSubtreeSpan(checker.file_id, checker.cst_arena, checker.token_buffer, guard_cst) orelse return;
+    if (guard_span.end_byte <= pat_span.start_byte or guard_span.end_byte > checker.source.len) return;
+    if (std.mem.indexOfScalar(u8, checker.source[pat_span.start_byte..guard_span.end_byte], '\n') == null) return;
+
+    const combined_span = Span.init(checker.file_id, pat_span.start_byte, guard_span.end_byte);
+    try emitAuditLintWarning(
+        sink_opt,
+        .w0221_multiline_or_pattern_guard,
+        .machine_applicable,
+        combined_span,
+        "multiline `|` pattern with `where` guard requires parentheses `(A | B) where …` to clarify that the guard applies to all alternatives",
+        "wrap multiline `|` pattern in `(` and `)` before `where`",
+        "parenthesize multiline `|` pattern before `where`",
+        &.{
+            .{
+                .file_id = checker.file_id,
+                .start_byte = pat_span.start_byte,
+                .end_byte = pat_span.start_byte,
+                .replacement_id = try checker.interner.intern("("),
+            },
+            .{
+                .file_id = checker.file_id,
+                .start_byte = pat_span.end_byte,
+                .end_byte = pat_span.end_byte,
+                .replacement_id = try checker.interner.intern(")"),
+            },
+        },
+    );
+}
+
+/// Returns the POSIX directory prefix of `mod_rel` (or `""` when `mod_rel` has no `/`).
+fn dirnameRelPosix(mod_rel: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, mod_rel, '/')) |slash_pos| {
+        return mod_rel[0..slash_pos];
+    }
+    return "";
+}
+
+/// Returns the top-level subsystem segment of `dir_rel` (`"mir"` for `"mir/sast"`, `""` for `""`).
+fn topSubsystemSegment(dir_rel: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, dir_rel, '/')) |slash_pos| {
+        return dir_rel[0..slash_pos];
+    }
+    return dir_rel;
+}
+
+/// Resolves the canonical rooted intra-package prefix (`"core"`, `"cx"`, `<own_pkg>`, or `"pkg"`) for `checker.file_id`.
+fn resolveRootPackagePrefixForChecker(checker: *const TypeChecker) []const u8 {
+    if (checker.sym_table.isCoreKernelFile(checker.file_id)) return "core";
+    const caller_pkg = checker.sym_table.getFilePackageId(checker.file_id);
+    if (caller_pkg == .std_core) return "cx";
+    if (checker.db) |db_ptr| {
+        if (db_ptr.package_names.get(caller_pkg)) |pkg_name_sid| {
+            if (!pkg_name_sid.isNone()) {
+                const pkg_name = checker.interner.get(pkg_name_sid);
+                if (pkg_name.len > 0 and caller_pkg != .root) return pkg_name;
+            }
+        }
+    }
+    return "pkg";
+}
+
+/// Computes the canonical intra-package `DR-30` module specifier from `caller_mod_rel` to `target_mod_rel`.
+fn computeCanonicalIntraPackageModuleSpec(
+    caller_mod_rel: []const u8,
+    target_mod_rel: []const u8,
+    target_mod_stem: []const u8,
+    root_pkg_prefix: []const u8,
+    out_buf: *[512]u8,
+) ?[]const u8 {
+    if (target_mod_stem.len == 0) {
+        return root_pkg_prefix;
+    }
+    const caller_dir = dirnameRelPosix(caller_mod_rel);
+    const target_dir = dirnameRelPosix(target_mod_rel);
+    const leaf_stem = if (std.mem.lastIndexOfScalar(u8, target_mod_stem, '/')) |sl_pos|
+        target_mod_stem[sl_pos + 1 ..]
+    else
+        target_mod_stem;
+
+    // [1] Same directory -> `./<leaf_stem>`:
+    if (std.mem.eql(u8, caller_dir, target_dir)) {
+        return std.fmt.bufPrint(out_buf, "./{s}", .{leaf_stem}) catch null;
+    }
+
+    // [2] Child subdirectory of `caller_dir` -> `./<rel_from_caller_dir>`:
+    if (caller_dir.len == 0) {
+        return std.fmt.bufPrint(out_buf, "./{s}", .{target_mod_stem}) catch null;
+    }
+    if (std.mem.startsWith(u8, target_dir, caller_dir) and
+        target_dir.len > caller_dir.len and
+        target_dir[caller_dir.len] == '/')
+    {
+        return std.fmt.bufPrint(out_buf, "./{s}", .{target_mod_stem[caller_dir.len + 1 ..]}) catch null;
+    }
+
+    // [3] Compute common directory ancestor and minimal `up_hops` from `caller_dir`:
+    var caller_parts: [32][]const u8 = undefined;
+    var caller_depth: usize = 0;
+    var c_it = std.mem.splitScalar(u8, caller_dir, '/');
+    while (c_it.next()) |seg| {
+        if (seg.len == 0) continue;
+        if (caller_depth >= caller_parts.len) return null;
+        caller_parts[caller_depth] = seg;
+        caller_depth += 1;
+    }
+
+    var target_parts: [32][]const u8 = undefined;
+    var target_depth: usize = 0;
+    if (target_dir.len > 0) {
+        var t_it = std.mem.splitScalar(u8, target_dir, '/');
+        while (t_it.next()) |seg| {
+            if (seg.len == 0) continue;
+            if (target_depth >= target_parts.len) return null;
+            target_parts[target_depth] = seg;
+            target_depth += 1;
+        }
+    }
+
+    var common_len: usize = 0;
+    while (common_len < caller_depth and common_len < target_depth and
+        std.mem.eql(u8, caller_parts[common_len], target_parts[common_len]))
+    {
+        common_len += 1;
+    }
+    const min_up_hops = caller_depth - common_len;
+    const is_cross_top_subsystem = caller_depth > 0 and target_depth > 0 and common_len == 0;
+
+    if (!is_cross_top_subsystem and min_up_hops <= 2) {
+        var pos: usize = 0;
+        var hop_i: usize = 0;
+        while (hop_i < min_up_hops) : (hop_i += 1) {
+            if (pos + 3 >= out_buf.len) return null;
+            @memcpy(out_buf[pos .. pos + 3], "../");
+            pos += 3;
+        }
+        var desc_idx = common_len;
+        while (desc_idx < target_depth) : (desc_idx += 1) {
+            const seg = target_parts[desc_idx];
+            if (pos + seg.len + 1 >= out_buf.len) return null;
+            @memcpy(out_buf[pos .. pos + seg.len], seg);
+            pos += seg.len;
+            out_buf[pos] = '/';
+            pos += 1;
+        }
+        if (pos + leaf_stem.len >= out_buf.len) return null;
+        @memcpy(out_buf[pos .. pos + leaf_stem.len], leaf_stem);
+        pos += leaf_stem.len;
+        return out_buf[0..pos];
+    }
+
+    return std.fmt.bufPrint(out_buf, "{s}/{s}", .{ root_pkg_prefix, target_mod_stem }) catch null;
+}
+
+/// Emits `W0216` (`noncanonical-import-locality`, `Auto`) on non-canonical intra-package `use` paths (`ADR-30B.2`).
+fn lintFileImportLocalityW0216(
+    checker: *TypeChecker,
+    sink_opt: ?*DiagnosticSink,
+) !void {
+    const caller_mod_rel = checker.sym_table.getFileModRelPath(checker.file_id);
+    if (caller_mod_rel.len == 0) return;
+    const caller_pkg = checker.sym_table.getFilePackageId(checker.file_id);
+    const caller_dir = dirnameRelPosix(caller_mod_rel);
+
+    const total_nodes = checker.cst_arena.countNodes();
+    var cursor: usize = 0;
+    while (cursor < total_nodes) {
+        const use_cst = CstNodeIndex.fromInt(@intCast(cursor));
+        const node = checker.cst_arena.getNode(use_cst);
+        if (node.kind != .use_item) {
+            cursor += 1;
+            continue;
+        }
+        const step_size = @max(@as(usize, node.subtree_size), 1);
+        defer cursor += step_size;
+
+        if (!checker.isCstNodeCfgEnabled(use_cst) or
+            hasSyntaxErrorInSubtree(checker.cst_arena, checker.token_buffer, use_cst))
+        {
+            continue;
+        }
+        const target_fid = checker.sym_table.lookupUseItemTargetFile(checker.file_id, use_cst) orelse continue;
+        if (target_fid == checker.file_id) continue;
+        if (checker.sym_table.getFilePackageId(target_fid) != caller_pkg) continue;
+        if (checker.sym_table.isCoreKernelFile(target_fid) != checker.sym_table.isCoreKernelFile(checker.file_id)) continue;
+
+        const target_mod_rel = checker.sym_table.getFileModRelPath(target_fid);
+        if (target_mod_rel.len == 0) continue;
+        const target_mod_stem = checker.sym_table.getFileModStem(target_fid);
+
+        const hdr_view = symbol_resolver.extractHeaderUseSpecView(
+            checker.source,
+            checker.file_id,
+            checker.token_buffer,
+            checker.cst_arena,
+            use_cst,
+        ) orelse continue;
+        if (hdr_view.is_legacy_use_tree or hdr_view.kind == .inline_package_string) continue;
+        if (hdr_view.spec_span.end_byte <= hdr_view.spec_span.start_byte or
+            hdr_view.spec_span.end_byte > checker.source.len)
+        {
+            continue;
+        }
+
+        const target_dir = dirnameRelPosix(target_mod_rel);
+        const is_same_dir = std.mem.eql(u8, caller_dir, target_dir);
+        const caller_parent_dir = dirnameRelPosix(caller_dir);
+        const is_immediate_parent_dir = caller_dir.len > 0 and std.mem.eql(u8, caller_parent_dir, target_dir);
+
+        const root_pkg_prefix = resolveRootPackagePrefixForChecker(checker);
+        var canon_buf: [512]u8 = undefined;
+        const canonical_spec = computeCanonicalIntraPackageModuleSpec(
+            caller_mod_rel,
+            target_mod_rel,
+            target_mod_stem,
+            root_pkg_prefix,
+            &canon_buf,
+        ) orelse continue;
+        const written_spec = std.mem.trim(
+            u8,
+            checker.source[hdr_view.spec_span.start_byte..hdr_view.spec_span.end_byte],
+            " \t\r\n",
+        );
+        if (std.mem.eql(u8, written_spec, canonical_spec)) continue;
+        if (std.mem.startsWith(u8, canonical_spec, "pkg/") and checker.db != null) {
+            if (checker.db.?.package_names.get(caller_pkg)) |own_sid| {
+                const own_name = if (!own_sid.isNone()) checker.interner.get(own_sid) else "";
+                if (own_name.len > 0 and std.mem.startsWith(u8, written_spec, own_name) and
+                    written_spec.len == own_name.len + canonical_spec.len - 3 and
+                    std.mem.eql(u8, written_spec[own_name.len..], canonical_spec[3..]))
+                {
+                    continue;
+                }
+            }
+        }
+
+        const is_rooted_canonical = !std.mem.startsWith(u8, canonical_spec, "./") and
+            !std.mem.startsWith(u8, canonical_spec, "../");
+        var is_non_canonical = false;
+        switch (hdr_view.kind) {
+            .rooted_path => {
+                // Rooted `use pkg/…` or `use <own_pkg>/…` when target is in same dir (`./`) or immediate parent (`../`):
+                if (target_mod_stem.len > 0 and (is_same_dir or is_immediate_parent_dir)) {
+                    is_non_canonical = true;
+                }
+            },
+            .relative_parent => {
+                // Climbs `>= 3` hops, crosses top-level `src/<subsys>/`, or redundantly climbs-and-descends:
+                const is_cross_subsys = caller_dir.len > 0 and target_dir.len > 0 and
+                    !std.mem.eql(u8, topSubsystemSegment(caller_dir), topSubsystemSegment(target_dir));
+                if (hdr_view.up_hops >= 3 or is_cross_subsys or !std.mem.eql(u8, written_spec, canonical_spec)) {
+                    is_non_canonical = true;
+                }
+            },
+            .relative_current => {
+                // `src/lib.cx` writing `use ./sub/deep/leaf` is canonical when `caller_dir == ""`, otherwise check match:
+                if (!std.mem.eql(u8, written_spec, canonical_spec) and !is_rooted_canonical) {
+                    is_non_canonical = true;
+                }
+            },
+            .inline_package_string => {},
+        }
+        if (!is_non_canonical) continue;
+
+        var msg_buf: [320]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &msg_buf,
+            "non-canonical intra-package import path `{s}`; write `{s}` instead",
+            .{ written_spec, canonical_spec },
+        ) catch "non-canonical intra-package import path locality";
+
+        try emitAuditLintWarning(
+            sink_opt,
+            .w0216_noncanonical_import_locality,
+            .machine_applicable,
+            hdr_view.spec_span,
+            msg,
+            "use canonical intra-package import locality",
+            "rewrite module path to canonical locality",
+            &.{.{
+                .file_id = checker.file_id,
+                .start_byte = hdr_view.spec_span.start_byte,
+                .end_byte = hdr_view.spec_span.end_byte,
+                .replacement_id = try checker.interner.intern(canonical_spec),
+            }},
+        );
+    }
+}
+
+/// Emits `W0217` (`intra-package-barrel-import`, `Auto`) on private intra-package `use` detours through re-export barrels.
+fn lintFileIntraPackageBarrelsW0217(
+    checker: *TypeChecker,
+    sink_opt: ?*DiagnosticSink,
+) !void {
+    const caller_mod_rel = checker.sym_table.getFileModRelPath(checker.file_id);
+    if (caller_mod_rel.len == 0) return;
+    const caller_pkg = checker.sym_table.getFilePackageId(checker.file_id);
+
+    var emitted_use_items: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer emitted_use_items.deinit(checker.allocator);
+
+    for (checker.sym_table.use_leaf_records.items) |rec| {
+        if (rec.file_id != checker.file_id) continue;
+        // `W0217` applies strictly to private consumer `use` imports – never to `pub` / `pub(pkg)` / `pub(super)` facade re-exports:
+        if (rec.visibility != .private) continue;
+        if (rec.target_sym.isNone() or rec.imported_fid.isNone() or rec.defining_fid.isNone()) continue;
+        if (rec.imported_fid == rec.defining_fid or rec.defining_fid == checker.file_id) continue;
+        if (checker.sym_table.getFilePackageId(rec.imported_fid) != caller_pkg or
+            checker.sym_table.getFilePackageId(rec.defining_fid) != caller_pkg)
+        {
+            continue;
+        }
+        if (checker.sym_table.isCoreKernelFile(rec.imported_fid) != checker.sym_table.isCoreKernelFile(checker.file_id) or
+            checker.sym_table.isCoreKernelFile(rec.defining_fid) != checker.sym_table.isCoreKernelFile(checker.file_id))
+        {
+            continue;
+        }
+        // Never advise bypassing a facade into a jailed `**/internal/**` or visibility-restricted module/symbol:
+        if (!checker.sym_table.canImportModule(checker.file_id, rec.defining_fid)) continue;
+        if (!checker.sym_table.canAccessSymbolFromFile(checker.file_id, rec.target_sym)) continue;
+
+        const defining_mod_rel = checker.sym_table.getFileModRelPath(rec.defining_fid);
+        if (defining_mod_rel.len == 0) continue;
+        const defining_mod_stem = checker.sym_table.getFileModStem(rec.defining_fid);
+
+        const root_pkg_prefix = resolveRootPackagePrefixForChecker(checker);
+        var canon_buf: [512]u8 = undefined;
+        const defining_spec = computeCanonicalIntraPackageModuleSpec(
+            caller_mod_rel,
+            defining_mod_rel,
+            defining_mod_stem,
+            root_pkg_prefix,
+            &canon_buf,
+        ) orelse continue;
+
+        const hdr_view = symbol_resolver.extractHeaderUseSpecView(
+            checker.source,
+            checker.file_id,
+            checker.token_buffer,
+            checker.cst_arena,
+            rec.use_item_cst,
+        ) orelse continue;
+        if (hdr_view.is_legacy_use_tree) continue;
+
+        // Check if every leaf in `rec.use_item_cst` can rewrite `hdr_view.spec_span` directly to `defining_spec`:
+        var all_same_defining_fid = hdr_view.mod_alias_token.isNone() and !hdr_view.symbol_tree_cst.isNone();
+        var total_leaves_in_item: usize = 0;
+        if (all_same_defining_fid) {
+            for (checker.sym_table.use_leaf_records.items) |other_rec| {
+                if (other_rec.file_id != checker.file_id or other_rec.use_item_cst != rec.use_item_cst) continue;
+                total_leaves_in_item += 1;
+                if (other_rec.defining_fid != rec.defining_fid or other_rec.target_sym.isNone()) {
+                    all_same_defining_fid = false;
+                    break;
+                }
+                const target_sym_rec = checker.sym_table.getSymbol(other_rec.target_sym).*;
+                const alias_sym_rec = if (!other_rec.alias_sym.isNone())
+                    checker.sym_table.getSymbol(other_rec.alias_sym).*
+                else
+                    target_sym_rec;
+                if (target_sym_rec.name != alias_sym_rec.name) {
+                    const leaf_sp = other_rec.report_span;
+                    if (leaf_sp.end_byte <= checker.source.len) {
+                        const leaf_txt = checker.source[leaf_sp.start_byte..leaf_sp.end_byte];
+                        if (std.mem.indexOf(u8, leaf_txt, " as ") == null) {
+                            all_same_defining_fid = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (all_same_defining_fid and total_leaves_in_item > 0) {
+            if ((try emitted_use_items.getOrPut(checker.allocator, rec.use_item_cst.asInt())).found_existing) {
+                continue;
+            }
+            var msg_buf: [320]u8 = undefined;
+            const msg = std.fmt.bufPrint(
+                &msg_buf,
+                "intra-package `use` routes through re-export barrel; import directly from `{s}`",
+                .{defining_spec},
+            ) catch "intra-package `use` routes through internal re-export barrel";
+
+            try emitAuditLintWarning(
+                sink_opt,
+                .w0217_intra_package_barrel_import,
+                .machine_applicable,
+                hdr_view.spec_span,
+                msg,
+                "import directly from the defining module",
+                "bypass intra-package re-export barrel",
+                &.{.{
+                    .file_id = checker.file_id,
+                    .start_byte = hdr_view.spec_span.start_byte,
+                    .end_byte = hdr_view.spec_span.end_byte,
+                    .replacement_id = try checker.interner.intern(defining_spec),
+                }},
+            );
+        } else {
+            const target_name = checker.sym_table.getSymbol(rec.target_sym).name_text;
+            var msg_buf: [320]u8 = undefined;
+            const msg = std.fmt.bufPrint(
+                &msg_buf,
+                "intra-package import `{s}` routes through re-export barrel; import directly from `{s}`",
+                .{ target_name, defining_spec },
+            ) catch "intra-package `use` routes through internal re-export barrel";
+
+            try emitAuditLintWarning(
+                sink_opt,
+                .w0217_intra_package_barrel_import,
+                .maybe_incorrect,
+                rec.report_span,
+                msg,
+                "re-exported symbol originates in another module of this package",
+                "import directly from defining module",
+                &.{},
+            );
+        }
+    }
 }
 
 /// Per-callable body context threaded through `walkAndLintCstSubtree` and `lintBlockStatementsAst`.
@@ -4968,11 +5634,11 @@ fn extractSingleUseLetCandidate(
         var cur: usize = start_i + 1;
         while (cur < end_i) : (cur += 1) {
             const sub = checker.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(cur)));
-            if (sub.kind == .let_else_branch) return null;
             if (sub.subtree_size <= 1 and !sub.flags.is_bracketed and !sub.token.isNone() and
                 sub.token.asInt() < checker.token_buffer.countTokens())
             {
                 const tk = checker.token_buffer.getToken(sub.token).kind;
+                if (tk == .kw_else and has_eq_tok) return null;
                 if (tk == .colon and !has_eq_tok) has_colon_before_eq = true;
                 if (tk == .eq and !has_eq_tok) has_eq_tok = true;
             }
@@ -5529,6 +6195,13 @@ fn walkAndLintCstSubtree(
         try lintCanonicalGenericTypeCst(checker, cst_idx, parent_cst, grandparent_cst, sink_opt);
     }
 
+    // [2b] `W0220` exclusive `char` / `byte` range pattern (`'a'..'z'`, `b'0'..b'9'`) & `W0221` multiline `A | B where`:
+    if (node.kind == .range_pat) {
+        try lintExclusiveCharRangePatW0220(checker, cst_idx, sink_opt);
+    } else if (node.kind == .match_arm) {
+        try lintMultilineOrPatGuardW0221(checker, cst_idx, sink_opt);
+    }
+
     // [3] `W0407`: `not (a == b)` / `not (a != b)` and scalar `bool` literal equality/inequality (`x == true`, etc.):
     if (node.kind == .prefix_expr and cst_idx.asInt() < checker.cst_to_ast.len) {
         const pref_ast = checker.cst_to_ast[cst_idx.asInt()];
@@ -5608,6 +6281,9 @@ fn walkAndLintCstSubtree(
                 .has_enclosing_drop_or_defer = false,
                 .fused_tail_returns = body_ctx.fused_tail_returns,
             };
+            if (clos_body_ast.isNone()) {
+                try lintUnitExprBodyClosureW0211(checker, cst_idx, clos_ast, clos_ret_ty, sink_opt);
+            }
         }
     }
 
@@ -5653,10 +6329,10 @@ fn walkAndLintCstSubtree(
                 }
                 if (has_passed_const_eq) continue;
             }
-            if ((node.kind == .file_end or node.kind == .mod_item) and child_node.kind == .block) {
+            if (node.kind == .file_end and child_node.kind == .block) {
                 continue;
             }
-            if ((node.kind == .file_end or node.kind == .mod_item) and
+            if (node.kind == .file_end and
                 child_node.subtree_size == 1 and !child_node.token.isNone() and
                 checker.token_buffer.getToken(child_node.token).kind == .kw_comptime and
                 child_pos + 1 < children.items.len and
@@ -5800,6 +6476,9 @@ fn lintSingleItemBodyAst(
         const child_node = checker.cst_arena.getNode(child_cst);
         switch (ast_node.tag) {
             .fn_decl => {
+                if (child_node.kind == .fn_expr_body) {
+                    try lintUnitExprBodyFnW0211(checker, child_cst, callable_ret_ty, sink_opt);
+                }
                 if (child_node.kind == .block or child_node.kind == .fn_expr_body) {
                     try walkAndLintCstSubtree(
                         checker,
@@ -6180,6 +6859,12 @@ fn updateFileOverlayAndDb(
         }
     }
     _ = try db.setInput(snap.file_id, new_bytes, .low);
+    if (options.vfs != null or db.file_paths.get(snap.file_id.asInt()) != null) {
+        try db.discoverAndMountReachableUseGraph(
+            &.{snap.file_id},
+            .{ .vfs_map = options.vfs, .io = options.io },
+        );
+    }
 }
 
 /// Restores all modified files in `snapshots` back to their pre-fix `original_bytes` in VFS and `db`.
@@ -6953,6 +7638,8 @@ pub fn lintFileSignaturesW0202(
         sink_opt,
         0,
     );
+    try lintFileImportLocalityW0216(checker, sink_opt);
+    try lintFileIntraPackageBarrelsW0217(checker, sink_opt);
 }
 
 /// Runs per-`DefId` body `W0202` idiom lints on `def_id` (invoked by `computeTypecheckBody`).
@@ -6996,9 +7683,10 @@ pub fn lintDefBodyW0202(
 
     const top_tag = checker.ast_arena.getNode(item_ast_node).tag;
     if (top_tag == .impl_decl) {
-        const impl_members = checker.getNodeExtraSlice(item_ast_node, true);
+        const impl_members = checker.ast_arena.getImplDeclView(item_ast_node, checker.node_extra_end).members;
         var mem_cursor: usize = 0;
         for (checker.sym_table.getOwnerDefMembers(def_id)) |cand_sym_idx| {
+            if ((checker.sym_table.impl_member_target_ord.get(cand_sym_idx.asInt()) orelse 0) != 0) continue;
             const cand_sym = checker.sym_table.getSymbol(cand_sym_idx).*;
             if (cand_sym.owner_def_id != def_id) continue;
             if (cand_sym.kind != .fn_sym and cand_sym.kind != .const_sym) continue;
@@ -7961,7 +8649,7 @@ test "test_check_audit_w0202_all_six_idioms_and_transactional_fix" {
         "    mut_opt_ptr: *mut Option[u8],\n" ++
         "    res_ref: &Result[i32, u32],\n" ++
         "    pt_opt: Option[Point],\n" ++
-        ") -> bool {\n" ++
+        ") : bool {\n" ++
         "    let _keep_ptr = mut_opt_ptr;\n" ++
         "    let _keep_res = res_ref;\n" ++
         "    let _keep_ref = opt_ref;\n" ++
@@ -7985,7 +8673,7 @@ test "test_check_audit_w0202_all_six_idioms_and_transactional_fix" {
         "    return;\n" ++
         "}\n\n" ++
         "@allow(W0202, W0209, W0407, reason: \"intentional idiomatic test fixture\")\n" ++
-        "pub fn suppressed_fn(flag: bool) -> Option[i32] {\n" ++
+        "pub fn suppressed_fn(flag: bool): Option[i32] {\n" ++
         "    if (flag == true) {\n" ++
         "        return .Some(1);\n" ++
         "    }\n" ++
@@ -8011,7 +8699,7 @@ test "test_check_audit_w0202_all_six_idioms_and_transactional_fix" {
     // Dedicated `@expect(W0202, W0209, W0407, …)` file must emit zero warnings and remain 100% unedited:
     const sup_only_src =
         "@expect(W0202, W0209, W0407, reason: \"intentional idiomatic test fixture\")\n" ++
-        "pub fn untouched_suppressed(flag: bool) -> Option[i32] {\n" ++
+        "pub fn untouched_suppressed(flag: bool): Option[i32] {\n" ++
         "    if (flag == true) {\n" ++
         "        return .Some(1);\n" ++
         "    }\n" ++
@@ -8070,19 +8758,19 @@ test "test_check_audit_caps_table_and_explain_caps_witness" {
 
     const root_fid = FileId.fromInt(0);
     const root_src =
-        "extern \"C\" fn raw_c_probe() -> i32;\n\n" ++
-        "fn leaf_unsafe() -> i32 {\n" ++
+        "extern \"C\" fn raw_c_probe(): i32;\n\n" ++
+        "fn leaf_unsafe(): i32 {\n" ++
         "    return unsafe { raw_c_probe() };\n" ++
         "}\n\n" ++
-        "fn mid_step() -> i32 {\n" ++
+        "fn mid_step(): i32 {\n" ++
         "    return leaf_unsafe();\n" ++
         "}\n\n" ++
         "@no_alloc\n" ++
         "@no_panic\n" ++
-        "pub fn pure_math(val: i32) -> i32 {\n" ++
+        "pub fn pure_math(val: i32): i32 {\n" ++
         "    return val +% 1;\n" ++
         "}\n\n" ++
-        "pub fn entry_call() -> i32 {\n" ++
+        "pub fn entry_call(): i32 {\n" ++
         "    return mid_step() +% pure_math(4);\n" ++
         "}\n";
 
@@ -8213,7 +8901,7 @@ test "test_script_frontmatter_check_fix_disk_preservation_and_coalesced_comments
     const mode_c_path = scratch_dir ++ "/mode_c.cx";
     const mode_c_shebang = "#!/usr/bin/env corex\n";
     const mode_c_disk_init = mode_c_shebang ++
-        "pub fn check_c(opt: Option[u8], flag: bool) -> bool {\n" ++
+        "pub fn check_c(opt: Option[u8], flag: bool): bool {\n" ++
         "    _ = opt;\n" ++
         "    if flag == true {\n" ++
         "        return true;\n" ++
@@ -8232,7 +8920,7 @@ test "test_script_frontmatter_check_fix_disk_preservation_and_coalesced_comments
         "version = \"0.1.0\"\n" ++
         "---\n";
     const mode_b_disk_init = mode_b_prefix ++
-        "pub fn check_b(opt: Option[i32], flag: bool) -> bool {\n" ++
+        "pub fn check_b(opt: Option[i32], flag: bool): bool {\n" ++
         "    _ = opt;\n" ++
         "    if flag == true {\n" ++
         "        return true;\n" ++
@@ -8303,7 +8991,7 @@ test "test_check_audit_w0202_three_tier_conditional_match_hierarchy_non_oscillat
         \\    Delete = 3,
         \\}
         \\
-        \\pub fn tier_showcase(verb: Verb, code: u32, delta: i32, flag: bool) -> i32 {
+        \\pub fn tier_showcase(verb: Verb, code: u32, delta: i32, flag: bool): i32 {
         \\    let bool_arrow = if flag => true else false;
         \\    let bool_neg = if flag { false } else { true };
         \\    let by_verb = if verb == .Get {
@@ -8374,9 +9062,9 @@ test "test_phase111c_check_fix_resolves_cross_module_deps_and_preserves_pkg_id" 
         \\    pub code: i32,
         \\}
     ++ "\n";
-    const dep_fid = try vfs.setOverlay("core/root.cx", dep_src, .std_core);
+    const dep_fid = try vfs.setOverlay("core/lib.cx", dep_src, .std_core);
     _ = try db.setInput(dep_fid, dep_src, .low);
-    try db.setFilePath(dep_fid, "core/root.cx");
+    try db.setFilePath(dep_fid, "core/lib.cx");
     try db.setFilePackageId(dep_fid, .std_core);
     try db.registerRootModule("core", dep_fid);
 
@@ -8395,15 +9083,15 @@ test "test_phase111c_check_fix_resolves_cross_module_deps_and_preserves_pkg_id" 
             try std.fmt.bufPrint(
                 &child_src_buf,
                 "use core.CoreTag;\n\n" ++
-                    "impl str {{\n    pub fn tag_zero(&self) -> i32 {{\n        return 0_i32;\n    }}\n}}\n\n" ++
-                    "pub fn passthrough_{d}(item: own CoreTag) -> CoreTag {{\n    return own item;\n}}\n",
+                    "impl str {{\n    pub fn tag_zero(&self): i32 {{\n        return 0_i32;\n    }}\n}}\n\n" ++
+                    "pub fn passthrough_{d}(item: own CoreTag): CoreTag {{\n    return own item;\n}}\n",
                 .{i},
             )
         else
             try std.fmt.bufPrint(
                 &child_src_buf,
-                "use core.CoreTag;\nuse cx.sub0.passthrough_0;\n\n" ++
-                    "pub fn passthrough_{d}(item: own CoreTag) -> CoreTag {{\n" ++
+                "use core.CoreTag;\nuse ./sub0.passthrough_0;\n\n" ++
+                    "pub fn passthrough_{d}(item: own CoreTag): CoreTag {{\n" ++
                     "    return passthrough_0(own item);\n}}\n",
                 .{i},
             );
@@ -8416,22 +9104,18 @@ test "test_phase111c_check_fix_resolves_cross_module_deps_and_preserves_pkg_id" 
         var export_buf: [96]u8 = undefined;
         const export_line = try std.fmt.bufPrint(
             &export_buf,
-            "pub mod {s};\npub use {s}.passthrough_{d};\n",
-            .{ mod_name, mod_name, i },
+            "pub use ./{s}.passthrough_{d};\n",
+            .{ mod_name, i },
         );
         try root_src_buf.appendSlice(std.testing.allocator, export_line);
     }
 
-    const root_fid = try vfs.setOverlay("stdlib/cx/mod.cx", root_src_buf.items, .std_core);
+    const root_fid = try vfs.setOverlay("stdlib/cx/lib.cx", root_src_buf.items, .std_core);
     _ = try db.setInput(root_fid, root_src_buf.items, .low);
-    try db.setFilePath(root_fid, "stdlib/cx/mod.cx");
+    try db.setFilePath(root_fid, "stdlib/cx/lib.cx");
     try db.setFilePackageId(root_fid, .std_core);
-    for (0..child_count) |i| {
-        var mod_name_buf: [16]u8 = undefined;
-        const mod_name = try std.fmt.bufPrint(&mod_name_buf, "sub{d}", .{i});
-        try db.bindExternalModule(root_fid, mod_name, child_fids[i]);
-    }
     try db.registerRootModule("cx", root_fid);
+    try db.discoverAndMountReachableUseGraph(&.{root_fid}, .{ .vfs_map = &vfs });
 
     var explicit_files: std.ArrayListUnmanaged(FileId) = .empty;
     defer explicit_files.deinit(std.testing.allocator);
@@ -8462,7 +9146,7 @@ test "test_phase111c_w0408_skips_comptime_if_and_w0201_allows_single_cap_const" 
         \\pub const E: f64 = 2.718281828459045_f64;
         \\pub const C0: i32 = 1_i32;
         \\
-        \\pub fn classify_val(lhs: i32, rhs: i32) -> i32 {
+        \\pub fn classify_val(lhs: i32, rhs: i32): i32 {
         \\    comptime if true {
         \\        if lhs < 0_i32 {
         \\            return -1_i32;
@@ -8522,27 +9206,27 @@ test "test_phase111c_w0404_marks_imported_overload_siblings_as_used" {
 
     const mem_src =
         \\@overload
-        \\pub fn with_arena[R](hint: usize, body: |usize| -> R) -> R {
+        \\pub fn with_arena[R](hint: usize, body: fn(usize): R): R {
         \\    body(hint)
         \\}
         \\
         \\@overload
-        \\pub fn with_arena[R](body: |usize| -> R) -> R {
+        \\pub fn with_arena[R](body: fn(usize): R): R {
         \\    body(64_usize)
         \\}
         \\
-        \\pub fn unused_helper() -> usize {
+        \\pub fn unused_helper(): usize {
         \\    0_usize
         \\}
     ++ "\n";
     const col_src =
-        \\use pkg.mem.{unused_helper, with_arena};
+        \\use ./mem.{unused_helper, with_arena};
         \\
-        \\pub fn run_merge() -> usize {
+        \\pub fn run_merge(): usize {
         \\    with_arena[usize](|cap: usize| cap)
         \\}
     ++ "\n";
-    const root_src = "pub mod mem;\npub mod col;\n";
+    const root_src = "pub use ./mem.with_arena;\npub use ./col.run_merge;\n";
 
     const mem_fid = try vfs.setOverlay("src/mem.cx", mem_src, .root);
     _ = try db.setInput(mem_fid, mem_src, .low);
@@ -8555,9 +9239,8 @@ test "test_phase111c_w0404_marks_imported_overload_siblings_as_used" {
     const root_fid = try vfs.setOverlay("src/lib.cx", root_src, .root);
     _ = try db.setInput(root_fid, root_src, .low);
     try db.setFilePath(root_fid, "src/lib.cx");
-    try db.bindExternalModule(root_fid, "mem", mem_fid);
-    try db.bindExternalModule(root_fid, "col", col_fid);
     try db.registerPackageRootFile(.root, root_fid);
+    try db.discoverAndMountReachableUseGraph(&.{ root_fid, col_fid }, .{ .vfs_map = &vfs });
 
     const all_files = [_]FileId{ root_fid, mem_fid, col_fid };
     try db.setExplicitLintTargetFiles(&all_files);
@@ -8575,7 +9258,7 @@ test "test_phase111c_w0404_marks_imported_overload_siblings_as_used" {
     });
     try std.testing.expect(!fix_rep.is_rolled_back);
     try std.testing.expectEqual(@as(u32, 1), fix_rep.applied_fix_count);
-    try std.testing.expect(std.mem.indexOf(u8, try db.getSourceText(col_fid), "use pkg.mem.with_arena;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try db.getSourceText(col_fid), "use ./mem.with_arena;") != null);
 }
 
 test "test_phase111c_w0333_removes_private_impl_method_contracts_without_polluting_caller" {
@@ -8588,7 +9271,7 @@ test "test_phase111c_w0333_removes_private_impl_method_contracts_without_polluti
 
     const raw_src =
         \\@no_alloc @no_panic
-        \\fn zero_seed[T]() -> u32 {
+        \\fn zero_seed[T](): u32 {
         \\    0_u32
         \\}
         \\
@@ -8598,11 +9281,11 @@ test "test_phase111c_w0333_removes_private_impl_method_contracts_without_polluti
         \\
         \\impl RawTable {
         \\    @no_alloc @no_panic
-        \\    fn empty() -> Self {
+        \\    fn empty(): Self {
         \\        Self { items: zero_seed[u32]() }
         \\    }
         \\
-        \\    fn checked_step(&mut self, divisor: u32) -> u32 {
+        \\    fn checked_step(&mut self, divisor: u32): u32 {
         \\        self.items / divisor
         \\    }
         \\}
@@ -8613,11 +9296,11 @@ test "test_phase111c_w0333_removes_private_impl_method_contracts_without_polluti
         \\
         \\impl FastMap {
         \\    @no_alloc @no_panic
-        \\    pub fn new() -> Self {
+        \\    pub fn new(): Self {
         \\        Self { raw: RawTable.empty() }
         \\    }
         \\
-        \\    pub fn probe(&mut self, divisor: u32) -> u32 {
+        \\    pub fn probe(&mut self, divisor: u32): u32 {
         \\        self.raw.checked_step(divisor)
         \\    }
         \\}
@@ -8639,4 +9322,82 @@ test "test_phase111c_w0333_removes_private_impl_method_contracts_without_polluti
     const post_sink = try db.projectFileDiagnostics(fid);
     try std.testing.expectEqual(@as(u32, 0), post_sink.error_count);
     try std.testing.expectEqual(@as(u32, 0), post_sink.warning_count);
+}
+
+test "test_phase114a_w0211_w0216_w0217_w0220_w0221_and_internal_jail_guard" {
+    var interner = try StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    var vfs = VfsSourceMap.init(std.testing.allocator, &interner);
+    defer vfs.deinit(std.testing.io);
+    var db = try CompilerDb.init(std.testing.allocator);
+    defer db.deinit();
+    try db.setPackageSourceRoot(.root, "src");
+
+    const def_src = "pub fn leaf_action(val: i32) { _ = val; }\n";
+    const internal_src = "pub(pkg) fn secret_op(): i32 => 9_i32;\n";
+    const facade_src =
+        "pub use ./leaf.leaf_action;\n" ++
+        "pub(pkg) use ./internal/secret.secret_op;\n";
+    const caller_src =
+        "use pkg/sub/facade.leaf_action;\n" ++
+        "use ../sub/facade.secret_op;\n\n" ++
+        "pub fn bad_unit_body(val: i32) => leaf_action(val);\n\n" ++
+        "pub fn check_patterns(ch: char, code: i32): i32 {\n" ++
+        "    let is_alpha = ch is 'a'..'z';\n" ++
+        "    _ = is_alpha;\n" ++
+        "    match code {\n" ++
+        "        1_i32\n" ++
+        "        | 2_i32 where secret_op() > 0_i32 => 10_i32,\n" ++
+        "        _ => 0_i32,\n" ++
+        "    }\n" ++
+        "}\n";
+
+    const def_fid = try vfs.setOverlay("src/sub/leaf.cx", def_src, .root);
+    _ = try db.setInput(def_fid, def_src, .low);
+    try db.setFilePath(def_fid, "src/sub/leaf.cx");
+
+    const internal_fid = try vfs.setOverlay("src/sub/internal/secret.cx", internal_src, .root);
+    _ = try db.setInput(internal_fid, internal_src, .low);
+    try db.setFilePath(internal_fid, "src/sub/internal/secret.cx");
+
+    const facade_fid = try vfs.setOverlay("src/sub/facade.cx", facade_src, .root);
+    _ = try db.setInput(facade_fid, facade_src, .low);
+    try db.setFilePath(facade_fid, "src/sub/facade.cx");
+
+    const caller_fid = try vfs.setOverlay("src/app/consumer.cx", caller_src, .root);
+    _ = try db.setInput(caller_fid, caller_src, .low);
+    try db.setFilePath(caller_fid, "src/app/consumer.cx");
+
+    const root_fid = try vfs.setOverlay("src/lib.cx", "pub use ./app/consumer.check_patterns;\n", .root);
+    _ = try db.setInput(root_fid, "pub use ./app/consumer.check_patterns;\n", .low);
+    try db.setFilePath(root_fid, "src/lib.cx");
+    try db.registerPackageRootFile(.root, root_fid);
+    try db.discoverAndMountReachableUseGraph(&.{ root_fid, caller_fid, facade_fid }, .{ .vfs_map = &vfs });
+    try db.setExplicitLintTargetFiles(&.{caller_fid});
+
+    const sink = try db.projectFileDiagnostics(caller_fid);
+    var saw_w0211 = false;
+    var saw_w0216 = false;
+    var saw_w0217 = false;
+    var saw_w0220 = false;
+    var saw_w0221 = false;
+    for (sink.asSlice()) |diag_item| {
+        switch (diag_item.code) {
+            .w0211_unit_expression_body => saw_w0211 = true,
+            .w0216_noncanonical_import_locality => saw_w0216 = true,
+            .w0217_intra_package_barrel_import => {
+                saw_w0217 = true;
+                // `W0217` must ONLY fire on `leaf_action`, NEVER advising bypass into jailed `sub/internal/secret.cx`!
+                try std.testing.expect(std.mem.indexOf(u8, diag_item.message, "internal/secret") == null);
+            },
+            .w0220_exclusive_char_range_pattern => saw_w0220 = true,
+            .w0221_multiline_or_pattern_guard => saw_w0221 = true,
+            else => {},
+        }
+    }
+    try std.testing.expect(saw_w0211);
+    try std.testing.expect(saw_w0216);
+    try std.testing.expect(saw_w0217);
+    try std.testing.expect(saw_w0220);
+    try std.testing.expect(saw_w0221);
 }

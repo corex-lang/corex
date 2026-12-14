@@ -59,7 +59,7 @@ const QueryBenchState = struct {
 /// Representative 16-line `.cx` function block repeated 128 times to form a 64 KiB (`2,048` LOC) module.
 const SYNTHETIC_BLOCK_16_LOC =
     "/| Computes bounded checksum across a borrowed slice of packet frames.\n" ++
-    "pub fn compute_frame_checksum(frames: &[PacketFrame], seed_val: u64, /) -> u64!FrameError {\n" ++
+    "pub fn compute_frame_checksum(frames: &[PacketFrame], seed_val: u64, /): u64!FrameError {\n" ++
     "    let prime_factor: u64 = 0x9E37_79B9_7F4A_7C15_u64;\n" ++
     "    var acc_hash: u64 = seed_val +% 1_000_000;\n" ++
     "    for idx in 0..frames.len() {\n" ++
@@ -96,7 +96,7 @@ const SYNTHETIC_MODULE_64K_COMMENT_EDITED: [SYNTHETIC_MODULE_64K.len]u8 = blk: {
 /// Byte offset of the `1_000_000` literal inside function #64 of `SYNTHETIC_MODULE_64K`.
 const MID_FUNCTION_BODY_EDIT_START: usize = 64 * SYNTHETIC_BLOCK_16_LOC.len +
     ("/| Computes bounded checksum across a borrowed slice of packet frames.\n" ++
-        "pub fn compute_frame_checksum(frames: &[PacketFrame], seed_val: u64, /) -> u64!FrameError {\n" ++
+        "pub fn compute_frame_checksum(frames: &[PacketFrame], seed_val: u64, /): u64!FrameError {\n" ++
         "    let prime_factor: u64 = 0x9E37_79B9_7F4A_7C15_u64;\n" ++
         "    var acc_hash: u64 = seed_val +% ").len;
 

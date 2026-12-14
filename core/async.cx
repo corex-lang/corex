@@ -255,7 +255,7 @@ pub const SIM_OP_FUTEX: u8 = 32;
 impl[T] Poll[T] {
     /| Returns `true` if `self` is `.Ready(_)`.
     @no_alloc @no_panic
-    pub fn is_ready(&self) -> bool {
+    pub fn is_ready(&self): bool {
         match self {
             .Ready(_) => true,
             .Pending => false,
@@ -264,7 +264,7 @@ impl[T] Poll[T] {
 
     /| Returns `true` if `self` is `.Pending`.
     @no_alloc @no_panic
-    pub fn is_pending(&self) -> bool {
+    pub fn is_pending(&self): bool {
         match self {
             .Ready(_) => false,
             .Pending => true,
@@ -275,7 +275,7 @@ impl[T] Poll[T] {
 impl Waker {
     /| Returns a no-op `Waker` suitable for single-threaded synchronous `block_on` polling.
     @inline @no_alloc @no_panic
-    pub fn noop() -> Waker {
+    pub fn noop(): Waker {
         Waker {
             data: @default_init[*mut opaque](),
             wake_fn: .None,
@@ -284,7 +284,7 @@ impl Waker {
 
     /| Returns `true` when `self` carries no wakeup callback.
     @inline @no_alloc @no_panic
-    pub fn is_noop(&self) -> bool {
+    pub fn is_noop(&self): bool {
         match self.wake_fn {
             .Some(_) => false,
             .None => true,
@@ -305,13 +305,13 @@ impl Waker {
 impl CancelToken {
     /| Returns an inert `CancelToken` that never signals cancellation.
     @inline @no_alloc @no_panic
-    pub fn none() -> CancelToken {
+    pub fn none(): CancelToken {
         CancelToken { flag_ptr: @default_init[*u64]() }
     }
 
     /| Returns `true` if cooperative cancellation has been requested on the associated `CancelSource`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn is_canceled(&self) -> bool {
+    pub fn is_canceled(&self): bool {
         if self.flag_ptr == @default_init[*u64]() {
             return false;
         }
@@ -324,13 +324,13 @@ impl CancelToken {
 impl CancelSource {
     /| Constructs a fresh uncanceled `CancelSource`.
     @inline @no_alloc @no_panic
-    pub fn new() -> CancelSource {
+    pub fn new(): CancelSource {
         CancelSource { flag: 0_u64 }
     }
 
     /| Borrows a `Copy` `CancelToken` observing `self` (`with context.cancel_token = src.as_token()`).
     @inline @no_alloc @no_panic
-    pub fn as_token(&self) -> CancelToken {
+    pub fn as_token(&self): CancelToken {
         CancelToken { flag_ptr: &raw self.flag }
     }
 
@@ -344,7 +344,7 @@ impl CancelSource {
 
     /| Returns `true` if `cancel()` has been invoked on `self`.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn is_canceled(&self) -> bool {
+    pub fn is_canceled(&self): bool {
         unsafe {
             @atomic_load(&raw self.flag, 2_u8) != 0_u64
         }
@@ -354,7 +354,7 @@ impl CancelSource {
 impl TaskHeader {
     /| Constructs a zero-initialized `TaskHeader`.
     @inline @no_alloc @no_panic
-    pub fn empty() -> TaskHeader {
+    pub fn empty(): TaskHeader {
         TaskHeader {
             poll_fn: 0,
             drop_fn: 0,
@@ -371,22 +371,22 @@ pub async fn yield_now() {
 }
 
 /| Drives `fut` to completion on the current OS thread using `context.reactor` (blocking the caller thread).
-pub fn block_on[T](fut: own Future[T]) -> T {
+pub fn block_on[T](fut: own Future[T]): T {
     block_on(own fut)
 }
 
 /| Enters a structured concurrency nursery that joins or cancels all spawned child tasks before returning.
-pub async fn task_group[R = unit, E = never](scope_fn: |&mut TaskGroup[E]| -> R) -> R {
+pub async fn task_group[R = unit, E = never](scope_fn: |&mut TaskGroup[E]|: R): R {
     task_group(scope_fn).await
 }
 
 /| Polls `fut` until completion, `dur_nanos` elapses (`.Err(.Elapsed)`), or `context.cancel_token` cancels (`.Err(.Canceled)`).
-pub async fn with_timeout[T](dur_nanos: u64, fut: own Future[T], /) -> T!TimeoutError {
+pub async fn with_timeout[T](dur_nanos: u64, fut: own Future[T], /): T!TimeoutError {
     with_timeout(dur_nanos, own fut).await
 }
 
 /| Snapshots the C-ABI `Waker` capable of rescheduling the currently polled task onto its owning executor.
-pub fn current_waker() -> Waker {
+pub fn current_waker(): Waker {
     current_waker()
 }
 

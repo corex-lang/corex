@@ -33,7 +33,12 @@ test "test_diagnostic_severity_and_catalog_code_resolution" {
     try std.testing.expectEqualStrings("note", Severity.info.asLabel());
     try std.testing.expectEqualStrings("help", Severity.help.asLabel());
 
-    try std.testing.expectEqual(@as(usize, 182), diag.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 213), diag.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(DiagnosticCode.e0023_invalid_or_missing_module_file, DiagnosticCode.fromCodeStr("E0023").?);
+    try std.testing.expectEqual(DiagnosticCode.e0244_retired_arrow_return_type, DiagnosticCode.fromCodeStr("E0244").?);
+    try std.testing.expectEqual(DiagnosticCode.e0250_retired_mod_declaration, DiagnosticCode.fromCodeStr("E0250").?);
+    try std.testing.expectEqual(DiagnosticCode.w0211_unit_expression_body, DiagnosticCode.fromCodeStr("W0211").?);
+    try std.testing.expectEqual(DiagnosticCode.w0221_multiline_or_pattern_guard, DiagnosticCode.fromCodeStr("W0221").?);
     try std.testing.expectEqual(DiagnosticCode.w0119_useless_format_string, DiagnosticCode.fromCodeStr("W0119").?);
     try std.testing.expectEqual(DiagnosticCode.w0120_uninterpolated_fmt_placeholder, DiagnosticCode.fromCodeStr("W0120").?);
     try std.testing.expectEqual(DiagnosticCode.w0202_non_idiomatic_construct, DiagnosticCode.fromCodeStr("W0202").?);

@@ -18,31 +18,31 @@ pub struct CachePadded[T] {
 // ------------------------------------- PUBLIC API --------------------------------------
 /| Returns the byte stride (`sizeof(T)`) of `T` on the active compilation target.
 @no_alloc @no_panic
-pub fn size_of_type[T]() -> usize {
+pub fn size_of_type[T](): usize {
     @size_of[T]()
 }
 
 /| Returns the byte alignment (`alignof(T)`) of `T` on the active compilation target.
 @no_alloc @no_panic
-pub fn align_of_type[T]() -> usize {
+pub fn align_of_type[T](): usize {
     @align_of[T]()
 }
 
 /| Constructs the canonical zero/default-initialized value of scalar `T` (`@default_init[T]()`).
 @no_alloc @no_panic
-pub fn zeroed_value[T: Scalar]() -> T {
+pub fn zeroed_value[T: Scalar](): T {
     @default_init[T]()
 }
 
 /| Wraps `initial_val` in a `@cache_aligned` `CachePadded[T]` slot.
 @no_alloc @no_panic
-pub fn cache_padded_new[T](initial_val: own T, /) -> CachePadded[T] {
+pub fn cache_padded_new[T](initial_val: own T, /): CachePadded[T] {
     CachePadded[T] { value: own initial_val }
 }
 
 /| Returns `true` if `candidate` is a non-zero power of two (`1`, `2`, `4`, `8`, …).
 @inline @no_alloc @no_panic
-pub fn is_power_of_two_usize(candidate: usize, /) -> bool {
+pub fn is_power_of_two_usize(candidate: usize, /): bool {
     if candidate == 0 {
         return false;
     }
@@ -51,7 +51,7 @@ pub fn is_power_of_two_usize(candidate: usize, /) -> bool {
 
 /| Rounds `byte_offset` upward to the next multiple of power-of-two `alignment` (`DR-22` §4.2).
 @inline @no_alloc @no_panic
-pub fn align_up(byte_offset: usize, alignment: usize, /) -> usize {
+pub fn align_up(byte_offset: usize, alignment: usize, /): usize {
     if alignment <= 1 {
         return byte_offset;
     }
@@ -61,7 +61,7 @@ pub fn align_up(byte_offset: usize, alignment: usize, /) -> usize {
 
 /| Alias of `align_up` rounding `byte_offset` upward to power-of-two `alignment`.
 @inline @no_alloc @no_panic
-pub fn align_up_usize(byte_offset: usize, alignment: usize, /) -> usize {
+pub fn align_up_usize(byte_offset: usize, alignment: usize, /): usize {
     align_up(byte_offset, alignment)
 }
 
@@ -79,7 +79,7 @@ pub fn init_slot[T: Copy](dest_slot: &out T, initial_val: T, /) {
 
 /| Copies all elements from `src_slice` into `dest_slice`, returning `.Err(1)` when `dest_slice` is shorter.
 @no_alloc
-pub fn copy_nonoverlapping[T: Copy](dest_slice: &mut [T], src_slice: &[T], /) -> usize!u32 {
+pub fn copy_nonoverlapping[T: Copy](dest_slice: &mut [T], src_slice: &[T], /): usize!u32 {
     let copy_len: usize = src_slice.len();
     if dest_slice.len() < copy_len {
         return .Err(1);
@@ -89,7 +89,7 @@ pub fn copy_nonoverlapping[T: Copy](dest_slice: &mut [T], src_slice: &[T], /) ->
         if i < dest_slice.len() {
             dest_slice[i] = src_slice[i];
         }
-        i = i +% 1;
+        i +%= 1;
     }
     .Ok(copy_len)
 }
@@ -104,7 +104,7 @@ pub unsafe fn write_volatile_u64(reg_ptr: *mut u64, next_val: u64, /) {
 
 /| Loads the current 64-bit value from raw register pointer `reg_ptr` (`*u64`), or `0` if null.
 @inline @no_alloc @no_panic
-pub unsafe fn read_volatile_u64(reg_ptr: *u64, /) -> u64 {
+pub unsafe fn read_volatile_u64(reg_ptr: *u64, /): u64 {
     if reg_ptr != @default_init[*u64]() {
         return reg_ptr.*;
     }

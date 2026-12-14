@@ -1,3 +1,4 @@
+/.corex/
 /.zig-cache/
 /bench/results/
 /build/

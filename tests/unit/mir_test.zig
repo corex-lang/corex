@@ -419,10 +419,10 @@ test "test_mir_maranget_switch_int_or_pat_sharing_destructuring_128bit_ranges_an
         "    Pair(PairPayload),\n" ++
         "    Big(u128),\n" ++
         "}\n" ++
-        "pub fn heavy_arm_calc(seed: i32) -> i32 {\n" ++
+        "pub fn heavy_arm_calc(seed: i32): i32 {\n" ++
         "    return seed * 3 + 1;\n" ++
         "}\n" ++
-        "pub fn classify_event(tag: i32, lhs: i32, rhs: i32) -> i32 {\n" ++
+        "pub fn classify_event(tag: i32, lhs: i32, rhs: i32): i32 {\n" ++
         "    let high_u128: u128 = 170141183460469231731687303715884105729;\n" ++
         "    let ev: Event = if tag == 0 {\n" ++
         "        .Idle\n" ++
@@ -432,7 +432,7 @@ test "test_mir_maranget_switch_int_or_pat_sharing_destructuring_128bit_ranges_an
         "        .Big(high_u128)\n" ++
         "    };\n" ++
         "    let ev_score: i32 = match ev {\n" ++
-        "        .Pair(PairPayload { px, py }) if px > py => px * 10 + py,\n" ++
+        "        .Pair(PairPayload { px, py }) where px > py => px * 10 + py,\n" ++
         "        .Pair(PairPayload { px, py }) => px + py + 100,\n" ++
         "        .Big(0..100) => 5,\n" ++
         "        .Big(170141183460469231731687303715884105728..=" ++
@@ -525,7 +525,7 @@ test "test_mir_maranget_switch_int_or_pat_sharing_destructuring_128bit_ranges_an
 
 test "test_mir_lifo_defer_errdefer_payload_and_loop_scoped_unwind" {
     const defer_src =
-        "pub fn fallible_work(should_fail: bool, trace: &mut i64) -> i64!i64 {\n" ++
+        "pub fn fallible_work(should_fail: bool, trace: &mut i64): i64!i64 {\n" ++
         "    defer {\n" ++
         "        trace.* = trace.* * 10 + 1;\n" ++
         "    }\n" ++
@@ -540,7 +540,7 @@ test "test_mir_lifo_defer_errdefer_payload_and_loop_scoped_unwind" {
         "    }\n" ++
         "    return .Ok(9);\n" ++
         "}\n" ++
-        "pub fn run_defer_suite(should_fail: bool) -> i64 {\n" ++
+        "pub fn run_defer_suite(should_fail: bool): i64 {\n" ++
         "    var trace: i64 = 0;\n" ++
         "    let res = fallible_work(should_fail, &mut trace);\n" ++
         "    let _payload = res catch 0;\n" ++
@@ -617,7 +617,7 @@ test "test_mir_subscript_yield_let_read_and_inout_write_zero_call_splicing" {
         "    pub slots: [i32; 2],\n" ++
         "}\n" ++
         "impl RingPair {\n" ++
-        "    pub subscript(events: &mut i32, idx: usize) -> i32 {\n" ++
+        "    pub subscript(events: &mut i32, idx: usize): i32 {\n" ++
         "        let {\n" ++
         "            events.* = events.* * 10 + 1;\n" ++
         "            yield self.slots[idx];\n" ++
@@ -630,7 +630,7 @@ test "test_mir_subscript_yield_let_read_and_inout_write_zero_call_splicing" {
         "        }\n" ++
         "    }\n" ++
         "}\n" ++
-        "pub fn use_ring_subscript() -> i32 {\n" ++
+        "pub fn use_ring_subscript(): i32 {\n" ++
         "    var ring = RingPair { slots: [10, 20] };\n" ++
         "    var events: i32 = 0;\n" ++
         "    ring[&mut events, 1] += 15;\n" ++
@@ -1114,7 +1114,7 @@ test "test_mir_verifier_positive_and_synthetic_negative_v1_through_v6" {
 
 test "test_mir_render_deterministic_monochrome_formatting" {
     const render_src =
-        "pub fn clamp_positive(val: i32) -> i32 {\n" ++
+        "pub fn clamp_positive(val: i32): i32 {\n" ++
         "    if val < 0 {\n" ++
         "        return 0;\n" ++
         "    }\n" ++
@@ -1167,12 +1167,12 @@ test "test_mir_render_deterministic_monochrome_formatting" {
 
 test "test_mir_poison_projection_recovery_preserves_v3_place_soundness" {
     const poisoned_proj_src =
-        "pub fn broken_projections(scalar_val: i32) -> i32 {\n" ++
+        "pub fn broken_projections(scalar_val: i32): i32 {\n" ++
         "    let bad_idx = scalar_val[0];\n" ++
         "    let bad_field = scalar_val.missing_member;\n" ++
         "    let bad_len = scalar_val.len;\n" ++
         "    let bad_deref = scalar_val.*;\n" ++
-        "    let .Some(bad_variant) = scalar_val else { return 0; };\n" ++
+        "    let bad_variant = match scalar_val { .Some(inner_v) => inner_v, _ => 0 };\n" ++
         "    let _ignore_len = bad_len;\n" ++
         "    let _ignore_deref = bad_deref;\n" ++
         "    return bad_idx + bad_field + bad_variant;\n" ++
@@ -1203,17 +1203,17 @@ test "test_mir_poison_projection_recovery_preserves_v3_place_soundness" {
 test "test_phase75_mir_cond_scope_se01_se02_orelse_se03_dollar_slice_se04_se05_and_pats_se06" {
     // [1] `SE-01` (`is`) + `SE-02` (`:=` walrus) conjunctive `if` / `else if` / `while` & `SE-03` `orelse`:
     const cond_and_orelse_src =
-        \\pub fn maybe_double(input_val: i64) -> i64? {
+        \\pub fn maybe_double(input_val: i64): i64? {
         \\    if input_val > 0 {
         \\        return .Some(input_val * 2);
         \\    }
         \\    return .None;
         \\}
-        \\pub fn bump_counter(counter: &mut i64, delta: i64) -> i64 {
+        \\pub fn bump_counter(counter: &mut i64, delta: i64): i64 {
         \\    counter.* = counter.* + delta;
         \\    return counter.*;
         \\}
-        \\pub fn check_orelse_skips_errdefer(opt_in: i64?) -> i64!i64 {
+        \\pub fn check_orelse_skips_errdefer(opt_in: i64?): i64!i64 {
         \\    var trace_log: i64 = 10;
         \\    errdefer {
         \\        trace_log = 999;
@@ -1221,7 +1221,7 @@ test "test_phase75_mir_cond_scope_se01_se02_orelse_se03_dollar_slice_se04_se05_a
         \\    let resolved_val: i64 = opt_in orelse bump_counter(&mut trace_log, 5);
         \\    return .Ok(resolved_val * 100 + trace_log);
         \\}
-        \\pub fn eval_cond_scope(seed_val: i64) -> i64 {
+        \\pub fn eval_cond_scope(seed_val: i64): i64 {
         \\    var step_acc: i64 = 0;
         \\    let branch_score: i64 = if maybe_double(seed_val) is .Some(doubled) and (shifted := doubled + 3) > 10 {
         \\        shifted
@@ -1272,31 +1272,34 @@ test "test_phase75_mir_cond_scope_se01_se02_orelse_se03_dollar_slice_se04_se05_a
         ),
     );
 
-    // [2] `SE-04` (`$` `is_dollar_sub`), `SE-05` (`..` / `..=` subslice), `SE-06` (`at_pat` + `slice_pat`), `SE-07`:
+    // [2] `SE-04` (`$` `is_dollar_sub`), `SE-05` (`..` / `..=` subslice), `SE-06` (`bind_sub_pat` + `slice_pat`), `SE-07`:
     const slice_and_pat_src =
-        \\pub fn weighted_add(lhs_num: i64, scale: i64 = 2, bias: i64 = 5) -> i64 {
+        \\pub fn weighted_add(lhs_num: i64, scale: i64 = 2, bias: i64 = 5): i64 {
         \\    return lhs_num * scale + bias;
         \\}
-        \\pub fn classify_slice(window: &[i64], tag_opt: i64?) -> i64 {
+        \\pub fn classify_slice(window: &[i64], tag_opt: i64?): i64 {
         \\    let pat_score: i64 = match window {
         \\        [] => 0,
         \\        [only_elem] => only_elem,
         \\        [head_elem, ..middle_rest, tail_elem] => head_elem * 100 + (middle_rest.len() as i64) * 10 + tail_elem,
         \\    };
         \\    let at_score: i64 = match tag_opt {
-        \\        whole_opt @ .Some(inner_v) => if whole_opt is .Some(check_v) { inner_v + check_v } else { 0 },
+        \\        whole_opt := .Some(inner_v) => if whole_opt is .Some(check_v) { inner_v + check_v } else { 0 },
         \\        .None => 0,
         \\    };
         \\    return pat_score + at_score;
         \\}
-        \\pub fn run_dollar_and_patterns() -> i64 {
+        \\pub fn run_dollar_and_patterns(): i64 {
         \\    let outer_arr: [i64; 6] = [10, 20, 30, 40, 50, 60];
         \\    let inner_arr: [usize; 3] = [4, 2, 1];
         \\    let nested_sub: &[i64] = outer_arr[inner_arr[$ - 1]..$ - 1];
         \\    let incl_sub: &[i64] = outer_arr[1..=3];
         \\    let word_mid: str = "corex"[1..$ - 1];
-        \\    let piped_val: i64 = (nested_sub[$ - 1] + incl_sub[$ - 1] + (word_mid.len() as i64))
-        \\        |> weighted_add(bias: 7, scale: 3);
+        \\    let piped_val: i64 = weighted_add(
+        \\        nested_sub[$ - 1] + incl_sub[$ - 1] + (word_mid.len() as i64),
+        \\        bias: 7,
+        \\        scale: 3,
+        \\    );
         \\    return piped_val + classify_slice(nested_sub, .Some(6));
         \\}
     ;
@@ -1393,12 +1396,12 @@ test "test_phase75_mir_v6_contextless_ctx_intrinsic_and_vm_with_context_se08" {
 
     // [2] `SE-08` `with context.cancel_token`: `MirVm` `PureCallMemoCache` never caches stale `context` reads:
     const with_ctx_src =
-        \\pub fn read_token_plus(offset: u64) -> u64 {
+        \\pub fn read_token_plus(offset: u64): u64 {
         \\    let fp = context.cancel_token.flag_ptr;
         \\    let cur: u64 = if fp.is_null() => 0_u64 else unsafe { fp.* };
         \\    return cur + offset;
         \\}
-        \\pub fn run_scoped_tokens() -> i64 {
+        \\pub fn run_scoped_tokens(): i64 {
         \\    let outer_flag: u64 = 40;
         \\    let inner_flag: u64 = 100;
         \\    let outer_tok = CancelToken { flag_ptr: &raw outer_flag };
@@ -1438,9 +1441,9 @@ test "test_regression_comptime_with_context_allocator_synthetic_ptr_cast" {
         \\    pub level: u32,
         \\}
         \\impl LocalLog {
-        \\    pub fn as_handle(&self) -> usize = 0;
+        \\    pub fn as_handle(&self): usize => 0;
         \\}
-        \\pub fn run_ctx_arena_and_log() -> i64 {
+        \\pub fn run_ctx_arena_and_log(): i64 {
         \\    _ = context.allocator;
         \\    _ = context.logger;
         \\    var arena = Arena { cap: 56 };
@@ -1483,7 +1486,7 @@ test "test_regression_comptime_with_context_allocator_synthetic_ptr_cast" {
 
     // User-written pointer-to-integer cast at `comptime` (`is_synthetic == false`) still emits `E0503`:
     const bad_ptr_cast_src =
-        \\pub fn cast_user_ptr() -> usize {
+        \\pub fn cast_user_ptr(): usize {
         \\    let local_num: i64 = 7;
         \\    let raw_ptr: *i64 = &raw local_num;
         \\    return unsafe { raw_ptr as usize };
@@ -1524,17 +1527,17 @@ test "test_phase76_mir_labeled_fsm_parallel_swap_and_bool_int_zext" {
         \\pub fn swap_pair(left: &mut i64, right: &mut i64) {
         \\    (left.*, right.*) = (right.*, left.*);
         \\}
-        \\pub fn run_dr22_mir(flag: bool) -> i64 {
+        \\pub fn run_dr22_mir(flag: bool): i64 {
         \\    var first_v: i64 = 12;
         \\    var second_v: i64 = 30;
         \\    swap_pair(&mut first_v, &mut second_v);
         \\    let zext_bit: i64 = flag as i64;
-        \\    let fsm_val: i64 = fsm: match FsmStep.Start(first_v) {
-        \\        .Start(init_v) => continue :fsm .Accum(init_v, 3),
+        \\    let fsm_val: i64 = ^fsm match FsmStep.Start(first_v) {
+        \\        .Start(init_v) => continue ^fsm .Accum(init_v, 3),
         \\        .Accum(cur_v, rem_steps) => if rem_steps > 0 {
-        \\            continue :fsm .Accum(cur_v + second_v, rem_steps - 1);
+        \\            continue ^fsm .Accum(cur_v + second_v, rem_steps - 1);
         \\        } else {
-        \\            continue :fsm .Done(cur_v);
+        \\            continue ^fsm .Done(cur_v);
         \\        },
         \\        .Done(final_v) => final_v,
         \\    };
@@ -1578,8 +1581,8 @@ test "test_phase106_mir_discard_stmt_immediate_autodrop_before_next_statement" {
         \\    }
         \\}
         \\@must_use
-        \\pub fn make_guard(tag: i64) -> ScopedGuard = ScopedGuard { tag: tag };
-        \\pub fn verify_immediate_discard_drop() -> i64 {
+        \\pub fn make_guard(tag: i64): ScopedGuard => ScopedGuard { tag: tag };
+        \\pub fn verify_immediate_discard_drop(): i64 {
         \\    let block_guard = make_guard(10);
         \\    _ = make_guard(20);
         \\    @drop_trace(30);
@@ -1636,14 +1639,14 @@ test "test_mir_dr24_inline_if_condition_temp_lifo_drop_before_else_arm" {
         \\        @drop_trace(self.tag);
         \\    }
         \\}
-        \\pub fn make_guard(tag: i64) -> DropGuard {
+        \\pub fn make_guard(tag: i64): DropGuard {
         \\    return DropGuard { tag: tag };
         \\}
-        \\pub fn run_else_arm(code: i64) -> i64 {
+        \\pub fn run_else_arm(code: i64): i64 {
         \\    @drop_trace(code);
         \\    return code;
         \\}
-        \\pub fn verify_inline_if_else_drop() -> i64 {
+        \\pub fn verify_inline_if_else_drop(): i64 {
         \\    return if (cond_guard := make_guard(11)).tag > 100 => cond_guard.tag else run_else_arm(22);
         \\}
     ;

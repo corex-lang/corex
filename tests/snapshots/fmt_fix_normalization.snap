@@ -7,7 +7,7 @@ pub struct FrameHeader {
     pub payload_bytes: u32,
 }
 
-pub fn compute_frame_total(frame_header: FrameHeader) -> u32 {
+pub fn compute_frame_total(frame_header: FrameHeader): u32 {
     // compute total
     _ = frame_header.payload_bytes;
     let local_sum = frame_header.payload_bytes + MAX_RETRY_LIMIT;

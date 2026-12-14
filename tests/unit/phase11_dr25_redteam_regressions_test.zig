@@ -98,11 +98,11 @@ test "test_redteam_bug01_w0210_eval_order_soundness_and_attribute_preservation" 
     {
         const fid = FileId.fromInt(9001);
         const src =
-            \\fn bump(slot: &mut i32) -> i32 {
+            \\fn bump(slot: &mut i32): i32 {
             \\    slot.* = 100;
             \\    5
             \\}
-            \\pub fn compute_order() -> i32 {
+            \\pub fn compute_order(): i32 {
             \\    var val: i32 = 10;
             \\    val = val + bump(&mut val);
             \\    val
@@ -132,7 +132,7 @@ test "test_redteam_bug01_w0210_eval_order_soundness_and_attribute_preservation" 
     {
         const fid = FileId.fromInt(9002);
         const src =
-            \\pub fn keep_attrs(in_a: i32, in_b: i32) -> i32 {
+            \\pub fn keep_attrs(in_a: i32, in_b: i32): i32 {
             \\    var lhs = in_a;
             \\    var rhs = in_b;
             \\    @expect(manual-assign-or-swap, reason: "tested assign")
@@ -173,48 +173,43 @@ test "test_redteam_bug01_w0210_eval_order_soundness_and_attribute_preservation" 
 test "test_redteam_bug02_w0201_use_and_impl_symbol_identity_and_private_fastpath" {
     const allocator = std.testing.allocator;
 
-    const fid_other = FileId.fromInt(9003);
-    const fid_api = FileId.fromInt(9004);
-    const fid_main = FileId.fromInt(9005);
-
     const other_src =
         \\@allow(non-canonical-case, reason: "external fixture")
-        \\pub fn badHelper() -> i32 {
+        \\pub fn badHelper(): i32 {
         \\    10
         \\}
     ;
     const api_src =
-        \\pub fn badHelper() -> i32 {
+        \\pub fn badHelper(): i32 {
         \\    20
         \\}
-        \\fn badLocalOnly() -> i32 {
+        \\fn badLocalOnly(): i32 {
         \\    30
         \\}
         \\pub struct Bad_Type {
         \\    pub count: i32,
         \\}
-        \\pub fn read_api(item: Bad_Type) -> i32 {
+        \\pub fn read_api(item: Bad_Type): i32 {
         \\    badHelper() + badLocalOnly() + item.count
         \\}
     ;
     const main_src =
-        \\pub mod other;
-        \\pub mod api;
-        \\use other.badHelper;
+        \\use ./other.badHelper;
+        \\use ./api;
         \\@allow(non-canonical-case, reason: "distinct local nominal type")
         \\struct Bad_Type {
         \\    val: i32,
         \\}
         \\impl Bad_Type {
-        \\    fn eval_local(&self) -> i32 {
+        \\    fn eval_local(&self): i32 {
         \\        self.val
         \\    }
         \\}
         \\@allow(non-canonical-case, reason: "distinct local private fn")
-        \\fn badLocalOnly() -> i32 {
+        \\fn badLocalOnly(): i32 {
         \\    5
         \\}
-        \\pub fn entry() -> i32 {
+        \\pub fn entry(): i32 {
         \\    let local_inst = Bad_Type { val: 7 };
         \\    badHelper() + badLocalOnly() + local_inst.eval_local() + api.badHelper()
         \\}
@@ -222,149 +217,172 @@ test "test_redteam_bug02_w0201_use_and_impl_symbol_identity_and_private_fastpath
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(std.testing.io);
     db.setTargetSpec(codegen_abi.TargetSpec.X86_64_LINUX_GNU);
-    for ([_]FileId{ fid_other, fid_api, fid_main }) |fid| {
-        try db.setFilePackageId(fid, .root);
+    try db.setPackageSourceRoot(.root, "D:/ws/src");
+    const mounted_other = try vfs_map.setOverlay("D:/ws/src/other.cx", other_src, .root);
+    const mounted_api = try vfs_map.setOverlay("D:/ws/src/api.cx", api_src, .root);
+    const mounted_main = try vfs_map.setOverlay("D:/ws/src/main.cx", main_src, .root);
+    for ([_]struct { fid: FileId, path: []const u8, src: []const u8 }{
+        .{ .fid = mounted_other, .path = "D:/ws/src/other.cx", .src = other_src },
+        .{ .fid = mounted_api, .path = "D:/ws/src/api.cx", .src = api_src },
+        .{ .fid = mounted_main, .path = "D:/ws/src/main.cx", .src = main_src },
+    }) |entry| {
+        try db.setFilePackageId(entry.fid, .root);
+        try db.setFilePath(entry.fid, entry.path);
+        _ = try db.setInput(entry.fid, entry.src, .low);
     }
-    try db.setFilePath(fid_other, "D:/ws/src/other.cx");
-    try db.setFilePath(fid_api, "D:/ws/src/api.cx");
-    try db.setFilePath(fid_main, "D:/ws/src/main.cx");
-    _ = try db.setInput(fid_other, other_src, .low);
-    _ = try db.setInput(fid_api, api_src, .low);
-    _ = try db.setInput(fid_main, main_src, .low);
-    try db.bindExternalModule(fid_main, "other", fid_other);
-    try db.bindExternalModule(fid_main, "api", fid_api);
+    try db.registerPackageRootFile(.root, mounted_main);
+    try db.discoverAndMountReachableUseGraph(&.{ mounted_main, mounted_api, mounted_other }, .{ .vfs_map = &vfs_map });
     try db.setPackageLintSemanticSettings(.root, .{}, null);
     try db.setPackageLintFilterConfig(.root, "D:/ws", .{}, null);
 
     _ = try check_audit.applyCheckFixesOnDb(allocator, &db, .{
-        .candidate_files = &.{ fid_api, fid_main },
+        .candidate_files = &.{ mounted_api, mounted_main },
         .allow_unsafe_fixes = true,
     });
 
-    const fixed_api = try db.getSourceText(fid_api);
-    const fixed_main = try db.getSourceText(fid_main);
+    const fixed_api = try db.getSourceText(mounted_api);
+    const fixed_main = try db.getSourceText(mounted_main);
 
     // `api.cx` items renamed canonically:
     try std.testing.expect(std.mem.indexOf(u8, fixed_api, "pub fn bad_helper()") != null);
     try std.testing.expect(std.mem.indexOf(u8, fixed_api, "fn bad_local_only()") != null);
     try std.testing.expect(std.mem.indexOf(u8, fixed_api, "pub struct BadType") != null);
 
-    // `main.cx` unrelated `use other.badHelper;`, `impl Bad_Type`, and `badLocalOnly()` preserved!
-    try std.testing.expect(std.mem.indexOf(u8, fixed_main, "use other.badHelper;") != null);
+    // `main.cx` unrelated `use ./other.badHelper;`, `impl Bad_Type`, and `badLocalOnly()` preserved!
+    try std.testing.expect(std.mem.indexOf(u8, fixed_main, "use ./other.badHelper;") != null);
     try std.testing.expect(std.mem.indexOf(u8, fixed_main, "impl Bad_Type") != null);
     try std.testing.expect(std.mem.indexOf(u8, fixed_main, "fn badLocalOnly()") != null);
     try std.testing.expect(std.mem.indexOf(u8, fixed_main, "api.bad_helper()") != null);
 
-    const post_main = try db.projectFileDiagnostics(fid_main);
+    const post_main = try db.projectFileDiagnostics(mounted_main);
     try std.testing.expectEqual(@as(usize, 0), post_main.error_count);
 }
 
 test "test_redteam_bug03_early_cutoff_live_usage_and_span_rebasing_w0404_w0406_w0402" {
     const allocator = std.testing.allocator;
 
-    const fid_util = FileId.fromInt(9006);
-    const fid_peer = FileId.fromInt(9007);
-    const fid_main = FileId.fromInt(9008);
-
     const util_src =
-        \\pub fn imported_calc(seed: i32) -> i32 {
+        \\pub fn imported_calc(seed: i32): i32 {
         \\    seed + 1
         \\}
     ;
-    const peer_src =
-        \\pub mod nested {
-        \\    pub(pkg) fn shared_across_pkg() -> i32 {
-        \\        40
-        \\    }
+    const nested_src =
+        \\pub(pkg) fn shared_across_pkg(): i32 {
+        \\    40
         \\}
-        \\pub(super) fn shared_with_parent() -> i32 {
+    ;
+    const peer_src =
+        \\pub(super) fn shared_with_parent(): i32 {
         \\    7
         \\}
-        \\pub(pkg) fn unused_outside_peer() -> i32 {
+        \\pub(pkg) fn unused_outside_peer(): i32 {
         \\    2
         \\}
-        \\pub fn peer_entry() -> i32 {
+        \\pub fn peer_entry(): i32 {
         \\    unused_outside_peer()
         \\}
     ;
+    const sub_src =
+        \\use ./sub/peer;
+        \\pub fn sub_caller(): i32 {
+        \\    peer.shared_with_parent()
+        \\}
+    ;
     const main_src_v1 =
-        \\pub mod util;
-        \\pub mod peer;
-        \\use util.imported_calc;
-        \\fn local_helper() -> i32 {
+        \\use ./util.imported_calc;
+        \\use ./sub;
+        \\use ./sub/peer/nested;
+        \\fn local_helper(): i32 {
         \\    10
         \\}
-        \\pub fn stable_caller() -> i32 {
-        \\    imported_calc(5) + peer.nested.shared_across_pkg() + peer.shared_with_parent()
+        \\pub fn stable_caller(): i32 {
+        \\    imported_calc(5) + nested.shared_across_pkg() + sub.sub_caller()
         \\}
-        \\pub fn changing_caller() -> i32 {
+        \\pub fn changing_caller(): i32 {
         \\    local_helper()
         \\}
     ;
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(std.testing.io);
     db.setTargetSpec(codegen_abi.TargetSpec.X86_64_LINUX_GNU);
-    for ([_]FileId{ fid_util, fid_peer, fid_main }) |fid| {
-        try db.setFilePackageId(fid, .root);
+    try db.setPackageSourceRoot(.root, "D:/ws/src");
+    const mounted_util = try vfs_map.setOverlay("D:/ws/src/util.cx", util_src, .root);
+    const mounted_nested = try vfs_map.setOverlay("D:/ws/src/sub/peer/nested.cx", nested_src, .root);
+    const mounted_peer = try vfs_map.setOverlay("D:/ws/src/sub/peer.cx", peer_src, .root);
+    const mounted_sub = try vfs_map.setOverlay("D:/ws/src/sub.cx", sub_src, .root);
+    const mounted_main = try vfs_map.setOverlay("D:/ws/src/main.cx", main_src_v1, .root);
+    for ([_]struct { fid: FileId, path: []const u8, src: []const u8 }{
+        .{ .fid = mounted_util, .path = "D:/ws/src/util.cx", .src = util_src },
+        .{ .fid = mounted_nested, .path = "D:/ws/src/sub/peer/nested.cx", .src = nested_src },
+        .{ .fid = mounted_peer, .path = "D:/ws/src/sub/peer.cx", .src = peer_src },
+        .{ .fid = mounted_sub, .path = "D:/ws/src/sub.cx", .src = sub_src },
+        .{ .fid = mounted_main, .path = "D:/ws/src/main.cx", .src = main_src_v1 },
+    }) |entry| {
+        try db.setFilePackageId(entry.fid, .root);
+        try db.setFilePath(entry.fid, entry.path);
+        _ = try db.setInput(entry.fid, entry.src, .low);
     }
-    try db.setFilePath(fid_util, "D:/ws/src/util.cx");
-    try db.setFilePath(fid_peer, "D:/ws/src/peer.cx");
-    try db.setFilePath(fid_main, "D:/ws/src/main.cx");
-    _ = try db.setInput(fid_util, util_src, .low);
-    _ = try db.setInput(fid_peer, peer_src, .low);
-    _ = try db.setInput(fid_main, main_src_v1, .low);
-    try db.bindExternalModule(fid_main, "util", fid_util);
-    try db.bindExternalModule(fid_main, "peer", fid_peer);
+    try db.registerPackageRootFile(.root, mounted_main);
+    try db.discoverAndMountReachableUseGraph(
+        &.{ mounted_main, mounted_sub, mounted_peer, mounted_nested, mounted_util },
+        .{ .vfs_map = &vfs_map },
+    );
     try db.setPackageLintSemanticSettings(.root, .{}, null);
     try db.setPackageLintFilterConfig(.root, "D:/ws", .{}, null);
 
-    // [1] Multi-pass `--fix` narrows `unused_outside_peer` in `peer.cx` while preserving `use util.imported_calc`
+    // [1] Multi-pass `--fix` narrows `unused_outside_peer` in `sub/peer.cx` while preserving `use ./util.imported_calc;`
     // and `shared_across_pkg` / `shared_with_parent` across Early Cutoff!
     _ = try check_audit.applyCheckFixesOnDb(allocator, &db, .{
-        .candidate_files = &.{ fid_util, fid_peer, fid_main },
+        .candidate_files = &.{ mounted_util, mounted_nested, mounted_peer, mounted_sub, mounted_main },
         .allow_unsafe_fixes = false,
     });
-    const peer_after_fix = try db.getSourceText(fid_peer);
-    const main_after_fix = try db.getSourceText(fid_main);
-    try std.testing.expect(std.mem.indexOf(u8, peer_after_fix, "pub(pkg) fn shared_across_pkg()") != null);
+    const nested_after_fix = try db.getSourceText(mounted_nested);
+    const peer_after_fix = try db.getSourceText(mounted_peer);
+    const main_after_fix = try db.getSourceText(mounted_main);
+    try std.testing.expect(std.mem.indexOf(u8, nested_after_fix, "pub(pkg) fn shared_across_pkg()") != null);
     try std.testing.expect(std.mem.indexOf(u8, peer_after_fix, "pub(super) fn shared_with_parent()") != null);
     try std.testing.expect(std.mem.indexOf(u8, peer_after_fix, "\nfn unused_outside_peer()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, main_after_fix, "use util.imported_calc;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, main_after_fix, "use ./util.imported_calc;") != null);
 
     // [2] Incremental body edit removing the last uses of `imported_calc` and `local_helper` + header shift:
     const main_src_v2 =
         \\// header shift line 1
         \\// header shift line 2
-        \\pub mod util;
-        \\pub mod peer;
-        \\use util.imported_calc;
-        \\fn local_helper() -> i32 {
+        \\use ./util.imported_calc;
+        \\use ./sub;
+        \\use ./sub/peer/nested;
+        \\fn local_helper(): i32 {
         \\    10
         \\}
-        \\pub fn stable_caller() -> i32 {
-        \\    peer.nested.shared_across_pkg() + peer.shared_with_parent()
+        \\pub fn stable_caller(): i32 {
+        \\    nested.shared_across_pkg() + sub.sub_caller()
         \\}
-        \\pub fn changing_caller() -> i32 {
+        \\pub fn changing_caller(): i32 {
         \\    99
         \\}
     ;
-    _ = try db.setInput(fid_main, main_src_v2, .low);
-    const v2_sink = try db.projectFileDiagnostics(fid_main);
+    _ = try db.setInput(mounted_main, main_src_v2, .low);
+    try db.discoverAndMountReachableUseGraph(&.{mounted_main}, .{ .vfs_map = &vfs_map });
+    const v2_sink = try db.projectFileDiagnostics(mounted_main);
     try std.testing.expectEqual(@as(usize, 0), v2_sink.error_count);
     try std.testing.expectEqual(@as(usize, 1), countDiagCode(v2_sink, .w0404_unused_import));
     try std.testing.expectEqual(@as(usize, 1), countDiagCode(v2_sink, .w0402_unused_binding));
 
-    // Apply `--fix` after Early Cutoff header shift and verify `use util.imported_calc;` is cleanly removed:
+    // Apply `--fix` after Early Cutoff header shift and verify `use ./util.imported_calc;` is cleanly removed:
     _ = try check_audit.applyCheckFixesOnDb(allocator, &db, .{
-        .candidate_files = &.{fid_main},
+        .candidate_files = &.{mounted_main},
         .allow_unsafe_fixes = false,
     });
-    const main_v2_fixed = try db.getSourceText(fid_main);
-    try std.testing.expect(std.mem.indexOf(u8, main_v2_fixed, "use util.imported_calc;") == null);
-    try std.testing.expect(std.mem.indexOf(u8, main_v2_fixed, "pub mod peer;") != null);
-    const post_v2_sink = try db.projectFileDiagnostics(fid_main);
+    const main_v2_fixed = try db.getSourceText(mounted_main);
+    try std.testing.expect(std.mem.indexOf(u8, main_v2_fixed, "use ./util.imported_calc;") == null);
+    try std.testing.expect(std.mem.indexOf(u8, main_v2_fixed, "use ./sub;") != null);
+    const post_v2_sink = try db.projectFileDiagnostics(mounted_main);
     try std.testing.expectEqual(@as(usize, 0), post_v2_sink.error_count);
 }
 
@@ -375,7 +393,7 @@ test "test_redteam_bug04_and_bug05_w0102_multiline_raw_dedent_and_incremental_re
     {
         const fid = FileId.fromInt(9009);
         const src =
-            "pub fn get_trojan() -> str {\n" ++
+            "pub fn get_trojan(): str {\n" ++
             "    r\"\n" ++
             "        hello \u{202E} world\n" ++
             "        \"\n" ++
@@ -401,7 +419,7 @@ test "test_redteam_bug04_and_bug05_w0102_multiline_raw_dedent_and_incremental_re
     // [2] `[BUG-05]` `reparseIncrementalWithOptions` shifts `W0102` `fix_kind == 3` packed `lit_start`/`lit_end`:
     {
         const fid = FileId.fromInt(9010);
-        const initial_src = "pub fn msg() -> str {\n    r\"alert \u{202E}!\"\n}\n";
+        const initial_src = "pub fn msg(): str {\n    r\"alert \u{202E}!\"\n}\n";
         const inserted_prefix = "// shifted by 24 bytes!\n";
         const edited_src = inserted_prefix ++ initial_src;
 
@@ -479,7 +497,7 @@ test "test_redteam_bug06_bug07_bug08_bug09_bug10_autofix_soundness" {
     {
         const fid = FileId.fromInt(9011);
         const src =
-            \\pub fn unwrap_flag(opt: bool?, alt: i32?) -> bool {
+            \\pub fn unwrap_flag(opt: bool?, alt: i32?): bool {
             \\    match opt {
             \\        .Some(flag) => flag,
             \\        .None => alt is .Some(_),
@@ -498,7 +516,7 @@ test "test_redteam_bug06_bug07_bug08_bug09_bug10_autofix_soundness" {
         try std.testing.expectEqual(@as(usize, 0), post.error_count);
     }
 
-    // [2] `[BUG-07]` `W0413` shadowed local, `(param).*`, `.pipe_expr` `(&pair) |> add_pair(10)`, & `f"..."`:
+    // [2] `[BUG-07]` `W0413` shadowed local, `(param).*`, direct `add_pair(&item, 10)`, & `f"..."`:
     {
         const fid = FileId.fromInt(9012);
         const src =
@@ -507,7 +525,7 @@ test "test_redteam_bug06_bug07_bug08_bug09_bug10_autofix_soundness" {
             \\    pub lo: i32,
             \\    pub hi: i32,
             \\}
-            \\fn add_pair(param: &Pair8, bonus: i32) -> i32 {
+            \\fn add_pair(param: &Pair8, bonus: i32): i32 {
             \\    let other = Pair8 { lo: 1, hi: 2 };
             \\    let shadowed = {
             \\        let param = &other;
@@ -518,10 +536,10 @@ test "test_redteam_bug06_bug07_bug08_bug09_bug10_autofix_soundness" {
             \\    _ = msg;
             \\    unparen.lo + shadowed + bonus
             \\}
-            \\pub fn run_pair(item: Pair8) -> i32 {
+            \\pub fn run_pair(item: Pair8): i32 {
             \\    let text = f"{add_pair(&item, 3)}";
             \\    _ = text;
-            \\    (&item) |> add_pair(10)
+            \\    add_pair(&item, 10)
             \\}
         ;
         var db = try initSingleFileDb(allocator, fid, src);
@@ -537,7 +555,7 @@ test "test_redteam_bug06_bug07_bug08_bug09_bug10_autofix_soundness" {
         try std.testing.expect(std.mem.indexOf(u8, fixed, "fn add_pair(param: Pair8, bonus: i32)") != null);
         try std.testing.expect(std.mem.indexOf(u8, fixed, "param.*.lo") != null);
         try std.testing.expect(std.mem.indexOf(u8, fixed, "let unparen = (param);") != null);
-        try std.testing.expect(std.mem.indexOf(u8, fixed, "(item) |> add_pair(10)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, fixed, "add_pair(item, 10)") != null);
         try std.testing.expect(std.mem.indexOf(u8, fixed, "add_pair(item, 3)") != null);
         const post = try db.projectFileDiagnostics(fid);
         try std.testing.expectEqual(@as(usize, 0), post.error_count);
@@ -547,7 +565,7 @@ test "test_redteam_bug06_bug07_bug08_bug09_bug10_autofix_soundness" {
     {
         const fid = FileId.fromInt(9013);
         const src =
-            \\pub fn check_attr_guards(cond_a: bool, cond_b: bool, num: i32) -> i32 {
+            \\pub fn check_attr_guards(cond_a: bool, cond_b: bool, num: i32): i32 {
             \\    @allow(collapsible-if, reason: "preserve outer attr")
             \\    if cond_a {
             \\        if cond_b {
@@ -584,7 +602,7 @@ test "test_redteam_bug06_bug07_bug08_bug09_bug10_autofix_soundness" {
     {
         const fid = FileId.fromInt(9014);
         const src =
-            "pub fn quote_guards(num: i32) -> str {\n" ++
+            "pub fn quote_guards(num: i32): str {\n" ++
             "    let raw_guarded = r#\"say \u{201D}#hi\"#;\n" ++
             "    let fmt_guarded = f#\"say \u{201D}#hi {num}\"#;\n" ++
             "    let fmt_cooked = f\"say \u{201D}hi {num}\";\n" ++
@@ -612,7 +630,7 @@ test "test_redteam_bug06_bug07_bug08_bug09_bug10_autofix_soundness" {
         try std.testing.expectEqual(@as(usize, 0), post.error_count);
     }
 
-    // [5] `[BUG-10]` `W0334` rewrites `item.clone() |> consume_owned` -> `(own item) |> consume_owned`:
+    // [5] `[BUG-10]` `W0334` rewrites `consume_owned(item.clone())` -> `consume_owned(own item)`:
     {
         const fid = FileId.fromInt(9015);
         const src =
@@ -625,15 +643,15 @@ test "test_redteam_bug06_bug07_bug08_bug09_bug10_autofix_soundness" {
             \\    }
             \\}
             \\impl OwnedBuf {
-            \\    pub fn clone(&self) -> OwnedBuf {
+            \\    pub fn clone(&self): OwnedBuf {
             \\        OwnedBuf { tag: self.tag }
             \\    }
             \\}
-            \\fn consume_owned(buf: own OwnedBuf) -> i32 {
+            \\fn consume_owned(buf: own OwnedBuf): i32 {
             \\    buf.tag
             \\}
-            \\pub fn forward_pipe(item: own OwnedBuf) -> i32 {
-            \\    item.clone() |> consume_owned
+            \\pub fn forward_call(item: own OwnedBuf): i32 {
+            \\    consume_owned(item.clone())
             \\}
         ;
         var db = try initSingleFileDb(allocator, fid, src);
@@ -646,7 +664,7 @@ test "test_redteam_bug06_bug07_bug08_bug09_bug10_autofix_soundness" {
             .allow_unsafe_fixes = false,
         });
         const fixed = try db.getSourceText(fid);
-        try std.testing.expect(std.mem.indexOf(u8, fixed, "(own item) |> consume_owned") != null);
+        try std.testing.expect(std.mem.indexOf(u8, fixed, "consume_owned(own item)") != null);
         const post = try db.projectFileDiagnostics(fid);
         try std.testing.expectEqual(@as(usize, 0), post.error_count);
         try std.testing.expectEqual(@as(usize, 0), post.warning_count);
@@ -668,7 +686,7 @@ test "test_redteam_bug11_linear_cst_suppression_bounds_and_function_window_ast_s
         var line_buf: [192]u8 = undefined;
         const fn_text = try std.fmt.bufPrint(
             &line_buf,
-            "pub fn step_{d}(item: &Small4) -> i32 {{\n    {{ {{ {{ item.val + {d} }} }} }}\n}}\n",
+            "pub fn step_{d}(item: &Small4): i32 {{\n    {{ {{ {{ item.val + {d} }} }} }}\n}}\n",
             .{ fn_idx, fn_idx },
         );
         try src_buf.appendSlice(allocator, fn_text);
@@ -691,7 +709,7 @@ test "test_redteam_bug12_w0119_inner_warn_fix_and_cli_e0240_stderr_and_disable_h
     {
         const fid = FileId.fromInt(9017);
         const src =
-            \\pub fn static_fmt() -> str {
+            \\pub fn static_fmt(): str {
             \\    f"it\'s static"
             \\}
         ;
@@ -725,7 +743,7 @@ test "test_redteam_bug12_w0119_inner_warn_fix_and_cli_e0240_stderr_and_disable_h
         defer allocator.free(bad_cx_path);
         const bad_cx_src =
             "// corex check: expect(bogus-nonexistent-rule) -- bad selector\n" ++
-            "pub fn main() -> i32 {\n    0\n}\n";
+            "pub fn main(): i32 {\n    0\n}\n";
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bad_cx_path, .data = bad_cx_src });
 
         var out_alloc: std.Io.Writer.Allocating = .init(allocator);
@@ -775,7 +793,7 @@ test "test_mandate3_e0302_shared_reference_move_rejected_across_all_four_forms" 
         \\        _ = self;
         \\    }
         \\}
-        \\pub fn steal_deref(shared_ref: &NonCopyBox) -> NonCopyBox {
+        \\pub fn steal_deref(shared_ref: &NonCopyBox): NonCopyBox {
         \\    shared_ref.*
         \\}
         ,
@@ -792,7 +810,7 @@ test "test_mandate3_e0302_shared_reference_move_rejected_across_all_four_forms" 
         \\    Full(NonCopyToken),
         \\    Empty,
         \\}
-        \\pub fn steal_match(shared_enum: &HolderEnum) -> i32 {
+        \\pub fn steal_match(shared_enum: &HolderEnum): i32 {
         \\    match shared_enum {
         \\        .Full(moved_tok) => moved_tok.code,
         \\        .Empty => 0,
@@ -811,7 +829,7 @@ test "test_mandate3_e0302_shared_reference_move_rejected_across_all_four_forms" 
         \\pub struct OuterHolder {
         \\    pub inner: InnerResource,
         \\}
-        \\pub fn steal_field(shared_outer: &OuterHolder) -> InnerResource {
+        \\pub fn steal_field(shared_outer: &OuterHolder): InnerResource {
         \\    shared_outer.inner
         \\}
         ,
@@ -824,7 +842,7 @@ test "test_mandate3_e0302_shared_reference_move_rejected_across_all_four_forms" 
         \\        _ = self;
         \\    }
         \\}
-        \\pub fn steal_elem(items: &[NonCopyElem]) -> NonCopyElem {
+        \\pub fn steal_elem(items: &[NonCopyElem]): NonCopyElem {
         \\    if items.len() > 0 {
         \\        items[0]
         \\    } else {
@@ -869,13 +887,13 @@ test "test_mandate3_e0302_shared_reference_move_rejected_across_all_four_forms" 
         \\    }
         \\}
         \\const GLOBAL_KEY: NonCopyKey = NonCopyKey { weight: 7 };
-        \\pub fn read_copy_head[T: Copy](slice_in: &[T], fallback: T) -> T {
+        \\pub fn read_copy_head[T: Copy](slice_in: &[T], fallback: T): T {
         \\    if slice_in.len() > 0 { slice_in[0] } else { fallback }
         \\}
-        \\pub fn compare_borrowed[T: Equatable + Comparable](lhs: &T, rhs: &T) -> bool {
+        \\pub fn compare_borrowed[T: Equatable + Comparable](lhs: &T, rhs: &T): bool {
         \\    lhs.* != rhs.* and lhs.* <= rhs.*
         \\}
-        \\pub fn check_positive(a_ref: &NonCopyKey, b_ref: &NonCopyKey, raw_ptr: *NonCopyKey) -> i32 {
+        \\pub fn check_positive(a_ref: &NonCopyKey, b_ref: &NonCopyKey, raw_ptr: *NonCopyKey): i32 {
         \\    if raw_ptr as usize == 0 {
         \\        return 0;
         \\    }
@@ -967,7 +985,7 @@ test "test_polish_lsp_toml_reload_sub_millisecond_help_alignment_and_samediff_co
         var source_map = VfsSourceMap.init(allocator, &interner);
         defer source_map.deinit(io);
 
-        const src_text = "pub fn calc(val: i32) -> i32 {\n    return val + 1;\n}\n";
+        const src_text = "pub fn calc(val: i32): i32 {\n    return val + 1;\n}\n";
         const fid = try source_map.setOverlay("D:/ws/src/calc.cx", src_text, .root);
         const empty_id = try interner.intern("");
         const ret_start: u32 = @intCast(std.mem.indexOf(u8, src_text, "return ").?);

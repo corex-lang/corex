@@ -26025,8 +26025,8 @@ test "test_codegen_llvm_source_loc_fmt_atomics_variadics_and_bytes" {
 
     // [1] Variadic `extern "C" fn` + `*opaque` / `*mut opaque` LLVM IR emission and object compilation:
     const variadic_src =
-        \\extern "C" fn c_var_log(ctx: *mut opaque, tag: *opaque, fmt: *u8, ...) -> i32;
-        \\pub fn invoke_variadic(ctx: *mut opaque, tag: *opaque) -> i32 {
+        \\extern "C" fn c_var_log(ctx: *mut opaque, tag: *opaque, fmt: *u8, ...): i32;
+        \\pub fn invoke_variadic(ctx: *mut opaque, tag: *opaque): i32 {
         \\    let fmt_bytes: &[u8; 6] = b"%d-%x\x00";
         \\    let flag: bool = true;
         \\    let small: u8 = 7;
@@ -26088,14 +26088,14 @@ test "test_codegen_llvm_source_loc_fmt_atomics_variadics_and_bytes" {
         \\    pub val: u32,
         \\}
         \\impl AtomicBox {
-        \\    pub fn fetch_add(&self, delta: u32, order: MemoryOrder) -> u32 {
+        \\    pub fn fetch_add(&self, delta: u32, order: MemoryOrder): u32 {
         \\        return unsafe { @atomic_rmw_add((&raw self.val) as *mut u32, delta, order as u8) };
         \\    }
-        \\    pub fn load(&self, order: MemoryOrder) -> u32 {
+        \\    pub fn load(&self, order: MemoryOrder): u32 {
         \\        return unsafe { @atomic_load(&raw self.val, order as u8) };
         \\    }
         \\}
-        \\pub fn read_loc(loc: SourceLoc = @caller_location()) -> u32 {
+        \\pub fn read_loc(loc: SourceLoc = @caller_location()): u32 {
         \\    let fn_len: u32 = loc.fn_name.len() as u32;
         \\    return loc.line * 10 + (@caller_location().col) + fn_len;
         \\}
@@ -26103,11 +26103,11 @@ test "test_codegen_llvm_source_loc_fmt_atomics_variadics_and_bytes" {
         \\    Low = -5,
         \\    High = 9,
         \\}
-        \\pub fn static_fmt_msg() -> FmtArgs {
+        \\pub fn static_fmt_msg(): FmtArgs {
         \\    let msg: FmtArgs = "ok";
         \\    return msg;
         \\}
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let counter = AtomicBox { val: 10 };
         \\    let p0: u32 = counter.fetch_add(5, .Relaxed);
         \\    let p1: u32 = counter.fetch_add(7, .Consume);
@@ -26194,12 +26194,12 @@ test "test_codegen_llvm_zero_env_own_closure_enum128_and_float_fmt" {
         \\    High = 2,
         \\}
         \\@export
-        \\pub extern "C" fn bounce_mask128(mask_in: Mask128) -> Mask128 {
+        \\pub extern "C" fn bounce_mask128(mask_in: Mask128): Mask128 {
         \\    return mask_in;
         \\}
-        \\pub fn eval_zero_env_own_niche() -> i32 {
-        \\    let some_cb: (own |i32| -> i32)? = .Some(own |val: i32| -> i32 { return val + 40; });
-        \\    let none_cb: (own |i32| -> i32)? = .None;
+        \\pub fn eval_zero_env_own_niche(): i32 {
+        \\    let some_cb: (own |i32|: i32)? = .Some(own |val: i32|: i32 { return val + 40; });
+        \\    let none_cb: (own |i32|: i32)? = .None;
         \\    let hit_val: i32 = match some_cb {
         \\        .Some(cb_fn) => cb_fn(2),
         \\        .None => -100,
@@ -26210,7 +26210,7 @@ test "test_codegen_llvm_zero_env_own_closure_enum128_and_float_fmt" {
         \\    };
         \\    return hit_val + miss_val;
         \\}
-        \\pub fn probe_cmpxchg_six_arg(weak_flag: u8) -> u32 {
+        \\pub fn probe_cmpxchg_six_arg(weak_flag: u8): u32 {
         \\    var cell: u32 = 10;
         \\    let (prev_val, is_ok) = unsafe {
         \\        @atomic_cmpxchg(&raw mut cell, 10_u32, 25_u32, 5_u8, 5_u8, weak_flag != 0)
@@ -26220,7 +26220,7 @@ test "test_codegen_llvm_zero_env_own_closure_enum128_and_float_fmt" {
         \\    }
         \\    return cell;
         \\}
-        \\pub fn render_float_parity(seed_five: f64) -> str {
+        \\pub fn render_float_parity(seed_five: f64): str {
         \\    let f_tiny: f64 = 1.0e-13;
         \\    let f_small: f64 = 1.0e-5;
         \\    let f_big: f64 = 1.0e16;
@@ -26232,7 +26232,7 @@ test "test_codegen_llvm_zero_env_own_closure_enum128_and_float_fmt" {
         \\    let part_b: str = f"{f_nan}|{f_nan:+}|{f_nan:E}|{f_inf}|{f_inf:+}|{f_ninf}|{f_inf:E}|{f_ninf:E}";
         \\    return f"{part_a}|{part_b}";
         \\}
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let niche_sum: i32 = eval_zero_env_own_niche();
         \\    let cx_res: u32 = probe_cmpxchg_six_arg(1);
         \\    let bounced: Mask128 = bounce_mask128(.High);
@@ -26350,23 +26350,23 @@ test "test_codegen_llvm_c_abi_variadic_freestanding_wasm_and_arm64_msvc" {
 
     // [1] Indirect `extern "C" fn` calls, `@export` unwind-abort + section, and indirect variadics:
     const fix07_src =
-        \\pub type CVarFn = extern "C" fn(*u8, ...) -> i32;
-        \\extern "C" fn c_var_direct(fmt_ptr: *u8, ...) -> i32;
+        \\pub type CVarFn = extern "C" fn(*u8, ...): i32;
+        \\extern "C" fn c_var_direct(fmt_ptr: *u8, ...): i32;
         \\
         \\@export
         \\@link(name: "cx_c_entry", section: ".cx_ffi")
-        \\pub fn exported_entry(val: i32) -> i32 {
+        \\pub fn exported_entry(val: i32): i32 {
         \\    if val < 0 {
         \\        @panic("abort across C frame");
         \\    }
         \\    return val + 1;
         \\}
         \\
-        \\pub fn invoke_c_fn_ptr(cb_ptr: extern "C" fn(i32, i32) -> i32, lhs_val: i32, rhs_val: i32) -> i32 {
+        \\pub fn invoke_c_fn_ptr(cb_ptr: extern "C" fn(i32, i32): i32, lhs_val: i32, rhs_val: i32): i32 {
         \\    return unsafe { cb_ptr(lhs_val, rhs_val) };
         \\}
         \\
-        \\pub fn invoke_c_var_ptr(var_cb: CVarFn, fmt_ptr: *u8) -> i32 {
+        \\pub fn invoke_c_var_ptr(var_cb: CVarFn, fmt_ptr: *u8): i32 {
         \\    let is_ready: bool = true;
         \\    let ratio: f32 = 2.5;
         \\    return unsafe { c_var_direct(fmt_ptr, is_ready) + var_cb(fmt_ptr, is_ready, ratio) };
@@ -26405,10 +26405,10 @@ test "test_codegen_llvm_c_abi_variadic_freestanding_wasm_and_arm64_msvc" {
     // [2] Freestanding `wasm32-unknown-freestanding` (`< 10 KB` `.wasm`, `@wasm_import`/`@wasm_export`, zero libc):
     const wasm_src =
         \\@wasm_import("host_env", "host_tick")
-        \\extern "C" fn host_tick(delta: i32) -> i32;
+        \\extern "C" fn host_tick(delta: i32): i32;
         \\
         \\@wasm_export("wasm_step")
-        \\pub fn wasm_step(seed: i32) -> i32 {
+        \\pub fn wasm_step(seed: i32): i32 {
         \\    if seed < 0 {
         \\        @panic("negative seed");
         \\    }
@@ -26468,7 +26468,7 @@ test "test_codegen_llvm_c_abi_variadic_freestanding_wasm_and_arm64_msvc" {
     const arm64_src =
         \\@export
         \\@link(name: "cx_arm64_llvm_add")
-        \\pub fn arm64_llvm_add(lhs_val: i32, rhs_val: i32) -> i32 {
+        \\pub fn arm64_llvm_add(lhs_val: i32, rhs_val: i32): i32 {
         \\    return lhs_val +% rhs_val;
         \\}
     ;
@@ -26538,15 +26538,15 @@ test "test_dr24_codegen_llvm_packed_cap_align_inline_and_transparent_abi" {
         \\    pub marker: (),
         \\}
         \\@export
-        \\pub extern "C" fn bounce_f64_handle(handle_in: F64Handle) -> F64Handle {
+        \\pub extern "C" fn bounce_f64_handle(handle_in: F64Handle): F64Handle {
         \\    return handle_in;
         \\}
         \\@inline(always)
-        \\pub fn force_inline_word(hdr: &PackedCap2) -> u32 {
+        \\pub fn force_inline_word(hdr: &PackedCap2): u32 {
         \\    return hdr.b;
         \\}
         \\@inline(never)
-        \\pub fn never_inline_word(hdr: &PackedCap2) -> u32 {
+        \\pub fn never_inline_word(hdr: &PackedCap2): u32 {
         \\    return force_inline_word(hdr);
         \\}
     ;

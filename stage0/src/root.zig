@@ -162,7 +162,7 @@ pub const LineIndex = vfs_sourcemap.LineIndex;
 pub const VfsSourceMap = vfs_sourcemap.VfsSourceMap;
 /// Ergonomic alias for `VfsSourceMap`.
 pub const SourceMap = vfs_sourcemap.SourceMap;
-/// 120-variant lexical token taxonomy (`DR-03`, `DR-21`, `DR-22`, & `DR-23`).
+/// Canonical lexical token taxonomy (`TokenKind`).
 pub const TokenKind = syntax_arenas.TokenKind;
 /// 1-byte bit-packed token trivia and lexical recovery flags.
 pub const TokenFlags = syntax_arenas.TokenFlags;
@@ -196,7 +196,7 @@ pub const Lexer = lexer.Lexer;
 pub const tokenize = lexer.tokenize;
 /// Canonical alias for `tokenize`.
 pub const lexFile = lexer.lexFile;
-/// Looks up a lexeme in the 50-keyword + 20-primitive-type table.
+/// Looks up a lexeme in the canonical keyword and primitive-type table (`KEYWORD_OR_PRIM_MAP`).
 pub const lookupKeywordOrPrim = lexer.lookupKeywordOrPrim;
 /// Classifies an identifier or keyword under the `DR-03` disjoint casing invariant.
 pub const classifyIdentifierOrKeyword = lexer.classifyIdentifierOrKeyword;

@@ -1,10 +1,13 @@
-//! Zero-Legacy Automated Source & Manifest Upgrade Engine (`DR-14`, `DR-17`, `DR-21`, `DR-22`, `DR-23`, & `DR-24`)
+//! Zero-Legacy Automated Source & Manifest Upgrade Engine (`DR-14`, `DR-17`, `DR-21`–`DR-24`, `DR-26`, & `DR-29`–`DR-32`)
 //!
 //! Implements the bounded 4-pass multi-stage rewrite pipeline (`corex upgrade` / `corex fix`) covering
-//! Tier 1 pre-CST lexical shims (`UR-21-00`, `UR-22-00`, `UR-23-00`, `UR-23-02`, `UR-24-00`–`UR-24-02`), Tier 2
-//! lossless CST/AST structural rewrites (`UR-21-01`–`UR-21-03`, `UR-22-01`–`UR-22-05`, `UR-23-01`, `UR-23-03`,
-//! `UR-23-06`, `UR-24-03`, `UR-24-04`), Tier 3 `CompilerDb` `TypeId`-aware semantic modernizers (`UR-21-04`–`UR-21-07`,
-//! `UR-22-06`, `UR-23-04`, `UR-23-05`, `UR-24-05`, `UR-24-06`, `@deprecated` `W0403`), and `corex.toml` / `--accept-caps`.
+//! Tier 0 workspace layout relocation (`UR-30-00`), Tier 1 pre-CST lexical shims (`UR-21-00`, `UR-22-00`,
+//! `UR-23-00`, `UR-23-02`, `UR-24-00`–`UR-24-02`, `UR-29-02`), Tier 2 lossless CST/AST structural rewrites
+//! (`UR-21-01`–`UR-21-03`, `UR-22-01`–`UR-22-05`, `UR-23-01`, `UR-23-03`, `UR-23-06`, `UR-24-03`, `UR-24-04`,
+//! `UR-26-00`, `UR-26-03`, `UR-29-00`, `UR-29-01`, `UR-30-01`, `UR-30-03`, `UR-31-02`, `UR-32-00`–`UR-32-02`,
+//! `UR-32-04`, `UR-32-05`), Tier 3 `CompilerDb` `DefMap`- and `TypeId`-aware semantic modernizers
+//! (`UR-21-04`–`UR-21-07`, `UR-22-06`, `UR-23-04`, `UR-23-05`, `UR-24-05`, `UR-24-06`, `UR-26-01`, `UR-26-02`,
+//! `UR-30-02`, `UR-30-04`, `UR-30-05`, `UR-32-03`, `@deprecated` `W0403`), and `corex.toml` / `--accept-caps`.
 //!
 //! Every candidate byte edit is scheduled through `TransactionalPatcher` (`16B` `TextEdit` records),
 //! formatted via `fmt_engine` on completion, and protected by an atomic syntax-error-count rollback guard.
@@ -88,7 +91,7 @@ pub const UpgradeRuleExample = struct {
 /// Configuration flags governing single-file, workspace, manifest, and `--accept-caps` upgrades.
 pub const UpgradeOptions = struct {
     /// Bitmask of enabled `UpgradeRuleId` variants (`bit i == 1` for `@intFromEnum(rule_id) == i`).
-    rule_mask: u32 = ALL_UPGRADE_RULES_MASK,
+    rule_mask: u64 = ALL_UPGRADE_RULES_MASK,
     /// `true` when `--rule=<UR-XX-YY>` was explicitly requested (runs ONLY selected rule(s) surgically).
     has_explicit_rule_filter: bool = false,
     /// `true` when `--check` is active (verifies conformance without writing files to disk).
@@ -449,8 +452,8 @@ const PerFileState = struct {
 
 // ------------------ Canonical Rule Examples -------------------
 
-/// Bitmask enabling all 29 canonical Zero-Legacy upgrade rules (`0x1FFF_FFFF`).
-pub const ALL_UPGRADE_RULES_MASK: u32 = (@as(u32, 1) << @intCast(upgrade_rules.UPGRADE_RULE_COUNT)) - 1;
+/// Bitmask enabling all 49 canonical Zero-Legacy upgrade rules (`upgrade_rules.ALL_UPGRADE_RULES_MASK`).
+pub const ALL_UPGRADE_RULES_MASK: u64 = upgrade_rules.ALL_UPGRADE_RULES_MASK;
 
 /// Maximum multi-pass fixed-point synergy iterations per file (`DR-14` §2.3 & `DR-21` §3.3).
 pub const MAX_SYNERGY_PASSES: u8 = upgrade_rules.MAX_SYNERGY_PASSES;
@@ -458,21 +461,21 @@ pub const MAX_SYNERGY_PASSES: u8 = upgrade_rules.MAX_SYNERGY_PASSES;
 /// Maximum leading byte prefix inspected for `@generated` or `DO NOT EDIT` header comments.
 pub const GENERATED_HEADER_SCAN_LIMIT: usize = check_audit.GENERATED_HEADER_SCAN_BYTES;
 
-/// Canonical 29-entry explanation and before/after showcase table indexed by `@backingInt(UpgradeRuleId)`.
+/// Canonical 49-entry explanation and before/after showcase table indexed by `@backingInt(UpgradeRuleId)`.
 pub const UPGRADE_RULE_EXAMPLES: [upgrade_rules.UPGRADE_RULE_COUNT]UpgradeRuleExample = .{
     .{
         .id = .ur_21_00_path_coloncolon_and_std_root,
-        .explanation = "CoreX unifies module, nominal type, enum variant, and member access under '.' and " ++
+        .explanation = "CoreX separates '/' module specifiers from '.' symbol access, retires '::', and " ++
             "renames the root standard library namespace from 'std' to 'cx'.",
         .before_cx =
         \\use std::collections::Vec;
-        \\fn build() -> Vec[i32] {
+        \\fn build(): Vec[i32] {
         \\    return Vec::new();
         \\}
         ,
         .after_cx =
-        \\use cx.collections.Vec;
-        \\fn build() -> Vec[i32] {
+        \\use cx/collections.Vec;
+        \\fn build(): Vec[i32] {
         \\    return Vec.new();
         \\}
         ,
@@ -904,14 +907,310 @@ pub const UPGRADE_RULE_EXAMPLES: [upgrade_rules.UPGRADE_RULE_COUNT]UpgradeRuleEx
         .explanation = "Pure single-expression conditional values use 'if cond => a else b', reserving braced " ++
             "'if cond { … }' strictly for conditional statements and multi-statement blocks.",
         .before_cx =
-        \\pub fn flag_bits(urgent: bool) -> u16 {
+        \\pub fn flag_bits(urgent: bool): u16 {
         \\    return if urgent { 1_u16 } else { 0_u16 };
         \\}
         ,
         .after_cx =
-        \\pub fn flag_bits(urgent: bool) -> u16 {
+        \\pub fn flag_bits(urgent: bool): u16 {
         \\    return if urgent => 1_u16 else 0_u16;
         \\}
+        ,
+    },
+    .{
+        .id = .ur_29_00_colon_return_types,
+        .explanation = "Universal ': ReturnType' unifies return annotations with parameter and binding types " ++
+            "while retiring '->' and omitting redundant ': unit' on named functions and methods.",
+        .before_cx =
+        \\pub fn parse_port(raw: str) -> u16!ParseErr {
+        \\    return .Ok(8080_u16);
+        \\}
+        \\pub fn reset() -> unit {}
+        ,
+        .after_cx =
+        \\pub fn parse_port(raw: str): u16!ParseErr {
+        \\    return .Ok(8080_u16);
+        \\}
+        \\pub fn reset() {}
+        ,
+    },
+    .{
+        .id = .ur_29_01_typed_closure_fat_arrow,
+        .explanation = "Return-typed single-expression closures use '|params|: Ret => expr' so ':' always " ++
+            "introduces a Type and '=>' introduces the value expression, while untyped closures omit '=>'.",
+        .before_cx =
+        \\let scale = |val: i32| -> i32 { val * 2 };
+        \\let bump = |val| => val + 1;
+        ,
+        .after_cx =
+        \\let scale = |val: i32|: i32 => val * 2;
+        \\let bump = |val| val + 1;
+        ,
+    },
+    .{
+        .id = .ur_29_02_return_docstring_fat_arrow,
+        .explanation = "Return documentation lines use '/| => …' (matching 'fn f(): T => expr;') and embedded " ++
+            "CoreX docstring code fences migrate legacy '->' return clauses to ':'.",
+        .before_cx =
+        \\/| Parses an unsigned port.
+        \\/| -> The decoded port value.
+        \\pub fn port(): u16 => 80_u16;
+        ,
+        .after_cx =
+        \\/| Parses an unsigned port.
+        \\/| => The decoded port value.
+        \\pub fn port(): u16 => 80_u16;
+        ,
+    },
+    .{
+        .id = .ur_30_00_relocate_mod_and_root_files,
+        .explanation = "Strict '1 File == 1 Module' layout replaces 'root.cx' and 'src/mod.cx' with 'lib.cx', " ++
+            "flattens 'sub/mod.cx' to 'sub.cx', and propagates parent '@cfg(…)' guards to file-top '@cfg(…);'.",
+        .before_cx =
+        \\// parent: @cfg(target.os == .Linux) pub mod linux;
+        \\/# Linux syscall bindings (previously sys/linux/mod.cx).
+        \\pub fn page_size(): usize => 4096_usize;
+        ,
+        .after_cx =
+        \\/# Linux syscall bindings (relocated to sys/linux.cx).
+        \\@cfg(target.os == .Linux);
+        \\
+        \\pub fn page_size(): usize => 4096_usize;
+        ,
+    },
+    .{
+        .id = .ur_30_01_remove_mod_declarations,
+        .explanation = "Module discovery is driven directly by '/' header 'use' specifiers in O(1) VFS lookup, " ++
+            "retiring 'mod <name>;' registrations and unwrapping inline 'mod <name> { … }' helper blocks.",
+        .before_cx =
+        \\pub mod parser;
+        \\mod tests {
+        \\    test "smoke" {}
+        \\}
+        ,
+        .after_cx =
+        \\test "smoke" {}
+        ,
+    },
+    .{
+        .id = .ur_30_02_dual_axis_slash_module_paths,
+        .explanation = "Dual-axis imports separate filesystem module resolution ('/') from in-module symbol " ++
+            "selection ('.'), retiring dotted module paths and 'super.' / 'self.' prefixes.",
+        .before_cx =
+        \\use cx.fs.File;
+        \\use super.lexer.Token;
+        ,
+        .after_cx =
+        \\use cx/fs.File;
+        \\use ../lexer.Token;
+        ,
+    },
+    .{
+        .id = .ur_30_03_use_self_alias_and_flat_trees,
+        .explanation = "Combined module-and-symbol imports write 'use a/b as b.{Sym}' rather than '{self, Sym}', " ++
+            "and multi-module nested 'use' trees flatten into one-module header 'use' items.",
+        .before_cx =
+        \\use cx/fs.{self, File};
+        \\use cx.{io.Reader, mem.Arena};
+        ,
+        .after_cx =
+        \\use cx/fs as fs.{File};
+        \\use cx/io.Reader;
+        \\use cx/mem.Arena;
+        ,
+    },
+    .{
+        .id = .ur_30_04_expand_glob_imports,
+        .explanation = "Explicit symbol lists preserve O(1) lexical provenance and Early Cutoff by expanding " ++
+            "retired 'use path.*;' globs into sorted '.{SymA, SymB}' imports of referenced symbols.",
+        .before_cx =
+        \\use ./tokens.*;
+        \\pub fn is_eof(kind: TokenKind): bool => kind == EOF_KIND;
+        ,
+        .after_cx =
+        \\use ./tokens.{EOF_KIND, TokenKind};
+        \\pub fn is_eof(kind: TokenKind): bool => kind == EOF_KIND;
+        ,
+    },
+    .{
+        .id = .ur_30_05_canonical_import_locality_and_barrels,
+        .explanation = "Intra-package imports bypass public barrel re-exports in favor of defining '.cx' files " ++
+            "('W0217') and normalize relative './' / '../' vs. 'pkg/' locality ('W0216').",
+        .before_cx =
+        \\use my_pkg/lexer.Token;
+        ,
+        .after_cx =
+        \\use ./lexer.Token;
+        ,
+    },
+    .{
+        .id = .ur_31_02_hash_soa_to_at_soa,
+        .explanation = "Structure-of-Arrays container and slice layout modifiers unify on '@soa' ('@soa Vec[T]', " ++
+            "'&@soa [T]', '&mut @soa [T]'), retiring the dedicated '#soa' sigil token.",
+        .before_cx =
+        \\pub fn step(pts: &mut #soa [Particle], buf: &#soa Vec[Particle]) {}
+        ,
+        .after_cx =
+        \\pub fn step(pts: &mut @soa [Particle], buf: &@soa Vec[Particle]) {}
+        ,
+    },
+    .{
+        .id = .ur_32_00_symmetric_caret_control_labels,
+        .explanation = "Control-flow labels use byte-adjacent '^label' identically at declaration and jump " ++
+            "sites ('^find for …', 'break ^find val'), enabling exact literal search and retiring labeled '{ }'.",
+        .before_cx =
+        \\find: for item, i in items {
+        \\    if item == target { break :find i; }
+        \\}
+        ,
+        .after_cx =
+        \\^find for item, i in items {
+        \\    if item == target { break ^find i; }
+        \\}
+        ,
+    },
+    .{
+        .id = .ur_32_01_subpattern_walrus_and_slice_rest,
+        .explanation = "Sub-pattern bindings use '[var | & | &mut] id := SubPat' and slice rest captures use " ++
+            "'[head, ..&mid, tail]', dedicating '@' exclusively to '@attribute' and '@intrinsic' items.",
+        .before_cx =
+        \\match pkt {
+        \\    &hdr @ .Frame([0x43, &payload @ .., crc]) => check(hdr, payload, crc),
+        \\    _ => {},
+        \\}
+        ,
+        .after_cx =
+        \\match pkt {
+        \\    &hdr := .Frame([0x43, ..&payload, crc]) => check(hdr, payload, crc),
+        \\    _ => {},
+        \\}
+        ,
+    },
+    .{
+        .id = .ur_32_02_match_arm_where_guards,
+        .explanation = "Match arm guards use 'Pattern where CondExpr =>' so guard conditions never collide " ++
+            "visually with 'if cond => a else b' inline conditional expressions.",
+        .before_cx =
+        \\match code {
+        \\    .Data(val) if val > 0 => val,
+        \\    _ => 0,
+        \\}
+        ,
+        .after_cx =
+        \\match code {
+        \\    .Data(val) where val > 0 => val,
+        \\    _ => 0,
+        \\}
+        ,
+    },
+    .{
+        .id = .ur_32_03_retire_let_else_guards,
+        .explanation = "Retired 'let Pat = expr else { div };' guards rewrite directly to 'orelse', 'catch', " ++
+            "'if expr is not Pat { div }', or value 'if expr is Pat' destructuring without redundant grammar.",
+        .before_cx =
+        \\let .Ok(fd) = open_socket() else {
+        \\    return .Err(.Closed);
+        \\};
+        \\let .Ready = poll_state() else {
+        \\    return .Err(.Busy);
+        \\};
+        ,
+        .after_cx =
+        \\let fd = open_socket() catch return .Err(.Closed);
+        \\if poll_state() is not .Ready {
+        \\    return .Err(.Busy);
+        \\}
+        ,
+    },
+    .{
+        .id = .ur_32_04_braceless_defer_with_and_for_own,
+        .explanation = "Single-statement cleanup 'defer { stmt; }' unwraps to 'defer stmt;', 'with' bindings " ++
+            "drop outer struct-literal parens, and 'for own x in c' moves 'own' onto 'in own c'.",
+        .before_cx =
+        \\defer { self.busy = false; }
+        \\with context.cfg = (Config { retries: 3 }) {
+        \\    for own task in queue { run(task); }
+        \\}
+        ,
+        .after_cx =
+        \\defer self.busy = false;
+        \\with context.cfg = Config { retries: 3 } {
+        \\    for task in own queue { run(task); }
+        \\}
+        ,
+    },
+    .{
+        .id = .ur_32_05_unroll_pipeline_operator,
+        .explanation = "Retiring '|>' keeps execution order on one canonical path via method chains, named 'let' " ++
+            "steps, and direct calls by unrolling 'x |> f(a) |> g()' left-to-right into 'g(f(x, a))'.",
+        .before_cx =
+        \\let digest = payload |> normalize(true) |> hash_bytes();
+        ,
+        .after_cx =
+        \\let digest = hash_bytes(normalize(payload, true));
+        ,
+    },
+    .{
+        .id = .ur_26_00_fat_arrow_fn_bodies,
+        .explanation = "Single-expression value functions use 'fn sig: T => expr;' (matching match arms and " ++
+            "typed closures), while 'unit'-returning functions always use braced '{ stmt; }' bodies.",
+        .before_cx =
+        \\pub fn is_empty(len: usize): bool = len == 0_usize;
+        \\pub fn clear(slot: &mut u32) = { slot.* = 0_u32; };
+        ,
+        .after_cx =
+        \\pub fn is_empty(len: usize): bool => len == 0_usize;
+        \\pub fn clear(slot: &mut u32) {
+        \\    slot.* = 0_u32;
+        \\}
+        ,
+    },
+    .{
+        .id = .ur_26_01_merge_multi_target_impls,
+        .explanation = "Adjacent single-target 'impl' blocks with token-identical generics, trait headers, " ++
+            "and 'Self'-parameterized bodies merge into closed multi-target 'impl T1 | T2 { … }' blocks.",
+        .before_cx =
+        \\impl TagWidth for u16 {
+        \\    pub fn bits(): u32 => 16_u32;
+        \\}
+        \\impl TagWidth for u32 {
+        \\    pub fn bits(): u32 => 16_u32;
+        \\}
+        ,
+        .after_cx =
+        \\impl TagWidth for u16 | u32 {
+        \\    pub fn bits(): u32 => 16_u32;
+        \\}
+        ,
+    },
+    .{
+        .id = .ur_26_02_compound_overflow_assignments,
+        .explanation = "Pure '$place = $place (+% | -% | *% | +| | -| | *|) $rhs;' statements condense into " ++
+            "atomic wrapping ('+%=', '-%=', '*%=') and saturating ('+|=', '-|=', '*|=') assignments.",
+        .before_cx =
+        \\hash = hash *% PRIME;
+        \\score = score +| bonus;
+        ,
+        .after_cx =
+        \\hash *%= PRIME;
+        \\score +|= bonus;
+        ,
+    },
+    .{
+        .id = .ur_26_03_cfg_inequality_and_linear_rest,
+        .explanation = "Conditional attributes simplify '@cfg(not (k == v))' to '@cfg(k != v)', and struct " ++
+            "patterns elide multiple trailing non-'@linear' 'field: _' wildcards into '..'.",
+        .before_cx =
+        \\@cfg(not (target.os == .Windows))
+        \\pub fn get_x(pt: Point3): i32 => match pt {
+        \\    Point3 { x, y: _, z: _ } => x,
+        \\};
+        ,
+        .after_cx =
+        \\@cfg(target.os != .Windows)
+        \\pub fn get_x(pt: Point3): i32 => match pt {
+        \\    Point3 { x, .. } => x,
+        \\};
         ,
     },
 };
@@ -1127,6 +1426,144 @@ const CACHE_LINE_ALIAS_SET = std.StaticStringMap(void).initComptime(.{
     .{ "cache_line", {} },
 });
 
+/// $O(1)$ set of standard `Result` path prefix segments accepted by `UR-32-03` (`let .Ok(x) = e else`).
+const RESULT_PREFIX_SEGMENT_SET = std.StaticStringMap(void).initComptime(.{
+    .{ "Result", {} },
+    .{ "cx", {} },
+    .{ "result", {} },
+    .{ "std", {} },
+});
+
+/// $O(1)$ set of docstring code-fence language tags recognized as CoreX code by `UR-29-02`.
+const COREX_DOC_FENCE_LANG_SET = std.StaticStringMap(void).initComptime(.{
+    .{ "corex", {} },
+    .{ "cx", {} },
+});
+
+/// Canonical 53-file `core/` + `stdlib/cx/` disk relative paths for `Phase 11.4a` (`1 File == 1 Module`).
+const STD_CORE_CANONICAL_REL_PATHS = [_][]const u8{
+    "core/lib.cx",
+    "core/async.cx",
+    "core/atomic.cx",
+    "core/ffi.cx",
+    "core/mem.cx",
+    "core/panic.cx",
+    "core/primitives.cx",
+    "core/runtime.cx",
+    "core/simd.cx",
+    "core/sys.cx",
+    "core/sys/linux.cx",
+    "core/sys/macos.cx",
+    "core/sys/wasi.cx",
+    "core/sys/windows.cx",
+    "stdlib/cx/lib.cx",
+    "stdlib/cx/async.cx",
+    "stdlib/cx/bench.cx",
+    "stdlib/cx/cli.cx",
+    "stdlib/cx/cli/glyphs.cx",
+    "stdlib/cx/col.cx",
+    "stdlib/cx/crypto.cx",
+    "stdlib/cx/crypto/aes128_gcm.cx",
+    "stdlib/cx/crypto/blake3.cx",
+    "stdlib/cx/crypto/chacha20_poly1305.cx",
+    "stdlib/cx/crypto/csprng.cx",
+    "stdlib/cx/crypto/ed25519.cx",
+    "stdlib/cx/crypto/merkle.cx",
+    "stdlib/cx/crypto/p256.cx",
+    "stdlib/cx/crypto/sha256.cx",
+    "stdlib/cx/crypto/sha512.cx",
+    "stdlib/cx/crypto/tls_sig.cx",
+    "stdlib/cx/crypto/wyhash.cx",
+    "stdlib/cx/crypto/x25519.cx",
+    "stdlib/cx/env.cx",
+    "stdlib/cx/fs.cx",
+    "stdlib/cx/http.cx",
+    "stdlib/cx/io.cx",
+    "stdlib/cx/math.cx",
+    "stdlib/cx/mem.cx",
+    "stdlib/cx/net.cx",
+    "stdlib/cx/path.cx",
+    "stdlib/cx/process.cx",
+    "stdlib/cx/serde.cx",
+    "stdlib/cx/serde/bin.cx",
+    "stdlib/cx/serde/json.cx",
+    "stdlib/cx/serde/toml.cx",
+    "stdlib/cx/str.cx",
+    "stdlib/cx/sync.cx",
+    "stdlib/cx/sync/futex.cx",
+    "stdlib/cx/test.cx",
+    "stdlib/cx/test/fuzz.cx",
+    "stdlib/cx/test/sim.cx",
+    "stdlib/cx/time.cx",
+};
+
+/// $O(1)$ lookup set of canonical `core/…` and `cx/…` `/` module specifiers (plus legacy `cx/collections`).
+const STD_CORE_MODULE_PATH_SET = std.StaticStringMap(void).initComptime(.{
+    .{ "core", {} },
+    .{ "core/async", {} },
+    .{ "core/atomic", {} },
+    .{ "core/ffi", {} },
+    .{ "core/mem", {} },
+    .{ "core/panic", {} },
+    .{ "core/primitives", {} },
+    .{ "core/runtime", {} },
+    .{ "core/simd", {} },
+    .{ "core/sys", {} },
+    .{ "core/sys/linux", {} },
+    .{ "core/sys/macos", {} },
+    .{ "core/sys/wasi", {} },
+    .{ "core/sys/windows", {} },
+    .{ "cx", {} },
+    .{ "cx/async", {} },
+    .{ "cx/bench", {} },
+    .{ "cx/cli", {} },
+    .{ "cx/cli/glyphs", {} },
+    .{ "cx/col", {} },
+    .{ "cx/collections", {} },
+    .{ "cx/crypto", {} },
+    .{ "cx/crypto/aes128_gcm", {} },
+    .{ "cx/crypto/blake3", {} },
+    .{ "cx/crypto/chacha20_poly1305", {} },
+    .{ "cx/crypto/csprng", {} },
+    .{ "cx/crypto/ed25519", {} },
+    .{ "cx/crypto/merkle", {} },
+    .{ "cx/crypto/p256", {} },
+    .{ "cx/crypto/sha256", {} },
+    .{ "cx/crypto/sha512", {} },
+    .{ "cx/crypto/tls_sig", {} },
+    .{ "cx/crypto/wyhash", {} },
+    .{ "cx/crypto/x25519", {} },
+    .{ "cx/env", {} },
+    .{ "cx/ffi", {} },
+    .{ "cx/fs", {} },
+    .{ "cx/http", {} },
+    .{ "cx/io", {} },
+    .{ "cx/math", {} },
+    .{ "cx/mem", {} },
+    .{ "cx/net", {} },
+    .{ "cx/option", {} },
+    .{ "cx/path", {} },
+    .{ "cx/process", {} },
+    .{ "cx/result", {} },
+    .{ "cx/serde", {} },
+    .{ "cx/serde/bin", {} },
+    .{ "cx/serde/json", {} },
+    .{ "cx/serde/toml", {} },
+    .{ "cx/simd", {} },
+    .{ "cx/str", {} },
+    .{ "cx/sync", {} },
+    .{ "cx/sync/futex", {} },
+    .{ "cx/sys", {} },
+    .{ "cx/sys/linux", {} },
+    .{ "cx/sys/macos", {} },
+    .{ "cx/sys/wasi", {} },
+    .{ "cx/sys/windows", {} },
+    .{ "cx/test", {} },
+    .{ "cx/test/fuzz", {} },
+    .{ "cx/test/sim", {} },
+    .{ "cx/time", {} },
+});
+
 /// Canonical ASCII-sorted `LOCKFILE_CAP_BITS` (`0x033F`) table verified at comptime against `MANIFEST_CAPABILITY_MAP`.
 const CANONICAL_LOCKFILE_CAP_TABLE = [_]CanonicalCapEntry{
     .{ .name = "clock", .bit = 1 << 8 },
@@ -1315,9 +1752,15 @@ fn hasLocalStdDeclaration(source: []const u8, tok_buf: *const TokenBuffer) bool 
         const rec = tok_buf.getToken(tok_idx);
         if (rec.kind != .ident or !std.mem.eql(u8, symbol_resolver.extractTokenSlice(source, tok_buf, tok_idx), "std")) continue;
         if (i > 0) {
-            const prev_kind = tok_buf.getToken(TokenIndex.fromInt(@intCast(i - 1))).kind;
+            const prev_tok = TokenIndex.fromInt(@intCast(i - 1));
+            const prev_kind = tok_buf.getToken(prev_tok).kind;
             switch (prev_kind) {
-                .kw_mod, .kw_fn, .kw_let, .kw_var, .kw_const, .kw_as => return true,
+                .kw_fn, .kw_let, .kw_var, .kw_const, .kw_as => return true,
+                .ident => {
+                    if (std.mem.eql(u8, symbol_resolver.extractTokenSlice(source, tok_buf, prev_tok), "mod")) {
+                        return true;
+                    }
+                },
                 else => {},
             }
         }
@@ -2203,18 +2646,23 @@ fn collectDr24TriviaAndTabTier1Fixes(
     var prev_sig_kind_1: TokenKind = .eof;
     var prev_sig_kind_2: TokenKind = .eof;
     var prev_sig_kind_3: TokenKind = .eof;
+    var prev_sig_lex_1: []const u8 = "";
+    var prev_sig_lex_2: []const u8 = "";
+    var prev_sig_lex_3: []const u8 = "";
     var is_still_in_file_top_mod_doc = (base_offset == 0);
 
     var tok_idx: usize = 0;
     while (tok_idx < tok_count) : (tok_idx += 1) {
-        const rec = tok_buf.getToken(TokenIndex.fromInt(@intCast(tok_idx)));
+        const cur_tok = TokenIndex.fromInt(@intCast(tok_idx));
+        const rec = tok_buf.getToken(cur_tok);
         if (rec.flags.is_synthesized) continue;
         const gap_end: usize = @min(@as(usize, rec.byte_offset), source.len);
         const raw_gap_start: usize = prev_real_end orelse 0;
         const is_first_gap = prev_real_end == null and base_offset == 0;
         const is_after_inline_mod_open = prev_sig_kind_1 == .lbrace and
-            prev_sig_kind_2 == .ident and
-            prev_sig_kind_3 == .kw_mod;
+            prev_sig_kind_2 != .eof and
+            prev_sig_kind_3 == .ident and
+            std.mem.eql(u8, prev_sig_lex_3, "mod");
         prev_real_end = @min(@as(usize, rec.byte_offset) + @as(usize, rec.byte_len), source.len);
 
         if (raw_gap_start < gap_end) {
@@ -2490,6 +2938,9 @@ fn collectDr24TriviaAndTabTier1Fixes(
             prev_sig_kind_3 = prev_sig_kind_2;
             prev_sig_kind_2 = prev_sig_kind_1;
             prev_sig_kind_1 = rec.kind;
+            prev_sig_lex_3 = prev_sig_lex_2;
+            prev_sig_lex_2 = prev_sig_lex_1;
+            prev_sig_lex_1 = symbol_resolver.extractTokenSlice(source, tok_buf, cur_tok);
         }
     }
 }
@@ -2936,7 +3387,238 @@ fn collectDr24Tier1StringLiteralFix(
     }
 }
 
-/// Tokenizes `source` (rebased at `base_offset`) and emits Tier 1 `UR-21-00`, `UR-22-00`, `UR-23-00`, `UR-23-02`, & `UR-24-00`–`02` fixes.
+/// Returns `true` if `kind` can name a lowercase module path segment inside `use` or legacy `mod` headers.
+fn isLowercaseModuleSegmentToken(kind: TokenKind) bool {
+    return switch (kind) {
+        .ident, .prim_type => true,
+        else => kind.isKeyword() and kind != .kw_self_type and kind != .kw_as,
+    };
+}
+
+/// Scans a single CoreX docstring code-fence line and rewrites legacy `) -> T` / `| -> T` / `) -> unit` return clauses (`UR-29-02`).
+fn collectCorexDocFenceLineArrowFixes(
+    source: []const u8,
+    base_offset: u32,
+    line_start: usize,
+    line_end: usize,
+    collector: *FixCollector,
+) !void {
+    const line_slice = source[line_start..line_end];
+    const has_fn_decl_kw = std.mem.indexOf(u8, line_slice, "fn ") != null;
+    var cursor: usize = line_start;
+    while (cursor < line_end) {
+        const ch_byte = source[cursor];
+        if (ch_byte == '/' and cursor + 1 < line_end and source[cursor + 1] == '/') break;
+        if (ch_byte == '"' or ch_byte == '\'') {
+            const quote_ch = ch_byte;
+            cursor += 1;
+            while (cursor < line_end) {
+                if (source[cursor] == '\\' and cursor + 1 < line_end) {
+                    cursor += 2;
+                    continue;
+                }
+                if (source[cursor] == quote_ch) {
+                    cursor += 1;
+                    break;
+                }
+                cursor += 1;
+            }
+            continue;
+        }
+        if (ch_byte == ')' or ch_byte == '|') {
+            var probe = cursor + 1;
+            while (probe < line_end and (source[probe] == ' ' or source[probe] == '\t')) : (probe += 1) {}
+            if (probe + 1 < line_end and source[probe] == '-' and source[probe + 1] == '>') {
+                var after_arrow = probe + 2;
+                while (after_arrow < line_end and (source[after_arrow] == ' ' or source[after_arrow] == '\t')) : (after_arrow += 1) {}
+                if (after_arrow < line_end) {
+                    const tail = source[after_arrow..line_end];
+                    const is_omissible_fn_unit = ch_byte == ')' and has_fn_decl_kw and
+                        std.mem.startsWith(u8, tail, "unit") and
+                        (tail.len == 4 or (!isIdentContinueByte(tail[4]) and tail[4] != '!' and tail[4] != '?')) and
+                        !(cursor >= line_start + 3 and std.mem.eql(u8, source[cursor - 3 .. cursor + 1], "fn()"));
+                    if (is_omissible_fn_unit) {
+                        const del_end = after_arrow + 4;
+                        try collector.appendSingleEdit(
+                            .syntax_canonicalization,
+                            base_offset +| @as(u32, @intCast(cursor + 1)),
+                            base_offset +| @as(u32, @intCast(del_end)),
+                            "",
+                            "UR-29-02: omit redundant `-> unit` inside CoreX docstring code fence",
+                        );
+                        cursor = del_end;
+                        continue;
+                    }
+                    try collector.appendSingleEdit(
+                        .syntax_canonicalization,
+                        base_offset +| @as(u32, @intCast(cursor + 1)),
+                        base_offset +| @as(u32, @intCast(after_arrow)),
+                        ": ",
+                        "UR-29-02: rewrite legacy `->` return type in CoreX docstring code fence to `:`",
+                    );
+                    cursor = after_arrow;
+                    continue;
+                }
+            }
+        }
+        cursor += 1;
+    }
+}
+
+/// Collects Tier 1 `UR-29-02` fixes rewriting `/| ->` return docstring sigils to `/| =>` and upgrading fenced CoreX snippets.
+fn collectReturnDocstringFatArrowTier1Fixes(
+    source: []const u8,
+    base_offset: u32,
+    tok_buf: *const TokenBuffer,
+    collector: *FixCollector,
+) !void {
+    const tok_count = tok_buf.countTokens();
+    if (tok_count == 0) return;
+
+    var prev_real_end: usize = 0;
+    var tok_idx: usize = 0;
+    while (tok_idx < tok_count) : (tok_idx += 1) {
+        const rec = tok_buf.getToken(TokenIndex.fromInt(@intCast(tok_idx)));
+        if (rec.flags.is_synthesized) continue;
+        const gap_end: usize = @min(@as(usize, rec.byte_offset), source.len);
+        var line_cursor: usize = prev_real_end;
+        prev_real_end = @min(@as(usize, rec.byte_offset) + @as(usize, rec.byte_len), source.len);
+        if (line_cursor >= gap_end) continue;
+
+        if (line_cursor == 0 and base_offset == 0) {
+            if (gap_end >= 3 and source[0] == 0xEF and source[1] == 0xBB and source[2] == 0xBF) line_cursor = 3;
+            if (line_cursor + 1 < gap_end and source[line_cursor] == '#' and source[line_cursor + 1] == '!') {
+                while (line_cursor < gap_end and source[line_cursor] != '\n') : (line_cursor += 1) {}
+                if (line_cursor < gap_end and source[line_cursor] == '\n') line_cursor += 1;
+            }
+        }
+
+        var in_doc_fence = false;
+        var is_corex_fence = false;
+        while (line_cursor < gap_end) {
+            var line_end = line_cursor;
+            while (line_end < gap_end and source[line_end] != '\n') : (line_end += 1) {}
+            const line_end_no_cr = if (line_end > line_cursor and source[line_end - 1] == '\r')
+                line_end - 1
+            else
+                line_end;
+
+            var prefix_pos = line_cursor;
+            while (prefix_pos < line_end_no_cr and (source[prefix_pos] == ' ' or source[prefix_pos] == '\t')) : (prefix_pos += 1) {}
+            const rem_line = source[prefix_pos..line_end_no_cr];
+            const doc_prefix_len: usize = if (std.mem.startsWith(u8, rem_line, "/|") or std.mem.startsWith(u8, rem_line, "/#"))
+                2
+            else if ((std.mem.startsWith(u8, rem_line, "///") and
+                !std.mem.startsWith(u8, rem_line, "////") and
+                !std.mem.startsWith(u8, rem_line, "///|") and
+                !std.mem.startsWith(u8, rem_line, "///#")) or
+                std.mem.startsWith(u8, rem_line, "//!"))
+                3
+            else
+                0;
+
+            if (doc_prefix_len == 0) {
+                in_doc_fence = false;
+                is_corex_fence = false;
+                line_cursor = if (line_end < gap_end) line_end + 1 else gap_end;
+                continue;
+            }
+
+            var content_start = prefix_pos + doc_prefix_len;
+            while (content_start < line_end_no_cr and
+                (source[content_start] == ' ' or source[content_start] == '\t')) : (content_start += 1)
+            {}
+            const content = source[content_start..line_end_no_cr];
+
+            if (std.mem.startsWith(u8, content, "```") or std.mem.startsWith(u8, content, "~~~")) {
+                if (!in_doc_fence) {
+                    var lang_slice = std.mem.trim(u8, content[3..], " \t`~");
+                    if (std.mem.indexOfAny(u8, lang_slice, ", \t")) |sep_pos| {
+                        lang_slice = lang_slice[0..sep_pos];
+                    }
+                    in_doc_fence = true;
+                    is_corex_fence = lang_slice.len == 0 or COREX_DOC_FENCE_LANG_SET.has(lang_slice);
+                } else {
+                    in_doc_fence = false;
+                    is_corex_fence = false;
+                }
+            } else if (!in_doc_fence) {
+                if (std.mem.startsWith(u8, content, "->") and
+                    (content.len == 2 or isAsciiWhitespace(content[2])))
+                {
+                    try collector.appendSingleEdit(
+                        .syntax_canonicalization,
+                        base_offset +| @as(u32, @intCast(content_start)),
+                        base_offset +| @as(u32, @intCast(content_start + 2)),
+                        "=>",
+                        "UR-29-02: rewrite `/| ->` return docstring sigil to `/| =>`",
+                    );
+                }
+            } else if (is_corex_fence) {
+                try collectCorexDocFenceLineArrowFixes(source, base_offset, content_start, line_end_no_cr, collector);
+            }
+
+            line_cursor = if (line_end < gap_end) line_end + 1 else gap_end;
+        }
+    }
+}
+
+/// Decides whether `::` at token `sep_tok_idx` inside a `use …;` header separates `/` module segments (`true`) or `.` symbols (`false`).
+fn shouldRewriteUseColonColonAsSlash(
+    source: []const u8,
+    tok_buf: *const TokenBuffer,
+    use_kw_idx: usize,
+    sep_tok_idx: usize,
+    has_local_std: bool,
+) bool {
+    const tok_count = tok_buf.countTokens();
+    if (sep_tok_idx + 1 >= tok_count) return false;
+    const next_tok = TokenIndex.fromInt(@intCast(sep_tok_idx + 1));
+    const next_rec = tok_buf.getToken(next_tok);
+    if (!isLowercaseModuleSegmentToken(next_rec.kind)) return false;
+
+    // Build `/` candidate module prefix from `use_kw_idx + 1` through `sep_tok_idx + 1`:
+    var path_buf: [256]u8 = undefined;
+    var path_len: usize = 0;
+    var seg_count: usize = 0;
+    var scan_i: usize = use_kw_idx + 1;
+    while (scan_i <= sep_tok_idx + 1) : (scan_i += 1) {
+        const scan_tok = TokenIndex.fromInt(@intCast(scan_i));
+        const scan_rec = tok_buf.getToken(scan_tok);
+        if (scan_rec.flags.is_synthesized) continue;
+        if (scan_rec.kind == .dot or scan_rec.kind == .slash) continue;
+        var seg_lex = symbol_resolver.extractTokenSlice(source, tok_buf, scan_tok);
+        if (seg_count == 0 and !has_local_std and std.mem.eql(u8, seg_lex, "std")) {
+            seg_lex = "cx";
+        }
+        if (seg_count > 0) {
+            if (path_len + 1 >= path_buf.len) return false;
+            path_buf[path_len] = '/';
+            path_len += 1;
+        }
+        if (path_len + seg_lex.len > path_buf.len) return false;
+        @memcpy(path_buf[path_len .. path_len + seg_lex.len], seg_lex);
+        path_len += seg_lex.len;
+        seg_count += 1;
+    }
+
+    const candidate_mod_path = path_buf[0..path_len];
+    if (STD_CORE_MODULE_PATH_SET.has(candidate_mod_path)) return true;
+    if (std.mem.startsWith(u8, candidate_mod_path, "cx/") or std.mem.startsWith(u8, candidate_mod_path, "core/")) {
+        // Under `cx/…` or `core/…`, any path not in `STD_CORE_MODULE_PATH_SET` is a symbol (`use cx/fs.open;`):
+        return false;
+    }
+
+    // For non-stdlib packages, lowercase segment followed by another `::`/`.` or 2-segment `use pkg::sub;` is a module path:
+    if (sep_tok_idx + 2 < tok_count) {
+        const after_next = tok_buf.getToken(TokenIndex.fromInt(@intCast(sep_tok_idx + 2))).kind;
+        if (after_next == .dot or after_next == .slash) return true;
+        if ((after_next == .semi or after_next == .kw_as) and seg_count == 2) return true;
+    }
+    return false;
+}
+
+/// Collects Tier 1 pre-CST lexical rewrites across `source` with `base_offset` (`UR-21-00`–`UR-31-02`).
 fn collectTier1FixesOnSlice(
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -2956,8 +3638,10 @@ fn collectTier1FixesOnSlice(
     const is_ur24_00 = isRuleEnabled(options.rule_mask, .ur_24_00_doc_prefixes_block_comments_and_tabs);
     const is_ur24_01 = isRuleEnabled(options.rule_mask, .ur_24_01_f_strings_and_multiline_dedent);
     const is_ur24_02 = isRuleEnabled(options.rule_mask, .ur_24_02_plain_string_brace_unescape);
+    const is_ur29_02 = isRuleEnabled(options.rule_mask, .ur_29_02_return_docstring_fat_arrow);
+    const is_ur31_02 = isRuleEnabled(options.rule_mask, .ur_31_02_hash_soa_to_at_soa);
     if (!is_ur21_00 and !is_ur22_00 and !is_ur23_00 and !is_ur23_02 and
-        !is_ur24_00 and !is_ur24_01 and !is_ur24_02)
+        !is_ur24_00 and !is_ur24_01 and !is_ur24_02 and !is_ur29_02 and !is_ur31_02)
     {
         return;
     }
@@ -2985,7 +3669,11 @@ fn collectTier1FixesOnSlice(
             collector,
         );
     }
+    if (is_ur29_02) {
+        try collectReturnDocstringFatArrowTier1Fixes(source, base_offset, &tok_buf, collector);
+    }
 
+    var active_use_kw_idx: ?usize = null;
     var i: usize = 0;
     while (i < tok_count) : (i += 1) {
         const tok_idx = TokenIndex.fromInt(@intCast(i));
@@ -2997,33 +3685,85 @@ fn collectTier1FixesOnSlice(
         const start_byte = base_offset +| local_start;
         const end_byte = base_offset +| local_end;
 
-        // [1] `UR-21-00`; `::` -> `.` and root `std` -> `cx`:
-        if (is_ur21_00) {
-            if (rec.kind == .dot and rec.byte_len == 2 and std.mem.eql(u8, lexeme, "::")) {
+        if (rec.kind == .kw_use) {
+            active_use_kw_idx = i;
+        } else if (rec.kind == .semi or rec.kind == .kw_as or rec.kind == .lbrace) {
+            active_use_kw_idx = null;
+        }
+
+        // [0] `UR-31-02`; `#soa` -> `@soa` (`E0257`):
+        if (is_ur31_02 and rec.kind == .invalid_token) {
+            if (std.mem.eql(u8, lexeme, "#soa")) {
                 try collector.appendSingleEdit(
                     .syntax_canonicalization,
                     start_byte,
                     end_byte,
-                    ".",
-                    "UR-21-00: replace retired `::` path separator with `.`",
+                    "@soa",
+                    "UR-31-02: rewrite retired `#soa` layout modifier to `@soa` (`E0257`)",
+                );
+                continue;
+            }
+            if (std.mem.eql(u8, lexeme, "#") and i + 1 < tok_count) {
+                const next_tok = TokenIndex.fromInt(@intCast(i + 1));
+                const next_rec = tok_buf.getToken(next_tok);
+                if (!next_rec.flags.is_synthesized and next_rec.kind == .ident and
+                    next_rec.byte_offset == rec.byte_offset + 1 and
+                    std.mem.eql(u8, symbol_resolver.extractTokenSlice(source, &tok_buf, next_tok), "soa"))
+                {
+                    const soa_end = base_offset +| (next_rec.byte_offset +| next_rec.byte_len);
+                    try collector.appendSingleEdit(
+                        .syntax_canonicalization,
+                        start_byte,
+                        soa_end,
+                        "@soa",
+                        "UR-31-02: rewrite retired `#soa` layout modifier to `@soa` (`E0257`)",
+                    );
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        // [1] `UR-21-00`; `::` -> `/` (in `use` module paths) or `.` (in symbol/expr paths), and root `std` -> `cx`:
+        if (is_ur21_00) {
+            if (rec.kind == .dot and rec.byte_len == 2 and std.mem.eql(u8, lexeme, "::")) {
+                const use_slash = if (active_use_kw_idx) |use_idx|
+                    shouldRewriteUseColonColonAsSlash(source, &tok_buf, use_idx, i, has_local_std)
+                else
+                    false;
+                try collector.appendSingleEdit(
+                    .syntax_canonicalization,
+                    start_byte,
+                    end_byte,
+                    if (use_slash) "/" else ".",
+                    if (use_slash)
+                        "UR-21-00: replace retired `::` module separator in `use` with `/`"
+                    else
+                        "UR-21-00: replace retired `::` path separator with `.`",
                 );
                 continue;
             }
             if (!has_local_std and rec.kind == .ident and std.mem.eql(u8, lexeme, "std")) {
-                const prev_kind: ?TokenKind = if (i > 0)
-                    tok_buf.getToken(TokenIndex.fromInt(@intCast(i - 1))).kind
+                const prev_tok_opt: ?TokenIndex = if (i > 0)
+                    TokenIndex.fromInt(@intCast(i - 1))
                 else
                     null;
+                const prev_kind: ?TokenKind = if (prev_tok_opt) |pt| tok_buf.getToken(pt).kind else null;
                 const next_kind: ?TokenKind = if (i + 1 < tok_count)
                     tok_buf.getToken(TokenIndex.fromInt(@intCast(i + 1))).kind
                 else
                     null;
-                const is_blocked_prefix = if (prev_kind) |pk| switch (pk) {
+                const is_prev_mod_ident = if (prev_tok_opt) |pt|
+                    tok_buf.getToken(pt).kind == .ident and
+                        std.mem.eql(u8, symbol_resolver.extractTokenSlice(source, &tok_buf, pt), "mod")
+                else
+                    false;
+                const is_blocked_prefix = is_prev_mod_ident or (if (prev_kind) |pk| switch (pk) {
                     .dot,
+                    .slash,
                     .kw_let,
                     .kw_var,
                     .kw_fn,
-                    .kw_mod,
                     .kw_struct,
                     .kw_enum,
                     .kw_union,
@@ -3035,10 +3775,10 @@ fn collectTier1FixesOnSlice(
                     .at,
                     => true,
                     else => false,
-                } else false;
+                } else false);
 
                 const is_root_std_path = !is_blocked_prefix and next_kind != .colon and
-                    (prev_kind == .kw_use or next_kind == .dot);
+                    (prev_kind == .kw_use or next_kind == .dot or next_kind == .slash);
                 if (is_root_std_path) {
                     try collector.appendSingleEdit(
                         .syntax_canonicalization,
@@ -3165,7 +3905,7 @@ fn collectTier1FixesOnSlice(
     }
 }
 
-/// Collects Sub-stage A Tier 1 pre-CST lexical rewrites (`UR-21-00`, `UR-22-00`, `UR-23-00`, `UR-23-02`, `UR-24-00`–`02`).
+/// Collects Sub-stage A Tier 1 pre-CST lexical rewrites (`UR-21-00`, `UR-22-00`, `UR-23-00`, `UR-23-02`, `UR-24-00`–`02`, `UR-29-02`, `UR-31-02`).
 fn collectSubstageATier1Fixes(
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -3180,8 +3920,10 @@ fn collectSubstageATier1Fixes(
     const is_ur24_00 = isRuleEnabled(options.rule_mask, .ur_24_00_doc_prefixes_block_comments_and_tabs);
     const is_ur24_01 = isRuleEnabled(options.rule_mask, .ur_24_01_f_strings_and_multiline_dedent);
     const is_ur24_02 = isRuleEnabled(options.rule_mask, .ur_24_02_plain_string_brace_unescape);
+    const is_ur29_02 = isRuleEnabled(options.rule_mask, .ur_29_02_return_docstring_fat_arrow);
+    const is_ur31_02 = isRuleEnabled(options.rule_mask, .ur_31_02_hash_soa_to_at_soa);
     if (!is_ur21_00 and !is_ur22_00 and !is_ur23_00 and !is_ur23_02 and
-        !is_ur24_00 and !is_ur24_01 and !is_ur24_02)
+        !is_ur24_00 and !is_ur24_01 and !is_ur24_02 and !is_ur29_02 and !is_ur31_02)
     {
         return;
     }
@@ -3340,6 +4082,42 @@ fn formatUpgradedPatternText(
     };
 }
 
+/// Returns `true` when `tok_i` starts a retired byte-adjacent `|>` token pair (`.pipe` + `.gt`).
+fn isLegacyPipeGtTokenAt(tok_buf: *const TokenBuffer, tok_i: u32, last_tok: u32) bool {
+    if (tok_i + 1 > last_tok or tok_i + 1 >= tok_buf.countTokens()) return false;
+    const pipe_rec = tok_buf.getToken(TokenIndex.fromInt(tok_i));
+    const gt_rec = tok_buf.getToken(TokenIndex.fromInt(tok_i + 1));
+    return !pipe_rec.flags.is_synthesized and !gt_rec.flags.is_synthesized and
+        pipe_rec.kind == .pipe and gt_rec.kind == .gt and
+        gt_rec.byte_offset == pipe_rec.byte_offset + 1;
+}
+
+/// Matches either canonical `:` or retired byte-adjacent `->` (`.minus` + `.gt`) at `tok_idx` (`DR-29`).
+fn matchReturnIntroducerTokens(
+    tok_buf: *const TokenBuffer,
+    tok_idx: TokenIndex,
+    limit_last_tok: TokenIndex,
+) ?struct { intro_end_tok: TokenIndex, is_legacy_arrow: bool } {
+    if (tok_idx.isNone() or tok_idx.asInt() >= tok_buf.countTokens()) return null;
+    const first_rec = tok_buf.getToken(tok_idx);
+    if (first_rec.flags.is_synthesized) return null;
+    if (first_rec.kind == .colon) {
+        return .{ .intro_end_tok = tok_idx, .is_legacy_arrow = false };
+    }
+    if (first_rec.kind == .minus and tok_idx.asInt() + 1 <= limit_last_tok.asInt() and
+        tok_idx.asInt() + 1 < tok_buf.countTokens())
+    {
+        const gt_tok = TokenIndex.fromInt(tok_idx.asInt() + 1);
+        const gt_rec = tok_buf.getToken(gt_tok);
+        if (!gt_rec.flags.is_synthesized and gt_rec.kind == .gt and
+            gt_rec.byte_offset == first_rec.byte_offset + 1)
+        {
+            return .{ .intro_end_tok = gt_tok, .is_legacy_arrow = true };
+        }
+    }
+    return null;
+}
+
 /// Checks whether `[first_tok .. last_tok]` contains a top-level low-precedence operator requiring `(…)` before `is`.
 fn isScrutineeNeedingParensForIs(tok_buf: *const TokenBuffer, first_tok: TokenIndex, last_tok: TokenIndex) bool {
     if (tok_buf.getToken(last_tok).kind == .rbrace) return true;
@@ -3352,6 +4130,7 @@ fn isScrutineeNeedingParensForIs(tok_buf: *const TokenBuffer, first_tok: TokenIn
             .rparen, .rbracket, .rbrace => depth -|= 1,
             else => {
                 if (depth == 0) {
+                    if (isLegacyPipeGtTokenAt(tok_buf, tok_i, last_tok.asInt())) return true;
                     switch (kind) {
                         .kw_is,
                         .eqeq,
@@ -3365,7 +4144,6 @@ fn isScrutineeNeedingParensForIs(tok_buf: *const TokenBuffer, first_tok: TokenIn
                         .pipepipe,
                         .dotdot,
                         .dotdoteq,
-                        .pipe_gt,
                         .kw_orelse,
                         .kw_catch,
                         .kw_as,
@@ -3392,10 +4170,10 @@ fn isOrelseOperandNeedingParens(tok_buf: *const TokenBuffer, first_tok: TokenInd
             .rparen, .rbracket, .rbrace => depth -|= 1,
             else => {
                 if (depth == 0) {
+                    if (isLegacyPipeGtTokenAt(tok_buf, tok_i, last_tok.asInt())) return true;
                     switch (kind) {
                         .kw_orelse,
                         .kw_catch,
-                        .pipe_gt,
                         .kw_or,
                         .pipepipe,
                         .kw_and,
@@ -3559,6 +4337,362 @@ fn collectIfWhileLetFixes(
     }
 }
 
+/// Matched token and byte bounds of a retired `let/var $pat = $expr else { $div };` statement (`UR-21-03` & `UR-32-03`).
+const LetElseClauseView = struct {
+    /// First non-synthesized token of the `let`/`var` declaration (after any outer `@attribute`s).
+    intro_tok: TokenIndex,
+    /// Full byte start of the statement (including leading `@attribute`s on `.local_decl_stmt`).
+    stmt_start_byte: u32,
+    /// Full byte end of the statement (including the trailing `;` after `{ $div }`).
+    stmt_end_byte: u32,
+    /// Top-level `=` token separating `$pat` from `$expr`.
+    eq_tok: TokenIndex,
+    /// Unmatched top-level `else` keyword token introducing `{ $div }`.
+    else_tok: TokenIndex,
+    /// Opening `{` token of `{ $div }`.
+    lbrace_tok: TokenIndex,
+    /// Closing `}` token of `{ $div }`.
+    rbrace_tok: TokenIndex,
+};
+
+/// Locates a retired `let/var $pat = $expr else { $div };` guard on `.local_decl_stmt` `stmt_cst` (`null` for normal `let`).
+fn findLocalDeclLetElseClause(
+    cst_arena: *const LosslessCstArena,
+    tok_buf: *const TokenBuffer,
+    stmt_cst: CstNodeIndex,
+) ?LetElseClauseView {
+    const stmt_span = extractCstTokenSpan(cst_arena, tok_buf, stmt_cst) orelse return null;
+    const tok_count = tok_buf.countTokens();
+    const cst_count = cst_arena.countNodes();
+    const stmt_rec = cst_arena.getNode(stmt_cst);
+    const stmt_end_node = @min(@as(usize, stmt_cst.asInt()) + @max(@as(usize, stmt_rec.subtree_size), 1), cst_count);
+
+    // Skip leading `@attribute`s on `stmt_cst` to find `let` / `var`:
+    var intro_i: u32 = stmt_span.first_tok.asInt();
+    var sub_cur: usize = stmt_cst.asInt() + 1;
+    while (sub_cur < stmt_end_node) {
+        const sub_id = CstNodeIndex.fromInt(@intCast(sub_cur));
+        const sub_rec = cst_arena.getNode(sub_id);
+        if (sub_rec.kind == .attribute) {
+            if (extractCstTokenSpan(cst_arena, tok_buf, sub_id)) |attr_sp| {
+                intro_i = @max(intro_i, attr_sp.last_tok.asInt() + 1);
+            }
+            sub_cur += @max(@as(usize, sub_rec.subtree_size), 1);
+            continue;
+        }
+        break;
+    }
+    while (intro_i <= stmt_span.last_tok.asInt() and tok_buf.getToken(TokenIndex.fromInt(intro_i)).flags.is_synthesized) {
+        intro_i += 1;
+    }
+    if (intro_i >= tok_count) return null;
+    const intro_kind = tok_buf.getToken(TokenIndex.fromInt(intro_i)).kind;
+    if (intro_kind != .kw_let and intro_kind != .kw_var) return null;
+
+    // Extend token scan limit across an immediately trailing `else { … } [;]` if parser closed `stmt_cst` before `else`:
+    var scan_limit_tok: u32 = stmt_span.last_tok.asInt();
+    var next_after_stmt: u32 = stmt_span.last_tok.asInt() + 1;
+    while (next_after_stmt < tok_count and tok_buf.getToken(TokenIndex.fromInt(next_after_stmt)).flags.is_synthesized) {
+        next_after_stmt += 1;
+    }
+    if (next_after_stmt + 2 < tok_count and
+        tok_buf.getToken(TokenIndex.fromInt(next_after_stmt)).kind == .kw_else)
+    {
+        var probe_brace = next_after_stmt + 1;
+        while (probe_brace < tok_count and tok_buf.getToken(TokenIndex.fromInt(probe_brace)).flags.is_synthesized) {
+            probe_brace += 1;
+        }
+        if (probe_brace < tok_count and tok_buf.getToken(TokenIndex.fromInt(probe_brace)).kind == .lbrace) {
+            var brace_depth: u32 = 1;
+            var walk_i = probe_brace + 1;
+            while (walk_i < tok_count and brace_depth > 0) : (walk_i += 1) {
+                const wk = tok_buf.getToken(TokenIndex.fromInt(walk_i)).kind;
+                if (wk == .lbrace) {
+                    brace_depth += 1;
+                } else if (wk == .rbrace) {
+                    brace_depth -= 1;
+                    if (brace_depth == 0) {
+                        scan_limit_tok = walk_i;
+                        if (walk_i + 1 < tok_count and
+                            tok_buf.getToken(TokenIndex.fromInt(walk_i + 1)).kind == .semi)
+                        {
+                            scan_limit_tok = walk_i + 1;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Locate top-level `=` and any unmatched top-level `else { … }`:
+    var eq_tok: TokenIndex = .none;
+    var else_tok: TokenIndex = .none;
+    var lbrace_tok: TokenIndex = .none;
+    var rbrace_tok: TokenIndex = .none;
+    var depth: u32 = 0;
+    var open_if_count: u32 = 0;
+    var prev_non_synth_kind: TokenKind = .eof;
+
+    var cur_i: u32 = intro_i + 1;
+    while (cur_i <= scan_limit_tok and cur_i < tok_count) : (cur_i += 1) {
+        const cur_tok = TokenIndex.fromInt(cur_i);
+        const cur_rec = tok_buf.getToken(cur_tok);
+        if (cur_rec.flags.is_synthesized) continue;
+
+        if (depth == 0) {
+            if (eq_tok.isNone()) {
+                if (cur_rec.kind == .colon) {
+                    // Reject outer `: Type` annotation before `=` on `let x: T = …`:
+                    // Note: `:=` sub-patterns are `.colon_eq`, NOT `.colon`!
+                    return null;
+                }
+                if (cur_rec.kind == .eq) {
+                    eq_tok = cur_tok;
+                    prev_non_synth_kind = cur_rec.kind;
+                    continue;
+                }
+            } else {
+                if (cur_rec.kind == .kw_if and prev_non_synth_kind != .kw_else) {
+                    open_if_count += 1;
+                } else if (cur_rec.kind == .kw_else) {
+                    // Check whether `else` is followed by `if` (`else if` keeps `open_if_count` unchanged):
+                    var look_i = cur_i + 1;
+                    while (look_i <= scan_limit_tok and look_i < tok_count and
+                        tok_buf.getToken(TokenIndex.fromInt(look_i)).flags.is_synthesized) : (look_i += 1)
+                    {}
+                    const next_kind: TokenKind = if (look_i <= scan_limit_tok and look_i < tok_count)
+                        tok_buf.getToken(TokenIndex.fromInt(look_i)).kind
+                    else
+                        .eof;
+
+                    if (open_if_count > 0) {
+                        if (next_kind != .kw_if) {
+                            open_if_count -= 1;
+                        }
+                    } else if (next_kind == .lbrace) {
+                        else_tok = cur_tok;
+                        lbrace_tok = TokenIndex.fromInt(look_i);
+                        var blk_depth: u32 = 1;
+                        var blk_i = look_i + 1;
+                        while (blk_i <= scan_limit_tok and blk_i < tok_count and blk_depth > 0) : (blk_i += 1) {
+                            const br = tok_buf.getToken(TokenIndex.fromInt(blk_i));
+                            if (br.flags.is_synthesized) continue;
+                            if (br.kind == .lbrace) {
+                                blk_depth += 1;
+                            } else if (br.kind == .rbrace) {
+                                blk_depth -= 1;
+                                if (blk_depth == 0) {
+                                    rbrace_tok = TokenIndex.fromInt(blk_i);
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        switch (cur_rec.kind) {
+            .lparen, .lbracket, .lbrace => depth += 1,
+            .rparen, .rbracket, .rbrace => depth -|= 1,
+            else => {},
+        }
+        prev_non_synth_kind = cur_rec.kind;
+    }
+
+    if (eq_tok.isNone() or else_tok.isNone() or lbrace_tok.isNone() or rbrace_tok.isNone()) return null;
+    if (eq_tok.asInt() + 1 >= else_tok.asInt()) return null;
+
+    var end_tok = rbrace_tok;
+    var post_i = rbrace_tok.asInt() + 1;
+    while (post_i <= scan_limit_tok and post_i < tok_count) : (post_i += 1) {
+        const pr = tok_buf.getToken(TokenIndex.fromInt(post_i));
+        if (pr.flags.is_synthesized) continue;
+        if (pr.kind == .semi) {
+            end_tok = TokenIndex.fromInt(post_i);
+        }
+        break;
+    }
+    const end_rec = tok_buf.getToken(end_tok);
+    return .{
+        .intro_tok = TokenIndex.fromInt(intro_i),
+        .stmt_start_byte = stmt_span.start_byte,
+        .stmt_end_byte = end_rec.byte_offset +| end_rec.byte_len,
+        .eq_tok = eq_tok,
+        .else_tok = else_tok,
+        .lbrace_tok = lbrace_tok,
+        .rbrace_tok = rbrace_tok,
+    };
+}
+
+/// Inspects `{ … }` (`[lbrace_tok .. rbrace_tok]`) of a `let … else` clause and classifies single-jump unwrapping.
+fn analyzeLetElseDivergingBlock(
+    source: []const u8,
+    tok_buf: *const TokenBuffer,
+    lbrace_tok: TokenIndex,
+    rbrace_tok: TokenIndex,
+) struct {
+    is_diverging: bool,
+    single_jump_slice: ?[]const u8,
+    block_slice: []const u8,
+} {
+    const lb_rec = tok_buf.getToken(lbrace_tok);
+    const rb_rec = tok_buf.getToken(rbrace_tok);
+    const blk_start = lb_rec.byte_offset;
+    const blk_end = rb_rec.byte_offset +| rb_rec.byte_len;
+    const blk_slice = source[blk_start..blk_end];
+    const has_comments = hasCommentsInByteRange(source, tok_buf, blk_start, blk_end);
+
+    var stmt_starts: [4]TokenIndex = @splat(.none);
+    var stmt_ends: [4]TokenIndex = @splat(.none);
+    var stmt_count: usize = 0;
+    var depth: u32 = 0;
+    var cur_start: TokenIndex = .none;
+
+    var ti: u32 = lbrace_tok.asInt() + 1;
+    while (ti < rbrace_tok.asInt()) : (ti += 1) {
+        const tok_id = TokenIndex.fromInt(ti);
+        const rec = tok_buf.getToken(tok_id);
+        if (rec.flags.is_synthesized) continue;
+        if (cur_start.isNone()) cur_start = tok_id;
+
+        switch (rec.kind) {
+            .lparen, .lbracket, .lbrace => depth += 1,
+            .rparen, .rbracket => depth -|= 1,
+            .rbrace => {
+                depth -|= 1;
+                if (depth == 0 and (ti + 1 >= rbrace_tok.asInt() or
+                    tok_buf.getToken(TokenIndex.fromInt(ti + 1)).kind != .kw_else))
+                {
+                    if (stmt_count < stmt_starts.len) {
+                        stmt_starts[stmt_count] = cur_start;
+                        stmt_ends[stmt_count] = tok_id;
+                    }
+                    stmt_count += 1;
+                    cur_start = .none;
+                }
+            },
+            .semi => {
+                if (depth == 0) {
+                    if (stmt_count < stmt_starts.len) {
+                        stmt_starts[stmt_count] = cur_start;
+                        stmt_ends[stmt_count] = tok_id;
+                    }
+                    stmt_count += 1;
+                    cur_start = .none;
+                }
+            },
+            else => {},
+        }
+    }
+    if (!cur_start.isNone()) {
+        if (stmt_count < stmt_starts.len) {
+            stmt_starts[stmt_count] = cur_start;
+            stmt_ends[stmt_count] = TokenIndex.fromInt(rbrace_tok.asInt() - 1);
+        }
+        stmt_count += 1;
+    }
+
+    if (stmt_count == 0) {
+        return .{ .is_diverging = false, .single_jump_slice = null, .block_slice = blk_slice };
+    }
+    const last_idx = @min(stmt_count - 1, stmt_starts.len - 1);
+    const last_first_kind = tok_buf.getToken(stmt_starts[last_idx]).kind;
+    const is_div = last_first_kind == .kw_return or last_first_kind == .kw_break or
+        last_first_kind == .kw_continue or last_first_kind == .kw_unreachable;
+
+    var single_jump: ?[]const u8 = null;
+    if (is_div and stmt_count == 1 and !has_comments) {
+        const s_first = stmt_starts[0];
+        var s_last = stmt_ends[0];
+        if (tok_buf.getToken(s_last).kind == .semi and s_last.asInt() > s_first.asInt()) {
+            s_last = TokenIndex.fromInt(s_last.asInt() - 1);
+            while (s_last.asInt() > s_first.asInt() and tok_buf.getToken(s_last).flags.is_synthesized) {
+                s_last = TokenIndex.fromInt(s_last.asInt() - 1);
+            }
+        }
+        const s_lo = tok_buf.getToken(s_first).byte_offset;
+        const s_last_rec = tok_buf.getToken(s_last);
+        const s_hi = s_last_rec.byte_offset +| s_last_rec.byte_len;
+        if (s_lo <= s_hi) {
+            single_jump = std.mem.trim(u8, source[s_lo..s_hi], " \t\r\n");
+        }
+    }
+    return .{
+        .is_diverging = is_div,
+        .single_jump_slice = single_jump,
+        .block_slice = blk_slice,
+    };
+}
+
+/// Matches `.Variant([mut|var] $id)` / `Prefix.Variant([mut|var] $id)` between `pat_first` and `eq_tok`.
+fn matchSinglePayloadVariantPattern(
+    source: []const u8,
+    tok_buf: *const TokenBuffer,
+    pat_first: TokenIndex,
+    eq_tok: TokenIndex,
+    target_variant: []const u8,
+    allowed_prefixes: std.StaticStringMap(void),
+    is_mutable_inout: *bool,
+) ?[]const u8 {
+    var hdr_i: u32 = pat_first.asInt();
+    var is_matched_head = false;
+    if (hdr_i < eq_tok.asInt() and tok_buf.getToken(TokenIndex.fromInt(hdr_i)).kind == .dot) {
+        hdr_i += 1;
+        if (hdr_i < eq_tok.asInt() and
+            std.mem.eql(u8, symbol_resolver.extractTokenSlice(source, tok_buf, TokenIndex.fromInt(hdr_i)), target_variant))
+        {
+            hdr_i += 1;
+            is_matched_head = true;
+        }
+    } else if (hdr_i < eq_tok.asInt()) {
+        var is_path_ok = true;
+        var has_seen_variant = false;
+        var has_only_allowed_prefix = true;
+        while (hdr_i < eq_tok.asInt()) {
+            const seg_tok = TokenIndex.fromInt(hdr_i);
+            const seg_lex = symbol_resolver.extractTokenSlice(source, tok_buf, seg_tok);
+            if (hdr_i + 1 < eq_tok.asInt() and tok_buf.getToken(TokenIndex.fromInt(hdr_i + 1)).kind == .dot) {
+                if (!allowed_prefixes.has(seg_lex)) {
+                    has_only_allowed_prefix = false;
+                    break;
+                }
+                hdr_i += 2;
+            } else {
+                if (std.mem.eql(u8, seg_lex, target_variant)) {
+                    has_seen_variant = true;
+                    hdr_i += 1;
+                } else {
+                    is_path_ok = false;
+                }
+                break;
+            }
+        }
+        is_matched_head = is_path_ok and has_seen_variant and has_only_allowed_prefix;
+    }
+    if (!is_matched_head) return null;
+
+    if (hdr_i >= eq_tok.asInt() or tok_buf.getToken(TokenIndex.fromInt(hdr_i)).kind != .lparen) return null;
+    hdr_i += 1;
+    if (hdr_i < eq_tok.asInt()) {
+        const mod_kind = tok_buf.getToken(TokenIndex.fromInt(hdr_i)).kind;
+        if (mod_kind == .kw_mut or mod_kind == .kw_var) {
+            is_mutable_inout.* = true;
+            hdr_i += 1;
+        }
+    }
+    if (hdr_i >= eq_tok.asInt() or tok_buf.getToken(TokenIndex.fromInt(hdr_i)).kind != .ident) return null;
+    const bind_ident = symbol_resolver.extractTokenSlice(source, tok_buf, TokenIndex.fromInt(hdr_i));
+    hdr_i += 1;
+    if (hdr_i >= eq_tok.asInt() or tok_buf.getToken(TokenIndex.fromInt(hdr_i)).kind != .rparen) return null;
+    hdr_i += 1;
+    while (hdr_i < eq_tok.asInt() and tok_buf.getToken(TokenIndex.fromInt(hdr_i)).flags.is_synthesized) : (hdr_i += 1) {}
+    if (hdr_i != eq_tok.asInt()) return null;
+    return bind_ident;
+}
+
 /// Collects `UR-21-03` (`let .Some($id) = $expr else { $div; };` -> `let/var $id = $expr orelse $div;`) rewrites.
 fn collectLetSomeElseToOrelseFixes(
     allocator: std.mem.Allocator,
@@ -3572,192 +4706,39 @@ fn collectLetSomeElseToOrelseFixes(
     var idx: usize = 0;
     while (idx < node_count) : (idx += 1) {
         const stmt_cst = CstNodeIndex.fromInt(@intCast(idx));
-        const stmt_rec = cst_arena.getNode(stmt_cst);
-        if (stmt_rec.kind != .local_decl_stmt) continue;
+        if (cst_arena.getNode(stmt_cst).kind != .local_decl_stmt) continue;
+        if (rewritten_stmt_nodes.contains(stmt_cst.asInt())) continue;
 
-        const stmt_end_node = @min(idx + @max(@as(usize, stmt_rec.subtree_size), 1), node_count);
-        var else_branch_cst: CstNodeIndex = .none;
-        var child_cursor = idx + 1;
-        while (child_cursor < stmt_end_node) {
-            const child_id = CstNodeIndex.fromInt(@intCast(child_cursor));
-            const child_rec = cst_arena.getNode(child_id);
-            if (child_rec.kind == .let_else_branch) {
-                else_branch_cst = child_id;
-                break;
-            }
-            child_cursor += @max(@as(usize, child_rec.subtree_size), 1);
-        }
-        if (else_branch_cst.isNone()) continue;
-
-        const stmt_span = extractCstTokenSpan(cst_arena, tok_buf, stmt_cst) orelse continue;
-        const else_span = extractCstTokenSpan(cst_arena, tok_buf, else_branch_cst) orelse continue;
-        if (else_span.first_tok.asInt() <= stmt_span.first_tok.asInt() + 3) continue;
-
-        // Locate top-level `=` between introducer and `else`:
-        var eq_tok: TokenIndex = .none;
-        var depth: u32 = 0;
-        var scan_i: u32 = stmt_span.first_tok.asInt();
-        while (scan_i < else_span.first_tok.asInt()) : (scan_i += 1) {
-            const tok_k = tok_buf.getToken(TokenIndex.fromInt(scan_i)).kind;
-            switch (tok_k) {
-                .lparen, .lbracket, .lbrace => depth += 1,
-                .rparen, .rbracket, .rbrace => depth -|= 1,
-                .colon => {
-                    // Reject outer `: Type` annotation on destructuring `let .Some(x): Option[T] = …`:
-                    if (depth == 0) {
-                        eq_tok = .none;
-                        break;
-                    }
-                },
-                .eq => {
-                    if (depth == 0) {
-                        eq_tok = TokenIndex.fromInt(scan_i);
-                        break;
-                    }
-                },
-                else => {},
-            }
-        }
-        if (eq_tok.isNone() or eq_tok.asInt() + 1 >= else_span.first_tok.asInt()) continue;
-
-        // Match introducer (`let` / `var` + optional `mut`) and `.Some([mut|var] $id)` / `Option.Some($id)`:
-        var hdr_i: u32 = stmt_span.first_tok.asInt();
-        const intro_kind = tok_buf.getToken(TokenIndex.fromInt(hdr_i)).kind;
-        if (intro_kind != .kw_let and intro_kind != .kw_var) continue;
-        var is_mutable = intro_kind == .kw_var;
-        hdr_i += 1;
-        if (hdr_i < eq_tok.asInt() and tok_buf.getToken(TokenIndex.fromInt(hdr_i)).kind == .kw_mut) {
+        const clause = findLocalDeclLetElseClause(cst_arena, tok_buf, stmt_cst) orelse continue;
+        var is_mutable = tok_buf.getToken(clause.intro_tok).kind == .kw_var;
+        var pat_i: u32 = clause.intro_tok.asInt() + 1;
+        if (pat_i < clause.eq_tok.asInt() and tok_buf.getToken(TokenIndex.fromInt(pat_i)).kind == .kw_mut) {
             is_mutable = true;
-            hdr_i += 1;
+            pat_i += 1;
         }
+        const bind_ident = matchSinglePayloadVariantPattern(
+            source,
+            tok_buf,
+            TokenIndex.fromInt(pat_i),
+            clause.eq_tok,
+            "Some",
+            OPTION_PREFIX_SEGMENT_SET,
+            &is_mutable,
+        ) orelse continue;
 
-        // Match `.Some(…)`, `Some(…)`, or `[cx.option.]Option.Some(…)`:
-        var is_matched_some = false;
-        if (hdr_i < eq_tok.asInt() and tok_buf.getToken(TokenIndex.fromInt(hdr_i)).kind == .dot) {
-            hdr_i += 1;
-            if (hdr_i < eq_tok.asInt() and
-                std.mem.eql(u8, symbol_resolver.extractTokenSlice(source, tok_buf, TokenIndex.fromInt(hdr_i)), "Some"))
-            {
-                hdr_i += 1;
-                is_matched_some = true;
-            }
-        } else if (hdr_i < eq_tok.asInt()) {
-            // Walk optional `cx.option.Option.` or `Option.` prefix ending in `Some`:
-            var is_path_ok = true;
-            var has_seen_some = false;
-            var has_only_option_prefix = true;
-            while (hdr_i < eq_tok.asInt()) {
-                const seg_tok = TokenIndex.fromInt(hdr_i);
-                const seg_lex = symbol_resolver.extractTokenSlice(source, tok_buf, seg_tok);
-                if (hdr_i + 1 < eq_tok.asInt() and tok_buf.getToken(TokenIndex.fromInt(hdr_i + 1)).kind == .dot) {
-                    if (!OPTION_PREFIX_SEGMENT_SET.has(seg_lex)) {
-                        has_only_option_prefix = false;
-                        break;
-                    }
-                    hdr_i += 2;
-                } else {
-                    if (std.mem.eql(u8, seg_lex, "Some")) {
-                        has_seen_some = true;
-                        hdr_i += 1;
-                    } else {
-                        is_path_ok = false;
-                    }
-                    break;
-                }
-            }
-            is_matched_some = is_path_ok and has_seen_some and has_only_option_prefix;
-        }
-        if (!is_matched_some) continue;
+        const blk_info = analyzeLetElseDivergingBlock(source, tok_buf, clause.lbrace_tok, clause.rbrace_tok);
+        if (!blk_info.is_diverging) continue;
 
-        // Expect `(` `[mut | var]` `<ident>` `)` reaching `eq_tok`:
-        if (hdr_i >= eq_tok.asInt() or tok_buf.getToken(TokenIndex.fromInt(hdr_i)).kind != .lparen) continue;
-        hdr_i += 1;
-        if (hdr_i < eq_tok.asInt()) {
-            const mod_kind = tok_buf.getToken(TokenIndex.fromInt(hdr_i)).kind;
-            if (mod_kind == .kw_mut or mod_kind == .kw_var) {
-                is_mutable = true;
-                hdr_i += 1;
-            }
-        }
-        if (hdr_i >= eq_tok.asInt() or tok_buf.getToken(TokenIndex.fromInt(hdr_i)).kind != .ident) continue;
-        const bind_ident = symbol_resolver.extractTokenSlice(source, tok_buf, TokenIndex.fromInt(hdr_i));
-        hdr_i += 1;
-        if (hdr_i >= eq_tok.asInt() or tok_buf.getToken(TokenIndex.fromInt(hdr_i)).kind != .rparen) continue;
-        hdr_i += 1;
-        if (hdr_i != eq_tok.asInt()) continue;
-
-        // Inspect `.block` inside `.let_else_branch`:
-        const else_rec = cst_arena.getNode(else_branch_cst);
-        const else_end_node = @min(
-            @as(usize, else_branch_cst.asInt()) + @max(@as(usize, else_rec.subtree_size), 1),
-            node_count,
-        );
-        var block_cst: CstNodeIndex = .none;
-        var else_cur: usize = else_branch_cst.asInt() + 1;
-        while (else_cur < else_end_node) {
-            const sub_id = CstNodeIndex.fromInt(@intCast(else_cur));
-            const sub_rec = cst_arena.getNode(sub_id);
-            if (sub_rec.kind == .block) {
-                block_cst = sub_id;
-                break;
-            }
-            else_cur += @max(@as(usize, sub_rec.subtree_size), 1);
-        }
-        if (block_cst.isNone()) continue;
-        const block_span = extractCstTokenSpan(cst_arena, tok_buf, block_cst) orelse continue;
-
-        // Enumerate direct statement children of `block_cst`:
-        const block_rec = cst_arena.getNode(block_cst);
-        const block_end_node = @min(
-            @as(usize, block_cst.asInt()) + @max(@as(usize, block_rec.subtree_size), 1),
-            node_count,
-        );
-        var stmt_count: usize = 0;
-        var single_stmt_cst: CstNodeIndex = .none;
-        var last_stmt_cst: CstNodeIndex = .none;
-        var blk_cur: usize = block_cst.asInt() + 1;
-        while (blk_cur < block_end_node) {
-            const item_id = CstNodeIndex.fromInt(@intCast(blk_cur));
-            const item_rec = cst_arena.getNode(item_id);
-            const is_brace_leaf = item_rec.subtree_size <= 1 and !item_rec.token.isNone() and
-                (tok_buf.getToken(item_rec.token).kind == .lbrace or tok_buf.getToken(item_rec.token).kind == .rbrace);
-            if (!is_brace_leaf and item_rec.kind != .block_start) {
-                stmt_count += 1;
-                if (stmt_count == 1) single_stmt_cst = item_id;
-                last_stmt_cst = item_id;
-            }
-            blk_cur += @max(@as(usize, item_rec.subtree_size), 1);
-        }
-        if (stmt_count == 0 or last_stmt_cst.isNone()) continue;
-
-        const is_last_diverging = blk_div: {
-            const last_sp = extractCstTokenSpan(cst_arena, tok_buf, last_stmt_cst) orelse break :blk_div false;
-            const first_k = tok_buf.getToken(last_sp.first_tok).kind;
-            break :blk_div first_k == .kw_return or first_k == .kw_break or
-                first_k == .kw_continue or first_k == .kw_unreachable;
-        };
-        if (!is_last_diverging) continue;
-
-        const expr_first = TokenIndex.fromInt(eq_tok.asInt() + 1);
-        const expr_last = TokenIndex.fromInt(else_span.first_tok.asInt() - 1);
+        const expr_first = TokenIndex.fromInt(clause.eq_tok.asInt() + 1);
+        const expr_last = TokenIndex.fromInt(clause.else_tok.asInt() - 1);
         const expr_start_b = tok_buf.getToken(expr_first).byte_offset;
         const expr_last_rec = tok_buf.getToken(expr_last);
         const expr_end_b = expr_last_rec.byte_offset +| expr_last_rec.byte_len;
+        if (hasCommentsInByteRange(source, tok_buf, clause.stmt_start_byte, expr_start_b)) continue;
+
         const expr_raw = std.mem.trim(u8, source[expr_start_b..expr_end_b], " \t\r\n");
         const is_expr_parens = isOrelseOperandNeedingParens(tok_buf, expr_first, expr_last);
-
-        const has_block_comments = hasCommentsInByteRange(source, tok_buf, block_span.start_byte, block_span.end_byte);
-        if (hasCommentsInByteRange(source, tok_buf, stmt_span.start_byte, expr_start_b)) continue;
-
-        const rhs_orelse_text: []const u8 = if (stmt_count == 1 and !has_block_comments) blk_unwrap: {
-            const div_sp = extractCstTokenSpan(cst_arena, tok_buf, single_stmt_cst).?;
-            var div_end_b = div_sp.end_byte;
-            if (tok_buf.getToken(div_sp.last_tok).kind == .semi and div_sp.last_tok.asInt() > div_sp.first_tok.asInt()) {
-                const prev_rec = tok_buf.getToken(TokenIndex.fromInt(div_sp.last_tok.asInt() - 1));
-                div_end_b = prev_rec.byte_offset +| prev_rec.byte_len;
-            }
-            break :blk_unwrap std.mem.trim(u8, source[div_sp.start_byte..div_end_b], " \t\r\n");
-        } else source[block_span.start_byte..block_span.end_byte];
+        const rhs_orelse_text = blk_info.single_jump_slice orelse blk_info.block_slice;
 
         const repl = try std.fmt.allocPrint(
             allocator,
@@ -3776,11 +4757,327 @@ fn collectLetSomeElseToOrelseFixes(
         try rewritten_stmt_nodes.put(allocator, stmt_cst.asInt(), {});
         try collector.appendSingleEdit(
             .lint_idiom,
-            stmt_span.start_byte,
-            stmt_span.end_byte,
+            clause.stmt_start_byte,
+            clause.stmt_end_byte,
             repl,
             "UR-21-03: condense `let .Some($id) = $expr else` guard to `orelse`",
         );
+    }
+}
+
+/// Extracts bound variable names from pattern tokens `[pat_first .. pat_last]` and builds an `is`-safe pattern string (`UR-32-03`).
+fn extractPatternBindingsForIsGuardAlloc(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    tok_buf: *const TokenBuffer,
+    pat_first: TokenIndex,
+    pat_last: TokenIndex,
+) !struct {
+    bindings: std.ArrayListUnmanaged([]const u8),
+    has_mutable_binding: bool,
+    clean_pat_text: []u8,
+    needs_outer_parens: bool,
+} {
+    var bindings: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer bindings.deinit(allocator);
+    var pat_builder: std.ArrayList(u8) = .empty;
+    errdefer pat_builder.deinit(allocator);
+
+    const pat_start_b = tok_buf.getToken(pat_first).byte_offset;
+    const pat_last_rec = tok_buf.getToken(pat_last);
+    const pat_end_b = pat_last_rec.byte_offset +| pat_last_rec.byte_len;
+    var cursor_b: usize = pat_start_b;
+    var has_mut = false;
+    var has_top_pipe = false;
+    var depth: u32 = 0;
+
+    var ti: u32 = pat_first.asInt();
+    while (ti <= pat_last.asInt()) : (ti += 1) {
+        const cur_tok = TokenIndex.fromInt(ti);
+        const rec = tok_buf.getToken(cur_tok);
+        if (rec.flags.is_synthesized or rec.byte_len == 0) continue;
+
+        switch (rec.kind) {
+            .lparen, .lbracket, .lbrace => depth += 1,
+            .rparen, .rbracket, .rbrace => depth -|= 1,
+            .pipe => if (depth == 0) {
+                has_top_pipe = true;
+            },
+            else => {},
+        }
+
+        const prev_kind: ?TokenKind = if (ti > pat_first.asInt())
+            tok_buf.getToken(TokenIndex.fromInt(ti - 1)).kind
+        else
+            null;
+        const next_kind: ?TokenKind = if (ti < pat_last.asInt())
+            tok_buf.getToken(TokenIndex.fromInt(ti + 1)).kind
+        else
+            null;
+        const lex = symbol_resolver.extractTokenSlice(source, tok_buf, cur_tok);
+
+        // Strip `var`/`mut` binding modifiers inside `is Pattern` (`let/var` on outer declaration owns mutability):
+        if ((rec.kind == .kw_var or rec.kind == .kw_mut) and prev_kind != .amp and prev_kind != .star) {
+            has_mut = true;
+            if (rec.byte_offset > cursor_b) {
+                try pat_builder.appendSlice(allocator, source[cursor_b..rec.byte_offset]);
+            }
+            var skip_ws: usize = @min(@as(usize, rec.byte_offset) + @as(usize, rec.byte_len), pat_end_b);
+            while (skip_ws < pat_end_b and (source[skip_ws] == ' ' or source[skip_ws] == '\t')) : (skip_ws += 1) {}
+            cursor_b = skip_ws;
+            continue;
+        }
+
+        if (rec.byte_offset > cursor_b) {
+            try pat_builder.appendSlice(allocator, source[cursor_b..rec.byte_offset]);
+        }
+
+        if (rec.kind == .type_ident and prev_kind != .dot) {
+            if (UNQUALIFIED_STD_VARIANT_MAP.get(lex)) |dot_var| {
+                if (next_kind != .dot and next_kind != .lbrace) {
+                    try pat_builder.appendSlice(allocator, dot_var);
+                    cursor_b = rec.byte_offset + rec.byte_len;
+                    continue;
+                }
+            }
+        }
+        if (rec.kind == .at) {
+            try pat_builder.appendSlice(allocator, ":=");
+            cursor_b = rec.byte_offset + rec.byte_len;
+            continue;
+        }
+
+        if (rec.kind == .ident and !std.mem.eql(u8, lex, "_") and
+            prev_kind != .dot and next_kind != .colon and next_kind != .dot and
+            next_kind != .lparen and next_kind != .lbrace)
+        {
+            var is_dup = false;
+            for (bindings.items) |existing_b| {
+                if (std.mem.eql(u8, existing_b, lex)) {
+                    is_dup = true;
+                    break;
+                }
+            }
+            if (!is_dup) try bindings.append(allocator, lex);
+        }
+
+        try pat_builder.appendSlice(allocator, lex);
+        cursor_b = rec.byte_offset + rec.byte_len;
+    }
+    if (cursor_b < pat_end_b) {
+        try pat_builder.appendSlice(allocator, source[cursor_b..pat_end_b]);
+    }
+
+    const needs_parens = pat_last_rec.kind == .rbrace or has_top_pipe;
+    return .{
+        .bindings = bindings,
+        .has_mutable_binding = has_mut,
+        .clean_pat_text = try pat_builder.toOwnedSlice(allocator),
+        .needs_outer_parens = needs_parens,
+    };
+}
+
+/// Collects `UR-32-03` fixes retiring all `let/var $pat = $expr else { $div };` guards (`E0263`).
+fn collectRetireLetElseGuardsFixes(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    tok_buf: *const TokenBuffer,
+    rewritten_stmt_nodes: *std.AutoHashMapUnmanaged(u32, void),
+    collector: *FixCollector,
+) !void {
+    const node_count = cst_arena.countNodes();
+    var idx: usize = 0;
+    while (idx < node_count) : (idx += 1) {
+        const stmt_cst = CstNodeIndex.fromInt(@intCast(idx));
+        if (cst_arena.getNode(stmt_cst).kind != .local_decl_stmt) continue;
+        if (rewritten_stmt_nodes.contains(stmt_cst.asInt())) continue;
+
+        const clause = findLocalDeclLetElseClause(cst_arena, tok_buf, stmt_cst) orelse continue;
+        var is_mutable = tok_buf.getToken(clause.intro_tok).kind == .kw_var;
+        var pat_i: u32 = clause.intro_tok.asInt() + 1;
+        if (pat_i < clause.eq_tok.asInt() and tok_buf.getToken(TokenIndex.fromInt(pat_i)).kind == .kw_mut) {
+            is_mutable = true;
+            pat_i += 1;
+        }
+        if (pat_i >= clause.eq_tok.asInt()) continue;
+
+        const expr_first = TokenIndex.fromInt(clause.eq_tok.asInt() + 1);
+        const expr_last = TokenIndex.fromInt(clause.else_tok.asInt() - 1);
+        const expr_start_b = tok_buf.getToken(expr_first).byte_offset;
+        const expr_last_rec = tok_buf.getToken(expr_last);
+        const expr_end_b = expr_last_rec.byte_offset +| expr_last_rec.byte_len;
+        if (hasCommentsInByteRange(source, tok_buf, clause.stmt_start_byte, expr_start_b)) continue;
+        const expr_raw = std.mem.trim(u8, source[expr_start_b..expr_end_b], " \t\r\n");
+
+        const blk_info = analyzeLetElseDivergingBlock(source, tok_buf, clause.lbrace_tok, clause.rbrace_tok);
+
+        // [1] `.Some(x)` -> `orelse`:
+        var some_mut = is_mutable;
+        if (matchSinglePayloadVariantPattern(
+            source,
+            tok_buf,
+            TokenIndex.fromInt(pat_i),
+            clause.eq_tok,
+            "Some",
+            OPTION_PREFIX_SEGMENT_SET,
+            &some_mut,
+        )) |some_ident| {
+            const is_expr_parens = isOrelseOperandNeedingParens(tok_buf, expr_first, expr_last);
+            const rhs_text = blk_info.single_jump_slice orelse blk_info.block_slice;
+            const repl = try std.fmt.allocPrint(
+                allocator,
+                "{s} {s} = {s}{s}{s} orelse {s};",
+                .{
+                    if (some_mut) "var" else "let",
+                    some_ident,
+                    if (is_expr_parens) "(" else "",
+                    expr_raw,
+                    if (is_expr_parens) ")" else "",
+                    rhs_text,
+                },
+            );
+            defer allocator.free(repl);
+            try rewritten_stmt_nodes.put(allocator, stmt_cst.asInt(), {});
+            try collector.appendSingleEdit(
+                .syntax_canonicalization,
+                clause.stmt_start_byte,
+                clause.stmt_end_byte,
+                repl,
+                "UR-32-03: rewrite retired `let .Some($x) = $e else` guard to `orelse` (`E0263`)",
+            );
+            continue;
+        }
+
+        // [2] `.Ok(x)` -> `catch`:
+        var ok_mut = is_mutable;
+        if (matchSinglePayloadVariantPattern(
+            source,
+            tok_buf,
+            TokenIndex.fromInt(pat_i),
+            clause.eq_tok,
+            "Ok",
+            RESULT_PREFIX_SEGMENT_SET,
+            &ok_mut,
+        )) |ok_ident| {
+            const is_expr_parens = isOrelseOperandNeedingParens(tok_buf, expr_first, expr_last);
+            const rhs_text = blk_info.single_jump_slice orelse blk_info.block_slice;
+            const repl = try std.fmt.allocPrint(
+                allocator,
+                "{s} {s} = {s}{s}{s} catch {s};",
+                .{
+                    if (ok_mut) "var" else "let",
+                    ok_ident,
+                    if (is_expr_parens) "(" else "",
+                    expr_raw,
+                    if (is_expr_parens) ")" else "",
+                    rhs_text,
+                },
+            );
+            defer allocator.free(repl);
+            try rewritten_stmt_nodes.put(allocator, stmt_cst.asInt(), {});
+            try collector.appendSingleEdit(
+                .syntax_canonicalization,
+                clause.stmt_start_byte,
+                clause.stmt_end_byte,
+                repl,
+                "UR-32-03: rewrite retired `let .Ok($x) = $e else` guard to `catch` (`E0263`)",
+            );
+            continue;
+        }
+
+        // [3] General refutable `let Pat = expr else { div };` (`0` bindings -> `if is not`, `>= 1` -> value `if is`):
+        const pat_first = TokenIndex.fromInt(pat_i);
+        const pat_last = TokenIndex.fromInt(clause.eq_tok.asInt() - 1);
+        var pat_info = try extractPatternBindingsForIsGuardAlloc(allocator, source, tok_buf, pat_first, pat_last);
+        defer {
+            pat_info.bindings.deinit(allocator);
+            allocator.free(pat_info.clean_pat_text);
+        }
+        const pat_trimmed = std.mem.trim(u8, pat_info.clean_pat_text, " \t\r\n");
+        const is_scrut_parens = isScrutineeNeedingParensForIs(tok_buf, expr_first, expr_last);
+
+        if (pat_info.bindings.items.len == 0) {
+            const repl = try std.fmt.allocPrint(
+                allocator,
+                "if {s}{s}{s} is not {s}{s}{s} {s}",
+                .{
+                    if (is_scrut_parens) "(" else "",
+                    expr_raw,
+                    if (is_scrut_parens) ")" else "",
+                    if (pat_info.needs_outer_parens) "(" else "",
+                    pat_trimmed,
+                    if (pat_info.needs_outer_parens) ")" else "",
+                    blk_info.block_slice,
+                },
+            );
+            defer allocator.free(repl);
+            try rewritten_stmt_nodes.put(allocator, stmt_cst.asInt(), {});
+            try collector.appendSingleEdit(
+                .syntax_canonicalization,
+                clause.stmt_start_byte,
+                clause.stmt_end_byte,
+                repl,
+                "UR-32-03: rewrite 0-binding `let $pat = $e else` guard to `if $e is not $pat` (`E0263`)",
+            );
+        } else {
+            var vars_buf: std.ArrayList(u8) = .empty;
+            defer vars_buf.deinit(allocator);
+            if (pat_info.bindings.items.len == 1) {
+                try vars_buf.appendSlice(allocator, pat_info.bindings.items[0]);
+            } else {
+                try vars_buf.append(allocator, '(');
+                for (pat_info.bindings.items, 0..) |b_name, bi| {
+                    if (bi > 0) try vars_buf.appendSlice(allocator, ", ");
+                    try vars_buf.appendSlice(allocator, b_name);
+                }
+                try vars_buf.append(allocator, ')');
+            }
+            const final_mut = is_mutable or pat_info.has_mutable_binding;
+            const repl = if (blk_info.single_jump_slice) |jump_str|
+                try std.fmt.allocPrint(
+                    allocator,
+                    "{s} {s} = if {s}{s}{s} is {s}{s}{s} => {s} else {{ {s}; }};",
+                    .{
+                        if (final_mut) "var" else "let",
+                        vars_buf.items,
+                        if (is_scrut_parens) "(" else "",
+                        expr_raw,
+                        if (is_scrut_parens) ")" else "",
+                        if (pat_info.needs_outer_parens) "(" else "",
+                        pat_trimmed,
+                        if (pat_info.needs_outer_parens) ")" else "",
+                        vars_buf.items,
+                        jump_str,
+                    },
+                )
+            else
+                try std.fmt.allocPrint(
+                    allocator,
+                    "{s} {s} = if {s}{s}{s} is {s}{s}{s} {{ {s} }} else {s};",
+                    .{
+                        if (final_mut) "var" else "let",
+                        vars_buf.items,
+                        if (is_scrut_parens) "(" else "",
+                        expr_raw,
+                        if (is_scrut_parens) ")" else "",
+                        if (pat_info.needs_outer_parens) "(" else "",
+                        pat_trimmed,
+                        if (pat_info.needs_outer_parens) ")" else "",
+                        vars_buf.items,
+                        blk_info.block_slice,
+                    },
+                );
+            defer allocator.free(repl);
+            try rewritten_stmt_nodes.put(allocator, stmt_cst.asInt(), {});
+            try collector.appendSingleEdit(
+                .syntax_canonicalization,
+                clause.stmt_start_byte,
+                clause.stmt_end_byte,
+                repl,
+                "UR-32-03: rewrite binding `let $pat = $e else` guard to value `if $e is $pat` (`E0263`)",
+            );
+        }
     }
 }
 
@@ -4602,11 +5899,19 @@ fn renderUpgradedTypeCstRecursive(
     const first_tok_kind = tok_buf.getToken(sp.first_tok).kind;
     const is_slice_ref = isSliceRefCstNode(cst_arena, tok_buf, type_cst, sp.last_tok);
 
+    const is_soa_mode = rec.kind == .mode_type and first_tok_kind == .at and
+        sp.first_tok.asInt() + 1 <= sp.last_tok.asInt() and
+        std.mem.eql(
+            u8,
+            symbol_resolver.extractTokenSlice(source, tok_buf, TokenIndex.fromInt(sp.first_tok.asInt() + 1)),
+            "soa",
+        );
+
     const intrinsic_prec: TypeRewritePrec = switch (rec.kind) {
         .union_bound_type, .intersect_bound_type, .refined_type => .tier0_open,
         .result_type => .tier1_result,
         .ref_type => if (is_slice_ref) .tier4_primary else .tier2_prefix,
-        .mode_type => if (first_tok_kind == .hash_soa) .tier4_primary else .tier2_prefix,
+        .mode_type => if (is_soa_mode) .tier4_primary else .tier2_prefix,
         .optional_type => .tier3_postfix,
         .prim_type_node, .named_type, .ptr_type, .slice_or_array_type, .tuple_type, .fn_type, .closure_type => blk_p: {
             if (first_tok_kind == .tilde) break :blk_p .tier2_prefix;
@@ -4654,7 +5959,7 @@ fn renderUpgradedTypeCstRecursive(
                     const required_child_min: TypeRewritePrec = switch (rec.kind) {
                         .ptr_type => .tier4_primary,
                         .ref_type => if (is_slice_ref) .tier0_open else .tier3_postfix,
-                        .mode_type => if (first_tok_kind == .hash_soa) .tier4_primary else .tier3_postfix,
+                        .mode_type => if (is_soa_mode) .tier4_primary else .tier3_postfix,
                         .optional_type => .tier3_postfix,
                         .result_type => .tier2_prefix,
                         else => .tier0_open,
@@ -4778,8 +6083,8 @@ fn tryCollectOmitFnUnitReturnFix(
     if (ret_cst.isNone()) return;
 
     const ret_sp = extractCstTokenSpan(cst_arena, tok_buf, ret_cst) orelse return;
-    if (ret_sp.last_tok.asInt() != ret_sp.first_tok.asInt() + 1) return;
-    if (tok_buf.getToken(ret_sp.first_tok).kind != .arrow) return;
+    const intro = matchReturnIntroducerTokens(tok_buf, ret_sp.first_tok, ret_sp.last_tok) orelse return;
+    if (ret_sp.last_tok.asInt() != intro.intro_end_tok.asInt() + 1) return;
     const unit_tok = ret_sp.last_tok;
     const is_omissible_unit = tok_buf.getToken(unit_tok).kind == .prim_type and
         (UNIT_OR_NEVER_PRIM_MAP.get(symbol_resolver.extractTokenSlice(source, tok_buf, unit_tok)) orelse false);
@@ -5570,10 +6875,15 @@ fn collectFfiPointersAndProseTestsFixes(
                 tok_buf.getToken(TokenIndex.fromInt(start_tok_i - 1)).kind
             else
                 null;
-            const is_type_pos = if (before_kind) |bk| switch (bk) {
-                .star, .kw_mut, .kw_const, .colon, .arrow, .lbracket, .comma, .kw_as, .eq => true,
+            const is_after_legacy_arrow = start_tok_i >= 2 and
+                tok_buf.getToken(TokenIndex.fromInt(start_tok_i - 1)).kind == .gt and
+                tok_buf.getToken(TokenIndex.fromInt(start_tok_i - 2)).kind == .minus and
+                tok_buf.getToken(TokenIndex.fromInt(start_tok_i - 1)).byte_offset ==
+                    tok_buf.getToken(TokenIndex.fromInt(start_tok_i - 2)).byte_offset + 1;
+            const is_type_pos = is_after_legacy_arrow or (if (before_kind) |bk| switch (bk) {
+                .star, .kw_mut, .kw_const, .colon, .lbracket, .comma, .kw_as, .eq => true,
                 else => false,
-            } else false;
+            } else false);
             if (is_type_pos) {
                 const start_rec = tok_buf.getToken(TokenIndex.fromInt(start_tok_i));
                 const cv_end = cv_rec.byte_offset +| cv_rec.byte_len;
@@ -5704,15 +7014,19 @@ fn collectFfiPointersAndProseTestsFixes(
         if (mod_start_tok_i > sig_sp.last_tok.asInt()) continue;
         const mod_start_byte = tok_buf.getToken(TokenIndex.fromInt(mod_start_tok_i)).byte_offset;
 
-        // Preserve non-`unit` return type (`-> unit!IoError`) if present; strip `-> unit`:
+        // Preserve non-`unit` return type (`: unit!IoError` / `-> unit!IoError`) if present; strip `: unit` / `-> unit`:
         var kept_ret_slice: []const u8 = "";
         if (!ret_cst.isNone()) {
             if (extractCstTokenSpan(cst_arena, tok_buf, ret_cst)) |r_sp| {
-                const is_unit_ret = r_sp.last_tok.asInt() == r_sp.first_tok.asInt() + 1 and
-                    tok_buf.getToken(r_sp.last_tok).kind == .prim_type and
-                    (UNIT_OR_NEVER_PRIM_MAP.get(
-                        symbol_resolver.extractTokenSlice(source, tok_buf, r_sp.last_tok),
-                    ) orelse false);
+                const intro_opt = matchReturnIntroducerTokens(tok_buf, r_sp.first_tok, r_sp.last_tok);
+                const is_unit_ret = if (intro_opt) |intro|
+                    r_sp.last_tok.asInt() == intro.intro_end_tok.asInt() + 1 and
+                        tok_buf.getToken(r_sp.last_tok).kind == .prim_type and
+                        (UNIT_OR_NEVER_PRIM_MAP.get(
+                            symbol_resolver.extractTokenSlice(source, tok_buf, r_sp.last_tok),
+                        ) orelse false)
+                else
+                    false;
                 if (!is_unit_ret) {
                     kept_ret_slice = std.mem.trim(u8, source[r_sp.start_byte..r_sp.end_byte], " \t\r\n");
                 }
@@ -5855,6 +7169,258 @@ const OuterDocPrefixSpan = struct {
     prefix_len: u8,
 };
 
+/// Token and byte bounds of a retired `[attrs] [Vis] mod <name>;` or `[attrs] [Vis] mod <name> { … }` item (`DR-30`).
+const LegacyModItemSpan = struct {
+    /// First token of the declaration (including leading `@attribute`s and `pub` modifier).
+    first_tok: TokenIndex,
+    /// `.ident` token whose lexeme is `"mod"`.
+    mod_kw_tok: TokenIndex,
+    /// Module name token immediately following `"mod"`.
+    name_tok: TokenIndex,
+    /// Opening `{` token for inline `mod <name> { … }`, or `.none` for external `mod <name>;`.
+    open_brace_tok: TokenIndex,
+    /// Closing `;` token (external) or `}` token (inline).
+    end_tok: TokenIndex,
+    /// Trimmed expression interior of a leading `@cfg(…)` attribute on this `mod` item, if any.
+    cfg_inner_slice: ?[]const u8,
+    /// Visibility prefix slice (`""`, `"pub"`, `"pub(pkg)"`, or `"pub(super)"`).
+    vis_slice: []const u8,
+    /// True when nested inside an outer inline `mod { … }` block.
+    is_nested_in_inline_mod: bool,
+};
+
+/// Scans `tok_buf` in $O(N)$ non-backtracking time for retired `mod <name>;` and `mod <name> { … }` items.
+fn scanLegacyModItemsAlloc(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    tok_buf: *const TokenBuffer,
+) !std.ArrayListUnmanaged(LegacyModItemSpan) {
+    var items: std.ArrayListUnmanaged(LegacyModItemSpan) = .empty;
+    errdefer items.deinit(allocator);
+    const tok_count = tok_buf.countTokens();
+    if (tok_count == 0) return items;
+
+    var inline_mod_close_stack: [32]u32 = undefined;
+    var inline_mod_depth: usize = 0;
+    var brace_depth: u32 = 0;
+    var paren_depth: u32 = 0;
+    var bracket_depth: u32 = 0;
+    var is_at_item_start = true;
+
+    var pending_first_tok: TokenIndex = .none;
+    var pending_cfg_inner: ?[]const u8 = null;
+    var pending_vis_slice: []const u8 = "";
+
+    var idx: usize = 0;
+    while (idx < tok_count) {
+        const cur_tok = TokenIndex.fromInt(@intCast(idx));
+        const cur_rec = tok_buf.getToken(cur_tok);
+        if (cur_rec.flags.is_synthesized or cur_rec.kind == .eof) {
+            idx += 1;
+            continue;
+        }
+
+        if (inline_mod_depth > 0 and brace_depth == inline_mod_close_stack[inline_mod_depth - 1] and cur_rec.kind == .rbrace) {
+            inline_mod_depth -= 1;
+            brace_depth -|= 1;
+            is_at_item_start = true;
+            pending_first_tok = .none;
+            pending_cfg_inner = null;
+            pending_vis_slice = "";
+            idx += 1;
+            continue;
+        }
+
+        const expected_item_brace_depth: u32 = if (inline_mod_depth > 0)
+            inline_mod_close_stack[inline_mod_depth - 1]
+        else
+            0;
+
+        if (brace_depth == expected_item_brace_depth and paren_depth == 0 and bracket_depth == 0 and is_at_item_start) {
+            // [1] Consume leading `@attr[(…)]`:
+            if (cur_rec.kind == .at and idx + 1 < tok_count) {
+                if (pending_first_tok.isNone()) pending_first_tok = cur_tok;
+                const attr_name_tok = TokenIndex.fromInt(@intCast(idx + 1));
+                const attr_name = symbol_resolver.extractTokenSlice(source, tok_buf, attr_name_tok);
+                var next_i = idx + 2;
+                if (next_i < tok_count) {
+                    const delim_rec = tok_buf.getToken(TokenIndex.fromInt(@intCast(next_i)));
+                    if (!delim_rec.flags.is_synthesized and (delim_rec.kind == .lparen or delim_rec.kind == .lbracket)) {
+                        const close_k: TokenKind = if (delim_rec.kind == .lparen) .rparen else .rbracket;
+                        const open_end: usize = @min(@as(usize, delim_rec.byte_offset) + @as(usize, delim_rec.byte_len), source.len);
+                        var d_depth: u32 = 1;
+                        next_i += 1;
+                        var close_byte: usize = open_end;
+                        while (next_i < tok_count and d_depth > 0) : (next_i += 1) {
+                            const ir = tok_buf.getToken(TokenIndex.fromInt(@intCast(next_i)));
+                            if (ir.flags.is_synthesized) continue;
+                            if (ir.kind == delim_rec.kind) {
+                                d_depth += 1;
+                            } else if (ir.kind == close_k) {
+                                d_depth -= 1;
+                                if (d_depth == 0) close_byte = @min(@as(usize, ir.byte_offset), source.len);
+                            }
+                        }
+                        if (std.mem.eql(u8, attr_name, "cfg") and open_end <= close_byte) {
+                            pending_cfg_inner = std.mem.trim(u8, source[open_end..close_byte], " \t\r\n");
+                        }
+                        // File-top `@cfg(…);` directive ends with `;` and resets item prefix state:
+                        if (next_i < tok_count and tok_buf.getToken(TokenIndex.fromInt(@intCast(next_i))).kind == .semi) {
+                            pending_first_tok = .none;
+                            pending_cfg_inner = null;
+                            pending_vis_slice = "";
+                            idx = next_i + 1;
+                            continue;
+                        }
+                    }
+                }
+                idx = next_i;
+                continue;
+            }
+
+            // [2] Consume optional `pub [(pkg | super)]`:
+            if (cur_rec.kind == .kw_pub) {
+                if (pending_first_tok.isNone()) pending_first_tok = cur_tok;
+                const vis_start = cur_rec.byte_offset;
+                var vis_end = cur_rec.byte_offset +| cur_rec.byte_len;
+                var next_i = idx + 1;
+                if (next_i < tok_count and tok_buf.getToken(TokenIndex.fromInt(@intCast(next_i))).kind == .lparen) {
+                    var p_depth: u32 = 1;
+                    next_i += 1;
+                    while (next_i < tok_count and p_depth > 0) : (next_i += 1) {
+                        const pr = tok_buf.getToken(TokenIndex.fromInt(@intCast(next_i)));
+                        if (pr.flags.is_synthesized) continue;
+                        if (pr.kind == .lparen) {
+                            p_depth += 1;
+                        } else if (pr.kind == .rparen) {
+                            p_depth -= 1;
+                            if (p_depth == 0) vis_end = pr.byte_offset +| pr.byte_len;
+                        }
+                    }
+                }
+                pending_vis_slice = std.mem.trim(u8, source[vis_start..vis_end], " \t\r\n");
+                idx = next_i;
+                continue;
+            }
+
+            // [3] Match `mod <name> ;` or `mod <name> { … }`:
+            if (cur_rec.kind == .ident and
+                std.mem.eql(u8, symbol_resolver.extractTokenSlice(source, tok_buf, cur_tok), "mod") and
+                idx + 2 < tok_count)
+            {
+                const name_tok = TokenIndex.fromInt(@intCast(idx + 1));
+                const name_rec = tok_buf.getToken(name_tok);
+                const tail_tok = TokenIndex.fromInt(@intCast(idx + 2));
+                const tail_rec = tok_buf.getToken(tail_tok);
+                const is_valid_mod_name = !name_rec.flags.is_synthesized and
+                    (isLowercaseModuleSegmentToken(name_rec.kind) or name_rec.kind == .type_ident);
+                if (is_valid_mod_name and !tail_rec.flags.is_synthesized) {
+                    const head_tok = if (!pending_first_tok.isNone()) pending_first_tok else cur_tok;
+                    if (tail_rec.kind == .semi) {
+                        try items.append(allocator, .{
+                            .first_tok = head_tok,
+                            .mod_kw_tok = cur_tok,
+                            .name_tok = name_tok,
+                            .open_brace_tok = .none,
+                            .end_tok = tail_tok,
+                            .cfg_inner_slice = pending_cfg_inner,
+                            .vis_slice = pending_vis_slice,
+                            .is_nested_in_inline_mod = inline_mod_depth > 0,
+                        });
+                        pending_first_tok = .none;
+                        pending_cfg_inner = null;
+                        pending_vis_slice = "";
+                        is_at_item_start = true;
+                        idx += 3;
+                        continue;
+                    } else if (tail_rec.kind == .lbrace) {
+                        // Scan forward for matching `}` of this inline `mod`:
+                        var close_opt: ?TokenIndex = null;
+                        var scan_d: u32 = 1;
+                        var scan_k = idx + 3;
+                        while (scan_k < tok_count and scan_d > 0) : (scan_k += 1) {
+                            const sr = tok_buf.getToken(TokenIndex.fromInt(@intCast(scan_k)));
+                            if (sr.flags.is_synthesized) continue;
+                            if (sr.kind == .lbrace) {
+                                scan_d += 1;
+                            } else if (sr.kind == .rbrace) {
+                                scan_d -= 1;
+                                if (scan_d == 0) {
+                                    close_opt = TokenIndex.fromInt(@intCast(scan_k));
+                                    break;
+                                }
+                            }
+                        }
+                        if (close_opt) |close_tok| {
+                            try items.append(allocator, .{
+                                .first_tok = head_tok,
+                                .mod_kw_tok = cur_tok,
+                                .name_tok = name_tok,
+                                .open_brace_tok = tail_tok,
+                                .end_tok = close_tok,
+                                .cfg_inner_slice = pending_cfg_inner,
+                                .vis_slice = pending_vis_slice,
+                                .is_nested_in_inline_mod = inline_mod_depth > 0,
+                            });
+                            brace_depth += 1;
+                            if (inline_mod_depth < inline_mod_close_stack.len) {
+                                inline_mod_close_stack[inline_mod_depth] = brace_depth;
+                                inline_mod_depth += 1;
+                            }
+                            pending_first_tok = .none;
+                            pending_cfg_inner = null;
+                            pending_vis_slice = "";
+                            is_at_item_start = true;
+                            idx += 3;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        pending_first_tok = .none;
+        pending_cfg_inner = null;
+        pending_vis_slice = "";
+
+        switch (cur_rec.kind) {
+            .lbrace => {
+                brace_depth += 1;
+                is_at_item_start = false;
+            },
+            .rbrace => {
+                brace_depth -|= 1;
+                is_at_item_start = (brace_depth == expected_item_brace_depth and paren_depth == 0 and bracket_depth == 0);
+            },
+            .lparen => {
+                paren_depth += 1;
+                is_at_item_start = false;
+            },
+            .rparen => {
+                paren_depth -|= 1;
+                is_at_item_start = false;
+            },
+            .lbracket => {
+                bracket_depth += 1;
+                is_at_item_start = false;
+            },
+            .rbracket => {
+                bracket_depth -|= 1;
+                is_at_item_start = false;
+            },
+            .semi => {
+                is_at_item_start = (brace_depth == expected_item_brace_depth and paren_depth == 0 and bracket_depth == 0);
+            },
+            else => {
+                is_at_item_start = false;
+            },
+        }
+        idx += 1;
+    }
+
+    return items;
+}
+
 /// Collects `UR-23-01` fixes: hoists inline `mod { /# … }`, downgrades mid-file `/#`, and heals `E0230` `/|`.
 fn collectDocCommentPlacementFixes(
     allocator: std.mem.Allocator,
@@ -5870,30 +7436,15 @@ fn collectDocCommentPlacementFixes(
     var hoisted_ranges: std.ArrayList(ByteInterval) = .empty;
     defer hoisted_ranges.deinit(allocator);
 
-    // [1] Hoist `mod foo { /# … }` (or `//! …`) inner module doc comments above `[Vis] mod foo {` as outer `/| …`:
-    var cst_i: usize = 0;
-    while (cst_i < cst_count) : (cst_i += 1) {
-        const mod_cst = CstNodeIndex.fromInt(@intCast(cst_i));
-        const mod_rec = cst_arena.getNode(mod_cst);
-        if (mod_rec.kind != .mod_item) continue;
-        const mod_sp = extractCstTokenSpan(cst_arena, tok_buf, mod_cst) orelse continue;
-        const mod_end_node = @min(cst_i + @max(@as(usize, mod_rec.subtree_size), 1), cst_count);
+    var legacy_mods = try scanLegacyModItemsAlloc(allocator, source, tok_buf);
+    defer legacy_mods.deinit(allocator);
 
-        var lbrace_end_opt: ?usize = null;
-        var sub_cur = cst_i + 1;
-        while (sub_cur < mod_end_node) : (sub_cur += 1) {
-            const leaf = cst_arena.getNode(CstNodeIndex.fromInt(@intCast(sub_cur)));
-            if (leaf.subtree_size <= 1 and !leaf.flags.is_missing_or_injected and
-                !leaf.token.isNone() and leaf.token.asInt() < tok_count)
-            {
-                const tr = tok_buf.getToken(leaf.token);
-                if (!tr.flags.is_synthesized and tr.kind == .lbrace) {
-                    lbrace_end_opt = @min(@as(usize, tr.byte_offset) + @as(usize, tr.byte_len), source.len);
-                    break;
-                }
-            }
-        }
-        const lbrace_end = lbrace_end_opt orelse continue;
+    // [1] Hoist `mod foo { /# … }` (or `//! …`) inner module doc comments above `[Vis] mod foo {` as outer `/| …`:
+    for (legacy_mods.items) |mod_entry| {
+        if (mod_entry.open_brace_tok.isNone()) continue;
+        const first_rec = tok_buf.getToken(mod_entry.first_tok);
+        const lb_rec = tok_buf.getToken(mod_entry.open_brace_tok);
+        const lbrace_end: usize = @min(@as(usize, lb_rec.byte_offset) + @as(usize, lb_rec.byte_len), source.len);
         var scan_pos = lbrace_end;
         while (scan_pos < source.len and (source[scan_pos] == ' ' or source[scan_pos] == '\t' or source[scan_pos] == '\r')) {
             scan_pos += 1;
@@ -5902,10 +7453,10 @@ fn collectDocCommentPlacementFixes(
         scan_pos += 1;
         const inner_del_start = scan_pos;
 
-        var mod_bol: usize = mod_sp.start_byte;
+        var mod_bol: usize = first_rec.byte_offset;
         while (mod_bol > 0 and source[mod_bol - 1] != '\n') : (mod_bol -= 1) {}
         var mod_indent_end = mod_bol;
-        while (mod_indent_end < mod_sp.start_byte and
+        while (mod_indent_end < first_rec.byte_offset and
             (source[mod_indent_end] == ' ' or source[mod_indent_end] == '\t')) : (mod_indent_end += 1)
         {}
         const mod_indent = source[mod_bol..mod_indent_end];
@@ -5974,7 +7525,13 @@ fn collectDocCommentPlacementFixes(
     defer allocator.free(attr_head_for_decl_tok);
     @memset(attr_head_for_decl_tok, .none);
 
-    cst_i = 0;
+    for (legacy_mods.items) |mod_entry| {
+        if (mod_entry.first_tok.asInt() < tok_count) {
+            is_doc_target[mod_entry.first_tok.asInt()] = true;
+        }
+    }
+
+    var cst_i: usize = 0;
     while (cst_i < cst_count) : (cst_i += 1) {
         const cid = CstNodeIndex.fromInt(@intCast(cst_i));
         const cid_rec = cst_arena.getNode(cid);
@@ -7380,6 +8937,2340 @@ fn collectUnwrapGroupedAttrListFixes(
     }
 }
 
+/// Dedents each non-empty line in `raw_body` by up to `max_dedent` leading spaces and trims outer blank lines.
+fn dedentInlineBlockLinesAlloc(
+    allocator: std.mem.Allocator,
+    raw_body: []const u8,
+    max_dedent: usize,
+) ![]u8 {
+    var out_buf: std.ArrayList(u8) = .empty;
+    errdefer out_buf.deinit(allocator);
+
+    var trimmed_outer = raw_body;
+    while (trimmed_outer.len > 0) {
+        var first_nl: usize = 0;
+        while (first_nl < trimmed_outer.len and trimmed_outer[first_nl] != '\n') : (first_nl += 1) {}
+        if (std.mem.trim(u8, trimmed_outer[0..first_nl], " \t\r").len == 0) {
+            trimmed_outer = if (first_nl < trimmed_outer.len) trimmed_outer[first_nl + 1 ..] else "";
+        } else {
+            break;
+        }
+    }
+    trimmed_outer = std.mem.trimEnd(u8, trimmed_outer, " \t\r\n");
+    if (trimmed_outer.len == 0) return out_buf.toOwnedSlice(allocator);
+
+    var line_it = std.mem.splitScalar(u8, trimmed_outer, '\n');
+    var is_first_line = true;
+    while (line_it.next()) |raw_line| {
+        if (!is_first_line) try out_buf.append(allocator, '\n');
+        is_first_line = false;
+        const clean_line = std.mem.trimEnd(u8, raw_line, "\r");
+        var stripped: usize = 0;
+        var pos: usize = 0;
+        while (pos < clean_line.len and stripped < max_dedent) {
+            if (clean_line[pos] == ' ') {
+                stripped += 1;
+                pos += 1;
+            } else if (clean_line[pos] == '\t') {
+                stripped += 4;
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        if (std.mem.trim(u8, clean_line[pos..], " \t").len == 0) {
+            continue;
+        }
+        try out_buf.appendSlice(allocator, clean_line[pos..]);
+    }
+    return out_buf.toOwnedSlice(allocator);
+}
+
+/// Computes the byte start of an item including any contiguous outer `/|` or `///` doc lines directly above it.
+fn findAttachedOuterDocStartByte(
+    source: []const u8,
+    tok_buf: *const TokenBuffer,
+    first_tok: TokenIndex,
+) usize {
+    const first_rec = tok_buf.getToken(first_tok);
+    var prev_tok_end: usize = 0;
+    if (first_tok.asInt() > 0) {
+        var back_i: u32 = first_tok.asInt();
+        while (back_i > 0) {
+            back_i -= 1;
+            const prev_rec = tok_buf.getToken(TokenIndex.fromInt(back_i));
+            if (!prev_rec.flags.is_synthesized) {
+                prev_tok_end = @min(@as(usize, prev_rec.byte_offset) + @as(usize, prev_rec.byte_len), source.len);
+                break;
+            }
+        }
+        while (prev_tok_end < first_rec.byte_offset and source[prev_tok_end] != '\n') : (prev_tok_end += 1) {}
+        if (prev_tok_end < first_rec.byte_offset and source[prev_tok_end] == '\n') prev_tok_end += 1;
+    }
+
+    var item_bol: usize = first_rec.byte_offset;
+    while (item_bol > prev_tok_end and source[item_bol - 1] != '\n') : (item_bol -= 1) {}
+
+    var extract_start = item_bol;
+    while (extract_start > prev_tok_end) {
+        const prev_ln_end = extract_start - 1;
+        var prev_ln_start = prev_ln_end;
+        while (prev_ln_start > prev_tok_end and source[prev_ln_start - 1] != '\n') : (prev_ln_start -= 1) {}
+        const ln_trimmed = std.mem.trimStart(u8, std.mem.trimEnd(u8, source[prev_ln_start..prev_ln_end], "\r"), " \t");
+        const is_doc_ln = std.mem.startsWith(u8, ln_trimmed, "/|") or
+            (std.mem.startsWith(u8, ln_trimmed, "///") and
+                !std.mem.startsWith(u8, ln_trimmed, "////") and
+                !std.mem.startsWith(u8, ln_trimmed, "///|") and
+                !std.mem.startsWith(u8, ln_trimmed, "///#"));
+        if (is_doc_ln) {
+            extract_start = prev_ln_start;
+        } else {
+            break;
+        }
+    }
+    return extract_start;
+}
+
+/// Collects `UR-30-01` fixes deleting retired `mod <name>;` items and unwrapping inline `mod <name> { … }` blocks (`E0250`).
+fn collectRemoveModDeclarationsFixes(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    tok_buf: *const TokenBuffer,
+    collector: *FixCollector,
+) !void {
+    var legacy_mods = try scanLegacyModItemsAlloc(allocator, source, tok_buf);
+    defer legacy_mods.deinit(allocator);
+
+    for (legacy_mods.items) |mod_item| {
+        if (mod_item.is_nested_in_inline_mod) continue;
+
+        const del_start = findAttachedOuterDocStartByte(source, tok_buf, mod_item.first_tok);
+        const end_rec = tok_buf.getToken(mod_item.end_tok);
+        var del_end: usize = @min(@as(usize, end_rec.byte_offset) + @as(usize, end_rec.byte_len), source.len);
+        while (del_end < source.len and (source[del_end] == ' ' or source[del_end] == '\t')) : (del_end += 1) {}
+        if (del_end < source.len and source[del_end] == '\r') del_end += 1;
+        if (del_end < source.len and source[del_end] == '\n') del_end += 1;
+
+        if (mod_item.open_brace_tok.isNone()) {
+            try collector.appendSingleEdit(
+                .syntax_canonicalization,
+                @intCast(del_start),
+                @intCast(del_end),
+                "",
+                "UR-30-01: remove retired `mod <name>;` declaration (`E0250`)",
+            );
+            continue;
+        }
+
+        // Inline `mod <name> { … }`: strip any leading inner `/#` or `//!` module doc lines, then dedent interior:
+        const lb_rec = tok_buf.getToken(mod_item.open_brace_tok);
+        var inner_lo: usize = @min(@as(usize, lb_rec.byte_offset) + @as(usize, lb_rec.byte_len), source.len);
+        const inner_hi: usize = @min(@as(usize, end_rec.byte_offset), source.len);
+        if (inner_lo > inner_hi) continue;
+
+        var probe_pos = inner_lo;
+        while (probe_pos < inner_hi and (source[probe_pos] == ' ' or source[probe_pos] == '\t' or source[probe_pos] == '\r')) {
+            probe_pos += 1;
+        }
+        if (probe_pos < inner_hi and source[probe_pos] == '\n') {
+            var doc_cursor = probe_pos + 1;
+            while (doc_cursor < inner_hi) {
+                var ln_end = doc_cursor;
+                while (ln_end < inner_hi and source[ln_end] != '\n') : (ln_end += 1) {}
+                const ln_trim = std.mem.trimStart(u8, std.mem.trimEnd(u8, source[doc_cursor..ln_end], "\r"), " \t");
+                if (std.mem.startsWith(u8, ln_trim, "/#") or std.mem.startsWith(u8, ln_trim, "//!")) {
+                    doc_cursor = if (ln_end < inner_hi) ln_end + 1 else inner_hi;
+                    inner_lo = doc_cursor;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        const dedented = try dedentInlineBlockLinesAlloc(allocator, source[inner_lo..inner_hi], 4);
+        defer allocator.free(dedented);
+
+        var repl_buf: std.ArrayList(u8) = .empty;
+        defer repl_buf.deinit(allocator);
+        if (dedented.len > 0) {
+            if (mod_item.cfg_inner_slice) |cfg_expr| {
+                if (!std.mem.startsWith(u8, std.mem.trimStart(u8, dedented, " \t"), "@cfg(")) {
+                    try repl_buf.appendSlice(allocator, "@cfg(");
+                    try repl_buf.appendSlice(allocator, cfg_expr);
+                    try repl_buf.appendSlice(allocator, ")\n");
+                }
+            }
+            try repl_buf.appendSlice(allocator, dedented);
+            if (del_end <= source.len and del_end > 0 and source[del_end - 1] == '\n') {
+                try repl_buf.append(allocator, '\n');
+            }
+        }
+        try collector.appendSingleEdit(
+            .syntax_canonicalization,
+            @intCast(del_start),
+            @intCast(del_end),
+            repl_buf.items,
+            "UR-30-01: unwrap retired inline `mod <name> { … }` block (`E0250`)",
+        );
+    }
+}
+
+/// Collects `UR-29-00` fixes rewriting retired `-> ReturnType` clauses on callables and callable types to `: ReturnType` (`E0244`).
+fn collectColonReturnTypesFixes(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    tok_buf: *const TokenBuffer,
+    rewritten_test_fns: *const std.AutoHashMapUnmanaged(u32, void),
+    collector: *FixCollector,
+) !void {
+    const cst_count = cst_arena.countNodes();
+    const tok_count = tok_buf.countTokens();
+    if (cst_count == 0 or tok_count == 0) return;
+
+    const cst_parents = try computeCstParentMap(allocator, cst_arena);
+    defer allocator.free(cst_parents);
+
+    var rewritten_arrow_tokens: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer rewritten_arrow_tokens.deinit(allocator);
+
+    // [1] Wrap unparenthesized `.fn_type` / `.closure_type` directly inside `.optional_type` (`?`) or `.result_type` (`!E`),
+    // or as the return type of an outer `.fn_type` / `.closure_type` (`DR-29` `E0246` & non-oscillation):
+    var cst_idx: usize = 0;
+    while (cst_idx < cst_count) : (cst_idx += 1) {
+        const node_id = CstNodeIndex.fromInt(@intCast(cst_idx));
+        const rec = cst_arena.getNode(node_id);
+        if (rec.kind != .fn_type and rec.kind != .closure_type) continue;
+        const parent_id = if (cst_idx < cst_parents.len) cst_parents[cst_idx] else .none;
+        if (parent_id.isNone() or parent_id.asInt() >= cst_count) continue;
+        const parent_rec = cst_arena.getNode(parent_id);
+
+        const sp = extractCstTokenSpan(cst_arena, tok_buf, node_id) orelse continue;
+        const is_already_grouped = sp.first_tok.asInt() > 0 and sp.last_tok.asInt() + 1 < tok_count and
+            tok_buf.getToken(TokenIndex.fromInt(sp.first_tok.asInt() - 1)).kind == .lparen and
+            tok_buf.getToken(TokenIndex.fromInt(sp.last_tok.asInt() + 1)).kind == .rparen;
+        if (is_already_grouped) continue;
+
+        const needs_callable_parens = switch (parent_rec.kind) {
+            .optional_type, .result_type => true,
+            .fn_type, .closure_type, .return_type => blk_ret_callable: {
+                if (parent_rec.kind == .return_type) {
+                    const grand_id = if (parent_id.asInt() < cst_parents.len) cst_parents[parent_id.asInt()] else .none;
+                    if (!grand_id.isNone() and grand_id.asInt() < cst_count) {
+                        const gk = cst_arena.getNode(grand_id).kind;
+                        if (gk != .fn_type and gk != .closure_type) break :blk_ret_callable false;
+                    } else {
+                        break :blk_ret_callable false;
+                    }
+                }
+                // Check whether this inner callable type occurs in the return-type tail of `parent_id` and has its own return type:
+                const par_sp = extractCstTokenSpan(cst_arena, tok_buf, parent_id) orelse break :blk_ret_callable false;
+                if (sp.last_tok != par_sp.last_tok) break :blk_ret_callable false;
+                var inner_has_ret = false;
+                var scan_t = sp.first_tok.asInt();
+                var d_par: u32 = 0;
+                var in_pipes = false;
+                while (scan_t <= sp.last_tok.asInt()) : (scan_t += 1) {
+                    const tk = tok_buf.getToken(TokenIndex.fromInt(scan_t)).kind;
+                    if (tk == .lparen) d_par += 1 else if (tk == .rparen) d_par -|= 1;
+                    if (d_par == 0 and tk == .pipe) in_pipes = !in_pipes;
+                    if (d_par == 0 and !in_pipes) {
+                        if (matchReturnIntroducerTokens(tok_buf, TokenIndex.fromInt(scan_t), sp.last_tok) != null) {
+                            inner_has_ret = true;
+                            break;
+                        }
+                    }
+                }
+                break :blk_ret_callable inner_has_ret;
+            },
+            else => false,
+        };
+
+        if (needs_callable_parens) {
+            try collector.appendDualEdits(
+                .syntax_canonicalization,
+                sp.start_byte,
+                sp.start_byte,
+                "(",
+                sp.end_byte,
+                sp.end_byte,
+                ")",
+                "UR-29-00: parenthesize callable type with `: ReturnType` inside postfix/outer type (`E0246`)",
+            );
+        }
+    }
+
+    // [2] Rewrite `.return_type` CST nodes carrying retired byte-adjacent `->`:
+    cst_idx = 0;
+    while (cst_idx < cst_count) : (cst_idx += 1) {
+        const ret_id = CstNodeIndex.fromInt(@intCast(cst_idx));
+        if (cst_arena.getNode(ret_id).kind != .return_type) continue;
+
+        var anc_id = if (cst_idx < cst_parents.len) cst_parents[cst_idx] else .none;
+        var skip_rewritten_test = false;
+        var is_omissible_unit_owner = false;
+        var steps: usize = 0;
+        while (!anc_id.isNone() and anc_id.asInt() < cst_count and steps < 8) : (steps += 1) {
+            const ak = cst_arena.getNode(anc_id).kind;
+            if (ak == .fn_item and rewritten_test_fns.contains(anc_id.asInt())) {
+                skip_rewritten_test = true;
+                break;
+            }
+            if (ak == .fn_sig or ak == .test_item or ak == .bench_item) {
+                is_omissible_unit_owner = true;
+            }
+            if (ak == .fn_type or ak == .closure_type or ak == .closure_expr or ak == .subscript_item) {
+                is_omissible_unit_owner = false;
+                break;
+            }
+            anc_id = if (anc_id.asInt() < cst_parents.len) cst_parents[anc_id.asInt()] else .none;
+        }
+        if (skip_rewritten_test) continue;
+
+        const ret_sp = extractCstTokenSpan(cst_arena, tok_buf, ret_id) orelse continue;
+        const intro = matchReturnIntroducerTokens(tok_buf, ret_sp.first_tok, ret_sp.last_tok) orelse continue;
+        if (!intro.is_legacy_arrow) continue;
+        if (intro.intro_end_tok.asInt() + 1 > ret_sp.last_tok.asInt()) continue;
+
+        try rewritten_arrow_tokens.put(allocator, ret_sp.first_tok.asInt(), {});
+
+        const ty_first_tok = TokenIndex.fromInt(intro.intro_end_tok.asInt() + 1);
+        const ty_first_rec = tok_buf.getToken(ty_first_tok);
+        const is_single_unit = is_omissible_unit_owner and
+            ty_first_tok == ret_sp.last_tok and
+            ty_first_rec.kind == .prim_type and
+            (UNIT_OR_NEVER_PRIM_MAP.get(symbol_resolver.extractTokenSlice(source, tok_buf, ty_first_tok)) orelse false);
+
+        var replace_start = ret_sp.start_byte;
+        if (ret_sp.first_tok.asInt() > 0) {
+            const prev_rec = tok_buf.getToken(TokenIndex.fromInt(ret_sp.first_tok.asInt() - 1));
+            const prev_end = prev_rec.byte_offset +| prev_rec.byte_len;
+            if (!hasCommentsInByteRange(source, tok_buf, prev_end, ret_sp.start_byte)) {
+                replace_start = prev_end;
+            }
+        }
+
+        if (is_single_unit and !hasCommentsInByteRange(source, tok_buf, replace_start, ret_sp.end_byte)) {
+            try collector.appendSingleEdit(
+                .syntax_canonicalization,
+                replace_start,
+                ret_sp.end_byte,
+                "",
+                "UR-29-00: strip redundant `-> unit` return clause (`E0244`)",
+            );
+        } else if (!hasCommentsInByteRange(source, tok_buf, replace_start, ty_first_rec.byte_offset)) {
+            try collector.appendSingleEdit(
+                .syntax_canonicalization,
+                replace_start,
+                ty_first_rec.byte_offset,
+                ": ",
+                "UR-29-00: rewrite retired `-> ReturnType` to `: ReturnType` (`E0244`)",
+            );
+        } else {
+            const gt_rec = tok_buf.getToken(intro.intro_end_tok);
+            try collector.appendSingleEdit(
+                .syntax_canonicalization,
+                ret_sp.start_byte,
+                gt_rec.byte_offset +| gt_rec.byte_len,
+                ":",
+                "UR-29-00: rewrite retired `->` return token to `:` (`E0244`)",
+            );
+        }
+    }
+
+    // [3] Token-level scan for remaining byte-adjacent `->` after `)`, `|`, `||`, or `test "…"`
+    //     (`.fn_type`, `.closure_type`, `.closure_expr`, recovered headers):
+    var ti: u32 = 1;
+    while (ti + 2 < tok_count) : (ti += 1) {
+        if (rewritten_arrow_tokens.contains(ti)) continue;
+        const minus_tok = TokenIndex.fromInt(ti);
+        const minus_rec = tok_buf.getToken(minus_tok);
+        if (minus_rec.flags.is_synthesized or minus_rec.kind != .minus) continue;
+        const gt_tok = TokenIndex.fromInt(ti + 1);
+        const gt_rec = tok_buf.getToken(gt_tok);
+        if (gt_rec.flags.is_synthesized or gt_rec.kind != .gt or gt_rec.byte_offset != minus_rec.byte_offset + 1) continue;
+
+        // `->` does not exist in CoreX expressions (`ptr.*` is deref/member), so `)` / `|` / `||` / `"…"` (after `test`) + `->` is a return arrow:
+        var prev_i: u32 = ti - 1;
+        while (prev_i > 0 and tok_buf.getToken(TokenIndex.fromInt(prev_i)).flags.is_synthesized) : (prev_i -= 1) {}
+        const prev_rec = tok_buf.getToken(TokenIndex.fromInt(prev_i));
+        const is_after_test_title = prev_rec.kind == .string_lit and prev_i > 0 and blk_test_kw: {
+            const prev2_tok = TokenIndex.fromInt(prev_i - 1);
+            break :blk_test_kw tok_buf.getToken(prev2_tok).kind == .ident and
+                std.mem.eql(u8, symbol_resolver.extractTokenSlice(source, tok_buf, prev2_tok), "test");
+        };
+        const is_callable_close = prev_rec.kind == .rparen or prev_rec.kind == .pipe or
+            prev_rec.kind == .pipepipe or is_after_test_title;
+        if (!is_callable_close) continue;
+
+        var next_i: u32 = ti + 2;
+        while (next_i < tok_count and tok_buf.getToken(TokenIndex.fromInt(next_i)).flags.is_synthesized) : (next_i += 1) {}
+        if (next_i >= tok_count) continue;
+        const next_rec = tok_buf.getToken(TokenIndex.fromInt(next_i));
+
+        const prev_end = prev_rec.byte_offset +| prev_rec.byte_len;
+        if (!hasCommentsInByteRange(source, tok_buf, prev_end, next_rec.byte_offset)) {
+            const sep_repl: []const u8 = if (is_after_test_title) ": " else ": ";
+            try collector.appendSingleEdit(
+                .syntax_canonicalization,
+                prev_end,
+                next_rec.byte_offset,
+                sep_repl,
+                "UR-29-00: rewrite retired `-> ReturnType` on callable to `: ReturnType` (`E0244`)",
+            );
+        } else {
+            try collector.appendSingleEdit(
+                .syntax_canonicalization,
+                minus_rec.byte_offset,
+                gt_rec.byte_offset +| gt_rec.byte_len,
+                ":",
+                "UR-29-00: rewrite retired `->` token on callable to `:` (`E0244`)",
+            );
+        }
+    }
+}
+
+/// Collects `UR-29-01` fixes rewriting typed single-expression closures `|$p|: $R { $e }` to `=> $e` and stripping `|$p| => $e` (`E0245`).
+fn collectTypedClosureFatArrowFixes(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    ast_arena: *const AstArena,
+    tok_buf: *const TokenBuffer,
+    collector: *FixCollector,
+) !void {
+    const cst_count = cst_arena.countNodes();
+    const ast_count = ast_arena.countNodes();
+    if (cst_count == 0) return;
+
+    const cst_to_ast = try syntax_arenas.computeCstToAstMap(allocator, cst_count, ast_arena);
+    defer allocator.free(cst_to_ast);
+    const extra_ends = try syntax_arenas.computeAstNodeExtraEnds(allocator, ast_arena);
+    defer allocator.free(extra_ends);
+
+    var idx: usize = 0;
+    while (idx < cst_count) : (idx += 1) {
+        const clos_cst = CstNodeIndex.fromInt(@intCast(idx));
+        const clos_rec = cst_arena.getNode(clos_cst);
+        if (clos_rec.kind != .closure_expr) continue;
+        const sp = extractCstTokenSpan(cst_arena, tok_buf, clos_cst) orelse continue;
+
+        // Locate closing parameter delimiter (`||` or matching `|`):
+        var close_pipe_tok: TokenIndex = .none;
+        var cur_t = sp.first_tok.asInt();
+        while (cur_t <= sp.last_tok.asInt()) : (cur_t += 1) {
+            const tr = tok_buf.getToken(TokenIndex.fromInt(cur_t));
+            if (tr.flags.is_synthesized) continue;
+            if (tr.kind == .kw_own or tr.kind == .kw_async) continue;
+            if (tr.kind == .pipepipe) {
+                close_pipe_tok = TokenIndex.fromInt(cur_t);
+                break;
+            }
+            if (tr.kind == .pipe) {
+                var p_depth: u32 = 0;
+                var b_depth: u32 = 0;
+                var scan_p = cur_t + 1;
+                while (scan_p <= sp.last_tok.asInt()) : (scan_p += 1) {
+                    const pr = tok_buf.getToken(TokenIndex.fromInt(scan_p));
+                    if (pr.flags.is_synthesized) continue;
+                    switch (pr.kind) {
+                        .lparen => p_depth += 1,
+                        .rparen => p_depth -|= 1,
+                        .lbracket => b_depth += 1,
+                        .rbracket => b_depth -|= 1,
+                        .pipe => if (p_depth == 0 and b_depth == 0) {
+                            close_pipe_tok = TokenIndex.fromInt(scan_p);
+                            break;
+                        },
+                        else => {},
+                    }
+                }
+                break;
+            }
+            break;
+        }
+        if (close_pipe_tok.isNone() or close_pipe_tok.asInt() >= sp.last_tok.asInt()) continue;
+
+        var after_pipe_i = close_pipe_tok.asInt() + 1;
+        while (after_pipe_i <= sp.last_tok.asInt() and
+            tok_buf.getToken(TokenIndex.fromInt(after_pipe_i)).flags.is_synthesized) : (after_pipe_i += 1)
+        {}
+        if (after_pipe_i > sp.last_tok.asInt()) continue;
+        const after_pipe_tok = TokenIndex.fromInt(after_pipe_i);
+        const after_pipe_rec = tok_buf.getToken(after_pipe_tok);
+
+        // [1] Untyped-return closure with redundant `=>` (`|x| => expr` -> `|x| expr`):
+        if (after_pipe_rec.kind == .fat_arrow and after_pipe_i + 1 <= sp.last_tok.asInt()) {
+            const close_pipe_rec = tok_buf.getToken(close_pipe_tok);
+            const close_pipe_end = close_pipe_rec.byte_offset +| close_pipe_rec.byte_len;
+            const body_tok = TokenIndex.fromInt(after_pipe_i + 1);
+            const body_rec = tok_buf.getToken(body_tok);
+            if (!hasCommentsInByteRange(source, tok_buf, close_pipe_end, body_rec.byte_offset)) {
+                try collector.appendSingleEdit(
+                    .syntax_canonicalization,
+                    close_pipe_end,
+                    body_rec.byte_offset,
+                    " ",
+                    "UR-29-01: strip redundant `=>` on untyped-return closure (`E0245`)",
+                );
+            }
+            continue;
+        }
+
+        // [2] Return-typed single-expression block closure `|params|: Ret { expr }` / `|params| -> Ret { expr }` -> `=> expr`:
+        const intro = matchReturnIntroducerTokens(tok_buf, after_pipe_tok, sp.last_tok) orelse continue;
+        if (intro.intro_end_tok.asInt() + 1 > sp.last_tok.asInt()) continue;
+
+        // Locate direct body `.block` child of `clos_cst`:
+        const sub_end = @min(idx + @max(@as(usize, clos_rec.subtree_size), 1), cst_count);
+        var body_blk_cst: CstNodeIndex = .none;
+        var child_c = idx + 1;
+        while (child_c < sub_end) {
+            const cid = CstNodeIndex.fromInt(@intCast(child_c));
+            const crec = cst_arena.getNode(cid);
+            if (crec.kind == .block) {
+                body_blk_cst = cid;
+                break;
+            }
+            child_c += @max(@as(usize, crec.subtree_size), 1);
+        }
+        if (body_blk_cst.isNone()) continue;
+        const blk_sp = extractCstTokenSpan(cst_arena, tok_buf, body_blk_cst) orelse continue;
+        if (blk_sp.first_tok.asInt() <= intro.intro_end_tok.asInt() + 1) continue;
+
+        // Skip explicit `: unit` / `-> unit` closures (unit bodies stay `{ stmt; }`):
+        const ret_first_tok = TokenIndex.fromInt(intro.intro_end_tok.asInt() + 1);
+        const ret_last_tok = TokenIndex.fromInt(blk_sp.first_tok.asInt() - 1);
+        if (ret_first_tok == ret_last_tok and
+            tok_buf.getToken(ret_first_tok).kind == .prim_type and
+            std.mem.eql(u8, symbol_resolver.extractTokenSlice(source, tok_buf, ret_first_tok), "unit"))
+        {
+            continue;
+        }
+        if (hasCommentsInByteRange(source, tok_buf, blk_sp.start_byte, blk_sp.end_byte)) continue;
+
+        // Verify `body_blk_cst` contains 0 statements and 1 tail value expression:
+        var tail_expr_slice: ?[]const u8 = null;
+        const blk_ast = if (body_blk_cst.asInt() < cst_to_ast.len) cst_to_ast[body_blk_cst.asInt()] else .none;
+        if (!blk_ast.isNone() and blk_ast.asInt() < ast_count) {
+            const blk_node = ast_arena.getNode(blk_ast);
+            const has_stmts = blk_node.lhs.tag == .extra and
+                blk_ast.asInt() < extra_ends.len and
+                blk_node.lhs.payload < extra_ends[blk_ast.asInt()];
+            if (blk_node.tag == .block and !has_stmts and blk_node.rhs.tag == .node) {
+                const tail_id = NodeIndex.fromInt(blk_node.rhs.payload);
+                if (!tail_id.isNone() and tail_id.asInt() < ast_count) {
+                    const tail_cst = ast_arena.getCstOrigin(tail_id);
+                    if (extractCstTokenSpan(cst_arena, tok_buf, tail_cst)) |t_sp| {
+                        tail_expr_slice = std.mem.trim(u8, source[t_sp.start_byte..t_sp.end_byte], " \t\r\n");
+                    }
+                }
+            }
+        } else if (tok_buf.getToken(blk_sp.first_tok).kind == .lbrace and
+            tok_buf.getToken(blk_sp.last_tok).kind == .rbrace and
+            blk_sp.first_tok.asInt() + 1 < blk_sp.last_tok.asInt())
+        {
+            // Fallback token check when `->` suppressed AST lowering of `clos_cst`:
+            var has_top_semi_or_stmt_kw = false;
+            var d_nest: u32 = 0;
+            var scan_b = blk_sp.first_tok.asInt() + 1;
+            while (scan_b < blk_sp.last_tok.asInt()) : (scan_b += 1) {
+                const bk = tok_buf.getToken(TokenIndex.fromInt(scan_b)).kind;
+                switch (bk) {
+                    .lparen, .lbracket, .lbrace => d_nest += 1,
+                    .rparen, .rbracket, .rbrace => d_nest -|= 1,
+                    .semi => if (d_nest == 0) {
+                        has_top_semi_or_stmt_kw = true;
+                        break;
+                    },
+                    .kw_let, .kw_var, .kw_return, .kw_defer, .kw_errdefer, .kw_while, .kw_for => if (d_nest == 0) {
+                        has_top_semi_or_stmt_kw = true;
+                        break;
+                    },
+                    else => {},
+                }
+            }
+            if (!has_top_semi_or_stmt_kw) {
+                const inner_first = tok_buf.getToken(TokenIndex.fromInt(blk_sp.first_tok.asInt() + 1));
+                const inner_last = tok_buf.getToken(TokenIndex.fromInt(blk_sp.last_tok.asInt() - 1));
+                const lo = inner_first.byte_offset;
+                const hi = inner_last.byte_offset +| inner_last.byte_len;
+                if (lo <= hi) {
+                    tail_expr_slice = std.mem.trim(u8, source[lo..hi], " \t\r\n");
+                }
+            }
+        }
+
+        const expr_str = tail_expr_slice orelse continue;
+        if (expr_str.len == 0) continue;
+        const repl = try std.fmt.allocPrint(allocator, "=> {s}", .{expr_str});
+        defer allocator.free(repl);
+        try collector.appendSingleEdit(
+            .syntax_canonicalization,
+            blk_sp.start_byte,
+            blk_sp.end_byte,
+            repl,
+            "UR-29-01: rewrite return-typed single-expression block closure to `=> expr` (`E0245`)",
+        );
+    }
+}
+
+/// Recursively flattens a multi-module `use` tree interior into `(mod_suffix, sym_tail)` leaf import lines (`UR-30-03`).
+fn flattenLegacyUseBraceTreeAlloc(
+    allocator: std.mem.Allocator,
+    base_mod_prefix: []const u8,
+    vis_and_attr_prefix: []const u8,
+    indent_slice: []const u8,
+    inner_tree: []const u8,
+    out_lines: *std.ArrayListUnmanaged([]u8),
+) !bool {
+    var elems = try splitTopLevelAttrCommaArgsAlloc(allocator, inner_tree);
+    defer elems.deinit(allocator);
+    if (elems.items.len == 0) return false;
+
+    var self_alias: ?[]const u8 = null;
+    var has_self_entry = false;
+    var has_nested_submod = false;
+    var direct_syms: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer direct_syms.deinit(allocator);
+
+    for (elems.items) |elem| {
+        const trimmed = std.mem.trim(u8, elem, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (std.mem.eql(u8, trimmed, "self")) {
+            has_self_entry = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, trimmed, "self ") or std.mem.startsWith(u8, trimmed, "self\t")) {
+            const after_self = std.mem.trimStart(u8, trimmed[4..], " \t");
+            if (std.mem.startsWith(u8, after_self, "as ") or std.mem.startsWith(u8, after_self, "as\t")) {
+                const alias_str = std.mem.trim(u8, after_self[2..], " \t");
+                if (alias_str.len > 0) {
+                    has_self_entry = true;
+                    self_alias = alias_str;
+                    continue;
+                }
+            }
+        }
+
+        // Distinguish valid 1-level `Type.{.VarA, .VarB}` (variants start with `.` after `{` and `Type` is PascalCase)
+        // from multi-module nested paths (`io.Reader`, `fs.{File, open}`, `io/Reader`):
+        const is_enum_variant_tree = blk_enum_tree: {
+            const brace_pos = std.mem.indexOfScalar(u8, trimmed, '{') orelse break :blk_enum_tree false;
+            if (brace_pos < 2 or trimmed[brace_pos - 1] != '.') break :blk_enum_tree false;
+            const head = std.mem.trim(u8, trimmed[0 .. brace_pos - 1], " \t");
+            if (head.len == 0 or !std.ascii.isUpper(head[0]) or
+                std.mem.indexOfAny(u8, head, "./") != null)
+            {
+                break :blk_enum_tree false;
+            }
+            const after_brace = std.mem.trimStart(u8, trimmed[brace_pos + 1 ..], " \t\r\n");
+            break :blk_enum_tree after_brace.len > 0 and after_brace[0] == '.';
+        };
+
+        if (!is_enum_variant_tree and (std.mem.indexOfAny(u8, trimmed, "./{") != null)) {
+            has_nested_submod = true;
+        } else {
+            try direct_syms.append(allocator, trimmed);
+        }
+    }
+
+    if (!has_self_entry and !has_nested_submod) return false;
+
+    // Emit the base module import (with `as <alias>` when `self` + direct symbols coexist):
+    if (has_self_entry and direct_syms.items.len == 0 and !has_nested_submod) {
+        const line = if (self_alias) |al_str|
+            try std.fmt.allocPrint(allocator, "{s}use {s} as {s};", .{ vis_and_attr_prefix, base_mod_prefix, al_str })
+        else
+            try std.fmt.allocPrint(allocator, "{s}use {s};", .{ vis_and_attr_prefix, base_mod_prefix });
+        try out_lines.append(allocator, line);
+        return true;
+    }
+
+    if (has_self_entry or direct_syms.items.len > 0) {
+        var alias_part: []u8 = &.{};
+        defer if (alias_part.len > 0) allocator.free(alias_part);
+        if (has_self_entry) {
+            const resolved_alias = self_alias orelse blk_leaf: {
+                var last_sep: usize = 0;
+                for (base_mod_prefix, 0..) |ch_b, ci| {
+                    if (ch_b == '/' or ch_b == '.') last_sep = ci + 1;
+                }
+                break :blk_leaf base_mod_prefix[last_sep..];
+            };
+            if (resolved_alias.len > 0) {
+                alias_part = try std.fmt.allocPrint(allocator, " as {s}", .{resolved_alias});
+            }
+        }
+
+        if (direct_syms.items.len == 0) {
+            const line = try std.fmt.allocPrint(
+                allocator,
+                "{s}use {s}{s};",
+                .{ vis_and_attr_prefix, base_mod_prefix, alias_part },
+            );
+            try out_lines.append(allocator, line);
+        } else if (direct_syms.items.len == 1 and !has_self_entry) {
+            const line = try std.fmt.allocPrint(
+                allocator,
+                "{s}use {s}.{s};",
+                .{ vis_and_attr_prefix, base_mod_prefix, direct_syms.items[0] },
+            );
+            try out_lines.append(allocator, line);
+        } else {
+            var sym_buf: std.ArrayList(u8) = .empty;
+            defer sym_buf.deinit(allocator);
+            for (direct_syms.items, 0..) |ds, di| {
+                if (di > 0) try sym_buf.appendSlice(allocator, ", ");
+                try sym_buf.appendSlice(allocator, ds);
+            }
+            const prefix_str = if (out_lines.items.len > 0) indent_slice else "";
+            const line = try std.fmt.allocPrint(
+                allocator,
+                "{s}{s}use {s}{s}.{{{s}}};",
+                .{ prefix_str, vis_and_attr_prefix, base_mod_prefix, alias_part, sym_buf.items },
+            );
+            try out_lines.append(allocator, line);
+        }
+    }
+
+    if (!has_nested_submod) return true;
+
+    // Flatten nested sub-module entries (`io.Reader`, `fs.{File, open}`, `a.b.C`):
+    for (elems.items) |elem| {
+        const trimmed = std.mem.trim(u8, elem, " \t\r\n");
+        if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "self") or
+            std.mem.startsWith(u8, trimmed, "self ") or std.mem.startsWith(u8, trimmed, "self\t"))
+        {
+            continue;
+        }
+        const brace_opt = std.mem.indexOfScalar(u8, trimmed, '{');
+        if (brace_opt) |b_pos| {
+            // Skip valid 1-level `Type.{.Var}` already emitted in `direct_syms`:
+            if (b_pos >= 2 and trimmed[b_pos - 1] == '.') {
+                const head = std.mem.trim(u8, trimmed[0 .. b_pos - 1], " \t");
+                const after_b = std.mem.trimStart(u8, trimmed[b_pos + 1 ..], " \t\r\n");
+                if (head.len > 0 and std.ascii.isUpper(head[0]) and
+                    std.mem.indexOfAny(u8, head, "./") == null and
+                    after_b.len > 0 and after_b[0] == '.')
+                {
+                    continue;
+                }
+            }
+            if (trimmed[trimmed.len - 1] != '}') continue;
+            const sub_prefix_raw = std.mem.trimEnd(u8, trimmed[0..b_pos], " \t./");
+            var sub_norm = try allocator.alloc(u8, sub_prefix_raw.len);
+            defer allocator.free(sub_norm);
+            for (sub_prefix_raw, 0..) |ch_b, ci| {
+                sub_norm[ci] = if (ch_b == '.') '/' else ch_b;
+            }
+            const combined_mod = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_mod_prefix, sub_norm });
+            defer allocator.free(combined_mod);
+            const sub_inner = trimmed[b_pos + 1 .. trimmed.len - 1];
+            const did_rec = try flattenLegacyUseBraceTreeAlloc(
+                allocator,
+                combined_mod,
+                vis_and_attr_prefix,
+                indent_slice,
+                sub_inner,
+                out_lines,
+            );
+            if (!did_rec) {
+                const lead_ind = if (out_lines.items.len > 0) indent_slice else "";
+                const sub_trimmed = std.mem.trim(u8, sub_inner, " \t\r\n,");
+                const line = if (std.mem.indexOfScalar(u8, sub_trimmed, ',') == null)
+                    try std.fmt.allocPrint(
+                        allocator,
+                        "{s}{s}use {s}.{s};",
+                        .{ lead_ind, vis_and_attr_prefix, combined_mod, sub_trimmed },
+                    )
+                else
+                    try std.fmt.allocPrint(
+                        allocator,
+                        "{s}{s}use {s}.{{{s}}};",
+                        .{ lead_ind, vis_and_attr_prefix, combined_mod, sub_trimmed },
+                    );
+                try out_lines.append(allocator, line);
+            }
+        } else if (std.mem.indexOfAny(u8, trimmed, "./") != null) {
+            // Split `io.Reader` or `serde.json.Value` into `<base_mod>/<sub_mods>.<leaf_sym>`:
+            var last_sep: usize = 0;
+            for (trimmed, 0..) |ch_b, ci| {
+                if (ch_b == '.' or ch_b == '/') last_sep = ci;
+            }
+            const sub_mod_raw = trimmed[0..last_sep];
+            const leaf_sym = std.mem.trim(u8, trimmed[last_sep + 1 ..], " \t");
+            const sub_norm = try allocator.alloc(u8, sub_mod_raw.len);
+            defer allocator.free(sub_norm);
+            for (sub_mod_raw, 0..) |ch_b, ci| {
+                sub_norm[ci] = if (ch_b == '.') '/' else ch_b;
+            }
+            const lead_ind = if (out_lines.items.len > 0) indent_slice else "";
+            const full_mod = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_mod_prefix, sub_norm });
+            defer allocator.free(full_mod);
+            const is_leaf_submod = leaf_sym.len > 0 and std.ascii.isLower(leaf_sym[0]) and blk_check_sub: {
+                const probe_mod = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ full_mod, leaf_sym });
+                defer allocator.free(probe_mod);
+                break :blk_check_sub STD_CORE_MODULE_PATH_SET.has(probe_mod);
+            };
+            const line = if (is_leaf_submod)
+                try std.fmt.allocPrint(
+                    allocator,
+                    "{s}{s}use {s}/{s};",
+                    .{ lead_ind, vis_and_attr_prefix, full_mod, leaf_sym },
+                )
+            else
+                try std.fmt.allocPrint(
+                    allocator,
+                    "{s}{s}use {s}.{s};",
+                    .{ lead_ind, vis_and_attr_prefix, full_mod, leaf_sym },
+                );
+            try out_lines.append(allocator, line);
+        }
+    }
+    return true;
+}
+
+/// Collects `UR-30-03` fixes rewriting `{self, …}` to `as <alias>.{…}` and flattening multi-module nested `use` trees (`E0253`).
+fn collectUseSelfAliasAndFlatTreesFixes(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    tok_buf: *const TokenBuffer,
+    collector: *FixCollector,
+) !void {
+    const cst_count = cst_arena.countNodes();
+    var idx: usize = 0;
+    while (idx < cst_count) : (idx += 1) {
+        const use_cst = CstNodeIndex.fromInt(@intCast(idx));
+        if (cst_arena.getNode(use_cst).kind != .use_item) continue;
+        const sp = extractCstTokenSpan(cst_arena, tok_buf, use_cst) orelse continue;
+        if (hasCommentsInByteRange(source, tok_buf, sp.start_byte, sp.end_byte)) continue;
+
+        // Locate `use`, first `{`, matching `}`, and trailing `;`:
+        var use_kw_tok: TokenIndex = .none;
+        var open_brace_tok: TokenIndex = .none;
+        var close_brace_tok: TokenIndex = .none;
+        var d_brace: u32 = 0;
+        var ti = sp.first_tok.asInt();
+        while (ti <= sp.last_tok.asInt()) : (ti += 1) {
+            const tr = tok_buf.getToken(TokenIndex.fromInt(ti));
+            if (tr.flags.is_synthesized) continue;
+            if (use_kw_tok.isNone() and tr.kind == .kw_use) {
+                use_kw_tok = TokenIndex.fromInt(ti);
+            } else if (!use_kw_tok.isNone() and tr.kind == .lbrace) {
+                if (d_brace == 0 and open_brace_tok.isNone()) open_brace_tok = TokenIndex.fromInt(ti);
+                d_brace += 1;
+            } else if (!use_kw_tok.isNone() and tr.kind == .rbrace) {
+                d_brace -|= 1;
+                if (d_brace == 0 and !open_brace_tok.isNone()) {
+                    close_brace_tok = TokenIndex.fromInt(ti);
+                    break;
+                }
+            }
+        }
+        if (use_kw_tok.isNone() or open_brace_tok.isNone() or close_brace_tok.isNone()) continue;
+
+        const use_rec = tok_buf.getToken(use_kw_tok);
+        const lb_rec = tok_buf.getToken(open_brace_tok);
+        const rb_rec = tok_buf.getToken(close_brace_tok);
+        const prefix_before_use = source[sp.start_byte..use_rec.byte_offset];
+        const raw_mod_part = std.mem.trim(
+            u8,
+            source[use_rec.byte_offset + use_rec.byte_len .. lb_rec.byte_offset],
+            " \t\r\n",
+        );
+        // If `as <alias>` is already present before `.{`, skip `self` rewriting:
+        if (std.mem.indexOf(u8, raw_mod_part, " as ") != null) continue;
+        const clean_mod_part = std.mem.trimEnd(u8, raw_mod_part, " \t./");
+        if (clean_mod_part.len == 0) continue;
+
+        // Normalize `.` separators in `clean_mod_part` to `/` when `clean_mod_part` is all lowercase module segments
+        // (preserving leading `./` and `../` prefixes!):
+        var lead_rel_len: usize = 0;
+        if (std.mem.startsWith(u8, clean_mod_part, "./")) {
+            lead_rel_len = 2;
+        } else {
+            while (std.mem.startsWith(u8, clean_mod_part[lead_rel_len..], "../")) {
+                lead_rel_len += 3;
+            }
+        }
+        var is_all_lower_mod = true;
+        for (clean_mod_part[lead_rel_len..]) |ch_b| {
+            if (std.ascii.isUpper(ch_b) or ch_b == '"') {
+                is_all_lower_mod = false;
+                break;
+            }
+        }
+        const norm_mod = try allocator.dupe(u8, clean_mod_part);
+        defer allocator.free(norm_mod);
+        if (is_all_lower_mod) {
+            for (norm_mod[lead_rel_len..]) |*ch_ptr| {
+                if (ch_ptr.* == '.') ch_ptr.* = '/';
+            }
+        }
+
+        var line_bol: usize = sp.start_byte;
+        while (line_bol > 0 and source[line_bol - 1] != '\n') : (line_bol -= 1) {}
+        var ind_end = line_bol;
+        while (ind_end < sp.start_byte and (source[ind_end] == ' ' or source[ind_end] == '\t')) : (ind_end += 1) {}
+        const indent_slice = source[line_bol..ind_end];
+
+        const inner_slice = source[lb_rec.byte_offset + lb_rec.byte_len .. rb_rec.byte_offset];
+        var out_lines: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (out_lines.items) |ln| allocator.free(ln);
+            out_lines.deinit(allocator);
+        }
+        const has_rewritten = try flattenLegacyUseBraceTreeAlloc(
+            allocator,
+            norm_mod,
+            prefix_before_use,
+            indent_slice,
+            inner_slice,
+            &out_lines,
+        );
+        if (!has_rewritten or out_lines.items.len == 0) continue;
+
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(allocator);
+        for (out_lines.items, 0..) |ln, li| {
+            if (li > 0) try joined.append(allocator, '\n');
+            try joined.appendSlice(allocator, ln);
+        }
+        try collector.appendSingleEdit(
+            .syntax_canonicalization,
+            sp.start_byte,
+            sp.end_byte,
+            joined.items,
+            "UR-30-03: rewrite `{self, …}` alias / flatten multi-module nested `use` tree (`E0253`)",
+        );
+    }
+}
+
+/// Collects `UR-32-00` fixes rewriting `lbl: loop` and `break :lbl` to symmetric byte-adjacent `^lbl` and unwrapping labeled `{ }` (`E0260`).
+fn collectSymmetricCaretControlLabelsFixes(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    tok_buf: *const TokenBuffer,
+    collector: *FixCollector,
+) !void {
+    const tok_count = tok_buf.countTokens();
+    const cst_count = cst_arena.countNodes();
+    if (tok_count == 0) return;
+
+    const cst_parents = try computeCstParentMap(allocator, cst_arena);
+    defer allocator.free(cst_parents);
+
+    // Build $O(1)$ map from token index to deepest leaf CST node index:
+    const tok_to_cst = try allocator.alloc(CstNodeIndex, tok_count);
+    defer allocator.free(tok_to_cst);
+    @memset(tok_to_cst, .none);
+    var ci: usize = 0;
+    while (ci < cst_count) : (ci += 1) {
+        const cid = CstNodeIndex.fromInt(@intCast(ci));
+        const crec = cst_arena.getNode(cid);
+        if (crec.subtree_size <= 1 and !crec.token.isNone() and crec.token.asInt() < tok_count) {
+            tok_to_cst[crec.token.asInt()] = cid;
+        }
+    }
+
+    var unwrapped_jump_colons: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer unwrapped_jump_colons.deinit(allocator);
+
+    var ti: usize = 0;
+    while (ti < tok_count) : (ti += 1) {
+        const cur_tok = TokenIndex.fromInt(@intCast(ti));
+        const cur_rec = tok_buf.getToken(cur_tok);
+        if (cur_rec.flags.is_synthesized) continue;
+
+        // [1] `(break | continue) : <ident>` -> `(break | continue) ^<ident>` and spaced `^ <ws> <ident>` -> `^<ident>`:
+        if ((cur_rec.kind == .kw_break or cur_rec.kind == .kw_continue) and ti + 2 < tok_count) {
+            const sig_tok = TokenIndex.fromInt(@intCast(ti + 1));
+            const sig_rec = tok_buf.getToken(sig_tok);
+            const lbl_tok = TokenIndex.fromInt(@intCast(ti + 2));
+            const lbl_rec = tok_buf.getToken(lbl_tok);
+            if (!sig_rec.flags.is_synthesized and !lbl_rec.flags.is_synthesized and lbl_rec.kind == .ident) {
+                if (sig_rec.kind == .colon and !unwrapped_jump_colons.contains(@intCast(ti + 1))) {
+                    const lbl_lex = symbol_resolver.extractTokenSlice(source, tok_buf, lbl_tok);
+                    const repl = try std.fmt.allocPrint(allocator, "^{s}", .{lbl_lex});
+                    defer allocator.free(repl);
+                    try collector.appendSingleEdit(
+                        .syntax_canonicalization,
+                        sig_rec.byte_offset,
+                        lbl_rec.byte_offset +| lbl_rec.byte_len,
+                        repl,
+                        "UR-32-00: rewrite `:label` jump target to byte-adjacent `^label` (`E0260`)",
+                    );
+                    ti += 2;
+                    continue;
+                } else if (sig_rec.kind == .caret and lbl_rec.byte_offset > sig_rec.byte_offset + 1 and
+                    !hasCommentsInByteRange(source, tok_buf, sig_rec.byte_offset, lbl_rec.byte_offset))
+                {
+                    const lbl_lex = symbol_resolver.extractTokenSlice(source, tok_buf, lbl_tok);
+                    const repl = try std.fmt.allocPrint(allocator, "^{s}", .{lbl_lex});
+                    defer allocator.free(repl);
+                    try collector.appendSingleEdit(
+                        .syntax_canonicalization,
+                        sig_rec.byte_offset,
+                        lbl_rec.byte_offset +| lbl_rec.byte_len,
+                        repl,
+                        "UR-32-00: glue whitespace in `^ label` jump target to `^label` (`E0260`)",
+                    );
+                    ti += 2;
+                    continue;
+                }
+            }
+        }
+
+        // [2] Spaced declaration `^ <ws> <ident> (for | while | loop | match)` -> `^<ident>`:
+        if (cur_rec.kind == .caret and ti + 2 < tok_count) {
+            const lbl_tok = TokenIndex.fromInt(@intCast(ti + 1));
+            const lbl_rec = tok_buf.getToken(lbl_tok);
+            const kw_rec = tok_buf.getToken(TokenIndex.fromInt(@intCast(ti + 2)));
+            const is_ctrl_kw = kw_rec.kind == .kw_for or kw_rec.kind == .kw_while or
+                kw_rec.kind == .kw_loop or kw_rec.kind == .kw_match;
+            if (!lbl_rec.flags.is_synthesized and lbl_rec.kind == .ident and is_ctrl_kw and
+                lbl_rec.byte_offset > cur_rec.byte_offset + 1 and
+                !hasCommentsInByteRange(source, tok_buf, cur_rec.byte_offset, lbl_rec.byte_offset))
+            {
+                const lbl_lex = symbol_resolver.extractTokenSlice(source, tok_buf, lbl_tok);
+                const repl = try std.fmt.allocPrint(allocator, "^{s}", .{lbl_lex});
+                defer allocator.free(repl);
+                try collector.appendSingleEdit(
+                    .syntax_canonicalization,
+                    cur_rec.byte_offset,
+                    lbl_rec.byte_offset +| lbl_rec.byte_len,
+                    repl,
+                    "UR-32-00: glue whitespace in `^ label` header to `^label` (`E0260`)",
+                );
+                ti += 1;
+                continue;
+            }
+        }
+
+        // [3] Legacy `<lbl>: (for | while | loop | match)` or single-tail `<lbl>: { stmts… break :<lbl> val; }`:
+        if (cur_rec.kind == .ident and ti + 2 < tok_count) {
+            const colon_tok = TokenIndex.fromInt(@intCast(ti + 1));
+            const colon_rec = tok_buf.getToken(colon_tok);
+            if (colon_rec.flags.is_synthesized or colon_rec.kind != .colon) continue;
+
+            // Exclude struct field initializers (`Foo { field: match … }`), parameter/field types, and `let x: …`:
+            const prev_kind: ?TokenKind = if (ti > 0) tok_buf.getToken(TokenIndex.fromInt(@intCast(ti - 1))).kind else null;
+            if (prev_kind == .kw_let or prev_kind == .kw_var or prev_kind == .kw_const or prev_kind == .dot) continue;
+            var is_in_field_or_param = false;
+            var anc_cst = tok_to_cst[ti];
+            var steps: usize = 0;
+            while (!anc_cst.isNone() and anc_cst.asInt() < cst_count and steps < 8) : (steps += 1) {
+                switch (cst_arena.getNode(anc_cst).kind) {
+                    .field_init, .struct_field, .bit_field_member, .fn_param => {
+                        if (extractCstTokenSpan(cst_arena, tok_buf, anc_cst)) |f_sp| {
+                            if (f_sp.first_tok == cur_tok) {
+                                is_in_field_or_param = true;
+                                break;
+                            }
+                        }
+                    },
+                    else => {},
+                }
+                anc_cst = if (anc_cst.asInt() < cst_parents.len) cst_parents[anc_cst.asInt()] else .none;
+            }
+            if (is_in_field_or_param) continue;
+
+            const target_tok = TokenIndex.fromInt(@intCast(ti + 2));
+            const target_rec = tok_buf.getToken(target_tok);
+            if (target_rec.flags.is_synthesized) continue;
+            const lbl_lex = symbol_resolver.extractTokenSlice(source, tok_buf, cur_tok);
+
+            if (target_rec.kind == .kw_for or target_rec.kind == .kw_while or
+                target_rec.kind == .kw_loop or target_rec.kind == .kw_match)
+            {
+                if (!hasCommentsInByteRange(source, tok_buf, cur_rec.byte_offset, target_rec.byte_offset)) {
+                    const repl = try std.fmt.allocPrint(allocator, "^{s} ", .{lbl_lex});
+                    defer allocator.free(repl);
+                    try collector.appendSingleEdit(
+                        .syntax_canonicalization,
+                        cur_rec.byte_offset,
+                        target_rec.byte_offset,
+                        repl,
+                        "UR-32-00: rewrite `label:` control prefix to symmetric `^label` (`E0260`)",
+                    );
+                    ti += 1;
+                    continue;
+                }
+            } else if (target_rec.kind == .lbrace) {
+                // Single-tail labeled block `<lbl>: { stmts… break :<lbl> val; }` -> `{ stmts… val }`:
+                var d_blk: u32 = 1;
+                var close_blk_opt: ?usize = null;
+                var scan_b = ti + 3;
+                while (scan_b < tok_count and d_blk > 0) : (scan_b += 1) {
+                    const br = tok_buf.getToken(TokenIndex.fromInt(@intCast(scan_b)));
+                    if (br.flags.is_synthesized) continue;
+                    if (br.kind == .lbrace) {
+                        d_blk += 1;
+                    } else if (br.kind == .rbrace) {
+                        d_blk -= 1;
+                        if (d_blk == 0) {
+                            close_blk_opt = scan_b;
+                            break;
+                        }
+                    }
+                }
+                if (close_blk_opt) |close_b_idx| {
+                    // Count all `:lbl` references inside `(ti + 2 .. close_b_idx)`:
+                    var ref_count: usize = 0;
+                    var last_break_idx: usize = 0;
+                    var last_lbl_idx: usize = 0;
+                    var walk_b = ti + 3;
+                    while (walk_b + 2 < close_b_idx) : (walk_b += 1) {
+                        const r0 = tok_buf.getToken(TokenIndex.fromInt(@intCast(walk_b)));
+                        const r1 = tok_buf.getToken(TokenIndex.fromInt(@intCast(walk_b + 1)));
+                        const r2_tok = TokenIndex.fromInt(@intCast(walk_b + 2));
+                        const r2 = tok_buf.getToken(r2_tok);
+                        if ((r1.kind == .colon or r1.kind == .caret) and r2.kind == .ident and
+                            std.mem.eql(u8, symbol_resolver.extractTokenSlice(source, tok_buf, r2_tok), lbl_lex))
+                        {
+                            ref_count += 1;
+                            if (r0.kind == .kw_break) {
+                                last_break_idx = walk_b;
+                                last_lbl_idx = walk_b + 2;
+                            }
+                        }
+                    }
+                    // Check if the sole reference is a tail `break :lbl val;` right before `}`:
+                    if (ref_count == 1 and last_lbl_idx > 0 and last_lbl_idx + 1 < close_b_idx) {
+                        var semi_idx = close_b_idx - 1;
+                        while (semi_idx > last_lbl_idx and
+                            tok_buf.getToken(TokenIndex.fromInt(@intCast(semi_idx))).flags.is_synthesized) : (semi_idx -= 1)
+                        {}
+                        if (tok_buf.getToken(TokenIndex.fromInt(@intCast(semi_idx))).kind == .semi and
+                            semi_idx > last_lbl_idx + 1)
+                        {
+                            const brk_rec = tok_buf.getToken(TokenIndex.fromInt(@intCast(last_break_idx)));
+                            const val_first_rec = tok_buf.getToken(TokenIndex.fromInt(@intCast(last_lbl_idx + 1)));
+                            const semi_rec = tok_buf.getToken(TokenIndex.fromInt(@intCast(semi_idx)));
+                            if (!hasCommentsInByteRange(source, tok_buf, cur_rec.byte_offset, target_rec.byte_offset) and
+                                !hasCommentsInByteRange(source, tok_buf, brk_rec.byte_offset, val_first_rec.byte_offset))
+                            {
+                                try unwrapped_jump_colons.put(allocator, @intCast(last_break_idx + 1), {});
+                                var edits = [_]PendingByteEdit{
+                                    .{
+                                        .start_byte = cur_rec.byte_offset,
+                                        .end_byte = target_rec.byte_offset,
+                                        .replacement = "",
+                                    },
+                                    .{
+                                        .start_byte = brk_rec.byte_offset,
+                                        .end_byte = val_first_rec.byte_offset,
+                                        .replacement = "",
+                                    },
+                                    .{
+                                        .start_byte = semi_rec.byte_offset,
+                                        .end_byte = semi_rec.byte_offset +| semi_rec.byte_len,
+                                        .replacement = "",
+                                    },
+                                };
+                                try collector.appendMultiEdits(
+                                    .syntax_canonicalization,
+                                    &edits,
+                                    "UR-32-00: unwrap single-tail labeled `{ … break :lbl val; }` block (`E0260`)",
+                                );
+                            }
+                        }
+                    } else if (ti + 3 < close_b_idx) {
+                        // Also check `<lbl>: { <single for|while|loop|match> }` wrapper around 1 control construct:
+                        const inner_first_tok = TokenIndex.fromInt(@intCast(ti + 3));
+                        const inner_first_rec = tok_buf.getToken(inner_first_tok);
+                        const is_single_ctrl = (inner_first_rec.kind == .kw_for or inner_first_rec.kind == .kw_while or
+                            inner_first_rec.kind == .kw_loop or inner_first_rec.kind == .kw_match);
+                        if (is_single_ctrl) {
+                            const close_blk_rec = tok_buf.getToken(TokenIndex.fromInt(@intCast(close_b_idx)));
+                            const prev_before_close = tok_buf.getToken(TokenIndex.fromInt(@intCast(close_b_idx - 1)));
+                            if (prev_before_close.kind == .rbrace and
+                                !hasCommentsInByteRange(source, tok_buf, cur_rec.byte_offset, inner_first_rec.byte_offset) and
+                                !hasCommentsInByteRange(
+                                    source,
+                                    tok_buf,
+                                    prev_before_close.byte_offset +| prev_before_close.byte_len,
+                                    close_blk_rec.byte_offset +| close_blk_rec.byte_len,
+                                ))
+                            {
+                                const repl = try std.fmt.allocPrint(allocator, "^{s} ", .{lbl_lex});
+                                defer allocator.free(repl);
+                                try collector.appendDualEdits(
+                                    .syntax_canonicalization,
+                                    cur_rec.byte_offset,
+                                    inner_first_rec.byte_offset,
+                                    repl,
+                                    prev_before_close.byte_offset +| prev_before_close.byte_len,
+                                    close_blk_rec.byte_offset +| close_blk_rec.byte_len,
+                                    "",
+                                    "UR-32-00: unwrap labeled `{ loop … }` block to `^label loop …` (`E0260`)",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Collects `UR-32-01` fixes rewriting `[mod] id @ ..` slice captures to `..[mod]id` and `id @ subpat` to `id := subpat` (`E0261`).
+fn collectSubpatternWalrusAndSliceRestFixes(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    tok_buf: *const TokenBuffer,
+    collector: *FixCollector,
+) !void {
+    const cst_count = cst_arena.countNodes();
+    const tok_count = tok_buf.countTokens();
+    if (cst_count == 0 or tok_count == 0) return;
+
+    var handled_at_tokens: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer handled_at_tokens.deinit(allocator);
+
+    // [1] Slice rest captures `[…, [var | mut | & [mut] | ref [mut]] $id @ .., …]` -> `[…, ..$mod$id, …]`:
+    var cst_i: usize = 0;
+    while (cst_i < cst_count) : (cst_i += 1) {
+        const slice_cst = CstNodeIndex.fromInt(@intCast(cst_i));
+        if (cst_arena.getNode(slice_cst).kind != .slice_pat) continue;
+        const sp = extractCstTokenSpan(cst_arena, tok_buf, slice_cst) orelse continue;
+
+        var d_nest: u32 = 0;
+        var ti = sp.first_tok.asInt();
+        while (ti + 2 <= sp.last_tok.asInt()) : (ti += 1) {
+            const tr = tok_buf.getToken(TokenIndex.fromInt(ti));
+            if (tr.flags.is_synthesized) continue;
+            if (ti > sp.first_tok.asInt()) {
+                switch (tr.kind) {
+                    .lparen, .lbracket, .lbrace => d_nest += 1,
+                    .rparen, .rbracket, .rbrace => d_nest -|= 1,
+                    else => {},
+                }
+            }
+            if (d_nest != 0) continue;
+
+            // Check `<id> @ ..` at depth 0 inside `[ … ]`:
+            if (tr.kind == .ident and ti + 2 <= sp.last_tok.asInt()) {
+                const at_rec = tok_buf.getToken(TokenIndex.fromInt(ti + 1));
+                const dots_rec = tok_buf.getToken(TokenIndex.fromInt(ti + 2));
+                if (!at_rec.flags.is_synthesized and at_rec.kind == .at and
+                    !dots_rec.flags.is_synthesized and dots_rec.kind == .dotdot)
+                {
+                    const id_lex = symbol_resolver.extractTokenSlice(source, tok_buf, TokenIndex.fromInt(ti));
+                    var mod_start_tok = ti;
+                    var mod_prefix: []const u8 = "&";
+                    if (ti > sp.first_tok.asInt() + 1) {
+                        const prev1_tok = TokenIndex.fromInt(ti - 1);
+                        const prev1_rec = tok_buf.getToken(prev1_tok);
+                        const prev1_lex = symbol_resolver.extractTokenSlice(source, tok_buf, prev1_tok);
+                        if (prev1_rec.kind == .kw_var or prev1_rec.kind == .kw_mut) {
+                            if (ti > sp.first_tok.asInt() + 2) {
+                                const prev2_tok = TokenIndex.fromInt(ti - 2);
+                                const prev2_rec = tok_buf.getToken(prev2_tok);
+                                const prev2_lex = symbol_resolver.extractTokenSlice(source, tok_buf, prev2_tok);
+                                if (prev2_rec.kind == .amp or std.mem.eql(u8, prev2_lex, "ref")) {
+                                    mod_start_tok = ti - 2;
+                                    mod_prefix = "&mut ";
+                                } else {
+                                    mod_start_tok = ti - 1;
+                                    mod_prefix = "var ";
+                                }
+                            } else {
+                                mod_start_tok = ti - 1;
+                                mod_prefix = "var ";
+                            }
+                        } else if (prev1_rec.kind == .amp or std.mem.eql(u8, prev1_lex, "ref")) {
+                            mod_start_tok = ti - 1;
+                            mod_prefix = "&";
+                        }
+                    }
+
+                    const start_b = tok_buf.getToken(TokenIndex.fromInt(mod_start_tok)).byte_offset;
+                    const end_b = dots_rec.byte_offset +| dots_rec.byte_len;
+                    if (!hasCommentsInByteRange(source, tok_buf, start_b, end_b)) {
+                        const repl = try std.fmt.allocPrint(allocator, "..{s}{s}", .{ mod_prefix, id_lex });
+                        defer allocator.free(repl);
+                        try handled_at_tokens.put(allocator, ti + 1, {});
+                        try collector.appendSingleEdit(
+                            .syntax_canonicalization,
+                            start_b,
+                            end_b,
+                            repl,
+                            "UR-32-01: rewrite retired slice `$id @ ..` capture to `..&$id` (`E0261`)",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // [2] General `[var | & | &mut] $id @ $subpat` -> `[var | & | &mut] $id := $subpat`:
+    cst_i = 0;
+    while (cst_i < cst_count) : (cst_i += 1) {
+        const pat_cst = CstNodeIndex.fromInt(@intCast(cst_i));
+        const pat_rec = cst_arena.getNode(pat_cst);
+        const is_pattern_container = switch (pat_rec.kind) {
+            .at_pat,
+            .match_arm,
+            .if_cond,
+            .while_header,
+            .for_header,
+            .local_decl_stmt,
+            => true,
+            else => false,
+        };
+        if (!is_pattern_container) continue;
+        const sp = extractCstTokenSpan(cst_arena, tok_buf, pat_cst) orelse continue;
+
+        // Limit pattern token window before `=` / `=>` / `where` / `in` on non-`at_pat` containers:
+        var limit_last = sp.last_tok.asInt();
+        if (pat_rec.kind != .at_pat) {
+            var d_lim: u32 = 0;
+            var li = sp.first_tok.asInt();
+            while (li <= sp.last_tok.asInt()) : (li += 1) {
+                const lk = tok_buf.getToken(TokenIndex.fromInt(li)).kind;
+                switch (lk) {
+                    .lparen, .lbracket, .lbrace => d_lim += 1,
+                    .rparen, .rbracket, .rbrace => d_lim -|= 1,
+                    .fat_arrow, .kw_where, .kw_in, .eq => if (d_lim == 0 and pat_rec.kind != .if_cond and pat_rec.kind != .while_header) {
+                        if (li > sp.first_tok.asInt()) limit_last = li - 1;
+                        break;
+                    },
+                    else => {},
+                }
+            }
+        }
+
+        var ti = sp.first_tok.asInt();
+        while (ti + 1 <= limit_last) : (ti += 1) {
+            if (handled_at_tokens.contains(ti + 1)) continue;
+            const id_rec = tok_buf.getToken(TokenIndex.fromInt(ti));
+            const at_rec = tok_buf.getToken(TokenIndex.fromInt(ti + 1));
+            if (id_rec.flags.is_synthesized or id_rec.kind != .ident) continue;
+            if (at_rec.flags.is_synthesized or at_rec.kind != .at) continue;
+            // Ensure `@` is NOT an attribute at statement start (`let @attr ...` impossible after `ident`, and not `..`):
+            if (ti + 2 <= limit_last and tok_buf.getToken(TokenIndex.fromInt(ti + 2)).kind == .dotdot) continue;
+
+            try handled_at_tokens.put(allocator, ti + 1, {});
+            // Check whether `pat_cst` is an `.at_pat` whose sub-pattern is an unparenthesized `OrPat` (`|`):
+            var wrap_subpat_span: ?CstTokenSpan = null;
+            if (pat_rec.kind == .at_pat and ti + 2 <= sp.last_tok.asInt()) {
+                const sub_first = TokenIndex.fromInt(ti + 2);
+                const sub_last = sp.last_tok;
+                var d_or: u32 = 0;
+                var has_top_pipe = false;
+                var si = sub_first.asInt();
+                while (si <= sub_last.asInt()) : (si += 1) {
+                    const sk = tok_buf.getToken(TokenIndex.fromInt(si)).kind;
+                    switch (sk) {
+                        .lparen, .lbracket, .lbrace => d_or += 1,
+                        .rparen, .rbracket, .rbrace => d_or -|= 1,
+                        .pipe => if (d_or == 0) {
+                            has_top_pipe = true;
+                            break;
+                        },
+                        else => {},
+                    }
+                }
+                if (has_top_pipe) {
+                    const sf_rec = tok_buf.getToken(sub_first);
+                    const sl_rec = tok_buf.getToken(sub_last);
+                    wrap_subpat_span = .{
+                        .first_tok = sub_first,
+                        .last_tok = sub_last,
+                        .start_byte = sf_rec.byte_offset,
+                        .end_byte = sl_rec.byte_offset +| sl_rec.byte_len,
+                    };
+                }
+            }
+
+            if (wrap_subpat_span) |sub_sp| {
+                var edits = [_]PendingByteEdit{
+                    .{
+                        .start_byte = at_rec.byte_offset,
+                        .end_byte = at_rec.byte_offset +| at_rec.byte_len,
+                        .replacement = ":=",
+                    },
+                    .{
+                        .start_byte = sub_sp.start_byte,
+                        .end_byte = sub_sp.start_byte,
+                        .replacement = "(",
+                    },
+                    .{
+                        .start_byte = sub_sp.end_byte,
+                        .end_byte = sub_sp.end_byte,
+                        .replacement = ")",
+                    },
+                };
+                try collector.appendMultiEdits(
+                    .syntax_canonicalization,
+                    &edits,
+                    "UR-32-01: rewrite `$id @ $or_pat` to `$id := ($or_pat)` (`E0261`)",
+                );
+            } else {
+                try collector.appendSingleEdit(
+                    .syntax_canonicalization,
+                    at_rec.byte_offset,
+                    at_rec.byte_offset +| at_rec.byte_len,
+                    ":=",
+                    "UR-32-01: rewrite retired `$id @ $subpat` binding to `$id := $subpat` (`E0261`)",
+                );
+            }
+        }
+    }
+}
+
+/// Collects `UR-32-02` fixes rewriting `$pat if $cond =>` match guards to `$pat where $cond =>` and parenthesizing multiline `|` (`E0262`, `W0221`).
+fn collectMatchArmWhereGuardsFixes(
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    tok_buf: *const TokenBuffer,
+    collector: *FixCollector,
+) !void {
+    const cst_count = cst_arena.countNodes();
+    var idx: usize = 0;
+    while (idx < cst_count) : (idx += 1) {
+        const arm_cst = CstNodeIndex.fromInt(@intCast(idx));
+        const arm_rec = cst_arena.getNode(arm_cst);
+        if (arm_rec.kind != .match_arm) continue;
+        const arm_sp = extractCstTokenSpan(cst_arena, tok_buf, arm_cst) orelse continue;
+        const sub_end = @min(idx + @max(@as(usize, arm_rec.subtree_size), 1), cst_count);
+
+        // Locate top-level `=>` and any guard introducer (`if` or `where`) before `=>`:
+        var guard_kw_tok: TokenIndex = .none;
+        var child_c = idx + 1;
+        while (child_c < sub_end) {
+            const cid = CstNodeIndex.fromInt(@intCast(child_c));
+            const crec = cst_arena.getNode(cid);
+            if (crec.kind == .match_guard) {
+                if (extractCstTokenSpan(cst_arena, tok_buf, cid)) |g_sp| {
+                    guard_kw_tok = g_sp.first_tok;
+                }
+                break;
+            }
+            child_c += @max(@as(usize, crec.subtree_size), 1);
+        }
+
+        if (guard_kw_tok.isNone()) {
+            var d_nest: u32 = 0;
+            var ti = arm_sp.first_tok.asInt();
+            while (ti <= arm_sp.last_tok.asInt()) : (ti += 1) {
+                const tr = tok_buf.getToken(TokenIndex.fromInt(ti));
+                if (tr.flags.is_synthesized) continue;
+                switch (tr.kind) {
+                    .lparen, .lbracket, .lbrace => d_nest += 1,
+                    .rparen, .rbracket, .rbrace => d_nest -|= 1,
+                    .fat_arrow => if (d_nest == 0) break,
+                    .kw_if, .kw_where => if (d_nest == 0 and ti > arm_sp.first_tok.asInt()) {
+                        guard_kw_tok = TokenIndex.fromInt(ti);
+                        break;
+                    },
+                    else => {},
+                }
+            }
+        }
+        if (guard_kw_tok.isNone() or guard_kw_tok.asInt() <= arm_sp.first_tok.asInt()) continue;
+
+        const guard_rec = tok_buf.getToken(guard_kw_tok);
+        const is_retired_if = guard_rec.kind == .kw_if and !guard_rec.flags.is_synthesized;
+
+        // Check whether pattern `[arm_sp.first_tok .. guard_kw_tok - 1]` is an unparenthesized multiline `OrPat` (`W0221`):
+        const pat_first = arm_sp.first_tok;
+        const pat_last = TokenIndex.fromInt(guard_kw_tok.asInt() - 1);
+        const pat_lo = tok_buf.getToken(pat_first).byte_offset;
+        const pat_last_rec = tok_buf.getToken(pat_last);
+        const pat_hi = pat_last_rec.byte_offset +| pat_last_rec.byte_len;
+
+        var has_top_pipe = false;
+        var d_pat: u32 = 0;
+        var pi = pat_first.asInt();
+        while (pi <= pat_last.asInt()) : (pi += 1) {
+            const pk = tok_buf.getToken(TokenIndex.fromInt(pi)).kind;
+            switch (pk) {
+                .lparen, .lbracket, .lbrace => d_pat += 1,
+                .rparen, .rbracket, .rbrace => d_pat -|= 1,
+                .pipe => if (d_pat == 0) {
+                    has_top_pipe = true;
+                    break;
+                },
+                else => {},
+            }
+        }
+        const is_multiline_or_pat = has_top_pipe and
+            pat_lo <= pat_hi and
+            std.mem.indexOfScalar(u8, source[pat_lo..pat_hi], '\n') != null;
+
+        if (is_retired_if and is_multiline_or_pat) {
+            var edits = [_]PendingByteEdit{
+                .{ .start_byte = pat_lo, .end_byte = pat_lo, .replacement = "(" },
+                .{ .start_byte = pat_hi, .end_byte = pat_hi, .replacement = ")" },
+                .{
+                    .start_byte = guard_rec.byte_offset,
+                    .end_byte = guard_rec.byte_offset +| guard_rec.byte_len,
+                    .replacement = "where",
+                },
+            };
+            try collector.appendMultiEdits(
+                .syntax_canonicalization,
+                &edits,
+                "UR-32-02: rewrite `if` match guard to `where` and parenthesize multiline `|` pattern (`E0262`, `W0221`)",
+            );
+        } else if (is_retired_if) {
+            try collector.appendSingleEdit(
+                .syntax_canonicalization,
+                guard_rec.byte_offset,
+                guard_rec.byte_offset +| guard_rec.byte_len,
+                "where",
+                "UR-32-02: rewrite retired `Pat if cond =>` match guard to `Pat where cond =>` (`E0262`)",
+            );
+        } else if (is_multiline_or_pat and guard_rec.kind == .kw_where) {
+            try collector.appendDualEdits(
+                .syntax_canonicalization,
+                pat_lo,
+                pat_lo,
+                "(",
+                pat_hi,
+                pat_hi,
+                ")",
+                "UR-32-02: parenthesize multiline `|` pattern before `where` match guard (`W0221`)",
+            );
+        }
+    }
+}
+
+/// Collects `UR-32-04` fixes: braceless 1-stmt `defer`/`errdefer`, `errdefer |e|`, unparenthesized `with` struct-lit, and `for x in own c`.
+fn collectBracelessDeferWithAndForOwnFixes(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    tok_buf: *const TokenBuffer,
+    collector: *FixCollector,
+) !void {
+    const cst_count = cst_arena.countNodes();
+    var idx: usize = 0;
+    while (idx < cst_count) : (idx += 1) {
+        const node_id = CstNodeIndex.fromInt(@intCast(idx));
+        const rec = cst_arena.getNode(node_id);
+        const sub_end = @min(idx + @max(@as(usize, rec.subtree_size), 1), cst_count);
+
+        // [1] `defer { stmt; }` / `errdefer [|e|] { stmt; }` + `errdefer |var e|` (`E0459`):
+        if (rec.kind == .defer_stmt) {
+            const sp = extractCstTokenSpan(cst_arena, tok_buf, node_id) orelse continue;
+
+            // Check `errdefer |[var | mut | & | &mut] e|` -> read-only `errdefer |e|`:
+            if (tok_buf.getToken(sp.first_tok).kind == .kw_errdefer and sp.first_tok.asInt() + 3 <= sp.last_tok.asInt()) {
+                const p1_tok = TokenIndex.fromInt(sp.first_tok.asInt() + 1);
+                if (tok_buf.getToken(p1_tok).kind == .pipe) {
+                    const mod_tok = TokenIndex.fromInt(sp.first_tok.asInt() + 2);
+                    const mod_rec = tok_buf.getToken(mod_tok);
+                    if (mod_rec.kind == .kw_var or mod_rec.kind == .kw_mut) {
+                        const next_rec = tok_buf.getToken(TokenIndex.fromInt(sp.first_tok.asInt() + 3));
+                        if (!hasCommentsInByteRange(source, tok_buf, mod_rec.byte_offset, next_rec.byte_offset)) {
+                            try collector.appendSingleEdit(
+                                .syntax_canonicalization,
+                                mod_rec.byte_offset,
+                                next_rec.byte_offset,
+                                "",
+                                "UR-32-04: remove invalid mutable modifier from `errdefer |e|` capture (`E0459`)",
+                            );
+                        }
+                    } else if (mod_rec.kind == .amp) {
+                        const after_amp_tok = TokenIndex.fromInt(sp.first_tok.asInt() + 3);
+                        const after_amp_rec = tok_buf.getToken(after_amp_tok);
+                        const id_tok_idx: u32 = if (after_amp_rec.kind == .kw_mut and sp.first_tok.asInt() + 4 <= sp.last_tok.asInt())
+                            sp.first_tok.asInt() + 4
+                        else
+                            sp.first_tok.asInt() + 3;
+                        const id_rec = tok_buf.getToken(TokenIndex.fromInt(id_tok_idx));
+                        if (!hasCommentsInByteRange(source, tok_buf, mod_rec.byte_offset, id_rec.byte_offset)) {
+                            try collector.appendSingleEdit(
+                                .syntax_canonicalization,
+                                mod_rec.byte_offset,
+                                id_rec.byte_offset,
+                                "",
+                                "UR-32-04: downgrade `errdefer` capture to read-only `|e|` (`E0459`)",
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Locate direct `.block` child of `defer` / `errdefer`:
+            var blk_cst: CstNodeIndex = .none;
+            var child_c = idx + 1;
+            while (child_c < sub_end) {
+                const cid = CstNodeIndex.fromInt(@intCast(child_c));
+                const crec = cst_arena.getNode(cid);
+                if (crec.kind == .block) {
+                    blk_cst = cid;
+                    break;
+                }
+                child_c += @max(@as(usize, crec.subtree_size), 1);
+            }
+            if (blk_cst.isNone()) continue;
+            const blk_sp = extractCstTokenSpan(cst_arena, tok_buf, blk_cst) orelse continue;
+            if (hasCommentsInByteRange(source, tok_buf, blk_sp.start_byte, blk_sp.end_byte)) continue;
+
+            // Inspect direct statements inside `blk_cst`:
+            const blk_rec = cst_arena.getNode(blk_cst);
+            const blk_end = @min(@as(usize, blk_cst.asInt()) + @max(@as(usize, blk_rec.subtree_size), 1), cst_count);
+            var stmt_count: usize = 0;
+            var single_stmt_cst: CstNodeIndex = .none;
+            var bc: usize = blk_cst.asInt() + 1;
+            while (bc < blk_end) {
+                const sid = CstNodeIndex.fromInt(@intCast(bc));
+                const srec = cst_arena.getNode(sid);
+                const is_brace_leaf = srec.subtree_size <= 1 and !srec.token.isNone() and
+                    (tok_buf.getToken(srec.token).kind == .lbrace or tok_buf.getToken(srec.token).kind == .rbrace);
+                if (!is_brace_leaf and srec.kind != .block_start) {
+                    stmt_count += 1;
+                    if (stmt_count == 1) single_stmt_cst = sid;
+                }
+                bc += @max(@as(usize, srec.subtree_size), 1);
+            }
+            if (stmt_count != 1 or single_stmt_cst.isNone()) continue;
+            const single_kind = cst_arena.getNode(single_stmt_cst).kind;
+            if (single_kind != .expr_stmt and single_kind != .assign_stmt) continue;
+
+            const stmt_sp = extractCstTokenSpan(cst_arena, tok_buf, single_stmt_cst) orelse continue;
+            // Reject braced control-flow inside `expr_stmt` (`defer { if c { a(); } }` must keep `{ … }`):
+            const first_stmt_k = tok_buf.getToken(stmt_sp.first_tok).kind;
+            if (first_stmt_k == .kw_if or first_stmt_k == .kw_match or first_stmt_k == .kw_for or
+                first_stmt_k == .kw_while or first_stmt_k == .kw_loop or first_stmt_k == .kw_with or
+                first_stmt_k == .lbrace)
+            {
+                continue;
+            }
+            var raw_stmt = std.mem.trim(u8, source[stmt_sp.start_byte..stmt_sp.end_byte], " \t\r\n");
+            raw_stmt = std.mem.trimEnd(u8, raw_stmt, " \t;");
+            if (raw_stmt.len == 0 or std.mem.indexOfScalar(u8, raw_stmt, '\n') != null) continue;
+
+            // Check `<= 100`-column line budget from beginning of `defer` line:
+            var line_bol: usize = sp.start_byte;
+            while (line_bol > 0 and source[line_bol - 1] != '\n') : (line_bol -= 1) {}
+            const prefix_cols = blk_sp.start_byte - line_bol;
+            if (prefix_cols + raw_stmt.len + 1 > 100) continue;
+
+            var erase_end = blk_sp.end_byte;
+            if (blk_sp.last_tok.asInt() + 1 < tok_buf.countTokens()) {
+                const post_rec = tok_buf.getToken(TokenIndex.fromInt(blk_sp.last_tok.asInt() + 1));
+                if (!post_rec.flags.is_synthesized and post_rec.kind == .semi) {
+                    erase_end = post_rec.byte_offset +| post_rec.byte_len;
+                }
+            }
+            const repl = try std.fmt.allocPrint(allocator, "{s};", .{raw_stmt});
+            defer allocator.free(repl);
+            try collector.appendSingleEdit(
+                .syntax_canonicalization,
+                blk_sp.start_byte,
+                erase_end,
+                repl,
+                "UR-32-04: unwrap 1-statement `defer { stmt; }` block to `defer stmt;`",
+            );
+            continue;
+        }
+
+        // [2] `with context.slot = (Foo { … }) { … }` -> strip redundant outer parens around `.struct_lit_expr`:
+        if (rec.kind == .context_binding) {
+            var paren_cst: CstNodeIndex = .none;
+            var seen_eq = false;
+            var child_c = idx + 1;
+            while (child_c < sub_end) {
+                const cid = CstNodeIndex.fromInt(@intCast(child_c));
+                const crec = cst_arena.getNode(cid);
+                if (crec.subtree_size <= 1 and !crec.token.isNone() and
+                    tok_buf.getToken(crec.token).kind == .eq)
+                {
+                    seen_eq = true;
+                    child_c += 1;
+                    continue;
+                }
+                if (seen_eq and crec.kind == .tuple_or_paren_expr) {
+                    paren_cst = cid;
+                    break;
+                }
+                child_c += @max(@as(usize, crec.subtree_size), 1);
+            }
+            if (!paren_cst.isNone()) {
+                const p_rec = cst_arena.getNode(paren_cst);
+                const p_end = @min(@as(usize, paren_cst.asInt()) + @max(@as(usize, p_rec.subtree_size), 1), cst_count);
+                var inner_struct_cst: CstNodeIndex = .none;
+                var inner_child_count: usize = 0;
+                var pc: usize = paren_cst.asInt() + 1;
+                while (pc < p_end) {
+                    const sub_id = CstNodeIndex.fromInt(@intCast(pc));
+                    const sub_r = cst_arena.getNode(sub_id);
+                    const is_paren_tok = sub_r.subtree_size <= 1 and !sub_r.token.isNone() and
+                        (tok_buf.getToken(sub_r.token).kind == .lparen or tok_buf.getToken(sub_r.token).kind == .rparen);
+                    if (!is_paren_tok) {
+                        inner_child_count += 1;
+                        if (sub_r.kind == .struct_lit_expr) inner_struct_cst = sub_id;
+                    }
+                    pc += @max(@as(usize, sub_r.subtree_size), 1);
+                }
+                if (inner_child_count == 1 and !inner_struct_cst.isNone()) {
+                    if (extractCstTokenSpan(cst_arena, tok_buf, paren_cst)) |p_sp| {
+                        if (extractCstTokenSpan(cst_arena, tok_buf, inner_struct_cst)) |s_sp| {
+                            if (!hasCommentsInByteRange(source, tok_buf, p_sp.start_byte, s_sp.start_byte) and
+                                !hasCommentsInByteRange(source, tok_buf, s_sp.end_byte, p_sp.end_byte))
+                            {
+                                try collector.appendSingleEdit(
+                                    .syntax_canonicalization,
+                                    p_sp.start_byte,
+                                    p_sp.end_byte,
+                                    std.mem.trim(u8, source[s_sp.start_byte..s_sp.end_byte], " \t\r\n"),
+                                    "UR-32-04: strip redundant outer parentheses around `StructLit` in `with` header",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // [3] `for own x in iter` / `for &own x in iter` -> `for x in own iter` (`E0459`):
+        if (rec.kind == .for_stmt) {
+            const sp = extractCstTokenSpan(cst_arena, tok_buf, node_id) orelse continue;
+            var for_kw_tok: TokenIndex = .none;
+            var ti = sp.first_tok.asInt();
+            while (ti <= sp.last_tok.asInt()) : (ti += 1) {
+                if (tok_buf.getToken(TokenIndex.fromInt(ti)).kind == .kw_for) {
+                    for_kw_tok = TokenIndex.fromInt(ti);
+                    break;
+                }
+            }
+            if (for_kw_tok.isNone() or for_kw_tok.asInt() + 3 > sp.last_tok.asInt()) continue;
+
+            var own_start_tok: TokenIndex = .none;
+            var own_end_tok: TokenIndex = .none;
+            const after_for_tok = TokenIndex.fromInt(for_kw_tok.asInt() + 1);
+            const after_for_rec = tok_buf.getToken(after_for_tok);
+            if (after_for_rec.kind == .kw_own) {
+                own_start_tok = after_for_tok;
+                own_end_tok = after_for_tok;
+            } else if (after_for_rec.kind == .amp and for_kw_tok.asInt() + 2 <= sp.last_tok.asInt() and
+                tok_buf.getToken(TokenIndex.fromInt(for_kw_tok.asInt() + 2)).kind == .kw_own)
+            {
+                own_start_tok = after_for_tok;
+                own_end_tok = TokenIndex.fromInt(for_kw_tok.asInt() + 2);
+            }
+            if (own_start_tok.isNone() or own_end_tok.asInt() + 2 > sp.last_tok.asInt()) continue;
+
+            // Locate top-level `in` before `{` of the `for` loop body:
+            var in_tok: TokenIndex = .none;
+            var d_hdr: u32 = 0;
+            var hi = own_end_tok.asInt() + 1;
+            while (hi <= sp.last_tok.asInt()) : (hi += 1) {
+                const hk = tok_buf.getToken(TokenIndex.fromInt(hi)).kind;
+                switch (hk) {
+                    .lparen, .lbracket => d_hdr += 1,
+                    .rparen, .rbracket => d_hdr -|= 1,
+                    .lbrace => if (d_hdr == 0) break,
+                    .kw_in => if (d_hdr == 0) {
+                        in_tok = TokenIndex.fromInt(hi);
+                        break;
+                    },
+                    else => {},
+                }
+            }
+            if (in_tok.isNone() or in_tok.asInt() + 1 > sp.last_tok.asInt()) continue;
+
+            const pat_first_rec = tok_buf.getToken(TokenIndex.fromInt(own_end_tok.asInt() + 1));
+            const own_start_rec = tok_buf.getToken(own_start_tok);
+            const after_in_tok = TokenIndex.fromInt(in_tok.asInt() + 1);
+            const after_in_rec = tok_buf.getToken(after_in_tok);
+            if (hasCommentsInByteRange(source, tok_buf, own_start_rec.byte_offset, pat_first_rec.byte_offset)) continue;
+
+            if (after_in_rec.kind == .kw_own) {
+                try collector.appendSingleEdit(
+                    .syntax_canonicalization,
+                    own_start_rec.byte_offset,
+                    pat_first_rec.byte_offset,
+                    "",
+                    "UR-32-04: remove invalid `own` from `for` loop pattern (`E0459`)",
+                );
+            } else {
+                const in_rec = tok_buf.getToken(in_tok);
+                const in_end = in_rec.byte_offset +| in_rec.byte_len;
+                try collector.appendDualEdits(
+                    .syntax_canonicalization,
+                    own_start_rec.byte_offset,
+                    pat_first_rec.byte_offset,
+                    "",
+                    in_end,
+                    in_end,
+                    " own",
+                    "UR-32-04: relocate `for own $x in $c` ownership modifier to `for $x in own $c` (`E0459`)",
+                );
+            }
+        }
+    }
+}
+
+/// Applies one pipeline step `$acc |> $stage` -> `$stage($acc, …)` using token-level call argument detection (`UR-32-05`).
+fn applySinglePipeUnrollStageAlloc(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    tok_buf: *const TokenBuffer,
+    acc_text: []const u8,
+    stage_first: TokenIndex,
+    stage_last: TokenIndex,
+) !?[]u8 {
+    const first_rec = tok_buf.getToken(stage_first);
+    const last_rec = tok_buf.getToken(stage_last);
+    const stage_lo = first_rec.byte_offset;
+    const stage_hi = last_rec.byte_offset +| last_rec.byte_len;
+    if (stage_lo > stage_hi) return null;
+
+    // Check if `[stage_first .. stage_last]` ends with a call `( args… )` (where matching `(` is NOT `stage_first`!):
+    if (last_rec.kind == .rparen and stage_last.asInt() > stage_first.asInt()) {
+        var d_par: u32 = 1;
+        var open_par_opt: ?TokenIndex = null;
+        var back_i: u32 = stage_last.asInt();
+        while (back_i > stage_first.asInt()) {
+            back_i -= 1;
+            const br = tok_buf.getToken(TokenIndex.fromInt(back_i));
+            if (br.flags.is_synthesized) continue;
+            if (br.kind == .rparen) {
+                d_par += 1;
+            } else if (br.kind == .lparen) {
+                d_par -= 1;
+                if (d_par == 0) {
+                    open_par_opt = TokenIndex.fromInt(back_i);
+                    break;
+                }
+            }
+        }
+        if (open_par_opt) |open_par_tok| {
+            if (open_par_tok != stage_first) {
+                const open_rec = tok_buf.getToken(open_par_tok);
+                const open_end = open_rec.byte_offset +| open_rec.byte_len;
+                if (hasCommentsInByteRange(source, tok_buf, stage_lo, open_end)) return null;
+                const callee_prefix = source[stage_lo..open_end];
+                const inner_args = std.mem.trim(u8, source[open_end..last_rec.byte_offset], " \t\r\n");
+                if (inner_args.len == 0) {
+                    return try std.fmt.allocPrint(allocator, "{s}{s})", .{ callee_prefix, acc_text });
+                }
+                return try std.fmt.allocPrint(allocator, "{s}{s}, {s})", .{ callee_prefix, acc_text, inner_args });
+            }
+        }
+    }
+
+    if (hasCommentsInByteRange(source, tok_buf, stage_lo, stage_hi)) return null;
+    const stage_trimmed = std.mem.trim(u8, source[stage_lo..stage_hi], " \t\r\n");
+    if (stage_trimmed.len == 0) return null;
+    const needs_callee_parens = first_rec.kind == .pipe or first_rec.kind == .pipepipe or
+        first_rec.kind == .kw_if or first_rec.kind == .kw_match;
+    if (needs_callee_parens) {
+        return try std.fmt.allocPrint(allocator, "({s})({s})", .{ stage_trimmed, acc_text });
+    }
+    return try std.fmt.allocPrint(allocator, "{s}({s})", .{ stage_trimmed, acc_text });
+}
+
+/// Collects `UR-32-05` fixes unrolling retired `$lhs |> $callee($args…)` chains left-to-right (`E0264`).
+fn collectUnrollPipelineOperatorFixes(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    ast_arena: *const AstArena,
+    tok_buf: *const TokenBuffer,
+    collector: *FixCollector,
+) !void {
+    const ast_count = ast_arena.countNodes();
+    const tok_count = tok_buf.countTokens();
+
+    var has_unrolled_via_ast = false;
+    if (ast_count > 0) {
+        const ast_parents = try computeAstParentMap(allocator, ast_arena);
+        defer allocator.free(ast_parents);
+
+        var ast_i: usize = 0;
+        while (ast_i < ast_count) : (ast_i += 1) {
+            const root_id = NodeIndex.fromInt(@intCast(ast_i));
+            const root_node = ast_arena.getNode(root_id);
+            if (root_node.tag != .pipe_expr) continue;
+            const par_id = ast_parents[ast_i];
+            if (!par_id.isNone() and par_id.asInt() < ast_count and
+                ast_arena.getNode(par_id).tag == .pipe_expr)
+            {
+                continue;
+            }
+
+            // Collect left-associative `.pipe_expr` spine `[base, stage_1, …, stage_k]`:
+            var stages: std.ArrayListUnmanaged(NodeIndex) = .empty;
+            defer stages.deinit(allocator);
+            var walk_id = root_id;
+            var is_spine_ok = true;
+            while (!walk_id.isNone() and walk_id.asInt() < ast_count) {
+                const wn = ast_arena.getNode(walk_id);
+                if (wn.tag == .pipe_expr and wn.lhs.tag == .node and wn.rhs.tag == .node) {
+                    try stages.append(allocator, NodeIndex.fromInt(wn.rhs.payload));
+                    walk_id = NodeIndex.fromInt(wn.lhs.payload);
+                } else {
+                    try stages.append(allocator, walk_id);
+                    break;
+                }
+            }
+            if (stages.items.len < 2) continue;
+            std.mem.reverse(NodeIndex, stages.items);
+
+            const full_sp = extractAstByteSpan(cst_arena, ast_arena, tok_buf, root_id) orelse continue;
+            const base_sp = extractAstByteSpan(cst_arena, ast_arena, tok_buf, stages.items[0]) orelse continue;
+            var acc = try allocator.dupe(u8, std.mem.trim(u8, source[base_sp.start_byte..base_sp.end_byte], " \t\r\n"));
+            defer allocator.free(acc);
+            var prev_end = base_sp.end_byte;
+
+            for (stages.items[1..]) |stage_node| {
+                const st_sp = extractAstByteSpan(cst_arena, ast_arena, tok_buf, stage_node) orelse {
+                    is_spine_ok = false;
+                    break;
+                };
+                if (hasCommentsInByteRange(source, tok_buf, prev_end, st_sp.start_byte)) {
+                    is_spine_ok = false;
+                    break;
+                }
+                const next_acc = (try applySinglePipeUnrollStageAlloc(
+                    allocator,
+                    source,
+                    tok_buf,
+                    acc,
+                    st_sp.first_tok,
+                    st_sp.last_tok,
+                )) orelse {
+                    is_spine_ok = false;
+                    break;
+                };
+                allocator.free(acc);
+                acc = next_acc;
+                prev_end = st_sp.end_byte;
+            }
+            if (!is_spine_ok) continue;
+
+            has_unrolled_via_ast = true;
+            try collector.appendSingleEdit(
+                .syntax_canonicalization,
+                full_sp.start_byte,
+                full_sp.end_byte,
+                acc,
+                "UR-32-05: unroll retired `|>` pipeline into direct function call (`E0264`)",
+            );
+        }
+    }
+    if (has_unrolled_via_ast or tok_count < 3) return;
+
+    // Fallback token-level unroller when parser recovers byte-adjacent `|` + `>` without `AstTag.pipe_expr`:
+    var ti: u32 = 1;
+    while (ti + 2 < tok_count) : (ti += 1) {
+        if (!isLegacyPipeGtTokenAt(tok_buf, ti, @intCast(tok_count - 1))) continue;
+
+        // Walk backward across the LHS operand up to the nearest statement/delimiter boundary:
+        var lhs_first: u32 = ti - 1;
+        var d_back: u32 = 0;
+        while (lhs_first > 0) {
+            const prev_t = lhs_first - 1;
+            const pr = tok_buf.getToken(TokenIndex.fromInt(prev_t));
+            if (pr.flags.is_synthesized) {
+                lhs_first -= 1;
+                continue;
+            }
+            if (d_back == 0) {
+                const is_boundary = switch (pr.kind) {
+                    .eq,
+                    .colon_eq,
+                    .plus_eq,
+                    .minus_eq,
+                    .star_eq,
+                    .slash_eq,
+                    .percent_eq,
+                    .plus_percent_eq,
+                    .minus_percent_eq,
+                    .star_percent_eq,
+                    .plus_pipe_eq,
+                    .minus_pipe_eq,
+                    .star_pipe_eq,
+                    .kw_return,
+                    .kw_break,
+                    .semi,
+                    .comma,
+                    .lparen,
+                    .lbracket,
+                    .lbrace,
+                    .fat_arrow,
+                    => true,
+                    else => false,
+                };
+                if (is_boundary) break;
+            }
+            switch (pr.kind) {
+                .rparen, .rbracket, .rbrace => d_back += 1,
+                .lparen, .lbracket, .lbrace => d_back -|= 1,
+                else => {},
+            }
+            lhs_first -= 1;
+        }
+        const lhs_first_rec = tok_buf.getToken(TokenIndex.fromInt(lhs_first));
+        const lhs_last_rec = tok_buf.getToken(TokenIndex.fromInt(ti - 1));
+        var acc = try allocator.dupe(
+            u8,
+            std.mem.trim(u8, source[lhs_first_rec.byte_offset .. lhs_last_rec.byte_offset +| lhs_last_rec.byte_len], " \t\r\n"),
+        );
+        defer allocator.free(acc);
+
+        var chain_ok = true;
+        var chain_end_byte: u32 = 0;
+        var pipe_cur = ti;
+        while (pipe_cur + 2 < tok_count and isLegacyPipeGtTokenAt(tok_buf, pipe_cur, @intCast(tok_count - 1))) {
+            const stage_start = pipe_cur + 2;
+            var stage_end = stage_start;
+            var d_fwd: u32 = 0;
+            var scan_f = stage_start;
+            while (scan_f < tok_count) : (scan_f += 1) {
+                const fr = tok_buf.getToken(TokenIndex.fromInt(scan_f));
+                if (fr.flags.is_synthesized) continue;
+                if (d_fwd == 0) {
+                    if (isLegacyPipeGtTokenAt(tok_buf, scan_f, @intCast(tok_count - 1))) break;
+                    const is_end_bound = switch (fr.kind) {
+                        .semi, .comma, .rparen, .rbracket, .rbrace, .fat_arrow, .eof => true,
+                        else => false,
+                    };
+                    if (is_end_bound) break;
+                }
+                switch (fr.kind) {
+                    .lparen, .lbracket, .lbrace => d_fwd += 1,
+                    .rparen, .rbracket, .rbrace => d_fwd -|= 1,
+                    else => {},
+                }
+                stage_end = scan_f;
+            }
+            const pipe_rec = tok_buf.getToken(TokenIndex.fromInt(pipe_cur));
+            const st_first_rec = tok_buf.getToken(TokenIndex.fromInt(stage_start));
+            const st_last_rec = tok_buf.getToken(TokenIndex.fromInt(stage_end));
+            if (hasCommentsInByteRange(source, tok_buf, pipe_rec.byte_offset, st_first_rec.byte_offset)) {
+                chain_ok = false;
+                break;
+            }
+            const next_acc = (try applySinglePipeUnrollStageAlloc(
+                allocator,
+                source,
+                tok_buf,
+                acc,
+                TokenIndex.fromInt(stage_start),
+                TokenIndex.fromInt(stage_end),
+            )) orelse {
+                chain_ok = false;
+                break;
+            };
+            allocator.free(acc);
+            acc = next_acc;
+            chain_end_byte = st_last_rec.byte_offset +| st_last_rec.byte_len;
+            pipe_cur = stage_end + 1;
+        }
+
+        if (chain_ok and chain_end_byte > lhs_first_rec.byte_offset) {
+            try collector.appendSingleEdit(
+                .syntax_canonicalization,
+                lhs_first_rec.byte_offset,
+                chain_end_byte,
+                acc,
+                "UR-32-05: unroll retired `|>` pipeline into direct function call (`E0264`)",
+            );
+            ti = pipe_cur;
+        }
+    }
+}
+
+/// Collects `UR-26-00` Tier 2 fixes rewriting `fn`/`trait`/`impl` `= $expr;` bodies to `=> $expr;` (or `{ $expr; }` on `unit`) (`E0241`, `W0211`).
+fn collectFatArrowFnBodiesTier2Fixes(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    tok_buf: *const TokenBuffer,
+    collector: *FixCollector,
+) !void {
+    const cst_count = cst_arena.countNodes();
+    var idx: usize = 0;
+    while (idx < cst_count) : (idx += 1) {
+        const fn_cst = CstNodeIndex.fromInt(@intCast(idx));
+        const fn_rec = cst_arena.getNode(fn_cst);
+        if (fn_rec.kind != .fn_item and fn_rec.kind != .impl_member and fn_rec.kind != .trait_member) continue;
+        const fn_sp = extractCstTokenSpan(cst_arena, tok_buf, fn_cst) orelse continue;
+        const sub_end = @min(idx + @max(@as(usize, fn_rec.subtree_size), 1), cst_count);
+
+        var fn_sig_cst: CstNodeIndex = .none;
+        var expr_body_cst: CstNodeIndex = .none;
+        var direct_intro_tok: TokenIndex = .none;
+        var seen_sig = false;
+
+        var child_c = idx + 1;
+        while (child_c < sub_end) {
+            const cid = CstNodeIndex.fromInt(@intCast(child_c));
+            const crec = cst_arena.getNode(cid);
+            if (crec.kind == .fn_sig) {
+                fn_sig_cst = cid;
+                seen_sig = true;
+            } else if (crec.kind == .fn_expr_body) {
+                expr_body_cst = cid;
+                break;
+            } else if (crec.kind == .block) {
+                break;
+            } else if (seen_sig and crec.subtree_size <= 1 and !crec.token.isNone()) {
+                const tk = tok_buf.getToken(crec.token).kind;
+                if (tk == .eq or tk == .fat_arrow) {
+                    direct_intro_tok = crec.token;
+                    break;
+                }
+            }
+            child_c += @max(@as(usize, crec.subtree_size), 1);
+        }
+        if (fn_sig_cst.isNone()) continue;
+
+        var intro_tok: TokenIndex = direct_intro_tok;
+        var body_last_tok: TokenIndex = fn_sp.last_tok;
+        if (!expr_body_cst.isNone()) {
+            const eb_sp = extractCstTokenSpan(cst_arena, tok_buf, expr_body_cst) orelse continue;
+            intro_tok = eb_sp.first_tok;
+            body_last_tok = eb_sp.last_tok;
+            if (tok_buf.getToken(body_last_tok).kind != .semi and fn_sp.last_tok.asInt() > body_last_tok.asInt() and
+                tok_buf.getToken(fn_sp.last_tok).kind == .semi)
+            {
+                body_last_tok = fn_sp.last_tok;
+            }
+        }
+        if (intro_tok.isNone()) continue;
+        const intro_rec = tok_buf.getToken(intro_tok);
+        if (intro_rec.flags.is_synthesized or (intro_rec.kind != .eq and intro_rec.kind != .fat_arrow)) continue;
+        if (intro_tok.asInt() + 1 > body_last_tok.asInt()) continue;
+
+        // Classify whether `fn_sig_cst` declares an omitted or explicit `unit` return type:
+        const sig_rec = cst_arena.getNode(fn_sig_cst);
+        const sig_end = @min(@as(usize, fn_sig_cst.asInt()) + @max(@as(usize, sig_rec.subtree_size), 1), cst_count);
+        var ret_cst: CstNodeIndex = .none;
+        var sc: usize = fn_sig_cst.asInt() + 1;
+        while (sc < sig_end) {
+            const sid = CstNodeIndex.fromInt(@intCast(sc));
+            const srec = cst_arena.getNode(sid);
+            if (srec.kind == .return_type) {
+                ret_cst = sid;
+                break;
+            }
+            sc += @max(@as(usize, srec.subtree_size), 1);
+        }
+        var is_syntactic_unit = ret_cst.isNone();
+        if (!ret_cst.isNone()) {
+            if (extractCstTokenSpan(cst_arena, tok_buf, ret_cst)) |r_sp| {
+                if (matchReturnIntroducerTokens(tok_buf, r_sp.first_tok, r_sp.last_tok)) |r_intro| {
+                    if (r_sp.last_tok.asInt() == r_intro.intro_end_tok.asInt() + 1 and
+                        tok_buf.getToken(r_sp.last_tok).kind == .prim_type and
+                        std.mem.eql(u8, symbol_resolver.extractTokenSlice(source, tok_buf, r_sp.last_tok), "unit"))
+                    {
+                        is_syntactic_unit = true;
+                    }
+                }
+            }
+        }
+
+        if (!is_syntactic_unit) {
+            if (intro_rec.kind == .eq) {
+                try collector.appendSingleEdit(
+                    .syntax_canonicalization,
+                    intro_rec.byte_offset,
+                    intro_rec.byte_offset +| intro_rec.byte_len,
+                    "=>",
+                    "UR-26-00: rewrite retired `= expr;` function body introducer to `=> expr;` (`E0241`)",
+                );
+            }
+            continue;
+        }
+
+        // `unit`-returning function with `= expr;` (`E0241`) or `=> expr;` (`W0211`) -> `{ expr; }`:
+        const expr_first_tok = TokenIndex.fromInt(intro_tok.asInt() + 1);
+        const expr_last_tok = if (tok_buf.getToken(body_last_tok).kind == .semi and body_last_tok.asInt() > expr_first_tok.asInt())
+            TokenIndex.fromInt(body_last_tok.asInt() - 1)
+        else
+            body_last_tok;
+        const expr_lo = tok_buf.getToken(expr_first_tok).byte_offset;
+        const expr_last_rec = tok_buf.getToken(expr_last_tok);
+        const expr_hi = expr_last_rec.byte_offset +| expr_last_rec.byte_len;
+        const body_end_b = tok_buf.getToken(body_last_tok).byte_offset +| tok_buf.getToken(body_last_tok).byte_len;
+        if (expr_lo > expr_hi or hasCommentsInByteRange(source, tok_buf, intro_rec.byte_offset, expr_lo)) continue;
+
+        const raw_expr = std.mem.trim(u8, source[expr_lo..expr_hi], " \t\r\n");
+        const is_already_block = tok_buf.getToken(expr_first_tok).kind == .lbrace and expr_last_rec.kind == .rbrace;
+        const repl = if (is_already_block)
+            try allocator.dupe(u8, raw_expr)
+        else
+            try std.fmt.allocPrint(allocator, "{{ {s}; }}", .{raw_expr});
+        defer allocator.free(repl);
+
+        try collector.appendSingleEdit(
+            .syntax_canonicalization,
+            intro_rec.byte_offset,
+            body_end_b,
+            repl,
+            "UR-26-00: rewrite single-expression `unit` function body to braced `{ stmt; }` (`E0241`, `W0211`)",
+        );
+    }
+}
+
+/// Collects `UR-26-03` Tier 2 fixes rewriting `@cfg(not (k == v))` to `@cfg(k != v)` and stripping trailing `;` on braced control statements.
+fn collectCfgInequalityAndControlSemiTier2Fixes(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    tok_buf: *const TokenBuffer,
+    collector: *FixCollector,
+) !void {
+    const cst_count = cst_arena.countNodes();
+    const tok_count = tok_buf.countTokens();
+    var idx: usize = 0;
+    while (idx < cst_count) : (idx += 1) {
+        const node_id = CstNodeIndex.fromInt(@intCast(idx));
+        const rec = cst_arena.getNode(node_id);
+
+        // [1] `@cfg(not ($k == $v))` -> `@cfg($k != $v)` inside `.attribute` and `.file_cfg_directive`:
+        if (rec.kind == .attribute or rec.kind == .file_cfg_directive) {
+            const sp = extractCstTokenSpan(cst_arena, tok_buf, node_id) orelse continue;
+            if (sp.first_tok.asInt() + 4 <= sp.last_tok.asInt() and
+                tok_buf.getToken(sp.first_tok).kind == .at and
+                std.mem.eql(
+                    u8,
+                    symbol_resolver.extractTokenSlice(source, tok_buf, TokenIndex.fromInt(sp.first_tok.asInt() + 1)),
+                    "cfg",
+                ))
+            {
+                var ti = sp.first_tok.asInt() + 2;
+                while (ti + 4 <= sp.last_tok.asInt()) : (ti += 1) {
+                    const not_rec = tok_buf.getToken(TokenIndex.fromInt(ti));
+                    const lp_rec = tok_buf.getToken(TokenIndex.fromInt(ti + 1));
+                    if (not_rec.flags.is_synthesized or not_rec.kind != .kw_not) continue;
+                    if (lp_rec.flags.is_synthesized or lp_rec.kind != .lparen) continue;
+
+                    // Match balanced `( <lhs> (== | !=) <rhs> )` with no top-level `and` / `or` / `is`:
+                    var d_par: u32 = 1;
+                    var close_par_opt: ?u32 = null;
+                    var eq_op_opt: ?u32 = null;
+                    var is_simple_cmp = true;
+                    var scan_p = ti + 2;
+                    while (scan_p <= sp.last_tok.asInt() and d_par > 0) : (scan_p += 1) {
+                        const sr = tok_buf.getToken(TokenIndex.fromInt(scan_p));
+                        if (sr.flags.is_synthesized) continue;
+                        if (sr.kind == .lparen) {
+                            d_par += 1;
+                            continue;
+                        }
+                        if (sr.kind == .rparen) {
+                            d_par -= 1;
+                            if (d_par == 0) {
+                                close_par_opt = scan_p;
+                                break;
+                            }
+                            continue;
+                        }
+                        if (d_par == 1) {
+                            if (sr.kind == .eqeq or sr.kind == .bang_eq) {
+                                if (eq_op_opt != null) {
+                                    is_simple_cmp = false;
+                                    break;
+                                }
+                                eq_op_opt = scan_p;
+                            } else if (sr.kind == .kw_and or sr.kind == .kw_or or sr.kind == .kw_is or
+                                sr.kind == .lt or sr.kind == .le or sr.kind == .gt or sr.kind == .ge)
+                            {
+                                is_simple_cmp = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (is_simple_cmp) {
+                        if (close_par_opt) |close_p| {
+                            if (eq_op_opt) |op_i| {
+                                if (op_i > ti + 2 and op_i + 1 < close_p) {
+                                    const rp_rec = tok_buf.getToken(TokenIndex.fromInt(close_p));
+                                    const op_rec = tok_buf.getToken(TokenIndex.fromInt(op_i));
+                                    const full_end = rp_rec.byte_offset +| rp_rec.byte_len;
+                                    if (!hasCommentsInByteRange(source, tok_buf, not_rec.byte_offset, full_end)) {
+                                        const lhs_lo = tok_buf.getToken(TokenIndex.fromInt(ti + 2)).byte_offset;
+                                        const lhs_last = tok_buf.getToken(TokenIndex.fromInt(op_i - 1));
+                                        const lhs_hi = lhs_last.byte_offset +| lhs_last.byte_len;
+                                        const rhs_lo = tok_buf.getToken(TokenIndex.fromInt(op_i + 1)).byte_offset;
+                                        const rhs_last = tok_buf.getToken(TokenIndex.fromInt(close_p - 1));
+                                        const rhs_hi = rhs_last.byte_offset +| rhs_last.byte_len;
+                                        const neg_op = if (op_rec.kind == .eqeq) "!=" else "==";
+                                        const repl = try std.fmt.allocPrint(
+                                            allocator,
+                                            "{s} {s} {s}",
+                                            .{
+                                                std.mem.trim(u8, source[lhs_lo..lhs_hi], " \t\r\n"),
+                                                neg_op,
+                                                std.mem.trim(u8, source[rhs_lo..rhs_hi], " \t\r\n"),
+                                            },
+                                        );
+                                        defer allocator.free(repl);
+                                        try collector.appendSingleEdit(
+                                            .lint_idiom,
+                                            not_rec.byte_offset,
+                                            full_end,
+                                            repl,
+                                            "UR-26-03: simplify `@cfg(not (k == v))` to `@cfg(k != v)` (`W0202`)",
+                                        );
+                                        ti = close_p;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // [2] Strip redundant `;` after statement-position braced control-flow (`if`, `match`, `for`, `while`, `loop`, `with`) inside `.block`:
+        if (rec.kind == .block) {
+            const sub_end = @min(idx + @max(@as(usize, rec.subtree_size), 1), cst_count);
+            var child_c = idx + 1;
+            while (child_c < sub_end) {
+                const cid = CstNodeIndex.fromInt(@intCast(child_c));
+                const crec = cst_arena.getNode(cid);
+                if (crec.kind == .expr_stmt or crec.kind == .for_stmt or crec.kind == .while_stmt) {
+                    if (extractCstTokenSpan(cst_arena, tok_buf, cid)) |s_sp| {
+                        const last_rec = tok_buf.getToken(s_sp.last_tok);
+                        if (!last_rec.flags.is_synthesized and last_rec.kind == .semi and
+                            s_sp.last_tok.asInt() > s_sp.first_tok.asInt())
+                        {
+                            const prev_rec = tok_buf.getToken(TokenIndex.fromInt(s_sp.last_tok.asInt() - 1));
+                            const first_k = tok_buf.getToken(s_sp.first_tok).kind;
+                            const is_labeled_ctrl = first_k == .caret and s_sp.first_tok.asInt() + 2 <= s_sp.last_tok.asInt() and blk_lbl: {
+                                const kw_k = tok_buf.getToken(TokenIndex.fromInt(s_sp.first_tok.asInt() + 2)).kind;
+                                break :blk_lbl kw_k == .kw_for or kw_k == .kw_while or kw_k == .kw_loop or kw_k == .kw_match;
+                            };
+                            const is_braced_ctrl = prev_rec.kind == .rbrace and
+                                (is_labeled_ctrl or first_k == .kw_if or first_k == .kw_match or
+                                    first_k == .kw_for or first_k == .kw_while or first_k == .kw_loop or first_k == .kw_with);
+                            // Ensure it is NOT a non-final expression followed by postfix `.` / `?` on next statement:
+                            if (is_braced_ctrl and s_sp.last_tok.asInt() < tok_count) {
+                                try collector.appendSingleEdit(
+                                    .lint_idiom,
+                                    last_rec.byte_offset,
+                                    last_rec.byte_offset +| last_rec.byte_len,
+                                    "",
+                                    "UR-26-03: strip redundant trailing `;` after braced control-flow statement (`W0202`)",
+                                );
+                            }
+                        }
+                    }
+                }
+                child_c += @max(@as(usize, crec.subtree_size), 1);
+            }
+        }
+    }
+}
+
 /// Collects all enabled Sub-stage B Tier 2 lossless CST/AST structural rewrites into `collector`.
 fn collectSubstageBTier2Fixes(
     allocator: std.mem.Allocator,
@@ -7402,11 +11293,26 @@ fn collectSubstageBTier2Fixes(
     const is_ur23_06 = isRuleEnabled(options.rule_mask, .ur_23_06_missing_colon_before_type);
     const is_ur24_03 = isRuleEnabled(options.rule_mask, .ur_24_03_consolidated_repr_and_link_attrs);
     const is_ur24_04 = isRuleEnabled(options.rule_mask, .ur_24_04_unwrap_grouped_attribute_lists);
+    const is_ur29_00 = isRuleEnabled(options.rule_mask, .ur_29_00_colon_return_types);
+    const is_ur29_01 = isRuleEnabled(options.rule_mask, .ur_29_01_typed_closure_fat_arrow);
+    const is_ur30_01 = isRuleEnabled(options.rule_mask, .ur_30_01_remove_mod_declarations);
+    const is_ur30_03 = isRuleEnabled(options.rule_mask, .ur_30_03_use_self_alias_and_flat_trees);
+    const is_ur32_00 = isRuleEnabled(options.rule_mask, .ur_32_00_symmetric_caret_control_labels);
+    const is_ur32_01 = isRuleEnabled(options.rule_mask, .ur_32_01_subpattern_walrus_and_slice_rest);
+    const is_ur32_02 = isRuleEnabled(options.rule_mask, .ur_32_02_match_arm_where_guards);
+    const is_ur32_03 = isRuleEnabled(options.rule_mask, .ur_32_03_retire_let_else_guards);
+    const is_ur32_04 = isRuleEnabled(options.rule_mask, .ur_32_04_braceless_defer_with_and_for_own);
+    const is_ur32_05 = isRuleEnabled(options.rule_mask, .ur_32_05_unroll_pipeline_operator);
+    const is_ur26_00 = isRuleEnabled(options.rule_mask, .ur_26_00_fat_arrow_fn_bodies);
+    const is_ur26_03 = isRuleEnabled(options.rule_mask, .ur_26_03_cfg_inequality_and_linear_rest);
 
     if (!is_ur21_01 and !is_ur21_02 and !is_ur21_03 and !is_ur22_01 and
         !is_ur22_02 and !is_ur22_03 and !is_ur22_04 and !is_ur22_05 and
         !is_ur23_01 and !is_ur23_03 and !is_ur23_04 and !is_ur23_06 and
-        !is_ur24_03 and !is_ur24_04)
+        !is_ur24_03 and !is_ur24_04 and !is_ur29_00 and !is_ur29_01 and
+        !is_ur30_01 and !is_ur30_03 and !is_ur32_00 and !is_ur32_01 and
+        !is_ur32_02 and !is_ur32_03 and !is_ur32_04 and !is_ur32_05 and
+        !is_ur26_00 and !is_ur26_03)
     {
         return;
     }
@@ -7429,6 +11335,9 @@ fn collectSubstageBTier2Fixes(
     var rewritten_enum_items: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer rewritten_enum_items.deinit(allocator);
 
+    if (is_ur30_01) {
+        try collectRemoveModDeclarationsFixes(allocator, source, &tok_buf, collector);
+    }
     if (is_ur23_01) {
         try collectDocCommentPlacementFixes(allocator, source, &cst_arena, &tok_buf, collector);
     }
@@ -7462,6 +11371,16 @@ fn collectSubstageBTier2Fixes(
     }
     if (is_ur21_03) {
         try collectLetSomeElseToOrelseFixes(
+            allocator,
+            source,
+            &cst_arena,
+            &tok_buf,
+            &rewritten_stmt_nodes,
+            collector,
+        );
+    }
+    if (is_ur32_03) {
+        try collectRetireLetElseGuardsFixes(
             allocator,
             source,
             &cst_arena,
@@ -7507,6 +11426,57 @@ fn collectSubstageBTier2Fixes(
             &rewritten_enum_items,
             collector,
         );
+    }
+    if (is_ur29_00) {
+        try collectColonReturnTypesFixes(
+            allocator,
+            source,
+            &cst_arena,
+            &tok_buf,
+            &rewritten_test_fns,
+            collector,
+        );
+    }
+    if (is_ur29_01) {
+        try collectTypedClosureFatArrowFixes(
+            allocator,
+            source,
+            &cst_arena,
+            &ast_arena,
+            &tok_buf,
+            collector,
+        );
+    }
+    if (is_ur26_00) {
+        try collectFatArrowFnBodiesTier2Fixes(allocator, source, &cst_arena, &tok_buf, collector);
+    }
+    if (is_ur30_03) {
+        try collectUseSelfAliasAndFlatTreesFixes(allocator, source, &cst_arena, &tok_buf, collector);
+    }
+    if (is_ur32_05) {
+        try collectUnrollPipelineOperatorFixes(
+            allocator,
+            source,
+            &cst_arena,
+            &ast_arena,
+            &tok_buf,
+            collector,
+        );
+    }
+    if (is_ur32_00) {
+        try collectSymmetricCaretControlLabelsFixes(allocator, source, &cst_arena, &tok_buf, collector);
+    }
+    if (is_ur32_01) {
+        try collectSubpatternWalrusAndSliceRestFixes(allocator, source, &cst_arena, &tok_buf, collector);
+    }
+    if (is_ur32_02) {
+        try collectMatchArmWhereGuardsFixes(source, &cst_arena, &tok_buf, collector);
+    }
+    if (is_ur32_04) {
+        try collectBracelessDeferWithAndForOwnFixes(allocator, source, &cst_arena, &tok_buf, collector);
+    }
+    if (is_ur26_03) {
+        try collectCfgInequalityAndControlSemiTier2Fixes(allocator, source, &cst_arena, &tok_buf, collector);
     }
     if (is_ur24_04) {
         try collectUnwrapGroupedAttrListFixes(allocator, source, &tok_buf, collector);
@@ -7623,16 +11593,7 @@ inline fn hasBodySideTablesItemKind(kind: query_db.ItemKind) bool {
         .test_decl,
         .bench_decl,
         => true,
-        .mod_decl,
-        .use_decl,
-        .struct_decl,
-        .enum_decl,
-        .union_decl,
-        .trait_decl,
-        .type_alias_decl,
-        .ffi_extern_block,
-        .extern_static,
-        => false,
+        else => false,
     };
 }
 
@@ -7782,7 +11743,7 @@ fn isPurePlaceAstExpr(ast_arena: *const AstArena, expr_node: NodeIndex) bool {
         const node = ast_arena.getNode(cur);
         switch (node.tag) {
             .ident_expr, .self_val, .path_expr => return true,
-            .field_access => {
+            .field_access, .deref_expr => {
                 if (node.lhs.tag != .node) return false;
                 cur = NodeIndex.fromInt(node.lhs.payload);
             },
@@ -8312,7 +12273,8 @@ fn probeSingleHoleExprSyntax(
     if (trimmed.len == 0) return null;
     if (std.mem.indexOfScalar(u8, trimmed, ';') != null) return null;
 
-    const probe_src = try std.fmt.allocPrint(allocator, "fn __cx_probe__() {{\n    let __cx_v = (\n{s}\n    );\n}}\n", .{trimmed});
+    const probe_prefix = "fn __cx_probe__() {\n    let __cx_v = (\n";
+    const probe_src = try std.fmt.allocPrint(allocator, "{s}{s}\n    );\n}}\n", .{ probe_prefix, trimmed });
     defer allocator.free(probe_src);
 
     var probe_interner = try StringInterner.init(allocator);
@@ -8344,7 +12306,7 @@ fn probeSingleHoleExprSyntax(
         while (ti < probe_toks.countTokens()) : (ti += 1) {
             const tr = probe_toks.getToken(TokenIndex.fromInt(@intCast(ti)));
             if (tr.flags.is_synthesized) continue;
-            if (tr.byte_offset < 33 or tr.byte_offset >= 33 + trimmed.len) continue;
+            if (tr.byte_offset < probe_prefix.len or tr.byte_offset >= probe_prefix.len + trimmed.len) continue;
             if (depth == 0 and tr.kind == .comma) return null;
             switch (tr.kind) {
                 .lparen, .lbracket, .lbrace => depth += 1,
@@ -8612,6 +12574,12 @@ fn collectUnmarkedFmtStringTier3Fixes(
                         is_branch_b_candidate = false;
                         break;
                     }
+                    if (body[pos] == 'u' and pos + 1 < body.len and body[pos + 1] == '{') {
+                        pos += 2;
+                        while (pos < body.len and body[pos] != '}') : (pos += 1) {}
+                        if (pos < body.len) pos += 1;
+                        continue;
+                    }
                     pos += 1;
                 }
                 continue;
@@ -8621,7 +12589,9 @@ fn collectUnmarkedFmtStringTier3Fixes(
                 break;
             }
             if (body[pos] == '{') {
-                if (pos + 1 < body.len and body[pos + 1] == '{') {
+                if ((pos + 1 < body.len and body[pos + 1] == '{') or
+                    (pos > 0 and body[pos - 1] == '$'))
+                {
                     is_branch_b_candidate = false;
                     break;
                 }
@@ -8810,7 +12780,7 @@ fn collectStripRedundantPrivateContractsFixes(
         var is_excluded_parent = false;
         var is_in_generic_impl = false;
         var is_in_trait_impl = false;
-        var is_in_private_mod = false;
+        const is_in_private_mod = false;
         var anc_cst = if (idx < cst_parents.len) cst_parents[idx] else .none;
         var anc_steps: usize = 0;
         while (!anc_cst.isNone() and anc_cst.asInt() < cst_count and anc_steps < 128) : (anc_steps += 1) {
@@ -8818,9 +12788,6 @@ fn collectStripRedundantPrivateContractsFixes(
             if (anc_rec.kind == .trait_item or anc_rec.kind == .trait_member or anc_rec.kind == .extern_block_item) {
                 is_excluded_parent = true;
                 break;
-            }
-            if (anc_rec.kind == .mod_item and !hasUnrestrictedPubModifierCst(cst_arena, tok_buf, anc_cst)) {
-                is_in_private_mod = true;
             }
             if (anc_rec.kind == .impl_item) {
                 const impl_end = @min(
@@ -8922,6 +12889,8 @@ fn collectStripRedundantPrivateContractsFixes(
                 }
             } else if (child_rec.kind == .type_params) {
                 has_own_generics = true;
+            } else if (child_rec.kind == .fn_expr_body) {
+                has_expr_body = true;
             } else if (child_rec.subtree_size <= 1 and !child_rec.token.isNone() and
                 child_rec.token.asInt() < tok_buf.countTokens())
             {
@@ -8931,7 +12900,7 @@ fn collectStripRedundantPrivateContractsFixes(
                     seen_fn_kw = true;
                 } else if (seen_fn_kw and fn_name_lex.len == 0 and symbol_resolver.isIdentifierToken(lk)) {
                     fn_name_lex = symbol_resolver.extractTokenSlice(source, tok_buf, child_rec.token);
-                } else if (lk == .eq) {
+                } else if (lk == .eq or lk == .fat_arrow) {
                     has_expr_body = true;
                 } else if (lk == .semi and !has_expr_body) {
                     is_extern_or_proto = true;
@@ -9258,7 +13227,6 @@ fn isCstInNoStructLitHeader(
             .bench_item,
             .subscript_arm,
             .file_end,
-            .mod_item,
             => return false,
             .match_expr, .while_stmt, .for_stmt, .with_expr => {
                 const parent_start: usize = parent_cst.asInt();
@@ -9651,9 +13619,11 @@ fn collectInlineFatArrowIfExprFixes(
             };
         }
         if (!needs_parens and if_sp.last_tok.asInt() + 1 < tok_buf.countTokens()) {
-            const next_k = tok_buf.getToken(TokenIndex.fromInt(if_sp.last_tok.asInt() + 1)).kind;
-            if (next_k == .dot or next_k == .question or next_k == .lbracket or next_k == .lparen or
-                next_k == .pipe_gt or next_k == .kw_orelse or next_k == .kw_catch or next_k == .kw_as)
+            const next_tok_i = if_sp.last_tok.asInt() + 1;
+            const next_k = tok_buf.getToken(TokenIndex.fromInt(next_tok_i)).kind;
+            const is_next_pipe = isLegacyPipeGtTokenAt(tok_buf, next_tok_i, @intCast(tok_buf.countTokens() -| 1));
+            if (is_next_pipe or next_k == .dot or next_k == .question or next_k == .lbracket or
+                next_k == .lparen or next_k == .kw_orelse or next_k == .kw_catch or next_k == .kw_as)
             {
                 needs_parens = true;
             }
@@ -9715,6 +13685,1487 @@ fn collectInlineFatArrowIfExprFixes(
     }
 }
 
+/// Computes the canonical `DR-30` intra-package `/` module specifier from `caller_norm_path` to `target_norm_path`.
+fn computeCanonicalIntraPackageModSpecAlloc(
+    allocator: std.mem.Allocator,
+    caller_norm_path: []const u8,
+    target_norm_path: []const u8,
+    root_pkg_prefix: []const u8,
+) !?[]u8 {
+    if (!std.mem.endsWith(u8, target_norm_path, ".cx")) return null;
+    const caller_dir = std.fs.path.dirnamePosix(caller_norm_path) orelse "";
+    const target_no_ext = target_norm_path[0 .. target_norm_path.len - 3];
+    const target_stem_path = if (std.mem.endsWith(u8, target_no_ext, "/lib"))
+        target_no_ext[0 .. target_no_ext.len - 4]
+    else if (std.mem.eql(u8, target_no_ext, "lib"))
+        ""
+    else
+        target_no_ext;
+
+    var caller_segs: [32][]const u8 = undefined;
+    var caller_len: usize = 0;
+    if (caller_dir.len > 0 and !std.mem.eql(u8, caller_dir, ".")) {
+        var cit = std.mem.splitScalar(u8, caller_dir, '/');
+        while (cit.next()) |seg| {
+            if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+            if (caller_len >= caller_segs.len) return null;
+            caller_segs[caller_len] = seg;
+            caller_len += 1;
+        }
+    }
+
+    var target_segs: [32][]const u8 = undefined;
+    var target_len: usize = 0;
+    if (target_stem_path.len > 0) {
+        var tit = std.mem.splitScalar(u8, target_stem_path, '/');
+        while (tit.next()) |seg| {
+            if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+            if (target_len >= target_segs.len) return null;
+            target_segs[target_len] = seg;
+            target_len += 1;
+        }
+    }
+    if (target_len == 0) return null;
+
+    const target_dir_len = target_len - 1;
+    var common: usize = 0;
+    while (common < caller_len and common < target_dir_len and
+        std.mem.eql(u8, caller_segs[common], target_segs[common])) : (common += 1)
+    {}
+
+    const up_hops = caller_len - common;
+    var out_buf: std.ArrayList(u8) = .empty;
+    errdefer out_buf.deinit(allocator);
+
+    if (up_hops == 0) {
+        try out_buf.appendSlice(allocator, "./");
+        var ti = common;
+        while (ti < target_len) : (ti += 1) {
+            if (ti > common) try out_buf.append(allocator, '/');
+            try out_buf.appendSlice(allocator, target_segs[ti]);
+        }
+        return try out_buf.toOwnedSlice(allocator);
+    }
+
+    const is_cross_top_subsystem = caller_len > 0 and target_dir_len > 0 and common == 0;
+    if (!is_cross_top_subsystem and up_hops <= 2) {
+        var hi: usize = 0;
+        while (hi < up_hops) : (hi += 1) {
+            try out_buf.appendSlice(allocator, "../");
+        }
+        var ti = common;
+        while (ti < target_len) : (ti += 1) {
+            if (ti > common) try out_buf.append(allocator, '/');
+            try out_buf.appendSlice(allocator, target_segs[ti]);
+        }
+        return try out_buf.toOwnedSlice(allocator);
+    }
+
+    // `> 2` parent hops (`W0216`): anchor at `pkg/` relative to `src/` (or workspace root):
+    var src_anchor: usize = 0;
+    var si: usize = 0;
+    while (si < target_len) : (si += 1) {
+        if (std.mem.eql(u8, target_segs[si], "src")) {
+            src_anchor = si + 1;
+            break;
+        }
+    }
+    try out_buf.appendSlice(allocator, root_pkg_prefix);
+    var ti = src_anchor;
+    while (ti < target_len) : (ti += 1) {
+        try out_buf.append(allocator, '/');
+        try out_buf.appendSlice(allocator, target_segs[ti]);
+    }
+    return try out_buf.toOwnedSlice(allocator);
+}
+
+/// Resolves a `/` or legacy `.` module specifier from `caller_fid` to a known `FileId` in `db` (`FileId.none` if unmounted).
+fn resolveModuleSpecifierFileIdInDb(
+    allocator: std.mem.Allocator,
+    db: *CompilerDb,
+    caller_fid: FileId,
+    raw_mod_spec: []const u8,
+) !FileId {
+    const trimmed = std.mem.trim(u8, raw_mod_spec, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] == '"') return .none;
+
+    // [1] Resolve relative `./…` or `../…` (or legacy `self.…` / `super.…`) via normalized `db.file_paths`:
+    if (db.file_paths.get(caller_fid.asInt())) |caller_raw_path| {
+        const caller_norm = try normalizeModLookupPathAlloc(allocator, caller_raw_path);
+        defer allocator.free(caller_norm);
+        const caller_dir = std.fs.path.dirnamePosix(caller_norm) orelse "";
+
+        var rel_spec: ?[]u8 = null;
+        defer if (rel_spec) |rs| allocator.free(rs);
+        var check_sibling_for_legacy_super = false;
+
+        if (std.mem.startsWith(u8, trimmed, "./") or std.mem.startsWith(u8, trimmed, "../")) {
+            rel_spec = try allocator.dupe(u8, trimmed);
+        } else if (std.mem.startsWith(u8, trimmed, "self.")) {
+            const tail = try allocator.dupe(u8, trimmed[5..]);
+            defer allocator.free(tail);
+            for (tail) |*ch_p| {
+                if (ch_p.* == '.') ch_p.* = '/';
+            }
+            rel_spec = try std.fmt.allocPrint(allocator, "./{s}", .{tail});
+        } else if (std.mem.startsWith(u8, trimmed, "super.")) {
+            check_sibling_for_legacy_super = true;
+            var rest = trimmed;
+            var up_count: usize = 0;
+            while (std.mem.startsWith(u8, rest, "super.")) {
+                up_count += 1;
+                rest = rest[6..];
+            }
+            const tail = try allocator.dupe(u8, rest);
+            defer allocator.free(tail);
+            for (tail) |*ch_p| {
+                if (ch_p.* == '.') ch_p.* = '/';
+            }
+            var rel_buf: std.ArrayList(u8) = .empty;
+            defer rel_buf.deinit(allocator);
+            var ui: usize = 0;
+            while (ui < up_count) : (ui += 1) try rel_buf.appendSlice(allocator, "../");
+            try rel_buf.appendSlice(allocator, tail);
+            rel_spec = try rel_buf.toOwnedSlice(allocator);
+        }
+
+        if (rel_spec) |active_rel| {
+            // Legacy `super.sib` in old `mod sib;` layout often lived in the SAME directory (`caller_dir/sib.cx`)!
+            if (check_sibling_for_legacy_super and std.mem.startsWith(u8, active_rel, "../") and
+                !std.mem.startsWith(u8, active_rel[3..], "../"))
+            {
+                const sib_cand = if (caller_dir.len > 0 and !std.mem.eql(u8, caller_dir, "."))
+                    try std.fmt.allocPrint(allocator, "{s}/{s}.cx", .{ caller_dir, active_rel[3..] })
+                else
+                    try std.fmt.allocPrint(allocator, "{s}.cx", .{active_rel[3..]});
+                defer allocator.free(sib_cand);
+                var fp_it = db.file_paths.iterator();
+                while (fp_it.next()) |kv| {
+                    const cand_norm = try normalizeModLookupPathAlloc(allocator, kv.value_ptr.*);
+                    defer allocator.free(cand_norm);
+                    if (std.mem.eql(u8, cand_norm, sib_cand)) {
+                        return FileId.fromInt(kv.key_ptr.*);
+                    }
+                }
+            }
+
+            // Resolve `caller_dir` + `active_rel` segments into normalized `<resolved>.cx`:
+            var stack: [32][]const u8 = undefined;
+            var stack_len: usize = 0;
+            if (caller_dir.len > 0 and !std.mem.eql(u8, caller_dir, ".")) {
+                var dit = std.mem.splitScalar(u8, caller_dir, '/');
+                while (dit.next()) |dseg| {
+                    if (dseg.len == 0 or std.mem.eql(u8, dseg, ".")) continue;
+                    if (stack_len < stack.len) {
+                        stack[stack_len] = dseg;
+                        stack_len += 1;
+                    }
+                }
+            }
+            var is_valid_rel = true;
+            var rit = std.mem.splitScalar(u8, active_rel, '/');
+            while (rit.next()) |rseg| {
+                if (rseg.len == 0 or std.mem.eql(u8, rseg, ".")) continue;
+                if (std.mem.eql(u8, rseg, "..")) {
+                    if (stack_len == 0) {
+                        is_valid_rel = false;
+                        break;
+                    }
+                    stack_len -= 1;
+                } else if (stack_len < stack.len) {
+                    stack[stack_len] = rseg;
+                    stack_len += 1;
+                }
+            }
+            if (is_valid_rel and stack_len > 0) {
+                var joined_buf: std.ArrayList(u8) = .empty;
+                defer joined_buf.deinit(allocator);
+                for (stack[0..stack_len], 0..) |seg, si| {
+                    if (si > 0) try joined_buf.append(allocator, '/');
+                    try joined_buf.appendSlice(allocator, seg);
+                }
+                try joined_buf.appendSlice(allocator, ".cx");
+                var fp_it = db.file_paths.iterator();
+                while (fp_it.next()) |kv| {
+                    const cand_norm = try normalizeModLookupPathAlloc(allocator, kv.value_ptr.*);
+                    defer allocator.free(cand_norm);
+                    if (std.mem.eql(u8, cand_norm, joined_buf.items)) {
+                        return FileId.fromInt(kv.key_ptr.*);
+                    }
+                }
+            }
+        }
+    }
+
+    // [2] Resolve `pkg/…`, `cx/…`, `core/…`, or `<dep>/…` via `root_module_files` / `file_paths`:
+    const slash_norm = try allocator.dupe(u8, trimmed);
+    defer allocator.free(slash_norm);
+    for (slash_norm) |*ch_p| {
+        if (ch_p.* == '.') ch_p.* = '/';
+    }
+
+    const first_slash = std.mem.indexOfScalar(u8, slash_norm, '/');
+    const root_seg = if (first_slash) |fs_i| slash_norm[0..fs_i] else slash_norm;
+    const sub_tail = if (first_slash) |fs_i| slash_norm[fs_i + 1 ..] else "";
+
+    if (db.interner.lookup(root_seg)) |root_sym| {
+        if (db.root_module_files.get(root_sym.asInt())) |root_fid| {
+            if (sub_tail.len == 0) return root_fid;
+            if (db.file_paths.get(root_fid.asInt())) |root_path_raw| {
+                const root_norm = try normalizeModLookupPathAlloc(allocator, root_path_raw);
+                defer allocator.free(root_norm);
+                const root_dir = std.fs.path.dirnamePosix(root_norm) orelse "";
+                const target_cand = if (root_dir.len > 0 and !std.mem.eql(u8, root_dir, "."))
+                    try std.fmt.allocPrint(allocator, "{s}/{s}.cx", .{ root_dir, sub_tail })
+                else
+                    try std.fmt.allocPrint(allocator, "{s}.cx", .{sub_tail});
+                defer allocator.free(target_cand);
+                var fp_it = db.file_paths.iterator();
+                while (fp_it.next()) |kv| {
+                    const cand_norm = try normalizeModLookupPathAlloc(allocator, kv.value_ptr.*);
+                    defer allocator.free(cand_norm);
+                    if (std.mem.eql(u8, cand_norm, target_cand)) {
+                        return FileId.fromInt(kv.key_ptr.*);
+                    }
+                }
+            }
+        }
+    }
+
+    // Match `pkg/<sub_tail>` or `<own_pkg>/<sub_tail>` against workspace `.root` files under `src/<sub_tail>.cx` or `<sub_tail>.cx`:
+    if (sub_tail.len > 0 and db.getFilePackageId(caller_fid) == .root) {
+        const src_cand = try std.fmt.allocPrint(allocator, "src/{s}.cx", .{sub_tail});
+        defer allocator.free(src_cand);
+        const flat_cand = try std.fmt.allocPrint(allocator, "{s}.cx", .{sub_tail});
+        defer allocator.free(flat_cand);
+        var fp_it = db.file_paths.iterator();
+        while (fp_it.next()) |kv| {
+            const fid_cand = FileId.fromInt(kv.key_ptr.*);
+            if (db.getFilePackageId(fid_cand) != .root or db.isStdlibFile(fid_cand)) continue;
+            const cand_norm = try normalizeModLookupPathAlloc(allocator, kv.value_ptr.*);
+            defer allocator.free(cand_norm);
+            if (std.mem.eql(u8, cand_norm, src_cand) or std.mem.endsWith(u8, cand_norm, src_cand) or
+                std.mem.eql(u8, cand_norm, flat_cand))
+            {
+                return fid_cand;
+            }
+        }
+    }
+    return .none;
+}
+
+/// Collects `UR-30-02` Tier 3 fixes splitting legacy dotted `use` paths at the resolved `ModuleId` boundary into `/` + `.` (`E0254`).
+fn collectDualAxisSlashModulePathsTier3Fixes(
+    allocator: std.mem.Allocator,
+    db: *CompilerDb,
+    file_id: FileId,
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    tok_buf: *const TokenBuffer,
+    collector: *FixCollector,
+) !void {
+    const cst_count = cst_arena.countNodes();
+    var idx: usize = 0;
+    while (idx < cst_count) : (idx += 1) {
+        const use_cst = CstNodeIndex.fromInt(@intCast(idx));
+        if (cst_arena.getNode(use_cst).kind != .use_item) continue;
+        const sp = extractCstTokenSpan(cst_arena, tok_buf, use_cst) orelse continue;
+        if (hasCommentsInByteRange(source, tok_buf, sp.start_byte, sp.end_byte)) continue;
+
+        // Locate `use` keyword and end of path head (before `as`, `{`, `*`, or `;`):
+        var use_kw_tok: TokenIndex = .none;
+        var head_end_tok: TokenIndex = .none;
+        var has_slash_already = false;
+        var has_brace_tail = false;
+        var has_glob_tail = false;
+        var ti = sp.first_tok.asInt();
+        while (ti <= sp.last_tok.asInt()) : (ti += 1) {
+            const tr = tok_buf.getToken(TokenIndex.fromInt(ti));
+            if (tr.flags.is_synthesized) continue;
+            if (use_kw_tok.isNone()) {
+                if (tr.kind == .kw_use) use_kw_tok = TokenIndex.fromInt(ti);
+                continue;
+            }
+            if (tr.kind == .string_lit) {
+                has_slash_already = true;
+                break;
+            }
+            if (tr.kind == .slash or tr.kind == .dotdot) {
+                has_slash_already = true;
+            }
+            if (tr.kind == .kw_as or tr.kind == .semi) break;
+            if (tr.kind == .lbrace) {
+                has_brace_tail = true;
+                break;
+            }
+            if (tr.kind == .star) {
+                has_glob_tail = true;
+                break;
+            }
+            head_end_tok = TokenIndex.fromInt(ti);
+        }
+        if (use_kw_tok.isNone() or head_end_tok.isNone() or has_slash_already) continue;
+        if (head_end_tok.asInt() <= use_kw_tok.asInt()) continue;
+
+        // Collect dot-separated segments between `use_kw_tok + 1` and `head_end_tok`:
+        var seg_slices: [24][]const u8 = undefined;
+        var seg_kinds: [24]TokenKind = undefined;
+        var seg_count: usize = 0;
+        var is_dotted_chain = true;
+        var expect_seg = true;
+        var si = use_kw_tok.asInt() + 1;
+        while (si <= head_end_tok.asInt()) : (si += 1) {
+            const stok = TokenIndex.fromInt(si);
+            const srec = tok_buf.getToken(stok);
+            if (srec.flags.is_synthesized) continue;
+            if (expect_seg) {
+                if (srec.kind == .dot) {
+                    // Leading `./` is already valid relative syntax:
+                    is_dotted_chain = false;
+                    break;
+                }
+                if (seg_count >= seg_slices.len) {
+                    is_dotted_chain = false;
+                    break;
+                }
+                seg_slices[seg_count] = symbol_resolver.extractTokenSlice(source, tok_buf, stok);
+                seg_kinds[seg_count] = srec.kind;
+                seg_count += 1;
+                expect_seg = false;
+            } else {
+                if (srec.kind != .dot) {
+                    is_dotted_chain = false;
+                    break;
+                }
+                expect_seg = true;
+            }
+        }
+        if (!is_dotted_chain or seg_count == 0) continue;
+        // Single-segment `use cx;` or `use dep;` without `self`/`super` needs no `/` split:
+        if (seg_count == 1 and !std.mem.eql(u8, seg_slices[0], "self") and !std.mem.eql(u8, seg_slices[0], "super")) {
+            continue;
+        }
+
+        // Determine how many leading segments `mod_seg_len` (`1..seg_count`) belong to the `/` module specifier:
+        var mod_seg_len: usize = 0;
+        var resolved_target_fid: FileId = .none;
+
+        // [A] Try longest prefix `k` (`seg_count` down to `1`) resolving to a mounted `FileId` in `db` or `STD_CORE_MODULE_PATH_SET`:
+        var try_k: usize = seg_count;
+        while (try_k >= 1) : (try_k -= 1) {
+            var all_lower_mod_segs = true;
+            for (0..try_k) |check_i| {
+                const sk = seg_kinds[check_i];
+                if (!isLowercaseModuleSegmentToken(sk) and sk != .kw_self_val) {
+                    all_lower_mod_segs = false;
+                    break;
+                }
+            }
+            if (!all_lower_mod_segs) continue;
+
+            var cand_buf: std.ArrayList(u8) = .empty;
+            defer cand_buf.deinit(allocator);
+            for (0..try_k) |ci| {
+                if (ci > 0) try cand_buf.append(allocator, '.');
+                try cand_buf.appendSlice(allocator, seg_slices[ci]);
+            }
+            const fid_match = try resolveModuleSpecifierFileIdInDb(allocator, db, file_id, cand_buf.items);
+            if (!fid_match.isNone()) {
+                mod_seg_len = try_k;
+                resolved_target_fid = fid_match;
+                break;
+            }
+
+            var slash_cand: std.ArrayList(u8) = .empty;
+            defer slash_cand.deinit(allocator);
+            for (0..try_k) |ci| {
+                if (ci > 0) try slash_cand.append(allocator, '/');
+                try slash_cand.appendSlice(allocator, seg_slices[ci]);
+            }
+            if (STD_CORE_MODULE_PATH_SET.has(slash_cand.items) or
+                std.mem.eql(u8, slash_cand.items, "cx/meta"))
+            {
+                mod_seg_len = try_k;
+                break;
+            }
+        }
+
+        // [B] Syntactic fallback when target module is an unmounted external/test module:
+        if (mod_seg_len == 0) {
+            if (has_brace_tail or has_glob_tail) {
+                // Before `.{…}` or `.*`, all lowercase segments belong to the module specifier (`use a.b.{C, D};` -> `a/b.{C, D}`):
+                while (mod_seg_len < seg_count and
+                    (isLowercaseModuleSegmentToken(seg_kinds[mod_seg_len]) or seg_kinds[mod_seg_len] == .kw_self_val))
+                {
+                    mod_seg_len += 1;
+                }
+            } else {
+                // Before `;` or `as`: consume leading `super`/`self` + lowercase module segments, stopping before `PascalCase`/`CONST`
+                // (or keeping at least 2 module segments on all-lowercase `use pkg.sub;` -> `use pkg/sub;`, while `use cx.unknown;` stays 1):
+                if (std.mem.eql(u8, seg_slices[0], "cx") or std.mem.eql(u8, seg_slices[0], "core")) {
+                    mod_seg_len = 1;
+                } else {
+                    while (mod_seg_len < seg_count and
+                        (isLowercaseModuleSegmentToken(seg_kinds[mod_seg_len]) or seg_kinds[mod_seg_len] == .kw_self_val))
+                    {
+                        mod_seg_len += 1;
+                    }
+                    // If `>= 3` all-lowercase segments `use super.lexer.tokenize;` / `use pkg.net.connect;`, the final lowercase
+                    // identifier after a non-`super`/`self` module is a function symbol when preceded by `super`/`self` + module:
+                    if (mod_seg_len == seg_count and seg_count >= 3 and
+                        (std.mem.eql(u8, seg_slices[0], "super") or std.mem.eql(u8, seg_slices[0], "self")))
+                    {
+                        mod_seg_len = seg_count - 1;
+                    }
+                }
+            }
+        }
+        if (mod_seg_len == 0) continue;
+
+        // Render canonical `/` module specifier:
+        var mod_spec_buf: std.ArrayList(u8) = .empty;
+        defer mod_spec_buf.deinit(allocator);
+
+        var used_db_rel_path = false;
+        if (!resolved_target_fid.isNone() and
+            db.getFilePackageId(resolved_target_fid) == db.getFilePackageId(file_id) and
+            !db.isStdlibFile(file_id))
+        {
+            if (db.file_paths.get(file_id.asInt())) |caller_p| {
+                if (db.file_paths.get(resolved_target_fid.asInt())) |target_p| {
+                    const caller_norm = try normalizeModLookupPathAlloc(allocator, caller_p);
+                    defer allocator.free(caller_norm);
+                    const target_norm = try normalizeModLookupPathAlloc(allocator, target_p);
+                    defer allocator.free(target_norm);
+                    const caller_pkg_id = db.getFilePackageId(file_id);
+                    const root_pref: []const u8 = if (caller_pkg_id != .root) blk_pref: {
+                        if (db.package_names.get(caller_pkg_id)) |pkg_sid| {
+                            if (!pkg_sid.isNone()) {
+                                const resolved = db.interner.get(pkg_sid);
+                                if (resolved.len > 0) break :blk_pref resolved;
+                            }
+                        }
+                        break :blk_pref "pkg";
+                    } else "pkg";
+                    if (try computeCanonicalIntraPackageModSpecAlloc(
+                        allocator,
+                        caller_norm,
+                        target_norm,
+                        root_pref,
+                    )) |canon_rel| {
+                        defer allocator.free(canon_rel);
+                        try mod_spec_buf.appendSlice(allocator, canon_rel);
+                        used_db_rel_path = true;
+                    }
+                }
+            }
+        }
+
+        if (!used_db_rel_path) {
+            var seg_i: usize = 0;
+            if (std.mem.eql(u8, seg_slices[0], "self")) {
+                try mod_spec_buf.appendSlice(allocator, ".");
+                seg_i = 1;
+                if (mod_seg_len == 1) try mod_spec_buf.appendSlice(allocator, "/lib");
+            } else if (std.mem.eql(u8, seg_slices[0], "super")) {
+                var up_n: usize = 0;
+                while (seg_i < mod_seg_len and std.mem.eql(u8, seg_slices[seg_i], "super")) : (seg_i += 1) {
+                    up_n += 1;
+                }
+                var ui: usize = 0;
+                while (ui < up_n) : (ui += 1) {
+                    if (ui > 0) try mod_spec_buf.append(allocator, '/');
+                    try mod_spec_buf.appendSlice(allocator, "..");
+                }
+                if (seg_i == mod_seg_len) try mod_spec_buf.appendSlice(allocator, "/lib");
+            }
+            while (seg_i < mod_seg_len) : (seg_i += 1) {
+                if (mod_spec_buf.items.len > 0) try mod_spec_buf.append(allocator, '/');
+                try mod_spec_buf.appendSlice(allocator, seg_slices[seg_i]);
+            }
+        }
+
+        // Append any remaining `.Sym` segments (`mod_seg_len .. seg_count`):
+        for (mod_seg_len..seg_count) |sym_i| {
+            try mod_spec_buf.append(allocator, '.');
+            try mod_spec_buf.appendSlice(allocator, seg_slices[sym_i]);
+        }
+        if ((has_brace_tail or has_glob_tail) and tok_buf.getToken(head_end_tok).kind == .dot) {
+            try mod_spec_buf.append(allocator, '.');
+        }
+
+        const first_path_tok = TokenIndex.fromInt(use_kw_tok.asInt() + 1);
+        const replace_lo = tok_buf.getToken(first_path_tok).byte_offset;
+        const head_end_rec = tok_buf.getToken(head_end_tok);
+        const replace_hi = head_end_rec.byte_offset +| head_end_rec.byte_len;
+        if (!std.mem.eql(u8, source[replace_lo..replace_hi], mod_spec_buf.items)) {
+            try collector.appendSingleEdit(
+                .syntax_canonicalization,
+                replace_lo,
+                replace_hi,
+                mod_spec_buf.items,
+                "UR-30-02: rewrite legacy dotted `use` module path to `/` module specifier (`E0254`)",
+            );
+        }
+    }
+}
+
+/// ASCII comparator for sorting symbol slices in `UR-30-04` / `UR-30-05`.
+fn lessThanAsciiSlice(_: void, lhs: []const u8, rhs: []const u8) bool {
+    return std.mem.order(u8, lhs, rhs) == .lt;
+}
+
+/// Collects `UR-30-04` Tier 3 fixes expanding retired `use path.*;` wildcard globs into sorted `.{SymA, SymB}` lists (`E0251`).
+fn collectExpandGlobImportsTier3Fixes(
+    allocator: std.mem.Allocator,
+    db: *CompilerDb,
+    file_id: FileId,
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    tok_buf: *const TokenBuffer,
+    item_tree: *const ItemTree,
+    collector: *FixCollector,
+) !void {
+    const cst_count = cst_arena.countNodes();
+    const tok_count = tok_buf.countTokens();
+
+    // Build $O(1)$ set of all identifier lexemes referenced anywhere in `file_id` outside `.use_item` lines,
+    // plus any locally declared top-level symbol names in `file_id` (which shadow glob imports):
+    var referenced_idents: std.StringHashMapUnmanaged(void) = .empty;
+    defer referenced_idents.deinit(allocator);
+    var local_top_defs: std.StringHashMapUnmanaged(void) = .empty;
+    defer local_top_defs.deinit(allocator);
+
+    for (item_tree.entries) |entry| {
+        if (entry.kind != .use_decl and entry.name_text.len > 0) {
+            try local_top_defs.put(allocator, entry.name_text, {});
+        }
+    }
+
+    const is_use_tok = try allocator.alloc(bool, tok_count);
+    defer allocator.free(is_use_tok);
+    @memset(is_use_tok, false);
+    var ci: usize = 0;
+    while (ci < cst_count) : (ci += 1) {
+        const cid = CstNodeIndex.fromInt(@intCast(ci));
+        if (cst_arena.getNode(cid).kind == .use_item) {
+            if (extractCstTokenSpan(cst_arena, tok_buf, cid)) |u_sp| {
+                var ut = u_sp.first_tok.asInt();
+                while (ut <= u_sp.last_tok.asInt() and ut < tok_count) : (ut += 1) {
+                    is_use_tok[ut] = true;
+                }
+            }
+        }
+    }
+    var ti: usize = 0;
+    while (ti < tok_count) : (ti += 1) {
+        if (is_use_tok[ti]) continue;
+        const tok_id = TokenIndex.fromInt(@intCast(ti));
+        const rec = tok_buf.getToken(tok_id);
+        if (rec.flags.is_synthesized) continue;
+        if (rec.kind == .ident or rec.kind == .type_ident or rec.kind == .const_ident) {
+            try referenced_idents.put(allocator, symbol_resolver.extractTokenSlice(source, tok_buf, tok_id), {});
+        }
+    }
+
+    var idx: usize = 0;
+    while (idx < cst_count) : (idx += 1) {
+        const use_cst = CstNodeIndex.fromInt(@intCast(idx));
+        if (cst_arena.getNode(use_cst).kind != .use_item) continue;
+        const sp = extractCstTokenSpan(cst_arena, tok_buf, use_cst) orelse continue;
+        if (hasCommentsInByteRange(source, tok_buf, sp.start_byte, sp.end_byte)) continue;
+
+        // Detect `use <mod_spec>.*;`:
+        var use_kw_tok: TokenIndex = .none;
+        var star_tok: TokenIndex = .none;
+        var has_vis_reexport = false;
+        var ut = sp.first_tok.asInt();
+        while (ut <= sp.last_tok.asInt()) : (ut += 1) {
+            const tr = tok_buf.getToken(TokenIndex.fromInt(ut));
+            if (tr.flags.is_synthesized) continue;
+            if (use_kw_tok.isNone() and tr.kind == .kw_pub) has_vis_reexport = true;
+            if (use_kw_tok.isNone() and tr.kind == .kw_use) {
+                use_kw_tok = TokenIndex.fromInt(ut);
+                continue;
+            }
+            if (!use_kw_tok.isNone() and tr.kind == .star) {
+                star_tok = TokenIndex.fromInt(ut);
+                break;
+            }
+        }
+        if (use_kw_tok.isNone() or star_tok.isNone() or star_tok.asInt() < use_kw_tok.asInt() + 2) continue;
+
+        const use_rec = tok_buf.getToken(use_kw_tok);
+        const star_rec = tok_buf.getToken(star_tok);
+        const prefix_before_use = source[sp.start_byte..use_rec.byte_offset];
+        const raw_before_star = std.mem.trim(
+            u8,
+            source[use_rec.byte_offset + use_rec.byte_len .. star_rec.byte_offset],
+            " \t\r\n",
+        );
+        const mod_spec_raw = std.mem.trimEnd(u8, raw_before_star, " \t./");
+        if (mod_spec_raw.len == 0) continue;
+
+        const target_fid = try resolveModuleSpecifierFileIdInDb(allocator, db, file_id, mod_spec_raw);
+        if (target_fid.isNone()) continue;
+        _ = db.resolveSignatures(target_fid) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        };
+        const target_scope = db.symbol_table.file_module_scopes.get(target_fid.asInt()) orelse continue;
+
+        var chosen_syms: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer chosen_syms.deinit(allocator);
+        var seen_names: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen_names.deinit(allocator);
+
+        for (db.symbol_table.getScopeMembers(target_scope)) |mem_sym_idx| {
+            if (!db.symbol_table.canAccessSymbolFromFile(file_id, mem_sym_idx)) continue;
+            const sym = db.symbol_table.getSymbol(mem_sym_idx);
+            if (sym.name_text.len == 0 or seen_names.contains(sym.name_text)) continue;
+
+            if (has_vis_reexport) {
+                if (sym.visibility == .private) continue;
+                try seen_names.put(allocator, sym.name_text, {});
+                try chosen_syms.append(allocator, sym.name_text);
+            } else {
+                if (local_top_defs.contains(sym.name_text)) continue;
+                const is_trait = sym.kind == .trait_sym;
+                if (referenced_idents.contains(sym.name_text)) {
+                    try seen_names.put(allocator, sym.name_text, {});
+                    try chosen_syms.append(allocator, sym.name_text);
+                } else if (is_trait) {
+                    // Check if any method call in `file_id`'s side-tables resolves to a method of this trait:
+                    var is_trait_used = false;
+                    for (item_tree.entries) |it_entry| {
+                        if (!hasBodySideTablesItemKind(it_entry.kind)) continue;
+                        if (try getCachedOrComputeDefSideTables(db, it_entry.def_id)) |def_st| {
+                            for (def_st.node_symbols) |ns_idx| {
+                                if (ns_idx.isNone() or ns_idx.asInt() >= db.symbol_table.countSymbols()) continue;
+                                if (db.symbol_table.impl_method_trait.get(ns_idx.asInt())) |tr_sym| {
+                                    if (db.symbol_table.unwrapAliasSymbolIdx(tr_sym) ==
+                                        db.symbol_table.unwrapAliasSymbolIdx(mem_sym_idx))
+                                    {
+                                        is_trait_used = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (is_trait_used) break;
+                    }
+                    if (is_trait_used) {
+                        try seen_names.put(allocator, sym.name_text, {});
+                        try chosen_syms.append(allocator, sym.name_text);
+                    }
+                }
+            }
+        }
+
+        std.mem.sort([]const u8, chosen_syms.items, {}, lessThanAsciiSlice);
+
+        if (chosen_syms.items.len == 0) {
+            var del_end: usize = sp.end_byte;
+            while (del_end < source.len and (source[del_end] == ' ' or source[del_end] == '\t')) : (del_end += 1) {}
+            if (del_end < source.len and source[del_end] == '\r') del_end += 1;
+            if (del_end < source.len and source[del_end] == '\n') del_end += 1;
+            try collector.appendSingleEdit(
+                .syntax_canonicalization,
+                sp.start_byte,
+                @intCast(del_end),
+                "",
+                "UR-30-04: remove unused `use path.*;` wildcard glob import (`E0251`)",
+            );
+            continue;
+        }
+
+        // Normalize `.` in `mod_spec_raw` to `/` if needed:
+        var norm_mod = try allocator.dupe(u8, mod_spec_raw);
+        defer allocator.free(norm_mod);
+        var rel_skip: usize = 0;
+        if (std.mem.startsWith(u8, norm_mod, "./")) rel_skip = 2;
+        while (std.mem.startsWith(u8, norm_mod[rel_skip..], "../")) rel_skip += 3;
+        for (norm_mod[rel_skip..]) |*cp| {
+            if (cp.* == '.') cp.* = '/';
+        }
+
+        var repl_buf: std.ArrayList(u8) = .empty;
+        defer repl_buf.deinit(allocator);
+        if (chosen_syms.items.len == 1) {
+            try repl_buf.print(allocator, "{s}use {s}.{s};", .{ prefix_before_use, norm_mod, chosen_syms.items[0] });
+        } else {
+            try repl_buf.print(allocator, "{s}use {s}.{{", .{ prefix_before_use, norm_mod });
+            for (chosen_syms.items, 0..) |sym_nm, si| {
+                if (si > 0) try repl_buf.appendSlice(allocator, ", ");
+                try repl_buf.appendSlice(allocator, sym_nm);
+            }
+            try repl_buf.appendSlice(allocator, "};");
+        }
+        try collector.appendSingleEdit(
+            .syntax_canonicalization,
+            sp.start_byte,
+            sp.end_byte,
+            repl_buf.items,
+            "UR-30-04: expand retired `use path.*;` glob into explicit sorted symbol list (`E0251`)",
+        );
+    }
+}
+
+/// Collects `UR-30-05` Tier 3 fixes normalizing `./`/`../`/`pkg/` locality (`W0216`) and bypassing intra-package barrels (`W0217`).
+fn collectCanonicalImportLocalityAndBarrelsTier3Fixes(
+    allocator: std.mem.Allocator,
+    db: *CompilerDb,
+    file_id: FileId,
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    tok_buf: *const TokenBuffer,
+    collector: *FixCollector,
+) !void {
+    const caller_raw_path = db.file_paths.get(file_id.asInt()) orelse return;
+    const caller_norm = try normalizeModLookupPathAlloc(allocator, caller_raw_path);
+    defer allocator.free(caller_norm);
+    const caller_pkg = db.getFilePackageId(file_id);
+
+    const cst_count = cst_arena.countNodes();
+    var idx: usize = 0;
+    while (idx < cst_count) : (idx += 1) {
+        const use_cst = CstNodeIndex.fromInt(@intCast(idx));
+        if (cst_arena.getNode(use_cst).kind != .use_item) continue;
+        const sp = extractCstTokenSpan(cst_arena, tok_buf, use_cst) orelse continue;
+        if (hasCommentsInByteRange(source, tok_buf, sp.start_byte, sp.end_byte)) continue;
+
+        // Parse `[attrs] [Vis] use <mod_spec> [as <alias>] [.<sym_tail>];`:
+        var use_kw_tok: TokenIndex = .none;
+        var is_reexport = false;
+        var ut = sp.first_tok.asInt();
+        while (ut <= sp.last_tok.asInt()) : (ut += 1) {
+            const tr = tok_buf.getToken(TokenIndex.fromInt(ut));
+            if (tr.flags.is_synthesized) continue;
+            if (use_kw_tok.isNone() and tr.kind == .kw_pub) is_reexport = true;
+            if (use_kw_tok.isNone() and tr.kind == .kw_use) {
+                use_kw_tok = TokenIndex.fromInt(ut);
+                break;
+            }
+        }
+        if (use_kw_tok.isNone() or use_kw_tok.asInt() + 1 >= sp.last_tok.asInt()) continue;
+        const first_after_use = TokenIndex.fromInt(use_kw_tok.asInt() + 1);
+        if (tok_buf.getToken(first_after_use).kind == .string_lit) continue;
+
+        // Split `<mod_spec>` from optional `as <alias>` and `.<sym_tail>` at the first `.` not belonging to `./` or `../`:
+        var mod_end_tok: TokenIndex = first_after_use;
+        var sym_dot_tok: TokenIndex = .none;
+        var has_as_clause = false;
+        var scan_t = first_after_use.asInt();
+        while (scan_t <= sp.last_tok.asInt()) : (scan_t += 1) {
+            const sr = tok_buf.getToken(TokenIndex.fromInt(scan_t));
+            if (sr.flags.is_synthesized) continue;
+            if (sr.kind == .semi) break;
+            if (sr.kind == .kw_as) {
+                has_as_clause = true;
+                break;
+            }
+            if (sr.kind == .dot) {
+                const is_rel_dot = scan_t == first_after_use.asInt() and
+                    scan_t + 1 <= sp.last_tok.asInt() and
+                    tok_buf.getToken(TokenIndex.fromInt(scan_t + 1)).kind == .slash;
+                if (!is_rel_dot) {
+                    sym_dot_tok = TokenIndex.fromInt(scan_t);
+                    break;
+                }
+            }
+            mod_end_tok = TokenIndex.fromInt(scan_t);
+        }
+
+        const mod_lo = tok_buf.getToken(first_after_use).byte_offset;
+        const mod_end_rec = tok_buf.getToken(mod_end_tok);
+        const mod_hi = mod_end_rec.byte_offset +| mod_end_rec.byte_len;
+        if (mod_lo >= mod_hi) continue;
+        const written_mod_spec = std.mem.trim(u8, source[mod_lo..mod_hi], " \t\r\n");
+        if (std.mem.indexOfScalar(u8, written_mod_spec, '/') == null) continue;
+
+        const target_fid = try resolveModuleSpecifierFileIdInDb(allocator, db, file_id, written_mod_spec);
+        if (target_fid.isNone() or target_fid == file_id) continue;
+        if (db.getFilePackageId(target_fid) != caller_pkg) continue;
+        if (db.isStdlibFile(target_fid) and !db.isStdlibFile(file_id)) continue;
+        if (db.symbol_table.isCoreKernelFile(target_fid) != db.symbol_table.isCoreKernelFile(file_id)) continue;
+
+        const target_raw_p = db.file_paths.get(target_fid.asInt()) orelse continue;
+        const target_norm = try normalizeModLookupPathAlloc(allocator, target_raw_p);
+        defer allocator.free(target_norm);
+
+        const caller_src_root = db.inferSourceRootForFile(file_id, caller_norm);
+        const target_src_root = db.inferSourceRootForFile(target_fid, target_norm);
+        if (!std.mem.eql(u8, caller_src_root, target_src_root)) continue;
+        const caller_rel = if (caller_src_root.len > 0 and caller_norm.len > caller_src_root.len and
+            std.mem.startsWith(u8, caller_norm, caller_src_root) and caller_norm[caller_src_root.len] == '/')
+            caller_norm[caller_src_root.len + 1 ..]
+        else
+            caller_norm;
+        const target_rel = if (caller_src_root.len > 0 and target_norm.len > caller_src_root.len and
+            std.mem.startsWith(u8, target_norm, caller_src_root) and target_norm[caller_src_root.len] == '/')
+            target_norm[caller_src_root.len + 1 ..]
+        else
+            target_norm;
+
+        const root_pkg_prefix: []const u8 = if (db.symbol_table.isCoreKernelFile(file_id))
+            "core"
+        else if (caller_pkg == .std_core)
+            "cx"
+        else if (caller_pkg != .root) blk_root_pref: {
+            if (db.package_names.get(caller_pkg)) |pkg_sid| {
+                if (!pkg_sid.isNone()) {
+                    const resolved = db.interner.get(pkg_sid);
+                    if (resolved.len > 0) break :blk_root_pref resolved;
+                }
+            }
+            break :blk_root_pref "pkg";
+        } else "pkg";
+
+        // [1] `W0217` Intra-package barrel bypass on private single-symbol `use <barrel>.<Sym> [as <Alias>];`:
+        const is_single_barrel_sym = !is_reexport and !has_as_clause and !sym_dot_tok.isNone() and
+            tok_buf.getToken(sp.last_tok).kind == .semi and
+            (sym_dot_tok.asInt() + 2 == sp.last_tok.asInt() or
+                (sym_dot_tok.asInt() + 4 == sp.last_tok.asInt() and
+                    tok_buf.getToken(TokenIndex.fromInt(sym_dot_tok.asInt() + 2)).kind == .kw_as));
+        if (is_single_barrel_sym)
+        {
+            const sym_tok = TokenIndex.fromInt(sym_dot_tok.asInt() + 1);
+            const sym_rec = tok_buf.getToken(sym_tok);
+            if (sym_rec.kind == .ident or sym_rec.kind == .type_ident or sym_rec.kind == .const_ident) {
+                const sym_name = symbol_resolver.extractTokenSlice(source, tok_buf, sym_tok);
+                _ = db.resolveSignatures(target_fid) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {},
+                };
+                if (db.symbol_table.file_module_scopes.get(target_fid.asInt())) |barrel_scope| {
+                    for (db.symbol_table.getScopeMembers(barrel_scope)) |mem_idx| {
+                        const mem_sym = db.symbol_table.getSymbol(mem_idx);
+                        if (!std.mem.eql(u8, mem_sym.name_text, sym_name)) continue;
+                        if (mem_sym.kind == .use_alias_sym) {
+                            const def_idx = db.symbol_table.unwrapAliasSymbolIdx(mem_idx);
+                            if (!def_idx.isNone() and def_idx.asInt() < db.symbol_table.countSymbols()) {
+                                const def_sym = db.symbol_table.getSymbol(def_idx);
+                                const def_fid = def_sym.decl_span.file_id;
+                                if (!def_fid.isNone() and def_fid != target_fid and def_fid != file_id and
+                                    db.getFilePackageId(def_fid) == caller_pkg and
+                                    db.symbol_table.isCoreKernelFile(def_fid) == db.symbol_table.isCoreKernelFile(file_id) and
+                                    std.mem.eql(u8, def_sym.name_text, sym_name) and
+                                    db.symbol_table.canImportModule(file_id, def_fid) and
+                                    db.symbol_table.canAccessSymbolFromFile(file_id, def_idx))
+                                {
+                                    if (db.file_paths.get(def_fid.asInt())) |def_raw_p| {
+                                        const def_norm = try normalizeModLookupPathAlloc(allocator, def_raw_p);
+                                        defer allocator.free(def_norm);
+                                        const def_src_root = db.inferSourceRootForFile(def_fid, def_norm);
+                                        if (std.mem.eql(u8, caller_src_root, def_src_root)) {
+                                            const def_rel = if (caller_src_root.len > 0 and def_norm.len > caller_src_root.len and
+                                                std.mem.startsWith(u8, def_norm, caller_src_root) and def_norm[caller_src_root.len] == '/')
+                                                def_norm[caller_src_root.len + 1 ..]
+                                            else
+                                                def_norm;
+                                            if (try computeCanonicalIntraPackageModSpecAlloc(
+                                                allocator,
+                                                caller_rel,
+                                                def_rel,
+                                                root_pkg_prefix,
+                                            )) |def_spec| {
+                                                defer allocator.free(def_spec);
+                                                if (!std.mem.eql(u8, written_mod_spec, def_spec)) {
+                                                    try collector.appendSingleEdit(
+                                                        .lint_idiom,
+                                                        mod_lo,
+                                                        mod_hi,
+                                                        def_spec,
+                                                        "UR-30-05: bypass intra-package barrel in favor of defining `.cx` module (`W0217`)",
+                                                    );
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // [2] `W0216` Locality normalization (`use own_pkg/sib;` -> `use ./sib;`, `../` <= 2 hops, `pkg/` > 2 hops):
+        if (try computeCanonicalIntraPackageModSpecAlloc(
+            allocator,
+            caller_rel,
+            target_rel,
+            root_pkg_prefix,
+        )) |canon_spec| {
+            defer allocator.free(canon_spec);
+            if (!std.mem.eql(u8, written_mod_spec, canon_spec)) {
+                // Skip rewriting `core/…` or `cx/…` when inside stdlib if `written_mod_spec` is an external package root:
+                if (db.isStdlibFile(file_id) and std.mem.startsWith(u8, canon_spec, "pkg/") and
+                    (std.mem.startsWith(u8, written_mod_spec, "core/") or std.mem.startsWith(u8, written_mod_spec, "cx/")))
+                {
+                    continue;
+                }
+                try collector.appendSingleEdit(
+                    .lint_idiom,
+                    mod_lo,
+                    mod_hi,
+                    canon_spec,
+                    "UR-30-05: normalize intra-package module import locality (`W0216`)",
+                );
+            }
+        }
+    }
+}
+
+/// Collects `UR-26-00` Tier 3 semantic fixes rewriting `fn sig: UnitAlias => expr;` (`TypeId == .unit_ty`) to `{ expr; }` (`W0211`).
+fn collectFatArrowFnBodiesTier3UnitFixes(
+    allocator: std.mem.Allocator,
+    db: *CompilerDb,
+    file_id: FileId,
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    tok_buf: *const TokenBuffer,
+    collector: *FixCollector,
+) !void {
+    const cst_count = cst_arena.countNodes();
+    for (db.symbol_table.symbols.items) |sym| {
+        if (sym.kind != .fn_sym or sym.decl_span.file_id != file_id) continue;
+        if (sym.cst_node.isNone() or sym.cst_node.asInt() >= cst_count) continue;
+        const sig_view = db.type_pool.getFnSignatureView(sym.type_id) orelse continue;
+        if (db.type_pool.unwrapUnderlyingType(sig_view.ret_ty) != .unit_ty) continue;
+
+        const fn_idx: usize = sym.cst_node.asInt();
+        const fn_rec = cst_arena.getNode(sym.cst_node);
+        const fn_sp = extractCstTokenSpan(cst_arena, tok_buf, sym.cst_node) orelse continue;
+        const sub_end = @min(fn_idx + @max(@as(usize, fn_rec.subtree_size), 1), cst_count);
+
+        var expr_body_cst: CstNodeIndex = .none;
+        var child_c = fn_idx + 1;
+        while (child_c < sub_end) {
+            const cid = CstNodeIndex.fromInt(@intCast(child_c));
+            const crec = cst_arena.getNode(cid);
+            if (crec.kind == .fn_expr_body) {
+                expr_body_cst = cid;
+                break;
+            }
+            child_c += @max(@as(usize, crec.subtree_size), 1);
+        }
+        if (expr_body_cst.isNone()) continue;
+        const eb_sp = extractCstTokenSpan(cst_arena, tok_buf, expr_body_cst) orelse continue;
+        const intro_rec = tok_buf.getToken(eb_sp.first_tok);
+        if (intro_rec.kind != .fat_arrow and intro_rec.kind != .eq) continue;
+        if (eb_sp.first_tok.asInt() + 1 > eb_sp.last_tok.asInt()) continue;
+
+        var end_tok = eb_sp.last_tok;
+        if (tok_buf.getToken(end_tok).kind != .semi and fn_sp.last_tok.asInt() > end_tok.asInt() and
+            tok_buf.getToken(fn_sp.last_tok).kind == .semi)
+        {
+            end_tok = fn_sp.last_tok;
+        }
+        const expr_first_tok = TokenIndex.fromInt(eb_sp.first_tok.asInt() + 1);
+        const expr_last_tok = if (tok_buf.getToken(end_tok).kind == .semi and end_tok.asInt() > expr_first_tok.asInt())
+            TokenIndex.fromInt(end_tok.asInt() - 1)
+        else
+            end_tok;
+        const expr_lo = tok_buf.getToken(expr_first_tok).byte_offset;
+        const expr_last_rec = tok_buf.getToken(expr_last_tok);
+        const expr_hi = expr_last_rec.byte_offset +| expr_last_rec.byte_len;
+        const end_rec = tok_buf.getToken(end_tok);
+        if (expr_lo > expr_hi or hasCommentsInByteRange(source, tok_buf, intro_rec.byte_offset, expr_lo)) continue;
+
+        const raw_expr = std.mem.trim(u8, source[expr_lo..expr_hi], " \t\r\n");
+        const is_block = tok_buf.getToken(expr_first_tok).kind == .lbrace and expr_last_rec.kind == .rbrace;
+        const repl = if (is_block)
+            try allocator.dupe(u8, raw_expr)
+        else
+            try std.fmt.allocPrint(allocator, "{{ {s}; }}", .{raw_expr});
+        defer allocator.free(repl);
+
+        try collector.appendSingleEdit(
+            .syntax_canonicalization,
+            intro_rec.byte_offset,
+            end_rec.byte_offset +| end_rec.byte_len,
+            repl,
+            "UR-26-00: rewrite `unit`-returning `=> expr;` function body to `{ expr; }` (`W0211`)",
+        );
+    }
+}
+
+/// Decomposed token-range view of a single-target top-level `.impl_item` candidate for `UR-26-01` multi-target merging.
+const SingleTargetImplCandidate = struct {
+    /// CST node index of `.impl_item`.
+    cst_id: CstNodeIndex,
+    /// Byte start (including any attached outer `/|` doc comments).
+    full_start_byte: u32,
+    /// Byte end of closing `}`.
+    full_end_byte: u32,
+    /// Byte start of `@attributes` / `impl` keyword (excluding outer `/|` docs).
+    decl_start_byte: u32,
+    /// Leading `@attribute` token span (`null` if unattributed).
+    attrs_span: ?CstTokenSpan,
+    /// Generic `.type_params` token span (`null` if non-generic).
+    generics_span: ?CstTokenSpan,
+    /// Trait type token span before `for` (`null` if inherent `impl T`).
+    trait_span: ?CstTokenSpan,
+    /// Single target type token span (`T`).
+    target_span: CstTokenSpan,
+    /// `.where_clause` token span (`null` if absent).
+    where_span: ?CstTokenSpan,
+    /// `{ members… }` body token span.
+    body_span: CstTokenSpan,
+};
+
+/// Returns `true` when optional token spans `opt_a` and `opt_b` are both `null` or have identical token lexemes.
+fn hasIdenticalOptionalTokenSpans(
+    source: []const u8,
+    tok_buf: *const TokenBuffer,
+    opt_a: ?CstTokenSpan,
+    opt_b: ?CstTokenSpan,
+) bool {
+    if (opt_a == null and opt_b == null) return true;
+    if (opt_a == null or opt_b == null) return false;
+    return hasIdenticalTokenLexemes(source, tok_buf, opt_a.?, opt_b.?);
+}
+
+/// Decodes a top-level single-target `.impl_item` CST node into `SingleTargetImplCandidate` (`null` if multi-target/malformed).
+fn extractSingleTargetImplCandidate(
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    tok_buf: *const TokenBuffer,
+    impl_cst: CstNodeIndex,
+) ?SingleTargetImplCandidate {
+    const cst_count = cst_arena.countNodes();
+    const impl_idx: usize = impl_cst.asInt();
+    const impl_rec = cst_arena.getNode(impl_cst);
+    if (impl_rec.kind != .impl_item) return null;
+    const sp = extractCstTokenSpan(cst_arena, tok_buf, impl_cst) orelse return null;
+    const sub_end = @min(impl_idx + @max(@as(usize, impl_rec.subtree_size), 1), cst_count);
+
+    var attrs_first: TokenIndex = .none;
+    var attrs_last: TokenIndex = .none;
+    var impl_kw_tok: TokenIndex = .none;
+    var generics_sp: ?CstTokenSpan = null;
+    var where_sp: ?CstTokenSpan = null;
+    var lbrace_tok: TokenIndex = .none;
+
+    var child_c = impl_idx + 1;
+    while (child_c < sub_end) {
+        const cid = CstNodeIndex.fromInt(@intCast(child_c));
+        const crec = cst_arena.getNode(cid);
+        if (crec.kind == .attribute and impl_kw_tok.isNone()) {
+            if (extractCstTokenSpan(cst_arena, tok_buf, cid)) |a_sp| {
+                if (attrs_first.isNone()) attrs_first = a_sp.first_tok;
+                attrs_last = a_sp.last_tok;
+            }
+            child_c += @max(@as(usize, crec.subtree_size), 1);
+            continue;
+        }
+        if (crec.kind == .type_params and lbrace_tok.isNone()) {
+            generics_sp = extractCstTokenSpan(cst_arena, tok_buf, cid);
+            child_c += @max(@as(usize, crec.subtree_size), 1);
+            continue;
+        }
+        if (crec.kind == .where_clause and lbrace_tok.isNone()) {
+            where_sp = extractCstTokenSpan(cst_arena, tok_buf, cid);
+            child_c += @max(@as(usize, crec.subtree_size), 1);
+            continue;
+        }
+        if (crec.subtree_size <= 1 and !crec.token.isNone()) {
+            const tk = tok_buf.getToken(crec.token).kind;
+            if (tk == .kw_impl and impl_kw_tok.isNone()) impl_kw_tok = crec.token;
+            if (tk == .lbrace and lbrace_tok.isNone()) {
+                lbrace_tok = crec.token;
+                break;
+            }
+        }
+        child_c += @max(@as(usize, crec.subtree_size), 1);
+    }
+    if (impl_kw_tok.isNone() or lbrace_tok.isNone()) return null;
+    if (tok_buf.getToken(sp.last_tok).kind != .rbrace) return null;
+
+    const after_generics_tok_i: u32 = if (generics_sp) |g_sp| g_sp.last_tok.asInt() + 1 else impl_kw_tok.asInt() + 1;
+    const before_where_tok_i: u32 = if (where_sp) |w_sp| w_sp.first_tok.asInt() else lbrace_tok.asInt();
+    if (after_generics_tok_i >= before_where_tok_i) return null;
+
+    // Scan `[after_generics_tok_i .. before_where_tok_i)` at depth 0 for `for` and reject already-merged `|` target lists:
+    var for_kw_opt: ?u32 = null;
+    var d_hdr: u32 = 0;
+    var hi = after_generics_tok_i;
+    while (hi < before_where_tok_i) : (hi += 1) {
+        const hk = tok_buf.getToken(TokenIndex.fromInt(hi)).kind;
+        switch (hk) {
+            .lparen, .lbracket => d_hdr += 1,
+            .rparen, .rbracket => d_hdr -|= 1,
+            .pipe => if (d_hdr == 0) return null,
+            .kw_for => if (d_hdr == 0) {
+                for_kw_opt = hi;
+            },
+            else => {},
+        }
+    }
+
+    var trait_sp: ?CstTokenSpan = null;
+    var target_first_i = after_generics_tok_i;
+    if (for_kw_opt) |for_i| {
+        if (for_i <= after_generics_tok_i or for_i + 1 >= before_where_tok_i) return null;
+        const tf = TokenIndex.fromInt(after_generics_tok_i);
+        const tl = TokenIndex.fromInt(for_i - 1);
+        const tl_rec = tok_buf.getToken(tl);
+        trait_sp = .{
+            .first_tok = tf,
+            .last_tok = tl,
+            .start_byte = tok_buf.getToken(tf).byte_offset,
+            .end_byte = tl_rec.byte_offset +| tl_rec.byte_len,
+        };
+        target_first_i = for_i + 1;
+    }
+
+    const tgt_first = TokenIndex.fromInt(target_first_i);
+    const tgt_last = TokenIndex.fromInt(before_where_tok_i - 1);
+    const tgt_last_rec = tok_buf.getToken(tgt_last);
+    const target_sp = CstTokenSpan{
+        .first_tok = tgt_first,
+        .last_tok = tgt_last,
+        .start_byte = tok_buf.getToken(tgt_first).byte_offset,
+        .end_byte = tgt_last_rec.byte_offset +| tgt_last_rec.byte_len,
+    };
+
+    const lb_rec = tok_buf.getToken(lbrace_tok);
+    const body_sp = CstTokenSpan{
+        .first_tok = lbrace_tok,
+        .last_tok = sp.last_tok,
+        .start_byte = lb_rec.byte_offset,
+        .end_byte = sp.end_byte,
+    };
+    if (hasCommentsInByteRange(source, tok_buf, sp.start_byte, sp.end_byte)) return null;
+
+    var attrs_sp: ?CstTokenSpan = null;
+    if (!attrs_first.isNone() and !attrs_last.isNone()) {
+        const al_rec = tok_buf.getToken(attrs_last);
+        attrs_sp = .{
+            .first_tok = attrs_first,
+            .last_tok = attrs_last,
+            .start_byte = tok_buf.getToken(attrs_first).byte_offset,
+            .end_byte = al_rec.byte_offset +| al_rec.byte_len,
+        };
+    }
+
+    const doc_start: u32 = @intCast(findAttachedOuterDocStartByte(source, tok_buf, sp.first_tok));
+    return .{
+        .cst_id = impl_cst,
+        .full_start_byte = doc_start,
+        .full_end_byte = sp.end_byte,
+        .decl_start_byte = sp.start_byte,
+        .attrs_span = attrs_sp,
+        .generics_span = generics_sp,
+        .trait_span = trait_sp,
+        .target_span = target_sp,
+        .where_span = where_sp,
+        .body_span = body_sp,
+    };
+}
+
+/// Collects `UR-26-01` Tier 3 fixes merging adjacent token-identical single-target `impl` blocks into `impl T1 | T2 { … }`.
+fn collectMergeMultiTargetImplsTier3Fixes(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    tok_buf: *const TokenBuffer,
+    collector: *FixCollector,
+) !void {
+    const cst_count = cst_arena.countNodes();
+    if (cst_count == 0) return;
+
+    // Walk direct top-level children of root (`cst_idx == 0`):
+    const root_rec = cst_arena.getNode(CstNodeIndex.fromInt(0));
+    const root_end = @min(@max(@as(usize, root_rec.subtree_size), 1), cst_count);
+
+    var run: std.ArrayListUnmanaged(SingleTargetImplCandidate) = .empty;
+    defer run.deinit(allocator);
+
+    const flushImplRun = struct {
+        fn flush(
+            alloc: std.mem.Allocator,
+            src: []const u8,
+            tb: *const TokenBuffer,
+            items: []const SingleTargetImplCandidate,
+            col: *FixCollector,
+        ) !void {
+            if (items.len < 2) return;
+            const head = items[0];
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(alloc);
+
+            // Preserve leading outer `/|` docs and `@attributes` from `head`:
+            try out.appendSlice(alloc, src[head.full_start_byte..head.target_span.start_byte]);
+            for (items, 0..) |cand, ci| {
+                // Deduplicate accidental duplicate target types:
+                var is_dup_target = false;
+                for (items[0..ci]) |earlier| {
+                    if (hasIdenticalTokenLexemes(src, tb, earlier.target_span, cand.target_span)) {
+                        is_dup_target = true;
+                        break;
+                    }
+                }
+                if (is_dup_target) continue;
+                if (ci > 0) try out.appendSlice(alloc, " | ");
+                try out.appendSlice(
+                    alloc,
+                    std.mem.trim(u8, src[cand.target_span.start_byte..cand.target_span.end_byte], " \t\r\n"),
+                );
+            }
+            if (head.where_span) |w_sp| {
+                try out.append(alloc, ' ');
+                try out.appendSlice(alloc, std.mem.trim(u8, src[w_sp.start_byte..w_sp.end_byte], " \t\r\n"));
+            }
+            try out.append(alloc, ' ');
+            try out.appendSlice(alloc, src[head.body_span.start_byte..head.body_span.end_byte]);
+
+            try col.appendSingleEdit(
+                .lint_idiom,
+                head.full_start_byte,
+                items[items.len - 1].full_end_byte,
+                out.items,
+                "UR-26-01: merge adjacent identical single-target `impl` blocks into `impl T1 | T2`",
+            );
+        }
+    }.flush;
+
+    var cur_idx: usize = 1;
+    while (cur_idx < root_end) {
+        const cid = CstNodeIndex.fromInt(@intCast(cur_idx));
+        const crec = cst_arena.getNode(cid);
+        if (crec.kind == .impl_item) {
+            if (extractSingleTargetImplCandidate(source, cst_arena, tok_buf, cid)) |cand| {
+                if (run.items.len == 0) {
+                    try run.append(allocator, cand);
+                } else {
+                    const prev = run.items[run.items.len - 1];
+                    const has_intervening_comment = hasCommentsInByteRange(
+                        source,
+                        tok_buf,
+                        prev.full_end_byte,
+                        cand.full_start_byte,
+                    );
+                    const is_compatible = !has_intervening_comment and
+                        hasIdenticalOptionalTokenSpans(source, tok_buf, prev.attrs_span, cand.attrs_span) and
+                        hasIdenticalOptionalTokenSpans(source, tok_buf, prev.generics_span, cand.generics_span) and
+                        hasIdenticalOptionalTokenSpans(source, tok_buf, prev.trait_span, cand.trait_span) and
+                        hasIdenticalOptionalTokenSpans(source, tok_buf, prev.where_span, cand.where_span) and
+                        hasIdenticalTokenLexemes(source, tok_buf, prev.body_span, cand.body_span);
+                    if (is_compatible) {
+                        try run.append(allocator, cand);
+                    } else {
+                        try flushImplRun(allocator, source, tok_buf, run.items, collector);
+                        run.clearRetainingCapacity();
+                        try run.append(allocator, cand);
+                    }
+                }
+            } else {
+                try flushImplRun(allocator, source, tok_buf, run.items, collector);
+                run.clearRetainingCapacity();
+            }
+        } else if (crec.kind != .file_end) {
+            try flushImplRun(allocator, source, tok_buf, run.items, collector);
+            run.clearRetainingCapacity();
+        }
+        cur_idx += @max(@as(usize, crec.subtree_size), 1);
+    }
+    try flushImplRun(allocator, source, tok_buf, run.items, collector);
+}
+
+/// Collects `UR-26-02` Tier 3 fixes rewriting pure `$place = $place (+%|-%|*%|+||-||*|) $rhs;` to `+%=`..`*|= ` (`W0210`).
+fn collectCompoundOverflowAssignmentsTier3Fixes(
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    ast_arena: *const AstArena,
+    tok_buf: *const TokenBuffer,
+    collector: *FixCollector,
+) !void {
+    const ast_count = ast_arena.countNodes();
+    var ast_i: usize = 0;
+    while (ast_i < ast_count) : (ast_i += 1) {
+        const stmt_id = NodeIndex.fromInt(@intCast(ast_i));
+        const stmt_node = ast_arena.getNode(stmt_id);
+        if (stmt_node.tag != .assign_stmt or stmt_node.main_token.isNone()) continue;
+        if (tok_buf.getToken(stmt_node.main_token).kind != .eq) continue;
+        if (stmt_node.lhs.tag != .node or stmt_node.rhs.tag != .node) continue;
+
+        const lhs_id = NodeIndex.fromInt(stmt_node.lhs.payload);
+        const rhs_id = NodeIndex.fromInt(stmt_node.rhs.payload);
+        if (!isPurePlaceAstExpr(ast_arena, lhs_id)) continue;
+        if (rhs_id.isNone() or rhs_id.asInt() >= ast_count) continue;
+
+        const rhs_node = ast_arena.getNode(rhs_id);
+        if (rhs_node.tag != .binary_expr or rhs_node.main_token.isNone()) continue;
+        if (rhs_node.lhs.tag != .node or rhs_node.rhs.tag != .node) continue;
+
+        const op_rec = tok_buf.getToken(rhs_node.main_token);
+        const compound_repl: ?[]const u8 = switch (op_rec.kind) {
+            .plus_percent => " +%= ",
+            .minus_percent => " -%= ",
+            .star_percent => " *%= ",
+            .plus_pipe => " +|= ",
+            .minus_pipe => " -|= ",
+            .star_pipe => " *|= ",
+            else => null,
+        };
+        const op_repl = compound_repl orelse continue;
+
+        const bin_lhs_id = NodeIndex.fromInt(rhs_node.lhs.payload);
+        const lhs_sp = extractAstByteSpan(cst_arena, ast_arena, tok_buf, lhs_id) orelse continue;
+        const bin_lhs_sp = extractAstByteSpan(cst_arena, ast_arena, tok_buf, bin_lhs_id) orelse continue;
+        if (!hasIdenticalTokenLexemes(source, tok_buf, lhs_sp, bin_lhs_sp)) continue;
+
+        // Replace `[lhs_sp.end_byte .. after_op_ws)` with `op_repl`, leaving the original `$rhs` tokens/parens intact:
+        const op_end_byte: usize = @min(@as(usize, op_rec.byte_offset) + @as(usize, op_rec.byte_len), source.len);
+        var rhs_val_start: usize = op_end_byte;
+        while (rhs_val_start < source.len and (source[rhs_val_start] == ' ' or source[rhs_val_start] == '\t')) {
+            rhs_val_start += 1;
+        }
+        if (hasCommentsInByteRange(source, tok_buf, lhs_sp.end_byte, @intCast(rhs_val_start))) continue;
+
+        try collector.appendSingleEdit(
+            .lint_idiom,
+            lhs_sp.end_byte,
+            @intCast(rhs_val_start),
+            op_repl,
+            "UR-26-02: condense manual overflow/saturating assignment into atomic compound operator (`W0210`)",
+        );
+    }
+}
+
+/// Collects `UR-26-03` Tier 3 fixes collapsing `>= 2` explicit non-`@linear` `field: _` wildcards in struct patterns to `..` (`W0202`).
+fn collectCollapseStructPatWildcardFieldsTier3Fixes(
+    allocator: std.mem.Allocator,
+    db: *CompilerDb,
+    file_id: FileId,
+    source: []const u8,
+    cst_arena: *const LosslessCstArena,
+    ast_arena: *const AstArena,
+    tok_buf: *const TokenBuffer,
+    item_tree: *const ItemTree,
+    collector: *FixCollector,
+) !void {
+    const cst_count = cst_arena.countNodes();
+    const ast_count = ast_arena.countNodes();
+    if (cst_count == 0) return;
+
+    const cst_to_ast = try syntax_arenas.computeCstToAstMap(allocator, cst_count, ast_arena);
+    defer allocator.free(cst_to_ast);
+
+    var cst_i: usize = 0;
+    while (cst_i < cst_count) : (cst_i += 1) {
+        const pat_cst = CstNodeIndex.fromInt(@intCast(cst_i));
+        const pat_rec = cst_arena.getNode(pat_cst);
+        if (pat_rec.kind != .struct_pat) continue;
+        const pat_sp = extractCstTokenSpan(cst_arena, tok_buf, pat_cst) orelse continue;
+        if (hasCommentsInByteRange(source, tok_buf, pat_sp.start_byte, pat_sp.end_byte)) continue;
+
+        const sub_end = @min(cst_i + @max(@as(usize, pat_rec.subtree_size), 1), cst_count);
+        var lbrace_tok: TokenIndex = .none;
+        var rbrace_tok: TokenIndex = .none;
+        var has_dotdot = false;
+
+        const FieldPatEntry = struct {
+            span: CstTokenSpan,
+            field_name: []const u8,
+            is_wildcard: bool,
+        };
+        var fields: std.ArrayListUnmanaged(FieldPatEntry) = .empty;
+        defer fields.deinit(allocator);
+
+        var child_c = cst_i + 1;
+        while (child_c < sub_end) {
+            const cid = CstNodeIndex.fromInt(@intCast(child_c));
+            const crec = cst_arena.getNode(cid);
+            if (crec.kind == .field_pat) {
+                if (extractCstTokenSpan(cst_arena, tok_buf, cid)) |f_sp| {
+                    const is_wild = f_sp.first_tok.asInt() + 2 == f_sp.last_tok.asInt() and
+                        tok_buf.getToken(f_sp.first_tok).kind == .ident and
+                        tok_buf.getToken(TokenIndex.fromInt(f_sp.first_tok.asInt() + 1)).kind == .colon and
+                        tok_buf.getToken(f_sp.last_tok).kind == .underscore;
+                    try fields.append(allocator, .{
+                        .span = f_sp,
+                        .field_name = symbol_resolver.extractTokenSlice(source, tok_buf, f_sp.first_tok),
+                        .is_wildcard = is_wild,
+                    });
+                }
+                child_c += @max(@as(usize, crec.subtree_size), 1);
+                continue;
+            }
+            if (crec.subtree_size <= 1 and !crec.token.isNone()) {
+                const tk = tok_buf.getToken(crec.token).kind;
+                if (tk == .lbrace and lbrace_tok.isNone()) lbrace_tok = crec.token;
+                if (tk == .rbrace) rbrace_tok = crec.token;
+                if (tk == .dotdot) has_dotdot = true;
+            }
+            child_c += @max(@as(usize, crec.subtree_size), 1);
+        }
+        if (has_dotdot or lbrace_tok.isNone() or rbrace_tok.isNone() or fields.items.len < 2) continue;
+
+        // Verify optional resolved nominal struct `TypeId` has zero `@linear` obligation on the wildcard fields:
+        var struct_scope_opt: ?symbol_resolver.ScopeId = null;
+        const mapped_ast = cst_to_ast[cst_i];
+        if (!mapped_ast.isNone() and mapped_ast.asInt() < ast_count) {
+            const pat_ty = db.type_pool.unwrapUnderlyingType(
+                unwrapAutoDerefType(&db.type_pool, try lookupSemanticNodeType(db, file_id, item_tree, mapped_ast)),
+            );
+            if (!pat_ty.isError() and db.type_pool.getTag(pat_ty) == .struct_ty) {
+                const sym_raw = db.type_pool.getNode(pat_ty).lhs;
+                if (sym_raw < db.symbol_table.countSymbols()) {
+                    const s_sym = db.symbol_table.getSymbol(SymbolIndex.fromInt(sym_raw));
+                    if (!s_sym.target_scope.isNone()) struct_scope_opt = s_sym.target_scope;
+                }
+            }
+        }
+
+        var wild_count: usize = 0;
+        var has_linear_wild = false;
+        for (fields.items) |fe| {
+            if (!fe.is_wildcard) continue;
+            wild_count += 1;
+            if (struct_scope_opt) |s_scope| {
+                for (db.symbol_table.getScopeMembers(s_scope)) |m_idx| {
+                    const m_sym = db.symbol_table.getSymbol(m_idx);
+                    if (m_sym.kind == .field_sym and std.mem.eql(u8, m_sym.name_text, fe.field_name)) {
+                        if (type_system.classifyOwnershipTier(&db.type_pool, &db.symbol_table, m_sym.type_id) == .linear_tier) {
+                            has_linear_wild = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (wild_count < 2 or has_linear_wild) continue;
+
+        var repl_buf: std.ArrayList(u8) = .empty;
+        defer repl_buf.deinit(allocator);
+        try repl_buf.appendSlice(allocator, "{ ");
+        var kept_n: usize = 0;
+        for (fields.items) |fe| {
+            if (fe.is_wildcard) continue;
+            if (kept_n > 0) try repl_buf.appendSlice(allocator, ", ");
+            try repl_buf.appendSlice(allocator, std.mem.trim(u8, source[fe.span.start_byte..fe.span.end_byte], " \t\r\n"));
+            kept_n += 1;
+        }
+        if (kept_n > 0) try repl_buf.appendSlice(allocator, ", ");
+        try repl_buf.appendSlice(allocator, ".. }");
+
+        const lb_rec = tok_buf.getToken(lbrace_tok);
+        const rb_rec = tok_buf.getToken(rbrace_tok);
+        try collector.appendSingleEdit(
+            .lint_idiom,
+            lb_rec.byte_offset,
+            rb_rec.byte_offset +| rb_rec.byte_len,
+            repl_buf.items,
+            "UR-26-03: collapse redundant explicit `field: _` wildcards in struct pattern to `..` (`W0202`)",
+        );
+    }
+}
+
 /// Collects Sub-stage C Tier 3 `CompilerDb` semantic modernizer fixes for `file_id` into `collector`.
 fn collectSubstageCTier3FixesForFile(
     allocator: std.mem.Allocator,
@@ -9734,27 +15185,41 @@ fn collectSubstageCTier3FixesForFile(
     const is_ur24_01 = isRuleEnabled(options.rule_mask, .ur_24_01_f_strings_and_multiline_dedent);
     const is_ur24_05 = isRuleEnabled(options.rule_mask, .ur_24_05_strip_redundant_private_contracts);
     const is_ur24_06 = isRuleEnabled(options.rule_mask, .ur_24_06_inline_fat_arrow_if_expr);
+    const is_ur30_02 = isRuleEnabled(options.rule_mask, .ur_30_02_dual_axis_slash_module_paths);
+    const is_ur30_04 = isRuleEnabled(options.rule_mask, .ur_30_04_expand_glob_imports);
+    const is_ur30_05 = isRuleEnabled(options.rule_mask, .ur_30_05_canonical_import_locality_and_barrels);
+    const is_ur26_00 = isRuleEnabled(options.rule_mask, .ur_26_00_fat_arrow_fn_bodies);
+    const is_ur26_01 = isRuleEnabled(options.rule_mask, .ur_26_01_merge_multi_target_impls);
+    const is_ur26_02 = isRuleEnabled(options.rule_mask, .ur_26_02_compound_overflow_assignments);
+    const is_ur26_03 = isRuleEnabled(options.rule_mask, .ur_26_03_cfg_inequality_and_linear_rest);
     const is_harvesting_general = !options.has_explicit_rule_filter;
 
     if (!is_ur21_04 and !is_ur21_05 and !is_ur21_06 and !is_ur21_07 and
         !is_ur22_02 and !is_ur22_06 and !is_ur23_04 and !is_ur23_05 and
-        !is_ur24_01 and !is_ur24_05 and !is_ur24_06 and !is_harvesting_general)
+        !is_ur24_01 and !is_ur24_05 and !is_ur24_06 and
+        !is_ur30_02 and !is_ur30_04 and !is_ur30_05 and
+        !is_ur26_00 and !is_ur26_01 and !is_ur26_02 and !is_ur26_03 and
+        !is_harvesting_general)
     {
         return;
     }
 
     const source = try db.getSourceText(file_id);
-    const parsed = try db.parseCst(file_id);
+    _ = try db.parseCst(file_id);
     _ = db.resolveSignatures(file_id) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {},
     };
-    const item_tree = try db.extractItemTree(file_id);
-    for (item_tree.entries) |entry| {
+    const initial_entries_len = (try db.extractItemTree(file_id)).entries.len;
+    var entry_idx: usize = 0;
+    while (entry_idx < initial_entries_len) : (entry_idx += 1) {
+        const entry = (try db.extractItemTree(file_id)).entries[entry_idx];
         if (!hasBodySideTablesItemKind(entry.kind)) continue;
         _ = try getDefSideTablesBestEffort(db, entry.def_id);
     }
 
+    const parsed = try db.parseCst(file_id);
+    const item_tree = try db.extractItemTree(file_id);
     const tok_buf = &parsed.token_buffer;
     const cst_arena = &parsed.cst_arena;
     const ast_arena = &parsed.ast_arena;
@@ -10138,12 +15603,14 @@ fn collectSubstageCTier3FixesForFile(
                                             }
                                         }
 
-                                        // Extract body after `||` (and optional `-> unit`):
+                                        // Extract body after `||` (and optional `-> unit` / `: unit`):
                                         var body_tok_i: u32 = clos_sp.first_tok.asInt() + 1;
-                                        if (body_tok_i + 1 <= clos_sp.last_tok.asInt() and
-                                            tok_buf.getToken(TokenIndex.fromInt(body_tok_i)).kind == .arrow)
-                                        {
-                                            body_tok_i += 2;
+                                        if (body_tok_i <= clos_sp.last_tok.asInt()) {
+                                            if (matchReturnIntroducerTokens(tok_buf, TokenIndex.fromInt(body_tok_i), clos_sp.last_tok)) |c_intro| {
+                                                if (c_intro.intro_end_tok.asInt() + 1 <= clos_sp.last_tok.asInt()) {
+                                                    body_tok_i = c_intro.intro_end_tok.asInt() + 2;
+                                                }
+                                            }
                                         }
                                         if (body_tok_i <= clos_sp.last_tok.asInt()) {
                                             const body_first_rec = tok_buf.getToken(TokenIndex.fromInt(body_tok_i));
@@ -10562,15 +16029,7 @@ fn collectSubstageCTier3FixesForFile(
 
             const sp = extractCstTokenSpan(cst_arena, tok_buf, decl_cst) orelse continue;
             const end_node = @min(cst_i + @max(@as(usize, decl_rec.subtree_size), 1), cst_count);
-            var has_let_else = false;
-            var sc = cst_i + 1;
-            while (sc < end_node) : (sc += 1) {
-                if (cst_arena.getNode(CstNodeIndex.fromInt(@intCast(sc))).kind == .let_else_branch) {
-                    has_let_else = true;
-                    break;
-                }
-            }
-            if (has_let_else) continue;
+            if (findLocalDeclLetElseClause(cst_arena, tok_buf, decl_cst) != null) continue;
 
             var intro_i: u32 = sp.first_tok.asInt();
             var attr_cur = cst_i + 1;
@@ -10720,6 +16179,96 @@ fn collectSubstageCTier3FixesForFile(
             ast_arena,
             ast_parents,
             extra_ends,
+            tok_buf,
+            item_tree,
+            collector,
+        );
+    }
+
+    // [11] `UR-30-02`; split legacy dotted `use` module paths at the resolved `ModuleId` boundary into `/` + `.` (`E0254`):
+    if (is_ur30_02) {
+        try collectDualAxisSlashModulePathsTier3Fixes(
+            allocator,
+            db,
+            file_id,
+            source,
+            cst_arena,
+            tok_buf,
+            collector,
+        );
+    }
+
+    // [12] `UR-30-04`; expand retired `use path.*;` wildcard globs into explicit sorted `.{SymA, SymB}` lists (`E0251`):
+    if (is_ur30_04) {
+        try collectExpandGlobImportsTier3Fixes(
+            allocator,
+            db,
+            file_id,
+            source,
+            cst_arena,
+            tok_buf,
+            item_tree,
+            collector,
+        );
+    }
+
+    // [13] `UR-30-05`; normalize `./`/`../`/`pkg/` locality (`W0216`) and bypass intra-package barrels (`W0217`):
+    if (is_ur30_05) {
+        try collectCanonicalImportLocalityAndBarrelsTier3Fixes(
+            allocator,
+            db,
+            file_id,
+            source,
+            cst_arena,
+            tok_buf,
+            collector,
+        );
+    }
+
+    // [14] `UR-26-00` Tier 3; rewrite `unit`-alias `=> expr;` function bodies to `{ expr; }` (`W0211`):
+    if (is_ur26_00) {
+        try collectFatArrowFnBodiesTier3UnitFixes(
+            allocator,
+            db,
+            file_id,
+            source,
+            cst_arena,
+            tok_buf,
+            collector,
+        );
+    }
+
+    // [15] `UR-26-01`; merge adjacent token-identical single-target `impl` blocks into `impl T1 | T2`:
+    if (is_ur26_01) {
+        try collectMergeMultiTargetImplsTier3Fixes(
+            allocator,
+            source,
+            cst_arena,
+            tok_buf,
+            collector,
+        );
+    }
+
+    // [16] `UR-26-02`; condense pure `$place = $place (+%|-%|*%|+||-||*|) $rhs;` into `+%=`..`*|= ` (`W0210`):
+    if (is_ur26_02) {
+        try collectCompoundOverflowAssignmentsTier3Fixes(
+            source,
+            cst_arena,
+            ast_arena,
+            tok_buf,
+            collector,
+        );
+    }
+
+    // [17] `UR-26-03` Tier 3; collapse `>= 2` explicit `field: _` wildcards in struct patterns to `..` (`W0202`):
+    if (is_ur26_03) {
+        try collectCollapseStructPatWildcardFieldsTier3Fixes(
+            allocator,
+            db,
+            file_id,
+            source,
+            cst_arena,
+            ast_arena,
             tok_buf,
             item_tree,
             collector,
@@ -11079,7 +16628,143 @@ fn formatSubmoduleCandidateAlloc(
     return std.fmt.allocPrint(allocator, "{s}{s}", .{ mod_name, suffix });
 }
 
-/// Recursively discovers and binds external `mod <name>;` `.cx` files on disk into `source_map` and `db`.
+/// Extracts relative/package `/` module specifiers and legacy external `mod <name>;` items from `source` for VFS discovery.
+fn extractFileModuleDependenciesAlloc(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    file_id: FileId,
+    interner: *StringInterner,
+    slash_specs_out: *std.ArrayListUnmanaged([]u8),
+    legacy_mods_out: *std.ArrayListUnmanaged([]u8),
+) !void {
+    var tok_buf = TokenBuffer.init(allocator);
+    defer tok_buf.deinit();
+    var lex_sink = DiagnosticSink.init(allocator);
+    defer lex_sink.deinit();
+    var lex_inst = lexer.Lexer.init(source, file_id, &tok_buf, &lex_sink, interner);
+    _ = try lex_inst.tokenize();
+    const tok_count = tok_buf.countTokens();
+
+    // [1] Scan legacy external `mod <name>;` declarations (before `UR-30-01` removes them):
+    var legacy_items = try scanLegacyModItemsAlloc(allocator, source, &tok_buf);
+    defer legacy_items.deinit(allocator);
+    for (legacy_items.items) |m_item| {
+        if (!m_item.open_brace_tok.isNone()) continue;
+        const m_name = symbol_resolver.extractTokenSlice(source, &tok_buf, m_item.name_tok);
+        if (m_name.len > 0) {
+            try legacy_mods_out.append(allocator, try allocator.dupe(u8, m_name));
+        }
+    }
+
+    // [2] Scan header `use <slash_spec>[.<sym>];` module specifiers:
+    var ti: usize = 0;
+    while (ti < tok_count) : (ti += 1) {
+        const rec = tok_buf.getToken(TokenIndex.fromInt(@intCast(ti)));
+        if (rec.flags.is_synthesized) continue;
+        if (rec.kind != .kw_use or ti + 1 >= tok_count) continue;
+
+        const first_tok = TokenIndex.fromInt(@intCast(ti + 1));
+        const first_rec = tok_buf.getToken(first_tok);
+        if (first_rec.kind == .string_lit) continue;
+
+        var end_tok = first_tok;
+        var has_slash = false;
+        var scan_t = ti + 1;
+        while (scan_t < tok_count) : (scan_t += 1) {
+            const sr = tok_buf.getToken(TokenIndex.fromInt(@intCast(scan_t)));
+            if (sr.flags.is_synthesized) continue;
+            if (sr.kind == .semi or sr.kind == .kw_as or sr.kind == .lbrace or sr.kind == .star) break;
+            if (sr.kind == .slash) has_slash = true;
+            if (sr.kind == .dot) {
+                const is_leading_rel = (scan_t == ti + 1) and (scan_t + 1 < tok_count) and
+                    tok_buf.getToken(TokenIndex.fromInt(@intCast(scan_t + 1))).kind == .slash;
+                if (!is_leading_rel) break;
+            }
+            end_tok = TokenIndex.fromInt(@intCast(scan_t));
+        }
+        if (has_slash) {
+            const lo = first_rec.byte_offset;
+            const end_r = tok_buf.getToken(end_tok);
+            const hi = end_r.byte_offset +| end_r.byte_len;
+            if (lo < hi) {
+                const spec_trim = std.mem.trim(u8, source[lo..hi], " \t\r\n");
+                if (spec_trim.len > 0) {
+                    try slash_specs_out.append(allocator, try allocator.dupe(u8, spec_trim));
+                }
+            }
+        }
+        ti = end_tok.asInt();
+    }
+}
+
+/// Resolves a relative `./…` or `../…` `/` module specifier against `parent_path` into a candidate `.cx` file path.
+fn resolveRelativeSlashSpecPathAlloc(
+    allocator: std.mem.Allocator,
+    parent_path: []const u8,
+    slash_spec: []const u8,
+) !?[]u8 {
+    if (!std.mem.startsWith(u8, slash_spec, "./") and !std.mem.startsWith(u8, slash_spec, "../")) return null;
+    const norm_parent = try normalizeModLookupPathAlloc(allocator, parent_path);
+    defer allocator.free(norm_parent);
+    const parent_dir = std.fs.path.dirnamePosix(norm_parent) orelse "";
+
+    var segs: [32][]const u8 = undefined;
+    var seg_len: usize = 0;
+    var has_abs_drive_or_root = false;
+    var drive_prefix: []const u8 = "";
+    var dir_slice = parent_dir;
+    if (dir_slice.len >= 2 and dir_slice[1] == ':') {
+        has_abs_drive_or_root = true;
+        drive_prefix = dir_slice[0..2];
+        dir_slice = dir_slice[2..];
+    } else if (dir_slice.len > 0 and dir_slice[0] == '/') {
+        has_abs_drive_or_root = true;
+        drive_prefix = "";
+    }
+
+    if (dir_slice.len > 0 and !std.mem.eql(u8, dir_slice, ".")) {
+        var dit = std.mem.splitScalar(u8, dir_slice, '/');
+        while (dit.next()) |dseg| {
+            if (dseg.len == 0 or std.mem.eql(u8, dseg, ".")) continue;
+            if (seg_len >= segs.len) return null;
+            segs[seg_len] = dseg;
+            seg_len += 1;
+        }
+    }
+
+    var sit = std.mem.splitScalar(u8, slash_spec, '/');
+    while (sit.next()) |sseg| {
+        if (sseg.len == 0 or std.mem.eql(u8, sseg, ".")) continue;
+        if (std.mem.eql(u8, sseg, "..")) {
+            if (seg_len == 0) return null;
+            seg_len -= 1;
+        } else {
+            if (seg_len >= segs.len) return null;
+            segs[seg_len] = sseg;
+            seg_len += 1;
+        }
+    }
+    if (seg_len == 0) return null;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    if (has_abs_drive_or_root) {
+        if (drive_prefix.len > 0) {
+            try out.appendSlice(allocator, drive_prefix);
+            try out.append(allocator, '/');
+        } else {
+            try out.append(allocator, '/');
+        }
+    }
+    for (segs[0..seg_len], 0..) |seg, si| {
+        if (si > 0) try out.append(allocator, '/');
+        try out.appendSlice(allocator, seg);
+    }
+    try out.appendSlice(allocator, ".cx");
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Recursively discovers and binds `/` `use` imports and legacy external `mod <name>;` `.cx` files on disk into `source_map` and `db`.
 fn discoverExternalSubmodulesInDb(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -11115,21 +16800,48 @@ fn discoverExternalSubmodulesInDb(
         has_core_mention_out.* = true;
     }
 
-    var ext_mod_names: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer ext_mod_names.deinit(allocator);
-    {
-        const parsed_art = try db.parseCst(parent_fid);
-        for ((try db.extractItemTree(parent_fid)).entries) |entry| {
-            if (entry.kind != .mod_decl or entry.name_text.len == 0) continue;
-            if (!entry.ast_node.isNone() and
-                parsed_art.ast_arena.getNode(entry.ast_node).rhs.tag == .extra)
-            {
-                continue;
-            }
-            try ext_mod_names.append(allocator, entry.name_text);
-        }
+    var slash_specs: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (slash_specs.items) |sp_str| allocator.free(sp_str);
+        slash_specs.deinit(allocator);
+    }
+    var ext_mod_names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (ext_mod_names.items) |mn_str| allocator.free(mn_str);
+        ext_mod_names.deinit(allocator);
+    }
+    try extractFileModuleDependenciesAlloc(
+        allocator,
+        parent_src,
+        parent_fid,
+        &db.interner,
+        &slash_specs,
+        &ext_mod_names,
+    );
+
+    // [1] Mount relative `./…` and `../…` `/` `use` targets:
+    for (slash_specs.items) |spec_str| {
+        const rel_cand = (try resolveRelativeSlashSpecPathAlloc(allocator, parent_path, spec_str)) orelse continue;
+        defer allocator.free(rel_cand);
+        if (source_map.resolveOrCreatePath(io, rel_cand, pkg_id)) |child_fid| {
+            if (child_fid == parent_fid) continue;
+            try discoverExternalSubmodulesInDb(
+                allocator,
+                io,
+                source_map,
+                db,
+                child_fid,
+                rel_cand,
+                durability,
+                pkg_id,
+                visited_fids,
+                has_core_mention_out,
+                depth + 1,
+            );
+        } else |_| {}
     }
 
+    // [2] Mount legacy external `mod <name>;` targets:
     const parent_dir = std.fs.path.dirname(parent_path) orelse ".";
     const parent_base = std.fs.path.basename(parent_path);
     const parent_stem = std.fs.path.stem(parent_path);
@@ -11191,7 +16903,7 @@ fn discoverExternalSubmodulesInDb(
     }
 }
 
-/// Recursively discovers and binds `mod <name>;` submodules inside a mounted virtual `/cx/<pkg>@<ver>/…` `.cxtree`.
+/// Recursively discovers and binds `/` `use` and `mod <name>;` submodules inside a mounted virtual `/cx/<pkg>@<ver>/…` `.cxtree`.
 fn discoverVirtualCxTreeSubmodulesInDb(
     allocator: std.mem.Allocator,
     source_map: *vfs_sourcemap.VfsSourceMap,
@@ -11218,19 +16930,41 @@ fn discoverVirtualCxTreeSubmodulesInDb(
     try db.setFilePackageId(parent_fid, pkg_id);
     try db.setFilePath(parent_fid, parent_vpath);
 
-    var ext_mod_names: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer ext_mod_names.deinit(allocator);
-    {
-        const parsed_art = try db.parseCst(parent_fid);
-        for ((try db.extractItemTree(parent_fid)).entries) |entry| {
-            if (entry.kind != .mod_decl or entry.name_text.len == 0) continue;
-            if (!entry.ast_node.isNone() and
-                parsed_art.ast_arena.getNode(entry.ast_node).rhs.tag == .extra)
-            {
-                continue;
-            }
-            try ext_mod_names.append(allocator, entry.name_text);
-        }
+    var slash_specs: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (slash_specs.items) |sp_str| allocator.free(sp_str);
+        slash_specs.deinit(allocator);
+    }
+    var ext_mod_names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (ext_mod_names.items) |mn_str| allocator.free(mn_str);
+        ext_mod_names.deinit(allocator);
+    }
+    try extractFileModuleDependenciesAlloc(
+        allocator,
+        parent_src,
+        parent_fid,
+        &db.interner,
+        &slash_specs,
+        &ext_mod_names,
+    );
+
+    for (slash_specs.items) |spec_str| {
+        const rel_vpath = (try resolveRelativeSlashSpecPathAlloc(allocator, parent_vpath, spec_str)) orelse continue;
+        defer allocator.free(rel_vpath);
+        const vpath_id = source_map.interner.lookup(rel_vpath) orelse continue;
+        const child_fid = source_map.path_to_file_id.get(vpath_id) orelse continue;
+        try discoverVirtualCxTreeSubmodulesInDb(
+            allocator,
+            source_map,
+            db,
+            child_fid,
+            rel_vpath,
+            pkg_id,
+            visited_fids,
+            has_core_mention_out,
+            depth + 1,
+        );
     }
 
     const parent_dir = std.fs.path.dirname(parent_vpath) orelse "";
@@ -11291,7 +17025,7 @@ fn discoverVirtualCxTreeSubmodulesInDb(
     }
 }
 
-/// Registers `core/root.cx` and optional `stdlib/cx/mod.cx` on `db` as `"core"` and `"cx"` when present on disk.
+/// Registers `core/lib.cx` (or legacy `core/root.cx`) and `stdlib/cx/lib.cx` (or legacy `stdlib/cx/mod.cx`) on `db`.
 fn registerCoreStdlibInDb(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -11304,29 +17038,35 @@ fn registerCoreStdlibInDb(
     var core_path_opt: ?[]u8 = null;
     defer if (core_path_opt) |owned_c| allocator.free(owned_c);
 
+    const core_entry_candidates = [_][]const u8{ "core/lib.cx", "core/root.cx" };
     var core_fid: FileId = .none;
-    if (source_map.resolveOrCreatePath(io, "core/root.cx", .std_core)) |fid| {
-        prefix_opt = try allocator.dupe(u8, "");
-        core_path_opt = try allocator.dupe(u8, "core/root.cx");
-        core_fid = fid;
-    } else |_| {}
+    for (core_entry_candidates) |entry_rel| {
+        if (source_map.resolveOrCreatePath(io, entry_rel, .std_core)) |fid| {
+            prefix_opt = try allocator.dupe(u8, "");
+            core_path_opt = try allocator.dupe(u8, entry_rel);
+            core_fid = fid;
+            break;
+        } else |_| {}
+    }
 
     if (core_fid.isNone()) {
         if (std.process.executableDirPathAlloc(io, allocator)) |exe_dir| {
             defer allocator.free(exe_dir);
             const rel_parents = [_][]const u8{ "..", "../..", "../../.." };
-            for (rel_parents) |rel_up| {
+            outer_probe: for (rel_parents) |rel_up| {
                 const cand_prefix = try std.fmt.allocPrint(allocator, "{s}/{s}/", .{ exe_dir, rel_up });
-                const cand_core = try std.fmt.allocPrint(allocator, "{s}core/root.cx", .{cand_prefix});
-                if (source_map.resolveOrCreatePath(io, cand_core, .std_core)) |fid| {
-                    prefix_opt = cand_prefix;
-                    core_path_opt = cand_core;
-                    core_fid = fid;
-                    break;
-                } else |_| {
-                    allocator.free(cand_core);
-                    allocator.free(cand_prefix);
+                for (core_entry_candidates) |entry_rel| {
+                    const cand_core = try std.fmt.allocPrint(allocator, "{s}{s}", .{ cand_prefix, entry_rel });
+                    if (source_map.resolveOrCreatePath(io, cand_core, .std_core)) |fid| {
+                        prefix_opt = cand_prefix;
+                        core_path_opt = cand_core;
+                        core_fid = fid;
+                        break :outer_probe;
+                    } else |_| {
+                        allocator.free(cand_core);
+                    }
                 }
+                allocator.free(cand_prefix);
             }
         } else |_| {}
     }
@@ -11334,6 +17074,28 @@ fn registerCoreStdlibInDb(
     if (core_fid.isNone()) return;
     const active_prefix = prefix_opt.?;
     const core_root_path = core_path_opt.?;
+
+    // Mount all 53 canonical `core/` + `stdlib/cx/` modules present on disk:
+    for (STD_CORE_CANONICAL_REL_PATHS) |canon_rel| {
+        const full_mod_path = try std.fmt.allocPrint(allocator, "{s}{s}", .{ active_prefix, canon_rel });
+        defer allocator.free(full_mod_path);
+        if (source_map.resolveOrCreatePath(io, full_mod_path, .std_core)) |mod_fid| {
+            var has_dummy = true;
+            try discoverExternalSubmodulesInDb(
+                allocator,
+                io,
+                source_map,
+                db,
+                mod_fid,
+                full_mod_path,
+                .high,
+                .std_core,
+                visited_fids,
+                &has_dummy,
+                0,
+            );
+        } else |_| {}
+    }
 
     var has_dummy_core_mention = true;
     try discoverExternalSubmodulesInDb(
@@ -11351,30 +17113,37 @@ fn registerCoreStdlibInDb(
     );
     try db.registerRootModule("core", core_fid);
 
-    const cx_mod_path = try std.fmt.allocPrint(allocator, "{s}stdlib/cx/mod.cx", .{active_prefix});
-    defer allocator.free(cx_mod_path);
-    if (source_map.resolveOrCreatePath(io, cx_mod_path, .std_core)) |cx_fid| {
-        var has_dummy_cx_mention = true;
-        try discoverExternalSubmodulesInDb(
-            allocator,
-            io,
-            source_map,
-            db,
-            cx_fid,
-            cx_mod_path,
-            .high,
-            .std_core,
-            visited_fids,
-            &has_dummy_cx_mention,
-            0,
-        );
-        try db.registerCxStdlibPreludeRoot(cx_fid);
-    } else |_| {
+    const cx_entry_candidates = [_][]const u8{ "stdlib/cx/lib.cx", "stdlib/cx/mod.cx" };
+    var mounted_cx = false;
+    for (cx_entry_candidates) |cx_rel| {
+        const cx_mod_path = try std.fmt.allocPrint(allocator, "{s}{s}", .{ active_prefix, cx_rel });
+        defer allocator.free(cx_mod_path);
+        if (source_map.resolveOrCreatePath(io, cx_mod_path, .std_core)) |cx_fid| {
+            var has_dummy_cx_mention = true;
+            try discoverExternalSubmodulesInDb(
+                allocator,
+                io,
+                source_map,
+                db,
+                cx_fid,
+                cx_mod_path,
+                .high,
+                .std_core,
+                visited_fids,
+                &has_dummy_cx_mention,
+                0,
+            );
+            try db.registerCxStdlibPreludeRoot(cx_fid);
+            mounted_cx = true;
+            break;
+        } else |_| {}
+    }
+    if (!mounted_cx) {
         try db.registerRootModule("cx", core_fid);
     }
 }
 
-/// Re-binds external `mod <name>;` edges across all `.root` files in `db` after Tier 1/2 syntax healing.
+/// Re-binds `/` `use` imports and legacy external `mod <name>;` edges across all `.root` files in `db` after Tier 1/2 healing.
 fn rebindWorkspaceSubmodulesInDb(
     allocator: std.mem.Allocator,
     db: *CompilerDb,
@@ -11435,19 +17204,53 @@ fn rebindWorkspaceSubmodulesInDb(
     for (root_entries.items) |root_item| {
         const parent_fid = root_item.fid;
         const parent_path = root_item.norm_path;
+        const parent_src = try db.getSourceText(parent_fid);
 
-        var ext_mod_names: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer ext_mod_names.deinit(allocator);
-        {
-            const parsed_art = try db.parseCst(parent_fid);
-            for ((try db.extractItemTree(parent_fid)).entries) |entry| {
-                if (entry.kind != .mod_decl or entry.name_text.len == 0) continue;
-                if (!entry.ast_node.isNone() and
-                    parsed_art.ast_arena.getNode(entry.ast_node).rhs.tag == .extra)
-                {
-                    continue;
+        var slash_specs: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (slash_specs.items) |sp_str| allocator.free(sp_str);
+            slash_specs.deinit(allocator);
+        }
+        var ext_mod_names: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (ext_mod_names.items) |mn_str| allocator.free(mn_str);
+            ext_mod_names.deinit(allocator);
+        }
+        try extractFileModuleDependenciesAlloc(
+            allocator,
+            parent_src,
+            parent_fid,
+            &db.interner,
+            &slash_specs,
+            &ext_mod_names,
+        );
+
+        if (options.io != null and options.vfs != null) {
+            const io_val = options.io.?;
+            const vfs_ptr = options.vfs.?;
+            for (slash_specs.items) |spec_str| {
+                const rel_cand = (try resolveRelativeSlashSpecPathAlloc(allocator, parent_path, spec_str)) orelse continue;
+                defer allocator.free(rel_cand);
+                if (!norm_to_fid.contains(rel_cand)) {
+                    if (vfs_ptr.resolveOrCreatePath(io_val, rel_cand, .root)) |disk_fid| {
+                        if (disk_fid != parent_fid) {
+                            var has_sub_core = false;
+                            try discoverExternalSubmodulesInDb(
+                                allocator,
+                                io_val,
+                                vfs_ptr,
+                                db,
+                                disk_fid,
+                                rel_cand,
+                                .low,
+                                .root,
+                                &on_disk_visited,
+                                &has_sub_core,
+                                1,
+                            );
+                        }
+                    } else |_| {}
                 }
-                try ext_mod_names.append(allocator, entry.name_text);
             }
         }
         if (ext_mod_names.items.len == 0) continue;
@@ -11527,6 +17330,20 @@ fn rebindWorkspaceSubmodulesInDb(
                     } else |_| {}
                 }
             }
+        }
+    }
+
+    if (options.vfs) |vfs_ptr| {
+        var seed_fids: std.ArrayListUnmanaged(FileId) = .empty;
+        defer seed_fids.deinit(allocator);
+        for (root_entries.items) |root_item| {
+            try seed_fids.append(allocator, root_item.fid);
+        }
+        if (seed_fids.items.len > 0) {
+            try db.discoverAndMountReachableUseGraph(
+                seed_fids.items,
+                .{ .vfs_map = vfs_ptr, .io = options.io },
+            );
         }
     }
 }
@@ -11649,7 +17466,7 @@ fn mountOfflineManifestDepsInDb(
             ) catch continue;
             allocator.free(mounted_ids);
 
-            const entry_rel = pkg_node.lib_root_rel_path orelse pkg_node.bin_root_rel_path orelse "src/root.cx";
+            const entry_rel = pkg_node.lib_root_rel_path orelse pkg_node.bin_root_rel_path orelse "src/lib.cx";
             const entry_vpath = try std.fmt.allocPrint(
                 allocator,
                 "/cx/{s}@{s}/{s}",
@@ -11672,7 +17489,7 @@ fn mountOfflineManifestDepsInDb(
             try pkg_root_fids.put(allocator, pkg_node.pkg_id, dep_root_fid);
         } else {
             if (pkg_node.package_root_path.len == 0) continue;
-            const entry_rel = pkg_node.lib_root_rel_path orelse pkg_node.bin_root_rel_path orelse "src/root.cx";
+            const entry_rel = pkg_node.lib_root_rel_path orelse pkg_node.bin_root_rel_path orelse "src/lib.cx";
             const entry_path = try std.fs.path.join(allocator, &.{ pkg_node.package_root_path, entry_rel });
             defer allocator.free(entry_path);
             const dep_root_fid = source_map.resolveOrCreatePath(io, entry_path, pkg_node.pkg_id) catch continue;
@@ -11708,21 +17525,21 @@ fn mountOfflineManifestDepsInDb(
 
 // --------------- Rule Discovery & CLI Rendering ---------------
 
-/// Returns the single-bit mask (`1 << @intFromEnum(rule_id)`) for `rule_id`.
-pub inline fn toRuleBit(rule_id: UpgradeRuleId) u32 {
-    return @as(u32, 1) << @intCast(rule_id.asInt());
+/// Returns the 64-bit single-bit mask (`1 << @intFromEnum(rule_id)`) for `rule_id`.
+pub inline fn toRuleBit(rule_id: UpgradeRuleId) u64 {
+    return rule_id.bitMask();
 }
 
 /// Returns `true` if `rule_id` is enabled in `rule_mask`.
-pub inline fn isRuleEnabled(rule_mask: u32, rule_id: UpgradeRuleId) bool {
+pub inline fn isRuleEnabled(rule_mask: u64, rule_id: UpgradeRuleId) bool {
     return (rule_mask & toRuleBit(rule_id)) != 0;
 }
 
-/// Parses a comma-separated `--rule=UR-21-00,UR-23-06` specification into a `rule_mask` (`null` on unknown rule).
-pub fn parseRuleFilterMask(raw_csv: []const u8) ?u32 {
+/// Parses a comma-separated `--rule=UR-21-00,UR-23-06` specification into a 64-bit `rule_mask` (`null` on unknown rule).
+pub fn parseRuleFilterMask(raw_csv: []const u8) ?u64 {
     const trimmed = std.mem.trim(u8, raw_csv, " \t");
     if (trimmed.len == 0) return null;
-    var mask: u32 = 0;
+    var mask: u64 = 0;
     var iter = std.mem.splitScalar(u8, trimmed, ',');
     while (iter.next()) |part| {
         const code = std.mem.trim(u8, part, " \t");
@@ -11769,7 +17586,7 @@ pub fn formatCapabilityMaskList(allocator: std.mem.Allocator, cap_bits: u16) ![]
 /// Inspects leading comments (`<= 4096` bytes) and returns `true` if `@generated` or `DO NOT EDIT` is present.
 pub const isGeneratedSourceHeader = check_audit.isGeneratedSourceHeader;
 
-/// Renders the monochrome Unicode box-drawing table of all 22 canonical `UPGRADE_RULE_CATALOG` rules (`--list`).
+/// Renders the monochrome Unicode box-drawing table of all 49 canonical `UPGRADE_RULE_CATALOG` rules (`--list`).
 pub fn renderUpgradeRuleList(
     allocator: std.mem.Allocator,
     writer: *std.Io.Writer,
@@ -11889,6 +17706,9 @@ pub fn upgradeWorkspaceFilesInDb(
 
     if (file_ids.len == 0) return results;
 
+    if (@hasField(CompilerDb, "is_ide_lossless_mode")) {
+        db.is_ide_lossless_mode = true;
+    }
     try db.setInternalCore(options.is_internal_core);
     db.setIncludeTests(true);
     db.setComptimeStepLimit(options.comptime_step_limit);
@@ -12159,6 +17979,9 @@ pub fn upgradeSource(
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    if (@hasField(CompilerDb, "is_ide_lossless_mode")) {
+        db.is_ide_lossless_mode = true;
+    }
     _ = try db.setInput(file_id, source, .low);
 
     const batch = try upgradeWorkspaceFilesInDb(allocator, &db, &.{file_id}, options);
@@ -12620,6 +18443,487 @@ pub fn renderCapabilityEscalationError(
     return 1;
 }
 
+/// Computes the canonical `UR-30-00` relocated disk path for `root.cx` / `mod.cx` (`null` if already `1 File == 1 Module`).
+fn computeTier0RelocatedPathAlloc(allocator: std.mem.Allocator, raw_path: []const u8) !?[]u8 {
+    const norm_p = try normalizeModLookupPathAlloc(allocator, raw_path);
+    defer allocator.free(norm_p);
+    const base = std.fs.path.basenamePosix(norm_p);
+    const dir_opt = std.fs.path.dirnamePosix(norm_p);
+    const dir = dir_opt orelse "";
+
+    if (std.mem.eql(u8, base, "root.cx")) {
+        if (dir.len == 0 or std.mem.eql(u8, dir, ".")) return try allocator.dupe(u8, "lib.cx");
+        return try std.fmt.allocPrint(allocator, "{s}/lib.cx", .{dir});
+    }
+    if (std.mem.eql(u8, base, "mod.cx")) {
+        if (dir.len == 0 or std.mem.eql(u8, dir, ".")) return try allocator.dupe(u8, "lib.cx");
+        const dir_base = std.fs.path.basenamePosix(dir);
+        if (std.mem.eql(u8, dir_base, "src") or std.mem.endsWith(u8, norm_p, "stdlib/cx/mod.cx")) {
+            return try std.fmt.allocPrint(allocator, "{s}/lib.cx", .{dir});
+        }
+        const parent_dir = std.fs.path.dirnamePosix(dir) orelse "";
+        if (parent_dir.len == 0 or std.mem.eql(u8, parent_dir, ".")) {
+            return try std.fmt.allocPrint(allocator, "{s}.cx", .{dir_base});
+        }
+        return try std.fmt.allocPrint(allocator, "{s}/{s}.cx", .{ parent_dir, dir_base });
+    }
+    return null;
+}
+
+/// Prepends file-top `@cfg(expr);` right after any shebang and `/#` module docs in `raw_source` (`null` if already present).
+fn prependFileTopCfgDirectiveAlloc(
+    allocator: std.mem.Allocator,
+    raw_source: []const u8,
+    cfg_expr: []const u8,
+) !?[]u8 {
+    var insert_pos: usize = 0;
+    if (raw_source.len >= 3 and raw_source[0] == 0xEF and raw_source[1] == 0xBB and raw_source[2] == 0xBF) {
+        insert_pos = 3;
+    }
+    if (insert_pos + 1 < raw_source.len and raw_source[insert_pos] == '#' and raw_source[insert_pos + 1] == '!') {
+        while (insert_pos < raw_source.len and raw_source[insert_pos] != '\n') : (insert_pos += 1) {}
+        if (insert_pos < raw_source.len and raw_source[insert_pos] == '\n') insert_pos += 1;
+    }
+
+    // Advance past leading blank lines and file-top `/#` / `//!` / `/** … */` module docs:
+    var cursor = insert_pos;
+    while (cursor < raw_source.len) {
+        var ws = cursor;
+        while (ws < raw_source.len and (raw_source[ws] == ' ' or raw_source[ws] == '\t' or raw_source[ws] == '\r')) : (ws += 1) {}
+        if (ws < raw_source.len and raw_source[ws] == '\n') {
+            cursor = ws + 1;
+            continue;
+        }
+        const rem = raw_source[ws..];
+        if (std.mem.startsWith(u8, rem, "/#") or std.mem.startsWith(u8, rem, "//!")) {
+            while (ws < raw_source.len and raw_source[ws] != '\n') : (ws += 1) {}
+            cursor = if (ws < raw_source.len) ws + 1 else raw_source.len;
+            insert_pos = cursor;
+            continue;
+        }
+        if (std.mem.startsWith(u8, rem, "/**") or std.mem.startsWith(u8, rem, "/*!")) {
+            if (std.mem.indexOf(u8, rem[3..], "*/")) |close_rel| {
+                cursor = ws + 3 + close_rel + 2;
+                while (cursor < raw_source.len and (raw_source[cursor] == ' ' or raw_source[cursor] == '\t' or raw_source[cursor] == '\r')) {
+                    cursor += 1;
+                }
+                if (cursor < raw_source.len and raw_source[cursor] == '\n') cursor += 1;
+                insert_pos = cursor;
+                continue;
+            }
+        }
+        if (std.mem.startsWith(u8, rem, "@cfg(")) {
+            // Check whether file-top `@cfg(…);` directive already exists:
+            var probe = ws + 5;
+            var d_p: u32 = 1;
+            while (probe < raw_source.len and d_p > 0) : (probe += 1) {
+                if (raw_source[probe] == '(') d_p += 1 else if (raw_source[probe] == ')') d_p -= 1;
+            }
+            while (probe < raw_source.len and (raw_source[probe] == ' ' or raw_source[probe] == '\t')) : (probe += 1) {}
+            if (probe < raw_source.len and raw_source[probe] == ';') return null;
+        }
+        break;
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, raw_source[0..insert_pos]);
+    try out.appendSlice(allocator, "@cfg(");
+    try out.appendSlice(allocator, cfg_expr);
+    try out.appendSlice(allocator, ");\n\n");
+    const tail = std.mem.trimStart(u8, raw_source[insert_pos..], "\r\n");
+    try out.appendSlice(allocator, tail);
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Executes Tier 0 `UR-30-00` workspace relocations (`root.cx`/`mod.cx` -> `lib.cx`/`<dir>.cx`, `@cfg` headers, inline sub-namespaces).
+fn executeTier0WorkspaceLayoutAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    initial_cx_paths: []const []const u8,
+    options: UpgradeOptions,
+    pending_list: *std.ArrayListUnmanaged(PendingUpgradeItem),
+    owned_pending_paths: *std.ArrayListUnmanaged([]u8),
+    upgraded_cx_count: *usize,
+) !std.ArrayListUnmanaged([]u8) {
+    var active_paths: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (active_paths.items) |owned_p| allocator.free(owned_p);
+        active_paths.deinit(allocator);
+    }
+    for (initial_cx_paths) |in_p| {
+        try active_paths.append(allocator, try allocator.dupe(u8, in_p));
+    }
+    if (!isRuleEnabled(options.rule_mask, .ur_30_00_relocate_mod_and_root_files)) {
+        return active_paths;
+    }
+
+    const recordCheckPending = struct {
+        fn add(
+            alloc: std.mem.Allocator,
+            list: *std.ArrayListUnmanaged(PendingUpgradeItem),
+            owned: *std.ArrayListUnmanaged([]u8),
+            raw_p: []const u8,
+        ) !void {
+            for (list.items) |existing| {
+                if (existing.kind == .cx_source and std.mem.eql(u8, existing.path, raw_p)) return;
+            }
+            const dup_p = try alloc.dupe(u8, raw_p);
+            try owned.append(alloc, dup_p);
+            try list.append(alloc, .{ .kind = .cx_source, .path = dup_p });
+        }
+    }.add;
+
+    // [1] Relocate `root.cx` / `src/mod.cx` -> `lib.cx` and nested `<dir>/<submod>/mod.cx` -> `<dir>/<submod>.cx`:
+    var claimed_targets: std.StringHashMapUnmanaged(void) = .empty;
+    defer claimed_targets.deinit(allocator);
+    for (active_paths.items) |existing_p| {
+        try claimed_targets.put(allocator, existing_p, {});
+    }
+    for (active_paths.items) |*path_slot| {
+        const cur_p = path_slot.*;
+        const target_p = (try computeTier0RelocatedPathAlloc(allocator, cur_p)) orelse continue;
+        if (std.mem.eql(u8, cur_p, target_p)) {
+            allocator.free(target_p);
+            continue;
+        }
+        const target_exists_on_disk = if (std.Io.Dir.cwd().access(io, target_p, .{})) |_| true else |_| false;
+        if (target_exists_on_disk or claimed_targets.contains(target_p)) {
+            allocator.free(target_p);
+            continue;
+        }
+        if (options.is_check_only) {
+            defer allocator.free(target_p);
+            try recordCheckPending(allocator, pending_list, owned_pending_paths, cur_p);
+            continue;
+        }
+
+        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(io, cur_p, allocator, .limited(64 * 1024 * 1024));
+        defer allocator.free(raw_bytes);
+        if (!isGeneratedSourceHeader(raw_bytes)) {
+            try codegen_abi.writeArtifactAtomic(io, allocator, target_p, raw_bytes);
+            std.Io.Dir.cwd().deleteFile(io, cur_p) catch {};
+            if (std.fs.path.dirname(cur_p)) |old_dir| {
+                if (old_dir.len > 0 and !std.mem.eql(u8, old_dir, ".")) {
+                    // Non-recursive `deleteDir` removes `<dir>/<submod>` only when completely emptied:
+                    std.Io.Dir.cwd().deleteDir(io, old_dir) catch {};
+                }
+            }
+            _ = claimed_targets.remove(cur_p);
+            allocator.free(cur_p);
+            path_slot.* = target_p;
+            try claimed_targets.put(allocator, target_p, {});
+            upgraded_cx_count.* += 1;
+        } else {
+            allocator.free(target_p);
+        }
+    }
+
+    // [2] Propagate `@cfg(expr) mod <submod>;` to `<submod>.cx`, preserve hub `pub mod <submod>;` as `pub use ./<submod>;`,
+    // and extract non-test inline `[Vis] mod <submod> { … }` sub-namespaces into sibling files:
+    var interner = try StringInterner.init(allocator);
+    defer interner.deinit();
+
+    const orig_len = active_paths.items.len;
+    var file_i: usize = 0;
+    while (file_i < orig_len) : (file_i += 1) {
+        const parent_path = active_paths.items[file_i];
+        const parent_bytes = std.Io.Dir.cwd().readFileAlloc(
+            io,
+            parent_path,
+            allocator,
+            .limited(64 * 1024 * 1024),
+        ) catch continue;
+        defer allocator.free(parent_bytes);
+        if (isGeneratedSourceHeader(parent_bytes)) continue;
+
+        var tok_buf = TokenBuffer.init(allocator);
+        defer tok_buf.deinit();
+        var lex_sink = DiagnosticSink.init(allocator);
+        defer lex_sink.deinit();
+        var lex_inst = lexer.Lexer.init(parent_bytes, FileId.fromInt(1), &tok_buf, &lex_sink, &interner);
+        _ = try lex_inst.tokenize();
+
+        var legacy_mods = try scanLegacyModItemsAlloc(allocator, parent_bytes, &tok_buf);
+        defer legacy_mods.deinit(allocator);
+        if (legacy_mods.items.len == 0) continue;
+
+        const norm_parent = try normalizeModLookupPathAlloc(allocator, parent_path);
+        defer allocator.free(norm_parent);
+        const parent_dir = std.fs.path.dirnamePosix(norm_parent) orelse "";
+        const parent_base = std.fs.path.basenamePosix(norm_parent);
+        const parent_stem = std.fs.path.stem(parent_base);
+        const is_hub = HUB_MODULE_BASENAME_SET.has(parent_base);
+
+        var patch_interner = try StringInterner.init(allocator);
+        defer patch_interner.deinit();
+        var parent_collector = FixCollector.init(allocator, &patch_interner, FileId.fromInt(1));
+        defer parent_collector.deinit();
+
+        for (legacy_mods.items) |mod_item| {
+            if (mod_item.is_nested_in_inline_mod) continue;
+            const mod_name = symbol_resolver.extractTokenSlice(parent_bytes, &tok_buf, mod_item.name_tok);
+            if (mod_name.len == 0) continue;
+
+            if (mod_item.open_brace_tok.isNone()) {
+                // External `[attrs] [Vis] mod <name>;`:
+                const child_rel_spec = if (is_hub)
+                    try std.fmt.allocPrint(allocator, "./{s}", .{mod_name})
+                else
+                    try std.fmt.allocPrint(allocator, "./{s}/{s}", .{ parent_stem, mod_name });
+                defer allocator.free(child_rel_spec);
+
+                // Propagate `@cfg(expr)` onto child `<submod>.cx` if present on disk:
+                if (mod_item.cfg_inner_slice) |cfg_expr| {
+                    var cand_child_paths: [2]?[]u8 = .{ null, null };
+                    defer {
+                        for (cand_child_paths) |cp| if (cp) |owned_cp| allocator.free(owned_cp);
+                    }
+                    cand_child_paths[0] = if (!is_hub)
+                        try formatSubmoduleCandidateAlloc(allocator, parent_dir, parent_stem, mod_name, false)
+                    else
+                        try formatSubmoduleCandidateAlloc(allocator, parent_dir, null, mod_name, false);
+                    if (!is_hub) {
+                        cand_child_paths[1] = try formatSubmoduleCandidateAlloc(allocator, parent_dir, null, mod_name, false);
+                    }
+
+                    for (cand_child_paths) |maybe_cp| {
+                        const child_p = maybe_cp orelse continue;
+                        const child_bytes = std.Io.Dir.cwd().readFileAlloc(
+                            io,
+                            child_p,
+                            allocator,
+                            .limited(64 * 1024 * 1024),
+                        ) catch continue;
+                        defer allocator.free(child_bytes);
+                        if (!isGeneratedSourceHeader(child_bytes)) {
+                            if (try prependFileTopCfgDirectiveAlloc(allocator, child_bytes, cfg_expr)) |with_cfg| {
+                                defer allocator.free(with_cfg);
+                                if (options.is_check_only) {
+                                    try recordCheckPending(allocator, pending_list, owned_pending_paths, child_p);
+                                } else {
+                                    try codegen_abi.writeArtifactAtomic(io, allocator, child_p, with_cfg);
+                                    upgraded_cx_count.* += 1;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+
+                // Preserve public module re-exports (`pub mod fs;` -> `pub use ./fs;`) when parent lacks an explicit `use` for `mod_name`:
+                if (mod_item.vis_slice.len > 0) {
+                    var has_existing_reexport = false;
+                    var u_i: u32 = 0;
+                    const u_total: u32 = @intCast(tok_buf.countTokens());
+                    while (u_i < u_total) : (u_i += 1) {
+                        if (tok_buf.getToken(TokenIndex.fromInt(u_i)).kind != .kw_use) continue;
+                        var scan_u = u_i + 1;
+                        while (scan_u < u_total) : (scan_u += 1) {
+                            const utok = TokenIndex.fromInt(scan_u);
+                            const urec = tok_buf.getToken(utok);
+                            if (urec.kind == .semi) break;
+                            if (std.mem.eql(u8, symbol_resolver.extractTokenSlice(parent_bytes, &tok_buf, utok), mod_name)) {
+                                has_existing_reexport = true;
+                                break;
+                            }
+                        }
+                        if (has_existing_reexport) break;
+                    }
+                    if (!has_existing_reexport) {
+                        const del_start = tok_buf.getToken(mod_item.first_tok).byte_offset;
+                        const end_rec = tok_buf.getToken(mod_item.end_tok);
+                        const del_end = end_rec.byte_offset +| end_rec.byte_len;
+                        const repl = if (mod_item.cfg_inner_slice) |cfg_e|
+                            try std.fmt.allocPrint(
+                                allocator,
+                                "@cfg({s}) {s} use {s};",
+                                .{ cfg_e, mod_item.vis_slice, child_rel_spec },
+                            )
+                        else
+                            try std.fmt.allocPrint(allocator, "{s} use {s};", .{ mod_item.vis_slice, child_rel_spec });
+                        defer allocator.free(repl);
+                        try parent_collector.appendSingleEdit(
+                            .syntax_canonicalization,
+                            del_start,
+                            del_end,
+                            repl,
+                            "UR-30-00: convert exported `pub mod <child>;` to `pub use ./<child>;`",
+                        );
+                    }
+                }
+                continue;
+            }
+
+            // Inline `[Vis] mod <submod> { … }`: extract into sibling `<subpath>.cx` iff it declares non-test/non-use items!
+            var has_subnamespace_decl = false;
+            var ti = mod_item.open_brace_tok.asInt() + 1;
+            while (ti < mod_item.end_tok.asInt()) : (ti += 1) {
+                const tk = tok_buf.getToken(TokenIndex.fromInt(ti)).kind;
+                switch (tk) {
+                    .kw_fn,
+                    .kw_struct,
+                    .kw_enum,
+                    .kw_union,
+                    .kw_bit_field,
+                    .kw_trait,
+                    .kw_type,
+                    .kw_const,
+                    .kw_impl,
+                    .kw_subscript,
+                    .kw_extern,
+                    => {
+                        has_subnamespace_decl = true;
+                        break;
+                    },
+                    else => {},
+                }
+            }
+            if (!has_subnamespace_decl) continue;
+
+            const sub_dir = if (is_hub)
+                try allocator.dupe(u8, parent_dir)
+            else if (parent_dir.len > 0 and !std.mem.eql(u8, parent_dir, "."))
+                try std.fmt.allocPrint(allocator, "{s}/{s}", .{ parent_dir, parent_stem })
+            else
+                try allocator.dupe(u8, parent_stem);
+            defer allocator.free(sub_dir);
+
+            const sub_file_path = if (sub_dir.len > 0 and !std.mem.eql(u8, sub_dir, "."))
+                try std.fmt.allocPrint(allocator, "{s}/{s}.cx", .{ sub_dir, mod_name })
+            else
+                try std.fmt.allocPrint(allocator, "{s}.cx", .{mod_name});
+
+            // Never clobber an unrelated pre-existing `.cx` file on disk:
+            const already_on_disk = if (std.Io.Dir.cwd().access(io, sub_file_path, .{})) |_| true else |_| false;
+            if (already_on_disk) {
+                allocator.free(sub_file_path);
+                continue;
+            }
+
+            if (options.is_check_only) {
+                allocator.free(sub_file_path);
+                try recordCheckPending(allocator, pending_list, owned_pending_paths, parent_path);
+                continue;
+            }
+
+            // Build extracted `<submod>.cx` content (promoting outer `/|` or inner `/#` docs to file-top `/#`):
+            const doc_start = findAttachedOuterDocStartByte(parent_bytes, &tok_buf, mod_item.first_tok);
+            const first_rec = tok_buf.getToken(mod_item.first_tok);
+            const lb_rec = tok_buf.getToken(mod_item.open_brace_tok);
+            const rb_rec = tok_buf.getToken(mod_item.end_tok);
+
+            var child_buf: std.ArrayList(u8) = .empty;
+            defer child_buf.deinit(allocator);
+
+            if (doc_start < first_rec.byte_offset) {
+                var doc_it = std.mem.splitScalar(u8, parent_bytes[doc_start..first_rec.byte_offset], '\n');
+                while (doc_it.next()) |raw_dln| {
+                    const d_trim = std.mem.trimStart(u8, std.mem.trimEnd(u8, raw_dln, "\r"), " \t");
+                    if (std.mem.startsWith(u8, d_trim, "/|")) {
+                        try child_buf.appendSlice(allocator, "/#");
+                        try child_buf.appendSlice(allocator, d_trim[2..]);
+                        try child_buf.append(allocator, '\n');
+                    } else if (std.mem.startsWith(u8, d_trim, "///")) {
+                        try child_buf.appendSlice(allocator, "/#");
+                        try child_buf.appendSlice(allocator, d_trim[3..]);
+                        try child_buf.append(allocator, '\n');
+                    }
+                }
+            }
+
+            var inner_lo: usize = @min(@as(usize, lb_rec.byte_offset) + @as(usize, lb_rec.byte_len), parent_bytes.len);
+            const inner_hi: usize = @min(@as(usize, rb_rec.byte_offset), parent_bytes.len);
+            var probe_nl = inner_lo;
+            while (probe_nl < inner_hi and (parent_bytes[probe_nl] == ' ' or parent_bytes[probe_nl] == '\t' or parent_bytes[probe_nl] == '\r')) {
+                probe_nl += 1;
+            }
+            if (probe_nl < inner_hi and parent_bytes[probe_nl] == '\n') {
+                var d_cur = probe_nl + 1;
+                while (d_cur < inner_hi) {
+                    var ln_e = d_cur;
+                    while (ln_e < inner_hi and parent_bytes[ln_e] != '\n') : (ln_e += 1) {}
+                    const l_tr = std.mem.trimStart(u8, std.mem.trimEnd(u8, parent_bytes[d_cur..ln_e], "\r"), " \t");
+                    if (std.mem.startsWith(u8, l_tr, "/#")) {
+                        try child_buf.appendSlice(allocator, l_tr);
+                        try child_buf.append(allocator, '\n');
+                        d_cur = if (ln_e < inner_hi) ln_e + 1 else inner_hi;
+                        inner_lo = d_cur;
+                    } else if (std.mem.startsWith(u8, l_tr, "//!")) {
+                        try child_buf.appendSlice(allocator, "/#");
+                        try child_buf.appendSlice(allocator, l_tr[3..]);
+                        try child_buf.append(allocator, '\n');
+                        d_cur = if (ln_e < inner_hi) ln_e + 1 else inner_hi;
+                        inner_lo = d_cur;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if (child_buf.items.len > 0) try child_buf.append(allocator, '\n');
+            if (mod_item.cfg_inner_slice) |cfg_e| {
+                try child_buf.print(allocator, "@cfg({s});\n\n", .{cfg_e});
+            }
+            const dedented_body = try dedentInlineBlockLinesAlloc(allocator, parent_bytes[inner_lo..inner_hi], 4);
+            defer allocator.free(dedented_body);
+            try child_buf.appendSlice(allocator, dedented_body);
+            try child_buf.append(allocator, '\n');
+
+            if (sub_dir.len > 0 and !std.mem.eql(u8, sub_dir, ".")) {
+                std.Io.Dir.cwd().createDirPath(io, sub_dir) catch {};
+            }
+            try codegen_abi.writeArtifactAtomic(io, allocator, sub_file_path, child_buf.items);
+            try active_paths.append(allocator, sub_file_path);
+            upgraded_cx_count.* += 1;
+
+            const rel_sub_spec = if (is_hub)
+                try std.fmt.allocPrint(allocator, "./{s}", .{mod_name})
+            else
+                try std.fmt.allocPrint(allocator, "./{s}/{s}", .{ parent_stem, mod_name });
+            defer allocator.free(rel_sub_spec);
+
+            var del_end: usize = @min(@as(usize, rb_rec.byte_offset) + @as(usize, rb_rec.byte_len), parent_bytes.len);
+            while (del_end < parent_bytes.len and (parent_bytes[del_end] == ' ' or parent_bytes[del_end] == '\t')) : (del_end += 1) {}
+            if (del_end < parent_bytes.len and parent_bytes[del_end] == '\r') del_end += 1;
+            if (del_end < parent_bytes.len and parent_bytes[del_end] == '\n') del_end += 1;
+
+            var use_repl: std.ArrayList(u8) = .empty;
+            defer use_repl.deinit(allocator);
+            if (mod_item.cfg_inner_slice) |cfg_e| {
+                try use_repl.print(allocator, "@cfg({s}) ", .{cfg_e});
+            }
+            if (mod_item.vis_slice.len > 0) {
+                try use_repl.print(allocator, "{s} ", .{mod_item.vis_slice});
+            }
+            try use_repl.print(allocator, "use {s};\n", .{rel_sub_spec});
+
+            try parent_collector.appendSingleEdit(
+                .syntax_canonicalization,
+                @intCast(doc_start),
+                @intCast(del_end),
+                use_repl.items,
+                "UR-30-00: extract inline `mod` sub-namespace into sibling `.cx` module",
+            );
+        }
+
+        if (parent_collector.fixes.items.len > 0) {
+            if (options.is_check_only) {
+                try recordCheckPending(allocator, pending_list, owned_pending_paths, parent_path);
+            } else {
+                var mut_parent = try allocator.dupe(u8, parent_bytes);
+                defer allocator.free(mut_parent);
+                const applied_p = try applyCollectedFixesInMemory(allocator, &mut_parent, &parent_collector);
+                if (applied_p > 0) {
+                    try codegen_abi.writeArtifactAtomic(io, allocator, parent_path, mut_parent);
+                    upgraded_cx_count.* += 1;
+                }
+            }
+        }
+    }
+
+    return active_paths;
+}
+
 /// Executes `corex upgrade` across disk `.cx` and `corex.toml` paths, honoring `--check` without writing to disk.
 pub fn executeUpgradePaths(
     allocator: std.mem.Allocator,
@@ -12634,11 +18938,31 @@ pub fn executeUpgradePaths(
 ) !u8 {
     var pending_list: std.ArrayListUnmanaged(PendingUpgradeItem) = .empty;
     defer pending_list.deinit(allocator);
+    var owned_pending_paths: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (owned_pending_paths.items) |owned_p| allocator.free(owned_p);
+        owned_pending_paths.deinit(allocator);
+    }
     var upgraded_cx_count: usize = 0;
     var upgraded_manifest_count: usize = 0;
 
-    // [1] Load `.cx` workspace/file targets, bind `mod <name>;` submodules, stdlib `cx`, and offline dependencies:
-    if (cx_paths.len > 0) {
+    // [0] Tier 0 Workspace Layout (`UR-30-00`): relocate `root.cx`/`mod.cx` -> `lib.cx`/`<dir>.cx` & extract sub-namespaces:
+    var active_cx_paths = try executeTier0WorkspaceLayoutAlloc(
+        allocator,
+        io,
+        cx_paths,
+        options,
+        &pending_list,
+        &owned_pending_paths,
+        &upgraded_cx_count,
+    );
+    defer {
+        for (active_cx_paths.items) |owned_p| allocator.free(owned_p);
+        active_cx_paths.deinit(allocator);
+    }
+
+    // [1] Load `.cx` workspace/file targets, bind `/` `use` & legacy `mod` submodules, stdlib `cx`, and offline dependencies:
+    if (active_cx_paths.items.len > 0) {
         const cx_results = blk_upgrade_cx: {
             var interner = try StringInterner.init(allocator);
             defer interner.deinit();
@@ -12648,6 +18972,9 @@ pub fn executeUpgradePaths(
 
             var db = try CompilerDb.init(allocator);
             defer db.deinit();
+            if (@hasField(CompilerDb, "is_ide_lossless_mode")) {
+                db.is_ide_lossless_mode = true;
+            }
             db.setVfsSourceMap(&source_map);
             db.setEmbedIo(io);
             if (options.is_internal_core) {
@@ -12657,7 +18984,7 @@ pub fn executeUpgradePaths(
             var loaded_fids: std.ArrayListUnmanaged(FileId) = .empty;
             defer loaded_fids.deinit(allocator);
             var has_core_mention = false;
-            for (cx_paths) |cx_path| {
+            for (active_cx_paths.items) |cx_path| {
                 const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
                     io,
                     cx_path,
@@ -12710,10 +19037,21 @@ pub fn executeUpgradePaths(
         }
 
         // `source_map` and `db` are now deinitialized so Windows `SEC_COMMIT` `mmap` handles never block writes:
-        for (cx_results, cx_paths) |res, path_str| {
+        for (cx_results, active_cx_paths.items) |res, path_str| {
             if (!res.is_changed) continue;
             if (options.is_check_only) {
-                try pending_list.append(allocator, .{ .kind = .cx_source, .path = path_str });
+                var already_queued = false;
+                for (pending_list.items) |existing_p| {
+                    if (existing_p.kind == .cx_source and std.mem.eql(u8, existing_p.path, path_str)) {
+                        already_queued = true;
+                        break;
+                    }
+                }
+                if (!already_queued) {
+                    const dup_p = try allocator.dupe(u8, path_str);
+                    try owned_pending_paths.append(allocator, dup_p);
+                    try pending_list.append(allocator, .{ .kind = .cx_source, .path = dup_p });
+                }
             } else {
                 try codegen_abi.writeArtifactAtomic(io, allocator, path_str, res.upgraded_source);
                 upgraded_cx_count += 1;
@@ -12855,7 +19193,7 @@ test "test_is_generated_source_header_bounds_and_markers" {
 }
 
 test "test_render_upgrade_rule_list_and_all_explanations_zero_drift" {
-    var list_buf: [32768]u8 = undefined;
+    var list_buf: [65536]u8 = undefined;
     var list_writer = std.Io.Writer.fixed(&list_buf);
     try renderUpgradeRuleList(std.testing.allocator, &list_writer, StyleConfig.MONOCHROME);
     const list_text = list_writer.buffered();
@@ -12863,9 +19201,11 @@ test "test_render_upgrade_rule_list_and_all_explanations_zero_drift" {
     try std.testing.expect(!style.hasBannedEmoji(list_text));
     try std.testing.expect(std.mem.indexOf(u8, list_text, Glyphs.TOP_LEFT) != null);
     try std.testing.expect(std.mem.indexOf(u8, list_text, Glyphs.BOTTOM_RIGHT) != null);
-    try std.testing.expect(
-        std.mem.endsWith(u8, list_text, "✓ 29 canonical Zero-Legacy upgrade rules registered\n"),
+    const expected_footer = std.fmt.comptimePrint(
+        "✓ {d} canonical Zero-Legacy upgrade rules registered\n",
+        .{upgrade_rules.UPGRADE_RULE_COUNT},
     );
+    try std.testing.expect(std.mem.endsWith(u8, list_text, expected_footer));
 
     for (upgrade_rules.UPGRADE_RULE_CATALOG) |entry| {
         try std.testing.expect(std.mem.indexOf(u8, list_text, entry.rule_code) != null);
@@ -12947,8 +19287,8 @@ test "test_tier1_and_tier2_synergy_ur21_and_ur22_rewrites" {
     try std.testing.expect(!res.is_rolled_back);
     const out = res.upgraded_source;
 
-    // `UR-21-00` & `UR-22-05`:
-    try std.testing.expect(std.mem.indexOf(u8, out, "use cx.io;") != null);
+    // `UR-21-00`, `UR-30-02` & `UR-22-05`:
+    try std.testing.expect(std.mem.indexOf(u8, out, "use cx/io;") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "c_void") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "extern \"C\" fn free_raw(ptr: *opaque);") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "test \"bitfield and modes\" {") != null);
@@ -13102,7 +19442,7 @@ test "test_tier3_semantic_modernizers_and_surgical_rule_filter" {
     var script_res = try upgradeSource(std.testing.allocator, script_in, FileId.fromInt(23), .{});
     defer script_res.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.indexOf(u8, script_res.upgraded_source, "http-helper = \"1.0.0\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, script_res.upgraded_source, "use cx.io;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script_res.upgraded_source, "use cx/io;") != null);
 
     // Surgical `--rule=UR-21-00` filter must NOT rewrite `Option[i32]` or `-> unit`:
     const surgical_in = "use std::io;\npub fn keep(x: Option[i32]) -> unit {}\n";
@@ -13112,7 +19452,7 @@ test "test_tier3_semantic_modernizers_and_surgical_rule_filter" {
         .has_explicit_rule_filter = true,
     });
     defer surgical_res.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("use cx.io;\npub fn keep(x: Option[i32]) -> unit {}\n", surgical_res.upgraded_source);
+    try std.testing.expectEqualStrings("use cx/io;\npub fn keep(x: Option[i32]) -> unit {}\n", surgical_res.upgraded_source);
 }
 
 test "test_manifest_canonicalization_edition_2026_accept_caps_and_check_mode" {
@@ -13277,10 +19617,13 @@ test "test_precedence_rewrites_ur21_05_pipe_and_ur22_03_slice_array_fn_ptr" {
     try std.testing.expect(!res.is_rolled_back);
 
     const out = res.upgraded_source;
-    try std.testing.expect(std.mem.indexOf(u8, out, "(opt orelse 10) |> inc()") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, out, "inc(opt orelse 10)") != null or
+            std.mem.indexOf(u8, out, "inc((opt orelse 10))") != null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, out, "&([u8; 4]?)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "(*fn() -> i32)?") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "(*fn() -> i32)!MyErr") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "(*(fn(): i32))?") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "(*(fn(): i32))!MyErr") != null);
     try std.testing.expectEqual(@as(u32, 0), try countSyntaxErrors(std.testing.allocator, FileId.fromInt(41), out));
 }
 
@@ -13551,10 +19894,13 @@ test "test_dr23_ur23_00_through_ur23_06_multi_stage_synergy" {
     try std.testing.expect(!res.is_rolled_back);
 
     const out = res.upgraded_source;
-    // `UR-23-00`, `UR-23-01`, & `UR-24-00`:
+    // `UR-23-00`, `UR-23-01`, `UR-24-00`, & `UR-30-01`:
     try std.testing.expect(std.mem.startsWith(u8, out, "/# Ring Slab Header (`ring_slab`).\n\n"));
-    try std.testing.expect(std.mem.indexOf(u8, out, "/| Inline module doc hoisted to outer `/|`.\npub mod helpers {") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "/| Detached helper doc.\n    pub fn ping()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "pub mod helpers") == null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, out, "// Detached helper doc.") != null and
+            std.mem.indexOf(u8, out, "pub fn ping()") != null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, out, "// Misplaced inner comment downgraded to `//`.") != null);
     // `UR-23-02`:
     try std.testing.expect(std.mem.indexOf(u8, out, "} else if rhs > 0 {") != null);
@@ -13570,10 +19916,10 @@ test "test_dr23_ur23_00_through_ur23_06_multi_stage_synergy" {
     try std.testing.expect(std.mem.indexOf(u8, out, "flush_io() catch {};") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "_ = (fetch_code()).ok();") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "_ = pair;") != null);
-    // `UR-23-05` & `UR-23-06`:
+    // `UR-23-05`, `UR-23-06` & `UR-29-00`:
     try std.testing.expect(std.mem.indexOf(u8, out, "lhs: u32, rhs: u32, active: bool, raw: *opaque") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "-> unit!IoErr") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "-> u32!IoErr") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ": unit!IoErr") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ": u32!IoErr") != null);
 
     // Adversarial edge-case regression guards (`elif` identifier/call/index, qualified destructuring,
     // nested dual-`.extra` tuple patterns, bare `\r` in block docs, `@attribute` generic & doc hoisting):
@@ -13710,8 +20056,9 @@ test "test_dr24_ur24_00_through_ur24_06_showcases_and_idempotency" {
     try std.testing.expect(std.mem.indexOf(u8, out, "@no_alloc @no_panic @must_use\npub fn id(") != null);
 
     // `UR-24-05` (`step_private` stripped completely; `reified_cb` keeps `@no_alloc` due to fn-pointer reification!):
-    try std.testing.expect(std.mem.indexOf(u8, out, "\nfn step_private(cur: u16) -> u16") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "@no_alloc\nfn reified_cb(cur: u32) -> u32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\nfn step_private(cur: u16): u16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "@no_alloc\nfn reified_cb(cur: u32): u32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "pub fn id(code: u32): u32 => code;") != null);
 
     // `UR-24-01` & `UR-24-02` (Branch A + Branch B + nested `::` & `r"""…"""` + idempotent plain literals):
     try std.testing.expect(std.mem.indexOf(u8, out, "let empty_json = \"{}\";") != null);
@@ -13729,6 +20076,137 @@ test "test_dr24_ur24_00_through_ur24_06_showcases_and_idempotency" {
 
     // Strict idempotency check (`upgrade(upgrade(x)) == upgrade(x)` with 0 edits):
     var pass2 = try upgradeSource(std.testing.allocator, out, FileId.fromInt(72), .{});
+    defer pass2.deinit(std.testing.allocator);
+    try std.testing.expect(!pass2.is_changed);
+    try std.testing.expectEqual(@as(u32, 0), pass2.applied_edit_count);
+    try std.testing.expectEqualStrings(out, pass2.upgraded_source);
+}
+
+test "test_phase114a_ur26_ur29_ur30_ur31_ur32_upgrade_rules" {
+    const legacy_114a_cx =
+        \\/# Phase 11.4a upgrade showcase.
+        \\/#
+        \\/# ```cx
+        \\/# fn demo(val: i32) -> i32 => val;
+        \\/# ```
+        \\
+        \\use cx.io.{self, Reader};
+        \\use cx.{fs.File, mem.Arena};
+        \\mod dead_submod;
+        \\
+        \\pub struct CtxSlot {
+        \\    pub limit: i32,
+        \\}
+        \\
+        \\pub struct Vec3 {
+        \\    pub x: f32,
+        \\    pub y: f32,
+        \\    pub z: f32,
+        \\}
+        \\
+        \\pub trait ZeroTag {
+        \\    fn tag(&self) -> u32;
+        \\}
+        \\
+        \\impl ZeroTag for i32 {
+        \\    fn tag(&self) -> u32 = 1_u32;
+        \\}
+        \\
+        \\impl ZeroTag for i64 {
+        \\    fn tag(&self) -> u32 = 1_u32;
+        \\}
+        \\
+        \\/| Computes doubled count.
+        \\/| -> Doubled 32-bit integer.
+        \\@cfg(not (target.os == .Wasi))
+        \\pub fn double_val(val: i32) -> i32 = val *% 2;
+        \\
+        \\pub fn touch_side_effect(out_ref: &mut i32) = {
+        \\    out_ref.* = out_ref.* +% 1;
+        \\};
+        \\
+        \\pub fn run_showcase(
+        \\    items: &mut #soa [Vec3],
+        \\    bytes: &[u8],
+        \\    res_in: i32!u32,
+        \\    cb_opt: (fn(i32) -> bool)?,
+        \\) -> i32 {
+        \\    defer {
+        \\        _ = items.len();
+        \\    }
+        \\    let ok_val = blk_unroll: {
+        \\        let .Ok(unwrapped_ok) = res_in else {
+        \\            return -1;
+        \\        };
+        \\        break :blk_unroll unwrapped_ok;
+        \\    };
+        \\    let typed_clos = |num: i32| -> i32 { num +% 1 };
+        \\    let terse_clos = |num| => num +% 1;
+        \\    var total: i32 = ok_val |> double_val() |> typed_clos();
+        \\    total = total +% terse_clos(2);
+        \\    _ = cb_opt;
+        \\
+        \\    search: for elem in bytes {
+        \\        match elem {
+        \\            whole @ (1_u8 | 2_u8) if whole > 0_u8 => {
+        \\                total = total *| 2;
+        \\                break :search;
+        \\            }
+        \\            _ => continue :search,
+        \\        }
+        \\    }
+        \\
+        \\    if bytes is [head, mid @ .., tail] {
+        \\        total = total -% ((head +% tail) as i32) +% (mid.len() as i32);
+        \\    }
+        \\    let sample_vec = Vec3 { x: 1.0, y: 2.0, z: 3.0 };
+        \\    if sample_vec is (Vec3 { x, y: _, z: _ }) {
+        \\        _ = x;
+        \\    }
+        \\    return total;
+        \\}
+    ++ "\n";
+
+    var pass1 = try upgradeSource(std.testing.allocator, legacy_114a_cx, FileId.fromInt(80), .{});
+    defer pass1.deinit(std.testing.allocator);
+    try std.testing.expect(pass1.is_changed);
+    try std.testing.expect(!pass1.is_rolled_back);
+
+    const out = pass1.upgraded_source;
+    // `UR-29-02` docstring return fat-arrow & fenced `->` -> `:`:
+    try std.testing.expect(std.mem.indexOf(u8, out, "/# fn demo(val: i32): i32 => val;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "/| => Doubled 32-bit integer.") != null);
+    // `UR-30-01`, `UR-30-02`, `UR-30-03` + `fmt_engine` 4-tier `use` canonicalization:
+    try std.testing.expect(std.mem.indexOf(u8, out, "mod dead_submod") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "use cx/fs.File;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "use cx/io as io.{Reader};") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "use cx/mem.Arena;") != null);
+    // `UR-26-00`, `UR-26-01`, `UR-26-02`, `UR-26-03`:
+    try std.testing.expect(std.mem.indexOf(u8, out, "impl ZeroTag for i32 | i64 {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "fn tag(&self): u32 => 1_u32;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "@cfg(target.os != .Wasi)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "pub fn double_val(val: i32): i32 => val *% 2;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "out_ref.* +%= 1;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Vec3 { x, .. }") != null);
+    // `UR-31-02`, `UR-29-00`, `UR-29-01`:
+    try std.testing.expect(std.mem.indexOf(u8, out, "items: &mut @soa [Vec3]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "cb_opt: (fn(i32): bool)?") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "|num: i32|: i32 => num +% 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "|num| num +% 1") != null);
+    // `UR-32-00`–`UR-32-05`:
+    try std.testing.expect(std.mem.indexOf(u8, out, "defer _ = items.len();") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "let unwrapped_ok = res_in catch return -1;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "typed_clos(double_val(ok_val))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "^search for elem in bytes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "whole := (1_u8 | 2_u8) where whole > 0_u8 =>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "total *|= 2;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "break ^search;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "continue ^search,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "[head, ..&mid, tail]") != null);
+    try std.testing.expectEqual(@as(u32, 0), try countSyntaxErrors(std.testing.allocator, FileId.fromInt(81), out));
+
+    // Strict idempotency (`upgrade(upgrade(x)) == upgrade(x)`):
+    var pass2 = try upgradeSource(std.testing.allocator, out, FileId.fromInt(82), .{});
     defer pass2.deinit(std.testing.allocator);
     try std.testing.expect(!pass2.is_changed);
     try std.testing.expectEqual(@as(u32, 0), pass2.applied_edit_count);

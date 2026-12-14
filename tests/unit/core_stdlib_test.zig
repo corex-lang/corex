@@ -4,9 +4,9 @@
 //! - All 14 `core/**/*.cx` files satisfy 3-part `/#` headers, `< 150` column line limits,
 //!   canonical 90-char / 65-char section dividers, and `formatSourceWithOptions` idempotency
 //!   (`is_changed == false`, zero parse errors).
-//! - Full multi-file `core` hierarchy resolves, typechecks, lowers to `HIR`/`MIR`, and passes
-//!   4-pass `mir_sast` (`@std_cap_boundary(clears: [unsafe_op])`) with zero errors and warnings.
-//! - `core.mem.CachePadded[u64]`, `core.ffi.CStr` / C scalar aliases, and `core.async` (`Poll`,
+//! - Full multi-file `core` `1 File == 1 Module` VFS graph resolves, typechecks, lowers to `HIR`/`MIR`,
+//!   and passes 4-pass `mir_sast` (`@std_cap_boundary(clears: [unsafe_op])`) with zero diagnostics.
+//! - `core/mem.CachePadded[u64]`, `cx/ffi.CStr` / C scalar aliases, and `core/async` (`Poll`,
 //!   `CancelSource`, `yield_now`, `block_on`, `task_group`) cross-compile and pass 4-tier `diff_oracle`.
 
 const std = @import("std");
@@ -15,6 +15,7 @@ const corex = @import("corex");
 const FileId = corex.FileId;
 const Durability = corex.Durability;
 const CompilerDb = corex.CompilerDb;
+const VfsSourceMap = corex.VfsSourceMap;
 const DiagnosticSink = corex.DiagnosticSink;
 const TargetSpec = corex.TargetSpec;
 const CodegenBackend = corex.CodegenBackend;
@@ -22,23 +23,8 @@ const TypeLayoutResolver = corex.TypeLayoutResolver;
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Canonical Stage-1 `core` source file paths in deterministic module order (`14` files).
-const CORE_MODULE_PATHS = [_][]const u8{
-    "core/root.cx",
-    "core/primitives.cx",
-    "core/mem.cx",
-    "core/atomic.cx",
-    "core/simd.cx",
-    "core/panic.cx",
-    "core/runtime.cx",
-    "core/sys/mod.cx",
-    "core/sys/linux.cx",
-    "core/sys/macos.cx",
-    "core/sys/windows.cx",
-    "core/sys/wasi.cx",
-    "core/ffi.cx",
-    "core/async.cx",
-};
+/// Canonical Stage-1 `core` source file paths derived from `STD_CORE_CANONICAL_MODULES[0..14]`.
+const CORE_MODULE_PATHS: [14][]const u8 = corex.query_db.STD_CORE_CANONICAL_MODULES[0..14].*;
 
 // -------------------------------------- INTERNALS --------------------------------------
 
@@ -95,11 +81,12 @@ fn verifyCxStyleAndDividers(cx_path: []const u8, normalized_source: []const u8) 
     }
 }
 
-/// Loads all 14 `core/**/*.cx` files into `db` starting at `base_file_id` and binds `mod` edges.
+/// Mounts all 14 `core/**/*.cx` files into `db` starting at `base_file_id` and discovers VFS `use` edges.
 fn loadCoreTreeIntoDb(
     allocator: std.mem.Allocator,
     io: std.Io,
     db: *CompilerDb,
+    vfs_map: *VfsSourceMap,
     base_file_id: u32,
 ) ![CORE_MODULE_PATHS.len]FileId {
     var file_ids: [CORE_MODULE_PATHS.len]FileId = undefined;
@@ -116,26 +103,26 @@ fn loadCoreTreeIntoDb(
 
         const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(i)));
         file_ids[i] = fid;
+        try db.setFilePackageId(fid, .std_core);
+        try db.symbol_table.markCoreKernelFile(fid);
+        try db.setFilePath(fid, mod_path);
         _ = try db.setInput(fid, norm_bytes, .high);
     }
 
     const core_root_fid = file_ids[0];
     try db.registerRootModule("core", core_root_fid);
-    try db.bindExternalModule(core_root_fid, "primitives", file_ids[1]);
-    try db.bindExternalModule(core_root_fid, "mem", file_ids[2]);
-    try db.bindExternalModule(core_root_fid, "atomic", file_ids[3]);
-    try db.bindExternalModule(core_root_fid, "simd", file_ids[4]);
-    try db.bindExternalModule(core_root_fid, "panic", file_ids[5]);
-    try db.bindExternalModule(core_root_fid, "runtime", file_ids[6]);
-    try db.bindExternalModule(core_root_fid, "sys", file_ids[7]);
-    try db.bindExternalModule(core_root_fid, "ffi", file_ids[12]);
-    try db.bindExternalModule(core_root_fid, "async", file_ids[13]);
-
-    const sys_mod_fid = file_ids[7];
-    try db.bindExternalModule(sys_mod_fid, "linux", file_ids[8]);
-    try db.bindExternalModule(sys_mod_fid, "macos", file_ids[9]);
-    try db.bindExternalModule(sys_mod_fid, "windows", file_ids[10]);
-    try db.bindExternalModule(sys_mod_fid, "wasi", file_ids[11]);
+    try db.registerRootModule("cx", core_root_fid);
+    try db.discoverAndMountReachableUseGraph(&file_ids, .{
+        .io = null,
+        .vfs_map = vfs_map,
+        .default_durability = .high,
+    });
+    for (file_ids) |fid| {
+        _ = try db.parseCst(fid);
+    }
+    for (file_ids) |fid| {
+        _ = try db.resolveSignatures(fid);
+    }
 
     return file_ids;
 }
@@ -176,8 +163,10 @@ test "test_core_stdlib_all_14_files_canonical_format_headers_and_zero_diagnostic
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     try db.setInternalCore(true);
-    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 0);
+    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 0);
 
     var has_seen_atomic_inline_test = false;
     var total_diag_count: usize = 0;
@@ -245,7 +234,7 @@ test "test_core_mem_cache_padded_target_dependent_64b_vs_128b_apple_silicon" {
     const probe_source = try std.fmt.allocPrint(
         allocator,
         "{s}\n" ++
-            "pub fn probe_cache_slot(seed: u64) -> CachePadded[u64] {{\n" ++
+            "pub fn probe_cache_slot(seed: u64): CachePadded[u64] {{\n" ++
             "    return cache_padded_new[u64](seed);\n" ++
             "}}\n",
         .{mem_norm},
@@ -333,13 +322,13 @@ test "test_core_stdlib_cross_target_tier_a_and_tier_b_compilation" {
 
     const harness_src =
         "/# Cross-Target Stage-1 `core` Smoke Consumer (`DR-22`)\n" ++
-        "use cx.primitives.clamp_i32;\n" ++
-        "use cx.mem.{align_up, init_slot, size_of_type, swap};\n" ++
-        "use cx.atomic.{AtomicU32, Ordering, fence};\n" ++
-        "use cx.simd.{add_v4i32, reduce_add_v4i32, splat_v4i32};\n" ++
-        "use cx.runtime.poll_reload;\n" ++
+        "use core/primitives.clamp_i32;\n" ++
+        "use core/mem.{align_up, init_slot, size_of_type, swap};\n" ++
+        "use cx/atomic.{AtomicU32, Ordering, fence};\n" ++
+        "use cx/simd.{add_v4i32, reduce_add_v4i32, splat_v4i32};\n" ++
+        "use cx/runtime.poll_reload;\n" ++
         "\n" ++
-        "pub fn exercise_core_cross_target(raw_input: i32) -> i32 {\n" ++
+        "pub fn exercise_core_cross_target(raw_input: i32): i32 {\n" ++
         "    poll_reload();\n" ++
         "    let clamped: i32 = clamp_i32(raw_input, -50, 50);\n" ++
         "    let counter = AtomicU32.new(10);\n" ++
@@ -368,11 +357,16 @@ test "test_core_stdlib_cross_target_tier_a_and_tier_b_compilation" {
     for (cross_targets) |target_case| {
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
         db.setTargetSpec(target_case.spec);
-        _ = try loadCoreTreeIntoDb(allocator, io, &db, 1);
+        try db.setInternalCore(true);
+        _ = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 1);
 
         const app_fid = FileId.fromInt(0);
+        try db.setFilePath(app_fid, "src/main.cx");
         _ = try db.setInput(app_fid, harness_src, .low);
+        try db.discoverAndMountReachableUseGraph(&.{app_fid}, .{ .io = io, .vfs_map = &vfs_map });
 
         const c_obj_path = try std.fmt.allocPrint(allocator, "{s}_c.o", .{target_case.out_base});
         defer allocator.free(c_obj_path);
@@ -440,22 +434,22 @@ test "test_core_stdlib_four_tier_differential_oracle_end_to_end" {
 
     const app_source =
         "/# End-to-End 4-Tier Differential `core` Verification Program (`DR-22`)\n" ++
-        "use cx.primitives.{abs_diff_u32, clamp_i32, max_i64, min_i32};\n" ++
-        "use cx.mem.{\n" ++
+        "use core/primitives.{abs_diff_u32, clamp_i32, max_i64, min_i32};\n" ++
+        "use core/mem.{\n" ++
         "    CachePadded, align_of_type, align_up, align_up_usize, cache_padded_new,\n" ++
         "    copy_nonoverlapping, init_slot, is_power_of_two_usize, read_volatile_u64,\n" ++
         "    size_of_type, swap, write_volatile_u64, zeroed_value,\n" ++
         "};\n" ++
-        "use cx.atomic.{AtomicBool, AtomicU32, MemoryOrder, Ordering, fence};\n" ++
-        "use cx.simd.{\n" ++
+        "use cx/atomic.{AtomicBool, AtomicU32, MemoryOrder, Ordering, fence};\n" ++
+        "use cx/simd.{\n" ++
         "    add_v16u8, add_v4i32, mul_v4i32, reduce_add_v16u8,\n" ++
         "    reduce_add_v4i32, splat_v16u8, splat_v4i32,\n" ++
         "};\n" ++
-        "use cx.panic.assert_true;\n" ++
-        "use cx.runtime.{has_pending_reload, poll_reload, record_drop_trace};\n" ++
-        "use cx.sys.{write_stderr, write_stdout};\n" ++
+        "use core/panic.assert_true;\n" ++
+        "use cx/runtime.{has_pending_reload, poll_reload, record_drop_trace};\n" ++
+        "use cx/sys.{write_stderr, write_stdout};\n" ++
         "\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    poll_reload();\n" ++
         "    assert_true(not has_pending_reload(), \"stage0 reload flag must be false\");\n" ++
         "    assert_true(size_of_type[u32]() == 4, \"u32 size must be 4\");\n" ++
@@ -523,11 +517,16 @@ test "test_core_stdlib_four_tier_differential_oracle_end_to_end" {
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
-    _ = try loadCoreTreeIntoDb(allocator, io, &db, 1);
+    try db.setInternalCore(true);
+    _ = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 1);
 
     const app_fid = FileId.fromInt(0);
+    try db.setFilePath(app_fid, "src/main.cx");
     _ = try db.setInput(app_fid, app_source, .low);
+    try db.discoverAndMountReachableUseGraph(&.{app_fid}, .{ .io = null, .vfs_map = &vfs_map });
 
     const parsed_app = try db.parseCst(app_fid);
     if (parsed_app.diagnostics.diagnostics.items.len > 0) {
@@ -556,7 +555,7 @@ test "test_core_stdlib_four_tier_differential_oracle_end_to_end" {
     }
     try std.testing.expect(report.is_all_matching);
     try std.testing.expect(!report.outcomes[0].has_trapped);
-    // 30 + 10 + 40 + 40 + 48 + 8 + 7 + 12 + 3 + 9 = 207
+    // `30 + 10 + 40 + 40 + 48 + 8 + 7 + 12 + 3 + 9 = 207`:
     try std.testing.expectEqual(@as(i64, 207), report.outcomes[0].return_scalar_i64);
     try std.testing.expectEqualStrings("core-stdout-ok\n", report.outcomes[0].stdout_bytes);
     try std.testing.expectEqualStrings("core-stderr-ok\n", report.outcomes[0].stderr_bytes);
@@ -567,28 +566,40 @@ test "test_regression_core_sys_externs_dedup_and_compile_to_object" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    const posix_src =
-        "/# Regression probe for `core.sys.{linux,macos}` `@link(name: \"write\"/\"_exit\")` dedup\n" ++
-        "use core.sys.linux.{linux_posix_exit, linux_posix_write};\n" ++
-        "use core.sys.macos.{darwin_exit, darwin_write};\n\n" ++
-        "pub fn exercise_posix_externs(flag: i32) -> isize {\n" ++
+    const linux_src =
+        "/# Regression probe for `core/sys/linux` `@link(name: \"write\"/\"_exit\")` dedup\n" ++
+        "use core/sys/linux.{linux_posix_exit, linux_posix_write};\n\n" ++
+        "@link(name: \"write\")\n" ++
+        "extern \"C\" fn local_dup_linux_write(fd: i32, buf: *u8, count: usize): isize;\n\n" ++
+        "pub fn exercise_posix_externs(flag: i32): isize {\n" ++
         "    if flag == -777 {\n" ++
         "        unsafe { linux_posix_exit(1); }\n" ++
         "    }\n" ++
+        "    let wrote_a: isize = unsafe { linux_posix_write(1, 0 as *u8, 0) };\n" ++
+        "    let wrote_b: isize = unsafe { local_dup_linux_write(1, 0 as *u8, 0) };\n" ++
+        "    return wrote_a + wrote_b;\n" ++
+        "}\n";
+
+    const macos_src =
+        "/# Regression probe for `core/sys/macos` `@link(name: \"write\"/\"_exit\")` dedup\n" ++
+        "use core/sys/macos.{darwin_exit, darwin_write};\n\n" ++
+        "@link(name: \"write\")\n" ++
+        "extern \"C\" fn local_dup_darwin_write(fd: i32, buf: *u8, count: usize): isize;\n\n" ++
+        "pub fn exercise_posix_externs(flag: i32): isize {\n" ++
         "    if flag == -888 {\n" ++
         "        unsafe { darwin_exit(2); }\n" ++
         "    }\n" ++
-        "    let wrote_a: isize = unsafe { linux_posix_write(1, 0 as *u8, 0) };\n" ++
-        "    let wrote_b: isize = unsafe { darwin_write(1, 0 as *u8, 0) };\n" ++
+        "    let wrote_a: isize = unsafe { darwin_write(1, 0 as *u8, 0) };\n" ++
+        "    let wrote_b: isize = unsafe { local_dup_darwin_write(1, 0 as *u8, 0) };\n" ++
         "    return wrote_a + wrote_b;\n" ++
         "}\n";
 
     const win32_src =
-        "/# Regression probe for `core.sys.windows` `*mut opaque` `HANDLE` / `LPOVERLAPPED` prototypes\n" ++
-        "use core.sys.windows.{\n" ++
+        "/# Regression probe for `core/sys/windows` `*mut opaque` `HANDLE` / `LPOVERLAPPED` prototypes\n" ++
+        "use core/sys/windows.{\n" ++
         "    STD_OUTPUT_HANDLE, win32_exit_process, win32_get_std_handle, win32_write_file,\n" ++
         "};\n\n" ++
-        "pub fn exercise_win32_externs(flag: i32) -> i32 {\n" ++
+        "pub fn exercise_win32_externs(flag: i32): i32 {\n" ++
         "    if flag == -666 {\n" ++
         "        unsafe { win32_exit_process(1); }\n" ++
         "    }\n" ++
@@ -604,9 +615,9 @@ test "test_regression_core_sys_externs_dedup_and_compile_to_object" {
         "}\n";
 
     const wasi_src =
-        "/# Regression probe for `core.sys.wasi` `wasi_snapshot_preview1` imports\n" ++
-        "use core.sys.wasi.{WasiCiovec, wasi_fd_write, wasi_proc_exit};\n\n" ++
-        "pub fn exercise_wasi_externs(flag: i32) -> u16 {\n" ++
+        "/# Regression probe for `core/sys/wasi` `wasi_snapshot_preview1` imports\n" ++
+        "use core/sys/wasi.{WasiCiovec, wasi_fd_write, wasi_proc_exit};\n\n" ++
+        "pub fn exercise_wasi_externs(flag: i32): u16 {\n" ++
         "    if flag == -999 {\n" ++
         "        unsafe { wasi_proc_exit(1); }\n" ++
         "    }\n" ++
@@ -618,27 +629,31 @@ test "test_regression_core_sys_externs_dedup_and_compile_to_object" {
     const cases = [_]struct {
         /// Target architecture/OS triple under test.
         spec: TargetSpec,
-        /// Source program referencing `core.sys` `extern "C"` declarations.
+        /// Source program referencing `core/sys` `extern "C"` declarations.
         src: []const u8,
         /// Temporary object file stem in `.zig-cache/`.
         stem: []const u8,
     }{
-        .{ .spec = TargetSpec.X86_64_LINUX, .src = posix_src, .stem = ".zig-cache/core_sys_linux" },
-        .{ .spec = TargetSpec.AARCH64_MACOS, .src = posix_src, .stem = ".zig-cache/core_sys_macos" },
+        .{ .spec = TargetSpec.X86_64_LINUX, .src = linux_src, .stem = ".zig-cache/core_sys_linux" },
+        .{ .spec = TargetSpec.AARCH64_MACOS, .src = macos_src, .stem = ".zig-cache/core_sys_macos" },
         .{ .spec = TargetSpec.X86_64_WINDOWS, .src = win32_src, .stem = ".zig-cache/core_sys_windows" },
         .{ .spec = TargetSpec.WASM32_WASI, .src = wasi_src, .stem = ".zig-cache/core_sys_wasi" },
     };
 
-    for (cases) |tc| {
+    for (cases) |target_case| {
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
-        db.setTargetSpec(tc.spec);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        db.setTargetSpec(target_case.spec);
         try db.setInternalCore(true);
-        _ = try loadCoreTreeIntoDb(allocator, io, &db, 1);
+        _ = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 1);
         const app_fid = FileId.fromInt(0);
-        _ = try db.setInput(app_fid, tc.src, .low);
+        try db.setFilePath(app_fid, "src/main.cx");
+        _ = try db.setInput(app_fid, target_case.src, .low);
+        try db.discoverAndMountReachableUseGraph(&.{app_fid}, .{ .io = null, .vfs_map = &vfs_map });
 
-        const c_obj = try std.fmt.allocPrint(allocator, "{s}_c.o", .{tc.stem});
+        const c_obj = try std.fmt.allocPrint(allocator, "{s}_c.o", .{target_case.stem});
         defer allocator.free(c_obj);
         defer std.Io.Dir.cwd().deleteFile(io, c_obj) catch {};
 
@@ -646,8 +661,19 @@ test "test_regression_core_sys_externs_dedup_and_compile_to_object" {
         defer c_sink.deinit();
         var c_art = db.compileModuleArtifact(
             app_fid,
-            .{ .tier_a_c99 = .{ .target = tc.spec, .is_release_mode = true, .has_line_directives = false } },
-            .{ .artifact_kind = .object_file, .output_path = c_obj, .io = io, .diagnostic_sink = &c_sink },
+            .{
+                .tier_a_c99 = .{
+                    .target = target_case.spec,
+                    .is_release_mode = true,
+                    .has_line_directives = false,
+                },
+            },
+            .{
+                .artifact_kind = .object_file,
+                .output_path = c_obj,
+                .io = io,
+                .diagnostic_sink = &c_sink,
+            },
         ) catch |err| {
             dumpSinkOnFailure("core_sys_c", &c_sink);
             return err;
@@ -656,7 +682,7 @@ test "test_regression_core_sys_externs_dedup_and_compile_to_object" {
         if (c_sink.hasErrors()) dumpSinkOnFailure("core_sys_c", &c_sink);
         try std.testing.expect(!c_sink.hasErrors());
 
-        const ll_obj = try std.fmt.allocPrint(allocator, "{s}_ll.o", .{tc.stem});
+        const ll_obj = try std.fmt.allocPrint(allocator, "{s}_ll.o", .{target_case.stem});
         defer allocator.free(ll_obj);
         defer std.Io.Dir.cwd().deleteFile(io, ll_obj) catch {};
 
@@ -664,8 +690,13 @@ test "test_regression_core_sys_externs_dedup_and_compile_to_object" {
         defer ll_sink.deinit();
         var ll_art = try db.compileModuleArtifact(
             app_fid,
-            .{ .tier_b_llvm = .{ .target = tc.spec, .is_release_mode = true } },
-            .{ .artifact_kind = .object_file, .output_path = ll_obj, .io = io, .diagnostic_sink = &ll_sink },
+            .{ .tier_b_llvm = .{ .target = target_case.spec, .is_release_mode = true } },
+            .{
+                .artifact_kind = .object_file,
+                .output_path = ll_obj,
+                .io = io,
+                .diagnostic_sink = &ll_sink,
+            },
         );
         defer ll_art.deinit(allocator);
         if (ll_sink.hasErrors()) dumpSinkOnFailure("core_sys_ll", &ll_sink);
@@ -678,17 +709,21 @@ test "test_core_direct_import_without_internal_core_emits_e0218" {
     const io = std.testing.io;
 
     const forbidden_src =
-        "use core.mem.size_of_type;\n" ++
-        "pub fn bad_user_import() -> usize {\n" ++
+        "use core/mem.size_of_type;\n" ++
+        "pub fn bad_user_import(): usize {\n" ++
         "    return size_of_type[u32]();\n" ++
         "}\n";
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
-    _ = try loadCoreTreeIntoDb(allocator, io, &db, 1);
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+    _ = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 1);
 
     const app_fid = FileId.fromInt(0);
+    try db.setFilePath(app_fid, "src/main.cx");
     _ = try db.setInput(app_fid, forbidden_src, .low);
+    try db.discoverAndMountReachableUseGraph(&.{app_fid}, .{ .io = null, .vfs_map = &vfs_map });
 
     const sig_art = try db.resolveSignatures(app_fid);
     var has_e0218 = false;
@@ -713,6 +748,7 @@ test "test_core_direct_import_without_internal_core_emits_e0218" {
 
     // Enabling `--internal-core` (`db.setInternalCore(true)`) lifts `E0218` cleanly:
     try db.setInternalCore(true);
+    try db.discoverAndMountReachableUseGraph(&.{app_fid}, .{ .io = null, .vfs_map = &vfs_map });
     const ok_sig = try db.resolveSignatures(app_fid);
     try std.testing.expectEqual(@as(u32, 0), ok_sig.error_count);
 }
@@ -722,13 +758,13 @@ test "test_core_ffi_and_async_cross_target_layouts_and_object_emission" {
     const io = std.testing.io;
 
     const cross_probe_src =
-        "/# Cross-Target `cx.ffi` + `cx.async` Layout & Object Compilation Probe\n" ++
-        "use cx.ffi.{CStr, VaList, c_char, c_long};\n" ++
-        "use cx.async.{CancelSource, Poll, TaskHeader};\n\n" ++
-        "pub fn probe_c_long(val: c_long) -> c_long = val;\n" ++
-        "pub fn probe_c_char(ch: c_char) -> c_char = ch;\n" ++
-        "pub fn probe_va_list(va_in: VaList) -> VaList = va_in;\n" ++
-        "pub fn probe_cstr_and_async() -> usize {\n" ++
+        "/# Cross-Target `cx/ffi` + `core/async` Layout & Object Compilation Probe\n" ++
+        "use cx/ffi.{CStr, VaList, c_char, c_long};\n" ++
+        "use core/async.{CancelSource, Poll, TaskHeader};\n\n" ++
+        "pub fn probe_c_long(val: c_long): c_long => val;\n" ++
+        "pub fn probe_c_char(ch: c_char): c_char => ch;\n" ++
+        "pub fn probe_va_list(va_in: VaList): VaList => va_in;\n" ++
+        "pub fn probe_cstr_and_async(): usize {\n" ++
         "    let poll_item: Poll[i32] = .Ready(7);\n" ++
         "    var cancel_src = CancelSource.new();\n" ++
         "    let cancel_tok = cancel_src.as_token();\n" ++
@@ -790,11 +826,16 @@ test "test_core_ffi_and_async_cross_target_layouts_and_object_emission" {
     for (target_cases) |target_case| {
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
         db.setTargetSpec(target_case.spec);
-        _ = try loadCoreTreeIntoDb(allocator, io, &db, 1);
+        try db.setInternalCore(true);
+        _ = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 1);
 
         const app_fid = FileId.fromInt(0);
+        try db.setFilePath(app_fid, "src/main.cx");
         _ = try db.setInput(app_fid, cross_probe_src, .low);
+        try db.discoverAndMountReachableUseGraph(&.{app_fid}, .{ .io = null, .vfs_map = &vfs_map });
 
         const opt_mod = try db.optimizeMirModule(app_fid, true);
         var resolver = TypeLayoutResolver.init(
@@ -872,12 +913,12 @@ test "test_core_ffi_cstr_and_async_nursery_four_tier_differential_oracle" {
     const io = std.testing.io;
 
     const app_source =
-        "/# End-to-End 4-Tier Differential `cx.ffi` + `cx.async` Verification Program\n" ++
-        "use cx.ffi.CStr;\n" ++
-        "use cx.async.{CancelSource, Poll, Waker, block_on, task_group, yield_now};\n" ++
-        "use cx.panic.assert_true;\n" ++
-        "use cx.runtime.record_drop_trace;\n\n" ++
-        "pub async fn async_compute_pipeline(base_len: i32) -> i32 {\n" ++
+        "/# End-to-End 4-Tier Differential `cx/ffi` + `core/async` Verification Program\n" ++
+        "use cx/ffi.CStr;\n" ++
+        "use core/async.{CancelSource, Poll, Waker, block_on, task_group, yield_now};\n" ++
+        "use core/panic.assert_true;\n" ++
+        "use cx/runtime.record_drop_trace;\n\n" ++
+        "pub async fn async_compute_pipeline(base_len: i32): i32 {\n" ++
         "    yield_now().await;\n" ++
         "    let group_total: i32 = task_group(|grp| {\n" ++
         "        let first_h = grp.spawn(own async {\n" ++
@@ -898,7 +939,7 @@ test "test_core_ffi_cstr_and_async_nursery_four_tier_differential_oracle" {
         "    }).await;\n" ++
         "    return base_len + group_total;\n" ++
         "}\n\n" ++
-        "pub fn main() -> i32 {\n" ++
+        "pub fn main(): i32 {\n" ++
         "    let valid_bytes: [u8; 6] = [b'c', b'o', b'r', b'e', b'x', 0_u8];\n" ++
         "    let empty_bytes: [u8; 1] = [0_u8];\n" ++
         "    let bad_interior_nul: [u8; 3] = [b'a', 0_u8, 0_u8];\n" ++
@@ -932,11 +973,16 @@ test "test_core_ffi_cstr_and_async_nursery_four_tier_differential_oracle" {
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
     db.setTargetSpec(TargetSpec.host());
-    _ = try loadCoreTreeIntoDb(allocator, io, &db, 1);
+    try db.setInternalCore(true);
+    _ = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 1);
 
     const app_fid = FileId.fromInt(0);
+    try db.setFilePath(app_fid, "src/main.cx");
     _ = try db.setInput(app_fid, app_source, .low);
+    try db.discoverAndMountReachableUseGraph(&.{app_fid}, .{ .io = null, .vfs_map = &vfs_map });
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();

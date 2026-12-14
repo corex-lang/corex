@@ -107,13 +107,13 @@ pub const CSTR_NUL_TERMINATOR: u8 = 0_u8;
 impl CStr {
     /| Constructs a `CStr` from a caller-proven non-null NUL-terminated byte pointer.
     @inline @no_alloc @no_panic
-    pub unsafe fn from_ptr(ptr: *u8) -> CStr {
+    pub unsafe fn from_ptr(ptr: *u8): CStr {
         CStr { ptr }
     }
 
     /| Validates that `bytes` is non-empty and has its sole NUL byte at `bytes.len() - 1`.
     @inline @no_alloc @no_panic
-    pub fn from_bytes_with_nul(bytes: &[u8]) -> CStr? {
+    pub fn from_bytes_with_nul(bytes: &[u8]): CStr? {
         let total_len: usize = bytes.len();
         if total_len == 0 {
             return .None;
@@ -133,19 +133,19 @@ impl CStr {
 
     /| Returns the underlying raw `*u8` byte pointer.
     @inline @no_alloc @no_panic
-    pub fn as_ptr(&self) -> *u8 {
+    pub fn as_ptr(&self): *u8 {
         self.ptr
     }
 
     /| Returns the underlying pointer typed as target `*c_char` (`const char*`).
     @inline @no_alloc @no_panic
-    pub fn as_c_char_ptr(&self) -> *c_char {
+    pub fn as_c_char_ptr(&self): *c_char {
         self.ptr as *c_char
     }
 
     /| Computes the byte length (`strlen`) preceding the trailing `0_u8` NUL byte.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn count_bytes(&self) -> usize {
+    pub fn count_bytes(&self): usize {
         let raw_bytes: *u8 = self.ptr;
         if raw_bytes == @default_init[*u8]() {
             return 0;
@@ -153,7 +153,7 @@ impl CStr {
         var byte_count: usize = 0;
         unsafe {
             while raw_bytes[byte_count] != CSTR_NUL_TERMINATOR {
-                byte_count = byte_count +% 1;
+                byte_count +%= 1;
             }
         }
         byte_count
@@ -161,7 +161,7 @@ impl CStr {
 
     /| Returns `true` when `self` has zero content bytes before the trailing NUL byte.
     @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(&self): bool {
         if self.ptr == @default_init[*u8]() {
             return true;
         }

@@ -7,6 +7,8 @@
 /# Both `-ofmt=c` and `LLVM` emit `import_module("wasi_snapshot_preview1")` for every symbol listed
 /# in `codegen_abi.WASI_PREVIEW1_IMPORT_SET`; safe stream and exit helpers delegate to `@sys_*`.
 
+@cfg(target.os == "wasi");
+
 // ---------------------------------------- TYPES ----------------------------------------
 /| WASI scatter/gather mutable read buffer descriptor (`__wasi_iovec_t`, `@repr(C)`).
 @repr(C)
@@ -415,35 +417,35 @@ pub const WASI_ERRNO_NOTCAPABLE: u16 = 76;
 // ------------------------------------- PUBLIC API --------------------------------------
 /| WASI Preview 1 `args_sizes_get(argc_out, argv_buf_size_out)` import prototype.
 @link(name: "args_sizes_get")
-pub extern "C" fn wasi_args_sizes_get(argc_out: *mut usize, argv_buf_size_out: *mut usize) -> u16;
+pub extern "C" fn wasi_args_sizes_get(argc_out: *mut usize, argv_buf_size_out: *mut usize): u16;
 
 /| WASI Preview 1 `args_get(argv_ptrs_out, argv_buf_out)` import prototype.
 @link(name: "args_get")
-pub extern "C" fn wasi_args_get(argv_ptrs_out: *mut *mut u8, argv_buf_out: *mut u8) -> u16;
+pub extern "C" fn wasi_args_get(argv_ptrs_out: *mut *mut u8, argv_buf_out: *mut u8): u16;
 
 /| WASI Preview 1 `environ_sizes_get(env_count_out, env_buf_size_out)` import prototype.
 @link(name: "environ_sizes_get")
-pub extern "C" fn wasi_environ_sizes_get(env_count_out: *mut usize, env_buf_size_out: *mut usize) -> u16;
+pub extern "C" fn wasi_environ_sizes_get(env_count_out: *mut usize, env_buf_size_out: *mut usize): u16;
 
 /| WASI Preview 1 `environ_get(environ_ptrs_out, environ_buf_out)` import prototype.
 @link(name: "environ_get")
-pub extern "C" fn wasi_environ_get(environ_ptrs_out: *mut *mut u8, environ_buf_out: *mut u8) -> u16;
+pub extern "C" fn wasi_environ_get(environ_ptrs_out: *mut *mut u8, environ_buf_out: *mut u8): u16;
 
 /| WASI Preview 1 `clock_time_get(clock_id, precision, time_ns_out)` import prototype.
 @link(name: "clock_time_get")
-pub extern "C" fn wasi_clock_time_get(clock_id: u32, precision: u64, time_ns_out: *mut u64) -> u16;
+pub extern "C" fn wasi_clock_time_get(clock_id: u32, precision: u64, time_ns_out: *mut u64): u16;
 
 /| WASI Preview 1 `fd_close(file_desc)` import prototype.
 @link(name: "fd_close")
-pub extern "C" fn wasi_fd_close(file_desc: i32) -> u16;
+pub extern "C" fn wasi_fd_close(file_desc: i32): u16;
 
 /| WASI Preview 1 `fd_datasync(file_desc)` import prototype.
 @link(name: "fd_datasync")
-pub extern "C" fn wasi_fd_datasync(file_desc: i32) -> u16;
+pub extern "C" fn wasi_fd_datasync(file_desc: i32): u16;
 
 /| WASI Preview 1 `fd_sync(file_desc)` import prototype.
 @link(name: "fd_sync")
-pub extern "C" fn wasi_fd_sync(file_desc: i32) -> u16;
+pub extern "C" fn wasi_fd_sync(file_desc: i32): u16;
 
 /| WASI Preview 1 `fd_read(file_desc, iovs_ptr, iovs_len, nread_out)` import prototype.
 @link(name: "fd_read")
@@ -452,7 +454,7 @@ pub extern "C" fn wasi_fd_read(
     iovs_ptr: *WasiIovec,
     iovs_len: usize,
     nread_out: *mut usize,
-) -> u16;
+): u16;
 
 /| WASI Preview 1 `fd_pread(file_desc, iovs_ptr, iovs_len, offset, nread_out)` import prototype.
 @link(name: "fd_pread")
@@ -462,7 +464,7 @@ pub extern "C" fn wasi_fd_pread(
     iovs_len: usize,
     offset: u64,
     nread_out: *mut usize,
-) -> u16;
+): u16;
 
 /| WASI Preview 1 `fd_write(file_desc, iovs_ptr, iovs_len, nwritten_out)` import prototype.
 @link(name: "fd_write")
@@ -471,7 +473,7 @@ pub extern "C" fn wasi_fd_write(
     iovs_ptr: *WasiCiovec,
     iovs_len: usize,
     nwritten_out: *mut usize,
-) -> u16;
+): u16;
 
 /| WASI Preview 1 `fd_pwrite(file_desc, iovs_ptr, iovs_len, offset, nwritten_out)` import prototype.
 @link(name: "fd_pwrite")
@@ -481,7 +483,7 @@ pub extern "C" fn wasi_fd_pwrite(
     iovs_len: usize,
     offset: u64,
     nwritten_out: *mut usize,
-) -> u16;
+): u16;
 
 /| WASI Preview 1 `fd_seek(file_desc, offset_delta, whence, newoffset_out)` import prototype.
 @link(name: "fd_seek")
@@ -490,31 +492,31 @@ pub extern "C" fn wasi_fd_seek(
     offset_delta: i64,
     whence: u8,
     newoffset_out: *mut u64,
-) -> u16;
+): u16;
 
 /| WASI Preview 1 `fd_tell(file_desc, offset_out)` import prototype.
 @link(name: "fd_tell")
-pub extern "C" fn wasi_fd_tell(file_desc: i32, offset_out: *mut u64) -> u16;
+pub extern "C" fn wasi_fd_tell(file_desc: i32, offset_out: *mut u64): u16;
 
 /| WASI Preview 1 `fd_fdstat_get(file_desc, stat_out)` import prototype.
 @link(name: "fd_fdstat_get")
-pub extern "C" fn wasi_fd_fdstat_get(file_desc: i32, stat_out: *mut WasiFdstat) -> u16;
+pub extern "C" fn wasi_fd_fdstat_get(file_desc: i32, stat_out: *mut WasiFdstat): u16;
 
 /| WASI Preview 1 `fd_filestat_get(file_desc, stat_out)` import prototype.
 @link(name: "fd_filestat_get")
-pub extern "C" fn wasi_fd_filestat_get(file_desc: i32, stat_out: *mut WasiFilestat) -> u16;
+pub extern "C" fn wasi_fd_filestat_get(file_desc: i32, stat_out: *mut WasiFilestat): u16;
 
 /| WASI Preview 1 `fd_filestat_set_size(file_desc, byte_size)` import prototype.
 @link(name: "fd_filestat_set_size")
-pub extern "C" fn wasi_fd_filestat_set_size(file_desc: i32, byte_size: u64) -> u16;
+pub extern "C" fn wasi_fd_filestat_set_size(file_desc: i32, byte_size: u64): u16;
 
 /| WASI Preview 1 `fd_prestat_get(file_desc, prestat_out)` import prototype.
 @link(name: "fd_prestat_get")
-pub extern "C" fn wasi_fd_prestat_get(file_desc: i32, prestat_out: *mut WasiPrestat) -> u16;
+pub extern "C" fn wasi_fd_prestat_get(file_desc: i32, prestat_out: *mut WasiPrestat): u16;
 
 /| WASI Preview 1 `fd_prestat_dir_name(file_desc, path_out, path_len)` import prototype.
 @link(name: "fd_prestat_dir_name")
-pub extern "C" fn wasi_fd_prestat_dir_name(file_desc: i32, path_out: *mut u8, path_len: usize) -> u16;
+pub extern "C" fn wasi_fd_prestat_dir_name(file_desc: i32, path_out: *mut u8, path_len: usize): u16;
 
 /| WASI Preview 1 `fd_readdir(dir_fd, buf_out, buf_len, cookie, bufused_out)` import prototype.
 @link(name: "fd_readdir")
@@ -524,11 +526,11 @@ pub extern "C" fn wasi_fd_readdir(
     buf_len: usize,
     cookie: u64,
     bufused_out: *mut usize,
-) -> u16;
+): u16;
 
 /| WASI Preview 1 `path_create_directory(dir_fd, path_ptr, path_len)` import prototype.
 @link(name: "path_create_directory")
-pub extern "C" fn wasi_path_create_directory(dir_fd: i32, path_ptr: *u8, path_len: usize) -> u16;
+pub extern "C" fn wasi_path_create_directory(dir_fd: i32, path_ptr: *u8, path_len: usize): u16;
 
 /| WASI Preview 1 `path_filestat_get(dir_fd, lookup_flags, path_ptr, path_len, stat_out)` prototype.
 @link(name: "path_filestat_get")
@@ -538,7 +540,7 @@ pub extern "C" fn wasi_path_filestat_get(
     path_ptr: *u8,
     path_len: usize,
     stat_out: *mut WasiFilestat,
-) -> u16;
+): u16;
 
 /| WASI Preview 1 `path_link(…)` hardlink creation import prototype.
 @link(name: "path_link")
@@ -550,7 +552,7 @@ pub extern "C" fn wasi_path_link(
     new_dir_fd: i32,
     new_path_ptr: *u8,
     new_path_len: usize,
-) -> u16;
+): u16;
 
 /| WASI Preview 1 `path_open(…)` capability-confined file/directory open import prototype.
 @link(name: "path_open")
@@ -564,7 +566,7 @@ pub extern "C" fn wasi_path_open(
     fs_rights_inheriting: u64,
     fdflags: u16,
     opened_fd_out: *mut i32,
-) -> u16;
+): u16;
 
 /| WASI Preview 1 `path_readlink(dir_fd, path_ptr, path_len, buf_out, buf_len, bufused_out)` prototype.
 @link(name: "path_readlink")
@@ -575,11 +577,11 @@ pub extern "C" fn wasi_path_readlink(
     buf_out: *mut u8,
     buf_len: usize,
     bufused_out: *mut usize,
-) -> u16;
+): u16;
 
 /| WASI Preview 1 `path_remove_directory(dir_fd, path_ptr, path_len)` import prototype.
 @link(name: "path_remove_directory")
-pub extern "C" fn wasi_path_remove_directory(dir_fd: i32, path_ptr: *u8, path_len: usize) -> u16;
+pub extern "C" fn wasi_path_remove_directory(dir_fd: i32, path_ptr: *u8, path_len: usize): u16;
 
 /| WASI Preview 1 `path_rename(old_fd, old_ptr, old_len, new_fd, new_ptr, new_len)` prototype.
 @link(name: "path_rename")
@@ -590,7 +592,7 @@ pub extern "C" fn wasi_path_rename(
     new_dir_fd: i32,
     new_path_ptr: *u8,
     new_path_len: usize,
-) -> u16;
+): u16;
 
 /| WASI Preview 1 `path_symlink(old_ptr, old_len, dir_fd, new_ptr, new_len)` import prototype.
 @link(name: "path_symlink")
@@ -600,11 +602,11 @@ pub extern "C" fn wasi_path_symlink(
     dir_fd: i32,
     new_path_ptr: *u8,
     new_path_len: usize,
-) -> u16;
+): u16;
 
 /| WASI Preview 1 `path_unlink_file(dir_fd, path_ptr, path_len)` import prototype.
 @link(name: "path_unlink_file")
-pub extern "C" fn wasi_path_unlink_file(dir_fd: i32, path_ptr: *u8, path_len: usize) -> u16;
+pub extern "C" fn wasi_path_unlink_file(dir_fd: i32, path_ptr: *u8, path_len: usize): u16;
 
 /| WASI Preview 1 `poll_oneoff(in_subs, out_events, nsubscriptions, nevents_out)` import prototype.
 @link(name: "poll_oneoff")
@@ -613,23 +615,23 @@ pub extern "C" fn wasi_poll_oneoff(
     out_events: *mut WasiEvent,
     nsubscriptions: usize,
     nevents_out: *mut usize,
-) -> u16;
+): u16;
 
 /| WASI Preview 1 `random_get(buf_out, buf_len)` host CSPRNG import prototype.
 @link(name: "random_get")
-pub extern "C" fn wasi_random_get(buf_out: *mut u8, buf_len: usize) -> u16;
+pub extern "C" fn wasi_random_get(buf_out: *mut u8, buf_len: usize): u16;
 
 /| WASI Preview 1 `sched_yield()` cooperative scheduler yield import prototype.
 @link(name: "sched_yield")
-pub extern "C" fn wasi_sched_yield() -> u16;
+pub extern "C" fn wasi_sched_yield(): u16;
 
 /| WASI Preview 1 `fd_fdstat_set_flags(file_desc, fd_flags)` non-blocking toggle import prototype.
 @link(name: "fd_fdstat_set_flags")
-pub extern "C" fn wasi_fd_fdstat_set_flags(file_desc: i32, fd_flags: u16) -> u16;
+pub extern "C" fn wasi_fd_fdstat_set_flags(file_desc: i32, fd_flags: u16): u16;
 
 /| WASI Preview 1 `sock_accept(listen_fd, fd_flags, conn_fd_out)` preopened listener accept prototype.
 @link(name: "sock_accept")
-pub extern "C" fn wasi_sock_accept(listen_fd: i32, fd_flags: u16, conn_fd_out: *mut i32) -> u16;
+pub extern "C" fn wasi_sock_accept(listen_fd: i32, fd_flags: u16, conn_fd_out: *mut i32): u16;
 
 /| WASI Preview 1 `sock_recv(…)` scatter socket receive import prototype.
 @link(name: "sock_recv")
@@ -640,7 +642,7 @@ pub extern "C" fn wasi_sock_recv(
     ri_flags: u16,
     ro_datalen_out: *mut usize,
     ro_flags_out: *mut u16,
-) -> u16;
+): u16;
 
 /| WASI Preview 1 `sock_send(…)` gather socket send import prototype.
 @link(name: "sock_send")
@@ -650,30 +652,30 @@ pub extern "C" fn wasi_sock_send(
     si_data_len: usize,
     si_flags: u16,
     so_datalen_out: *mut usize,
-) -> u16;
+): u16;
 
 /| WASI Preview 1 `sock_shutdown(sock_fd, sd_flags)` socket half-close import prototype.
 @link(name: "sock_shutdown")
-pub extern "C" fn wasi_sock_shutdown(sock_fd: i32, sd_flags: u8) -> u16;
+pub extern "C" fn wasi_sock_shutdown(sock_fd: i32, sd_flags: u8): u16;
 
 /| WASI Preview 1 `proc_exit(exit_code)` import prototype.
 @link(name: "proc_exit")
-pub extern "C" fn wasi_proc_exit(exit_code: i32) -> never;
+pub extern "C" fn wasi_proc_exit(exit_code: i32): never;
 
 /| Safe wrapper writing `text` to WASI standard output (`fd = 1`).
 @inline @no_alloc
-pub fn write_stdout(text: str) -> isize {
+pub fn write_stdout(text: str): isize {
     @sys_write(WASI_STDOUT_FD, text)
 }
 
 /| Safe wrapper writing `text` to WASI standard error (`fd = 2`).
 @inline @no_alloc
-pub fn write_stderr(text: str) -> isize {
+pub fn write_stderr(text: str): isize {
     @sys_write(WASI_STDERR_FD, text)
 }
 
 /| Safe wrapper terminating the WASI instance with `status_code`.
 @noinline @cold @no_alloc
-pub fn exit_process(status_code: i32) -> never {
+pub fn exit_process(status_code: i32): never {
     @sys_exit(status_code);
 }

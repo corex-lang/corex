@@ -3,10 +3,10 @@
 //! Exercises two complementary Phase 7–7.6 verification invariants (`DR-01`, `DR-20` `D-07A`, `DR-21`, `DR-22`):
 //! 1. **Full 4-Tier Native + VM Differential Parity (`10` structure-aware PRNG `.cx` programs):**
 //!    Synthesizes randomized, type-safe `.cx` modules combining structs (`@repr(C)` / `@zero_pad`),
-//!    `&mut` / `&out` / `own T` MVS parameters, `i32!i32` `?` propagation (`cx_result_cc`), `= expr;`
+//!    `&mut` / `&out` / `own T` MVS parameters, `i32!i32` `?` propagation (`cx_result_cc`), `=> expr;`
 //!    functions, named & dependent-default call arguments, `is` / `:=` condition bindings with `AutoDrop`
 //!    pre-`else` `@drop_trace(id)` ordering, `orelse`, `..base` spread, `(a, b) = (b, a)` parallel swap,
-//!    `&raw` + `ptr.*`, `b'x'` / `b"…"`, `_i32` suffixes, `fsm: match` + `continue :fsm`, `subscript`/`yield`,
+//!    `&raw` + `ptr.*`, `b'x'` / `b"…"`, `_i32` suffixes, `^fsm match` + `continue ^fsm`, `subscript`/`yield`,
 //!    `arr[..][$ - 1]` slice end-indexing, indexed `for item, idx in`, labeled `T?` value-`break` + `orelse`,
 //!    `with context.cancel_token` + `let snap = context; snap.rng_seed`, `[i32; 4]` SIMD, and `@sys_write`.
 //! 2. **Cross-Target Deterministic IR Emission & VM Parity (`48` PRNG programs x 7 targets):**
@@ -76,7 +76,7 @@ fn generateRandomValidCxProgram(allocator: std.mem.Allocator, prng_seed: u64) ![
         allocator,
         try std.fmt.bufPrint(
             &header_buf,
-            "/# Generated Structure-Aware Phase 7–11.1b (`DR-24`) Differential Fuzz Program\n\n" ++
+            "/# Generated Structure-Aware Phase 7–11.4a Differential Fuzz Program\n\n" ++
                 "pub trait Drop {{\n" ++
                 "    fn drop(&mut self);\n" ++
                 "}}\n\n" ++
@@ -88,8 +88,8 @@ fn generateRandomValidCxProgram(allocator: std.mem.Allocator, prng_seed: u64) ![
                 "        @drop_trace(self.code);\n" ++
                 "    }}\n" ++
                 "}}\n\n" ++
-                "pub fn take_guard_code(item: own GuardBox, /) -> i32 = item.code as i32;\n\n" ++
-                "pub fn maybe_guard_box(is_present: bool, code_val: i64) -> GuardBox? {{\n" ++
+                "pub fn take_guard_code(item: own GuardBox, /): i32 => item.code as i32;\n\n" ++
+                "pub fn maybe_guard_box(is_present: bool, code_val: i64): GuardBox? {{\n" ++
                 "    if is_present {{\n" ++
                 "        return .Some(GuardBox {{ code: code_val }});\n" ++
                 "    }}\n" ++
@@ -110,30 +110,30 @@ fn generateRandomValidCxProgram(allocator: std.mem.Allocator, prng_seed: u64) ![
                 "    pub cells: [i32; 4],\n" ++
                 "}}\n\n" ++
                 "impl CellGrid {{\n" ++
-                "    pub subscript(row: usize, col: usize, /) -> i32 {{\n" ++
+                "    pub subscript(row: usize, col: usize, /): i32 {{\n" ++
                 "        let {{ yield self.cells[(row & 1) * 2 + (col & 1)]; }}\n" ++
                 "        inout {{ yield &mut self.cells[(row & 1) * 2 + (col & 1)]; }}\n" ++
                 "    }}\n" ++
                 "}}\n\n" ++
                 "pub fn bump_acc(acc_slot: &mut i32, step_val: i32, /) {{\n" ++
-                "    acc_slot.* = acc_slot.* +% step_val;\n" ++
+                "    acc_slot.* +%= step_val;\n" ++
                 "}}\n\n" ++
                 "pub fn init_out_val(dst_slot: &out i32, seed_in: i32, /) {{\n" ++
                 "    dst_slot.* = seed_in +% (b'K' as i32);\n" ++
                 "}}\n\n" ++
-                "pub fn affine_calc(lhs_val: i32, mid_val: i32 = lhs_val +% {d}, scale_val: i32 = 2) -> i32 =\n" ++
+                "pub fn affine_calc(lhs_val: i32, mid_val: i32 = lhs_val +% {d}, scale_val: i32 = 2): i32 =>\n" ++
                 "    lhs_val *% scale_val +% mid_val;\n\n" ++
-                "pub fn unwrap_or_early(opt_val: i32?, fallback_val: i32) -> i32 {{\n" ++
+                "pub fn unwrap_or_early(opt_val: i32?, fallback_val: i32): i32 {{\n" ++
                 "    let extracted: i32 = opt_val orelse return fallback_val;\n" ++
                 "    return extracted +% 5;\n" ++
                 "}}\n\n" ++
-                "pub fn checked_gate(flag_err: bool, val_in: i32) -> i32!i32 {{\n" ++
+                "pub fn checked_gate(flag_err: bool, val_in: i32): i32!i32 {{\n" ++
                 "    if flag_err {{\n" ++
                 "        return .Err(0);\n" ++
                 "    }}\n" ++
                 "    return .Ok(val_in +% 7);\n" ++
                 "}}\n\n" ++
-                "pub fn eval_gate_wrapper(flag_err: bool, val_in: i32) -> i32!i32 {{\n" ++
+                "pub fn eval_gate_wrapper(flag_err: bool, val_in: i32): i32!i32 {{\n" ++
                 "    let unwrapped: i32 = checked_gate(flag_err, val_in)?;\n" ++
                 "    return .Ok(unwrapped *% 2);\n" ++
                 "}}\n\n",
@@ -143,7 +143,7 @@ fn generateRandomValidCxProgram(allocator: std.mem.Allocator, prng_seed: u64) ![
 
     const main_body_text = try std.fmt.allocPrint(
         allocator,
-        "pub fn main() -> i32 {{\n" ++
+        "pub fn main(): i32 {{\n" ++
             "    let guard_inst = GuardBox {{ code: {d} }};\n" ++
             "    let moved_guard = GuardBox {{ code: 55_i64 }};\n" ++
             "    defer {{ @drop_trace({d}); }}\n" ++
@@ -161,9 +161,9 @@ fn generateRandomValidCxProgram(allocator: std.mem.Allocator, prng_seed: u64) ![
             "    var grid = CellGrid {{ cells: [1, 2, 3, 4] }};\n" ++
             "    let prev_cell: i32 = grid[0, 1];\n" ++
             "    grid[0, 1] = prev_cell +% swap_left;\n" ++
-            "    let fsm_term: i32 = fsm: match FsmStep.Start {{\n" ++
-            "        .Start => continue :fsm .Advance,\n" ++
-            "        .Advance => continue :fsm .Finish,\n" ++
+            "    let fsm_term: i32 = ^fsm match FsmStep.Start {{\n" ++
+            "        .Start => continue ^fsm .Advance,\n" ++
+            "        .Advance => continue ^fsm .Finish,\n" ++
             "        .Finish => (FsmStep.Finish as u8 as i32) +% grid[0, 1],\n" ++
             "    }};\n" ++
             "    bump_acc(&mut running_acc, swap_right +% raw_loaded +% fsm_term);\n" ++
@@ -201,9 +201,9 @@ fn generateRandomValidCxProgram(allocator: std.mem.Allocator, prng_seed: u64) ![
             "    for lane_item, lane_idx in lane_arr {{\n" ++
             "        bump_acc(&mut running_acc, lane_item +% (lane_idx as i32));\n" ++
             "    }}\n" ++
-            "    let search_term: i32 = search_lane: for lane_item, lane_idx in lane_arr {{\n" ++
+            "    let search_term: i32 = ^search_lane for lane_item, lane_idx in lane_arr {{\n" ++
             "        if lane_item > {d} {{\n" ++
-            "            break :search_lane lane_item +% (lane_idx as i32);\n" ++
+            "            break ^search_lane lane_item +% (lane_idx as i32);\n" ++
             "        }}\n" ++
             "    }} orelse -5;\n" ++
             "    let active_flag: u64 = {d};\n" ++

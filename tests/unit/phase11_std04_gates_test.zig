@@ -26,19 +26,20 @@ const CompilerDb = corex.CompilerDb;
 const DiagnosticSink = corex.DiagnosticSink;
 const DiagnosticCode = corex.DiagnosticCode;
 const TargetSpec = corex.TargetSpec;
+const VfsSourceMap = corex.VfsSourceMap;
 const mir_sast = corex.mir_sast;
 const router = corex.router;
 const type_system = corex.type_system;
 
 // ---------------------------------------- TYPES ----------------------------------------
 
-/// Mounted `FileId` handles for `core/**/*.cx`, `stdlib/cx/*.cx`, and optional `cx.__std04_probe`.
+/// Mounted `FileId` handles for `core/**/*.cx`, `stdlib/cx/**/*.cx`, and optional `cx/std04_probe`.
 const MountedStdBundle = struct {
-    /// Fixed storage for up to `35` mounted standard-library `FileId`s (`14` core + `20` cx + `1` probe).
-    storage: [CORE_MODULE_PATHS.len + CX_STDLIB_PATHS.len + 1]FileId = undefined,
-    /// Active count (`34` without probe, `35` with `cx.__std04_probe`).
+    /// Fixed storage for up to `54` mounted standard-library `FileId`s (`53` `STD_CORE_MODULES` + `1` probe).
+    storage: [STD_CORE_MODULES.len + 1]FileId = undefined,
+    /// Active count (`53` without probe, `54` with `cx/std04_probe`).
     count: usize = 0,
-    /// Optional `FileId` of the mounted `cx.__std04_probe` submodule.
+    /// Optional `FileId` of the mounted `cx/std04_probe` submodule.
     probe_fid: FileId = .none,
 
     /// Returns the active slice of mounted `FileId`s for `extra_file_ids`.
@@ -49,73 +50,11 @@ const MountedStdBundle = struct {
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Canonical Stage-1 `core` source file paths in deterministic module order (`14` files).
-const CORE_MODULE_PATHS = [_][]const u8{
-    "core/root.cx",
-    "core/primitives.cx",
-    "core/mem.cx",
-    "core/atomic.cx",
-    "core/simd.cx",
-    "core/panic.cx",
-    "core/runtime.cx",
-    "core/sys/mod.cx",
-    "core/sys/linux.cx",
-    "core/sys/macos.cx",
-    "core/sys/windows.cx",
-    "core/sys/wasi.cx",
-    "core/ffi.cx",
-    "core/async.cx",
-};
+/// Canonical Stage-1 `core/` (`0..14`) and `stdlib/cx/` (`14..53`) module paths (`53` files).
+const STD_CORE_MODULES = corex.query_db.STD_CORE_CANONICAL_MODULES;
 
-/// Canonical mounted `stdlib/cx/` source file paths (`20` files).
-const CX_STDLIB_PATHS = [_][]const u8{
-    "stdlib/cx/mod.cx",
-    "stdlib/cx/async.cx",
-    "stdlib/cx/bench.cx",
-    "stdlib/cx/cli.cx",
-    "stdlib/cx/col.cx",
-    "stdlib/cx/crypto.cx",
-    "stdlib/cx/env.cx",
-    "stdlib/cx/fs.cx",
-    "stdlib/cx/http.cx",
-    "stdlib/cx/io.cx",
-    "stdlib/cx/math.cx",
-    "stdlib/cx/mem.cx",
-    "stdlib/cx/net.cx",
-    "stdlib/cx/path.cx",
-    "stdlib/cx/process.cx",
-    "stdlib/cx/serde.cx",
-    "stdlib/cx/str.cx",
-    "stdlib/cx/sync.cx",
-    "stdlib/cx/test.cx",
-    "stdlib/cx/time.cx",
-};
-
-/// Canonical submodule names matching `CX_STDLIB_PATHS[1..]` (`19` submodules).
-const CX_SUBMODULE_NAMES = [_][]const u8{
-    "async",
-    "bench",
-    "cli",
-    "col",
-    "crypto",
-    "env",
-    "fs",
-    "http",
-    "io",
-    "math",
-    "mem",
-    "net",
-    "path",
-    "process",
-    "serde",
-    "str",
-    "sync",
-    "test",
-    "time",
-};
-
-/// Index of `"stdlib/cx/serde.cx"` inside `CX_STDLIB_PATHS` (`15`).
-const SERDE_STDLIB_INDEX: usize = 15;
+/// Number of `core/` kernel files at the prefix of `STD_CORE_MODULES`.
+const CORE_MODULE_COUNT: usize = 14;
 
 /// Five mandatory cross-compilation targets from `STD-04` §4 Gate 1.
 const FIVE_TARGET_MATRIX = [_]TargetSpec{
@@ -155,21 +94,22 @@ fn normalizeLfAlloc(allocator: std.mem.Allocator, raw_bytes: []const u8) ![]u8 {
     return out_buf.toOwnedSlice(allocator);
 }
 
-/// Mounts all `14` `core/**/*.cx` and `20` `stdlib/cx/*.cx` files (plus optional `cx.__std04_probe`) into `db`.
+/// Mounts all `53` canonical `core/` + `stdlib/cx/` files (plus optional `cx/std04_probe`) into `db`.
 fn mountStdCoreAndCxIntoDb(
     allocator: std.mem.Allocator,
     io: std.Io,
     db: *CompilerDb,
+    vfs_map: *VfsSourceMap,
     base_file_id: u32,
     probe_src_opt: ?[]const u8,
 ) !MountedStdBundle {
     var bundle: MountedStdBundle = .{};
-    for (CORE_MODULE_PATHS, 0..) |mod_path, i| {
+    for (STD_CORE_MODULES, 0..) |mod_path, i| {
         const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
             io,
             mod_path,
             allocator,
-            .limited(2 * 1024 * 1024),
+            .limited(4 * 1024 * 1024),
         );
         defer allocator.free(raw_bytes);
         const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
@@ -178,102 +118,58 @@ fn mountStdCoreAndCxIntoDb(
         const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(i)));
         bundle.storage[i] = fid;
         try db.setFilePackageId(fid, .std_core);
+        if (i < CORE_MODULE_COUNT) {
+            try db.symbol_table.markCoreKernelFile(fid);
+        }
         try db.setFilePath(fid, mod_path);
         _ = try db.setInput(fid, norm_bytes, .high);
     }
 
     const core_root_fid = bundle.storage[0];
+    const cx_root_fid = bundle.storage[CORE_MODULE_COUNT];
     try db.registerRootModule("core", core_root_fid);
-    try db.bindExternalModule(core_root_fid, "primitives", bundle.storage[1]);
-    try db.bindExternalModule(core_root_fid, "mem", bundle.storage[2]);
-    try db.bindExternalModule(core_root_fid, "atomic", bundle.storage[3]);
-    try db.bindExternalModule(core_root_fid, "simd", bundle.storage[4]);
-    try db.bindExternalModule(core_root_fid, "panic", bundle.storage[5]);
-    try db.bindExternalModule(core_root_fid, "runtime", bundle.storage[6]);
-    try db.bindExternalModule(core_root_fid, "sys", bundle.storage[7]);
-    try db.bindExternalModule(core_root_fid, "ffi", bundle.storage[12]);
-    try db.bindExternalModule(core_root_fid, "async", bundle.storage[13]);
+    try db.registerRootModule("cx", cx_root_fid);
+    try db.registerCxStdlibPreludeRoot(cx_root_fid);
 
-    const sys_mod_fid = bundle.storage[7];
-    try db.bindExternalModule(sys_mod_fid, "linux", bundle.storage[8]);
-    try db.bindExternalModule(sys_mod_fid, "macos", bundle.storage[9]);
-    try db.bindExternalModule(sys_mod_fid, "windows", bundle.storage[10]);
-    try db.bindExternalModule(sys_mod_fid, "wasi", bundle.storage[11]);
-    try db.markCoreKernelSubtree(core_root_fid);
-
-    const serde_tests_divider = "\n// ---------------------------------------- TESTS ----------------------------------------\n";
-    const serde_probe_shim =
-        "\n/| Exposes `json.parse_tape_swar` to `cx.__std04_probe` for Stage-1 SIMD-vs-SWAR verification.\n" ++
-        "pub(pkg) fn __std04_parse_tape_swar(\n" ++
-        "    arena: &mut Arena,\n" ++
-        "    raw_utf8: &[u8],\n" ++
-        "    /,\n" ++
-        ") -> json.JsonTape!SerdeError {\n" ++
-        "    json.parse_tape_swar(arena, raw_utf8)\n" ++
-        "}\n";
-
-    for (CX_STDLIB_PATHS, 0..) |cx_path, i| {
-        const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(
-            io,
-            cx_path,
-            allocator,
-            .limited(4 * 1024 * 1024),
-        );
-        defer allocator.free(raw_bytes);
-        const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
-        defer allocator.free(norm_bytes);
-
-        const slot_idx = CORE_MODULE_PATHS.len + i;
-        const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(slot_idx)));
-        bundle.storage[slot_idx] = fid;
-        try db.setFilePackageId(fid, .std_core);
-        try db.setFilePath(fid, cx_path);
-
-        if (i == 0 and probe_src_opt != null) {
-            const augmented_mod = try std.fmt.allocPrint(
-                allocator,
-                "{s}\npub mod __std04_probe;\n",
-                .{norm_bytes},
-            );
-            defer allocator.free(augmented_mod);
-            _ = try db.setInput(fid, augmented_mod, .high);
-        } else if (i == SERDE_STDLIB_INDEX and probe_src_opt != null) {
-            if (std.mem.indexOf(u8, norm_bytes, serde_tests_divider)) |split_idx| {
-                const augmented_serde = try std.fmt.allocPrint(
-                    allocator,
-                    "{s}{s}{s}",
-                    .{ norm_bytes[0..split_idx], serde_probe_shim, norm_bytes[split_idx..] },
-                );
-                defer allocator.free(augmented_serde);
-                _ = try db.setInput(fid, augmented_serde, .high);
-            } else {
-                _ = try db.setInput(fid, norm_bytes, .high);
-            }
-        } else {
-            _ = try db.setInput(fid, norm_bytes, .high);
-        }
-    }
-
-    const cx_base = CORE_MODULE_PATHS.len;
-    const cx_mod_fid = bundle.storage[cx_base];
-    try db.registerRootModule("cx", cx_mod_fid);
-    try db.registerCxStdlibPreludeRoot(cx_mod_fid);
-    for (CX_SUBMODULE_NAMES, 0..) |sub_name, sub_idx| {
-        try db.bindExternalModule(cx_mod_fid, sub_name, bundle.storage[cx_base + 1 + sub_idx]);
-    }
-
-    bundle.count = CORE_MODULE_PATHS.len + CX_STDLIB_PATHS.len;
+    bundle.count = STD_CORE_MODULES.len;
     if (probe_src_opt) |probe_src| {
         const probe_fid = FileId.fromInt(base_file_id + @as(u32, @intCast(bundle.count)));
         bundle.storage[bundle.count] = probe_fid;
         bundle.probe_fid = probe_fid;
         bundle.count += 1;
         try db.setFilePackageId(probe_fid, .std_core);
-        try db.setFilePath(probe_fid, "stdlib/cx/__std04_probe.cx");
+        try db.setFilePath(probe_fid, "stdlib/cx/std04_probe.cx");
         _ = try db.setInput(probe_fid, probe_src, .low);
-        try db.bindExternalModule(cx_mod_fid, "__std04_probe", probe_fid);
+    }
+    try db.discoverAndMountReachableUseGraph(bundle.asSlice(), .{
+        .io = null,
+        .vfs_map = vfs_map,
+        .default_durability = .high,
+    });
+    for (bundle.asSlice()) |mounted_fid| {
+        _ = try db.parseCst(mounted_fid);
+        _ = try db.resolveSignatures(mounted_fid);
     }
     return bundle;
+}
+
+/// Mounts a virtual `.cx` source buffer at `rel_path` into `db` and resolves its `use` graph.
+fn mountUserSourceIntoDb(
+    io: std.Io,
+    db: *CompilerDb,
+    vfs_map: *VfsSourceMap,
+    fid: FileId,
+    rel_path: []const u8,
+    source_text: []const u8,
+) !void {
+    _ = io;
+    try db.setFilePackageId(fid, .root);
+    try db.setFilePath(fid, rel_path);
+    _ = try db.setInput(fid, source_text, .low);
+    try db.discoverAndMountReachableUseGraph(&.{fid}, .{
+        .io = null,
+        .vfs_map = vfs_map,
+    });
 }
 
 /// Collects all parse, signature, body, `comptime`, and 4-pass SAST diagnostics for `fid` into `out_sink`.
@@ -475,12 +371,12 @@ fn verifyFourTierDevAndRelease(
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
     db.setSastStrict(true);
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
 
-    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, 1, probe_src_opt);
+    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 1, probe_src_opt);
     const app_fid = FileId.fromInt(0);
-    try db.setFilePackageId(app_fid, .root);
-    try db.setFilePath(app_fid, "std04_gate_app.cx");
-    _ = try db.setInput(app_fid, app_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/std04_gate_app.cx", app_src);
 
     var front_sink = DiagnosticSink.init(allocator);
     defer front_sink.deinit();
@@ -592,12 +488,12 @@ fn expectCompileFail(
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
 
-    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, 1, null);
+    const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 1, null);
     const app_fid = FileId.fromInt(0);
-    try db.setFilePackageId(app_fid, .root);
-    try db.setFilePath(app_fid, "std04_compile_fail.cx");
-    _ = try db.setInput(app_fid, bad_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/std04_compile_fail.cx", bad_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -650,11 +546,12 @@ test "test_std04_gate1_comptime_layouts_and_five_target_sast_strict" {
         \\/# Asserts `TomlToken == 8 B`, `TomlCstNode == 16 B`, `TapeWord == 8 B`, and `ChoiceSpan == 12 B`
         \\/# at both `comptime` and runtime while exercising `cx.cli`, `cx.serde`, `cx.test`, and `cx.bench`.
         \\
-        \\use cx.bench;
-        \\use cx.cli;
-        \\use cx.mem.Arena;
-        \\use cx.serde.{json, toml};
-        \\use cx.test.{ChoiceCursor, ChoiceSpan};
+        \\use cx/bench;
+        \\use cx/cli;
+        \\use cx/mem.Arena;
+        \\use cx/serde/json;
+        \\use cx/serde/toml;
+        \\use cx/test.{ChoiceCursor, ChoiceSpan};
         \\
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Minimal CLI command exercised across all 5 OS/Wasm targets.
@@ -685,7 +582,7 @@ test "test_std04_gate1_comptime_layouts_and_five_target_sast_strict" {
         \\
         \\// ------------------------------------- PUBLIC API --------------------------------------
         \\/| Entrypoint verifying all 4 exact byte sizes and exercising all 4 `STD-04` modules.
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    if @size_of[toml.TomlToken]() != 8_usize {
         \\        return 1;
         \\    }
@@ -739,12 +636,12 @@ test "test_std04_gate1_comptime_layouts_and_five_target_sast_strict" {
         defer db.deinit();
         db.setTargetSpec(target_spec);
         db.setSastStrict(true);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
 
-        const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, 1, null);
+        const std_bundle = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 1, null);
         const app_fid = FileId.fromInt(0);
-        try db.setFilePackageId(app_fid, .root);
-        try db.setFilePath(app_fid, "gate1_five_target.cx");
-        _ = try db.setInput(app_fid, gate1_consumer_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/gate1_five_target.cx", gate1_consumer_src);
 
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();
@@ -772,8 +669,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\/# Renders deterministic `NO_COLOR=1` monochrome snapshots for 8-lane `render_diagnostic`, `render_box_table`,
         \\/# Myers `render_unified_diff`, and `TransactionalPatcher` with zero ANSI escapes or colored emojis.
         \\
-        \\use cx.cli.{
-        \\    self,
+        \\use cx/cli as cli.{
         \\    ByteTextEdit,
         \\    ColAlign,
         \\    ColumnSpec,
@@ -785,10 +681,10 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\    TransactionalPatcher,
         \\    glyphs,
         \\};
-        \\use cx.env;
-        \\use cx.io.{SliceWriter, Writer};
-        \\use cx.mem.Arena;
-        \\use cx.str;
+        \\use cx/env;
+        \\use cx/io.{SliceWriter, Writer};
+        \\use cx/mem.Arena;
+        \\use cx/str;
         \\
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Declarative build options struct exercising non-zero defaults, clusters, negatable switches, and positionals.
@@ -832,7 +728,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\
         \\// -------------------------------------- INTERNALS --------------------------------------
         \\/| Returns `true` when `bytes` contains zero ANSI `ESC` (`0x1B`), zero `\r`, and zero colored emoji UTF-8 prefixes.
-        \\fn is_strictly_monochrome_lf(bytes: &[u8], /) -> bool {
+        \\fn is_strictly_monochrome_lf(bytes: &[u8], /): bool {
         \\    var idx = 0_usize;
         \\    while idx < bytes.len() {
         \\        let cur: u8 = bytes[idx];
@@ -856,7 +752,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\}
         \\
         \\/| Verifies `parse_from_slice` zero-allocation invariants (`alloc_seq == 0`) across all `STD-04` §1 features.
-        \\fn is_zero_alloc_cli_parser_ok() -> bool {
+        \\fn is_zero_alloc_cli_parser_ok(): bool {
         \\    cx.mem.enable_alloc_telemetry();
         \\    cx.mem.reset_alloc_telemetry();
         \\
@@ -965,7 +861,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\}
         \\
         \\/| Verifies `NO_COLOR=1` monochrome 8-lane `render_diagnostic`, `render_box_table`, and Myers `TransactionalPatcher`.
-        \\fn is_monochrome_render_snapshots_ok() -> bool {
+        \\fn is_monochrome_render_snapshots_ok(): bool {
         \\    unsafe {
         \\        env.set_var("NO_COLOR", "1")
         \\    } catch {};
@@ -1129,7 +1025,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\
         \\// ------------------------------------- PUBLIC API --------------------------------------
         \\/| Entrypoint running Gate 2 zero-allocation CLI and monochrome snapshot checks.
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    if not is_zero_alloc_cli_parser_ok() {
         \\        return 1;
         \\    }
@@ -1146,7 +1042,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         allocator,
         io,
         "gate2_neg_dup_short_flag",
-        \\use cx.cli;
+        \\use cx/cli;
         \\@cli_command(name: "bad-dup-short", version: "0.1.0")
         \\struct BadDupShort {
         \\    @flag(short: .Some('v'), long: "alpha")
@@ -1154,7 +1050,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\    @flag(short: .Some('v'), long: "verbose")
         \\    verbose: bool = false,
         \\}
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let argv: [str; 1] = ["bad-dup-short"];
         \\    _ = cli.parse_from_slice[BadDupShort](&argv).ok();
         \\    0
@@ -1167,7 +1063,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         allocator,
         io,
         "gate2_neg_dup_long_flag",
-        \\use cx.cli;
+        \\use cx/cli;
         \\@cli_command(name: "bad-dup-long", version: "0.1.0")
         \\struct BadDupLong {
         \\    @flag(short: .Some('a'), long: "verbose")
@@ -1175,7 +1071,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\    @flag(short: .Some('b'), long: "verbose")
         \\    second_v: bool = false,
         \\}
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let argv: [str; 1] = ["bad-dup-long"];
         \\    _ = cli.parse_from_slice[BadDupLong](&argv).ok();
         \\    0
@@ -1188,7 +1084,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         allocator,
         io,
         "gate2_neg_unsorted_long_flags",
-        \\use cx.cli;
+        \\use cx/cli;
         \\@cli_command(name: "bad-order", version: "0.1.0")
         \\struct BadFlagOrder {
         \\    @flag(short: .Some('z'), long: "zebra")
@@ -1196,7 +1092,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\    @flag(short: .Some('a'), long: "alpha")
         \\    alpha: bool = false,
         \\}
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let argv: [str; 1] = ["bad-order"];
         \\    _ = cli.parse_from_slice[BadFlagOrder](&argv).ok();
         \\    0
@@ -1209,7 +1105,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         allocator,
         io,
         "gate2_neg_unsorted_subcommands",
-        \\use cx.cli;
+        \\use cx/cli;
         \\@cli_command(name: "bad-sub-order", version: "0.1.0")
         \\enum BadSubOrder {
         \\    @cli_subcommand(name: "zeta", about: "Zeta")
@@ -1217,7 +1113,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\    @cli_subcommand(name: "alpha", about: "Alpha")
         \\    Alpha,
         \\}
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let argv: [str; 2] = ["bad-sub-order", "alpha"];
         \\    _ = cli.parse_from_slice[BadSubOrder](&argv).ok();
         \\    0
@@ -1230,13 +1126,13 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         allocator,
         io,
         "gate2_neg_reserved_help_collision",
-        \\use cx.cli;
+        \\use cx/cli;
         \\@cli_command(name: "bad-help", version: "0.1.0")
         \\struct BadReservedHelp {
         \\    @flag(short: .Some('h'), long: "help")
         \\    help: bool = false,
         \\}
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let argv: [str; 1] = ["bad-help"];
         \\    _ = cli.parse_from_slice[BadReservedHelp](&argv).ok();
         \\    0
@@ -1249,7 +1145,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         allocator,
         io,
         "gate2_neg_positional_before_flag",
-        \\use cx.cli;
+        \\use cx/cli;
         \\@cli_command(name: "bad-pos", version: "0.1.0")
         \\struct BadPosBeforeFlag {
         \\    @arg(value_name: "INPUT", positional: true)
@@ -1257,7 +1153,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\    @flag(short: .Some('q'), long: "quiet")
         \\    quiet: bool = false,
         \\}
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let argv: [str; 1] = ["bad-pos"];
         \\    _ = cli.parse_from_slice[BadPosBeforeFlag](&argv).ok();
         \\    0
@@ -1274,20 +1170,20 @@ test "test_std04_gate3_serde_json_toml_bin_four_tier_parity_and_untrusted_bounds
     const io = std.testing.io;
 
     const serde_swar_probe_src =
-        \\/# Gate 3 Stage-1 SIMD vs SWAR JsonTape Differential Probe (`cx.__std04_probe`)
+        \\/# Gate 3 Stage-1 SIMD vs SWAR JsonTape Differential Probe (`cx/std04_probe`)
         \\/#
         \\/# Compares `json.parse_tape` (`4 x Simd[u8, 16]`) against `json.parse_tape_swar` word-for-word.
         \\
-        \\use cx.mem.Arena;
-        \\use cx.serde.{__std04_parse_tape_swar, json};
+        \\use cx/mem.Arena;
+        \\use cx/serde/json;
         \\
         \\// ------------------------------------- PUBLIC API --------------------------------------
         \\/| Returns `true` when Stage-1 SIMD and SWAR `JsonTape` builders emit bit-identical `words` and `string_buf`.
-        \\pub fn is_simd_vs_swar_tape_identical(raw_utf8: &[u8], /) -> bool {
+        \\pub fn is_simd_vs_swar_tape_identical(raw_utf8: &[u8], /): bool {
         \\    var simd_arena = Arena.new();
         \\    var swar_arena = Arena.new();
         \\    let simd_res = json.parse_tape(&mut simd_arena, raw_utf8);
-        \\    let swar_res = __std04_parse_tape_swar(&mut swar_arena, raw_utf8);
+        \\    let swar_res = json.parse_tape_swar(&mut swar_arena, raw_utf8);
         \\    var is_equal = false;
         \\    match simd_res {
         \\        .Ok(simd_tape) => match swar_res {
@@ -1331,12 +1227,12 @@ test "test_std04_gate3_serde_json_toml_bin_four_tier_parity_and_untrusted_bounds
         \\/# Validates `TomlSpec.V1_1` vs `V1_0`, lossless CST token concatenation, surgical `TomlEditor` comment retention,
         \\/# LEB128/ZigZag binary round-trips, OOM-DoS prealloc cap rejection, and `MAX_*_DEPTH = 64` fail-closed bounds.
         \\
-        \\use cx.__std04_probe;
-        \\use cx.col.Vec;
-        \\use cx.io.{BufReader, ByteReader, SliceWriter, Writer};
-        \\use cx.mem.Arena;
-        \\use cx.serde;
-        \\use cx.str.String;
+        \\use cx/col.Vec;
+        \\use cx/io.{BufReader, ByteReader, SliceWriter, Writer};
+        \\use cx/mem.Arena;
+        \\use cx/serde;
+        \\use cx/std04_probe;
+        \\use cx/str.String;
         \\
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Strict struct exercising `rename`, `skip`, `skip_if_none`, `default_if_missing`, and `deny_unknown_fields`.
@@ -1385,7 +1281,7 @@ test "test_std04_gate3_serde_json_toml_bin_four_tier_parity_and_untrusted_bounds
         \\
         \\// -------------------------------------- INTERNALS --------------------------------------
         \\/| Verifies `@derive(Serialize, Deserialize)` structs, enums, and `deny_unknown_fields` across JSON, TOML, and Binary.
-        \\fn is_derive_and_formats_ok() -> bool {
+        \\fn is_derive_and_formats_ok(): bool {
         \\    var arena = Arena.new();
         \\    var m_name = String.new();
         \\    m_name.push_str("corex-demo");
@@ -1504,7 +1400,7 @@ test "test_std04_gate3_serde_json_toml_bin_four_tier_parity_and_untrusted_bounds
         \\}
         \\
         \\/| Verifies multi-block `> 64 B` SIMD-vs-SWAR JSON, `\uD83D\uDE80` surrogates, Eisel–Lemire floats, and LSP framing.
-        \\fn is_json_surrogate_float_lsp_ok() -> bool {
+        \\fn is_json_surrogate_float_lsp_ok(): bool {
         \\    var arena = Arena.new();
         \\
         \\    let multi_json = "
@@ -1515,7 +1411,7 @@ test "test_std04_gate3_serde_json_toml_bin_four_tier_parity_and_untrusted_bounds
         \\        }
         \\        ";
         \\    if multi_json.len() <= 128_usize
-        \\        or not __std04_probe.is_simd_vs_swar_tape_identical(multi_json.as_bytes()) {
+        \\        or not std04_probe.is_simd_vs_swar_tape_identical(multi_json.as_bytes()) {
         \\        own arena.release();
         \\        return false;
         \\    }
@@ -1602,7 +1498,7 @@ test "test_std04_gate3_serde_json_toml_bin_four_tier_parity_and_untrusted_bounds
         \\}
         \\
         \\/| Verifies `TomlSpec.V1_1` vs `V1_0`, lossless CST token round-trip, and surgical `TomlEditor` comment preservation.
-        \\fn is_toml_v11_cst_and_editor_ok() -> bool {
+        \\fn is_toml_v11_cst_and_editor_ok(): bool {
         \\    var cst_arena = Arena.new();
         \\
         \\    let v11_doc = "inline = {\n  alpha = \"\\e\\x41\",\n  when = 07:32,\n}\n";
@@ -1683,7 +1579,7 @@ test "test_std04_gate3_serde_json_toml_bin_four_tier_parity_and_untrusted_bounds
         \\}
         \\
         \\/| Verifies `cx.serde.bin` LEB128+ZigZag round-trips, OOM-DoS cap rejection (`alloc_seq == 0`), and `MAX_*_DEPTH = 64` bounds.
-        \\fn is_bin_and_fail_closed_bounds_ok() -> bool {
+        \\fn is_bin_and_fail_closed_bounds_ok(): bool {
         \\    var arena = Arena.new();
         \\
         \\    let signed_edges: [i64; 5] = [i64.MIN, -123_456_789_i64, -1_i64, 0_i64, i64.MAX];
@@ -1792,7 +1688,7 @@ test "test_std04_gate3_serde_json_toml_bin_four_tier_parity_and_untrusted_bounds
         \\
         \\// ------------------------------------- PUBLIC API --------------------------------------
         \\/| Entrypoint running all Gate 3 `cx.serde` 4-tier differential checks.
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    if not is_derive_and_formats_ok() {
         \\        return 1;
         \\    }
@@ -1829,7 +1725,7 @@ test "test_std04_gate3_serde_json_toml_bin_four_tier_parity_and_untrusted_bounds
         \\struct VaultSigningKey {
         \\    bytes: [u8; 32],
         \\}
-        \\pub fn main() -> i32 { 0 }
+        \\pub fn main(): i32 { 0 }
     ++ "\n",
         .e0402_unsatisfied_trait_bound,
     );
@@ -1843,9 +1739,9 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
 
     // [1] Negative `compile_fail` `W0332` (`nondeterministic-sim-source`) in SAST + `test --sim --sim-strict`:
     const w0332_sim_src =
-        \\extern "C" fn clock_gettime(clk_id: i32, tp: *mut u8) -> i32;
+        \\extern "C" fn clock_gettime(clk_id: i32, tp: *mut u8): i32;
         \\
-        \\pub fn read_host_wall_clock(tp: *mut u8) -> i32 {
+        \\pub fn read_host_wall_clock(tp: *mut u8): i32 {
         \\    unsafe { clock_gettime(0, tp) }
         \\}
         \\
@@ -1900,12 +1796,12 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\/#
         \\/# Validates `SimVfs` `crash_remount_vfs` durability and `TORC8` `0x4358_465A_3230_3236` 5-pass shortlex shrinking.
         \\
-        \\use cx.col.{Map, Vec};
-        \\use cx.env;
-        \\use cx.fs.File;
-        \\use cx.mem.{Arena, Layout, OwnPtr};
-        \\use cx.test.{ChoiceCursor, ValueProfileRings, assert_bytes_eq, fuzz, sim};
-        \\use cx.time.{Duration, Instant};
+        \\use cx/col.{Map, Vec};
+        \\use cx/env;
+        \\use cx/fs.File;
+        \\use cx/mem.{Arena, Layout, OwnPtr};
+        \\use cx/test.{ChoiceCursor, ValueProfileRings, assert_bytes_eq, fuzz, sim};
+        \\use cx/time.{Duration, Instant};
         \\
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Structured `@derive(Arbitrary)` fuzz envelope wrapping a magic constant and variable byte payload.
@@ -1919,7 +1815,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\
         \\// -------------------------------------- INTERNALS --------------------------------------
         \\/| Runs a deterministic `--sim` workload combining virtual sleep, `Map[u64, u64]`, and `SimEnv` for `seed_val`.
-        \\fn run_seeded_sim_digest(seed_val: u64, /) -> u64? {
+        \\fn run_seeded_sim_digest(seed_val: u64, /): u64? {
         \\    let cfg = sim.SimConfig {
         \\        seed: seed_val,
         \\        schedule_mode: .Pct,
@@ -1966,7 +1862,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\}
         \\
         \\/| Verifies 5-seed bit-exact replay, `System` + `Arena` `0..N` OOM countdown sweep, and `SimVfs` crash durability.
-        \\fn is_sim_oom_and_vfs_durability_ok() -> bool {
+        \\fn is_sim_oom_and_vfs_durability_ok(): bool {
         \\    let seeds: [u64; 5] = [0xCAFE_u64, 0xCAFE_0001_u64, 0xCAFE_0002_u64, 0xCAFE_0003_u64, 0xCAFE_0004_u64];
         \\    var si = 0_usize;
         \\    while si < seeds.len() {
@@ -2045,7 +1941,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\}
         \\
         \\/| Verifies `TORC8` I2S magic-constant (`0x4358_465A_3230_3236`) discovery and `>= 64 B` -> `<= 16 B` shortlex shrinking.
-        \\fn is_torc8_and_shortlex_shrink_ok() -> bool {
+        \\fn is_torc8_and_shortlex_shrink_ok(): bool {
         \\    let magic_const = 0x4358_465A_3230_3236_u64;
         \\    let init_obs = 0x3031_3233_3435_3637_u64;
         \\    var rings = ValueProfileRings.new();
@@ -2101,7 +1997,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\    let shrunk: Vec[u8] = fuzz.shrink_shortlex(
         \\        bloated_crash,
         \\        rec_cur.spans.as_slice(),
-        \\        |probe: &[u8]| -> bool {
+        \\        |probe: &[u8]|: bool {
         \\            if probe.len() < 8_usize {
         \\                return false;
         \\            }
@@ -2119,7 +2015,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\
         \\// ------------------------------------- PUBLIC API --------------------------------------
         \\/| Entrypoint running Gate 4 simulation, OOM sweep, crash durability, and `TORC8` shrinking checks.
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    if not is_sim_oom_and_vfs_durability_ok() {
         \\        return 1;
         \\    }
@@ -2137,9 +2033,9 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = sim_suite_path,
         .data =
-        \\use cx.col.Map;
-        \\use cx.env;
-        \\use cx.time.{Duration, Instant};
+        \\use cx/col.Map;
+        \\use cx/env;
+        \\use cx/time.{Duration, Instant};
         \\
         \\test "deterministic sleep map and sim env" {
         \\    let t0 = Instant.now();
@@ -2195,10 +2091,10 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
 
     const fuzz_src = try std.fmt.allocPrint(
         allocator,
-        \\use cx.col.Vec;
-        \\use cx.test.{{ValueProfileRings, fuzz, sim}};
+        \\use cx/col.Vec;
+        \\use cx/test.{{ValueProfileRings, fuzz, sim}};
         \\
-        \\pub fn main() -> i32 {{
+        \\pub fn main(): i32 {{
         \\    let magic = 0x4358_465A_3230_3236_u64;
         \\    let obs = 0x3031_3233_3435_3637_u64;
         \\    var rings = ValueProfileRings.new();
@@ -2235,7 +2131,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\    let shrunk: Vec[u8] = fuzz.shrink_shortlex(
         \\        (&raw_hit)[0..hit_len],
         \\        &[],
-        \\        |probe: &[u8]| -> bool {{
+        \\        |probe: &[u8]|: bool {{
         \\            if probe.len() < 8_usize {{ return false; }}
         \\            let p8: [u8; 8] = [
         \\                probe[0], probe[1], probe[2], probe[3], probe[4], probe[5], probe[6], probe[7],
@@ -2322,8 +2218,8 @@ test "test_std04_gate5_bench_mad_spike_immunity_black_box_and_cli_e2e" {
         \\/#
         \\/# Verifies `outlier_count == 3`, unshifted inlier `median_ns` & `stddev_ns`, and raw tail `p95_ns`/`p99_ns`.
         \\
-        \\use cx.bench.{self, BenchStats};
-        \\use cx.math.abs;
+        \\use cx/bench as bench.{BenchStats};
+        \\use cx/math.abs;
         \\
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Multi-word `24 B` aggregate testing `> 8 B` pointer+memory clobber path in `black_box`.
@@ -2339,7 +2235,7 @@ test "test_std04_gate5_bench_mad_spike_immunity_black_box_and_cli_e2e" {
         \\
         \\// ------------------------------------- PUBLIC API --------------------------------------
         \\/| Entrypoint verifying `1.4826 * MAD` spike immunity and `black_box` barriers across all 4 tiers.
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    var samples: [f64; 100] = [100.0; 100];
         \\    var idx = 0_usize;
         \\    while idx < 97_usize {
@@ -2398,7 +2294,7 @@ test "test_std04_gate5_bench_mad_spike_immunity_black_box_and_cli_e2e" {
 
     const snap_test_src = try std.fmt.allocPrint(
         allocator,
-        \\use cx.test.assert_snapshot;
+        \\use cx/test.assert_snapshot;
         \\
         \\test "golden snapshot card" {{
         \\    assert_snapshot(
@@ -2484,7 +2380,7 @@ test "test_std04_gate5_bench_mad_spike_immunity_black_box_and_cli_e2e" {
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = bench_slow_path,
         .data =
-        \\use cx.bench.black_box;
+        \\use cx/bench.black_box;
         \\
         \\bench "xor_fold_gate5" (bencher: &mut Bencher) {
         \\    _ = bencher;
@@ -2534,7 +2430,7 @@ test "test_std04_gate5_bench_mad_spike_immunity_black_box_and_cli_e2e" {
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = bench_slow_path,
         .data =
-        \\use cx.bench.black_box;
+        \\use cx/bench.black_box;
         \\
         \\bench "xor_fold_gate5" (bencher: &mut Bencher) {
         \\    _ = bencher;
@@ -2605,7 +2501,7 @@ test "test_std04_gate6_cli_tree_shaking_cold_start_and_wasm_footprint" {
         \\/#
         \\/# Exercises `cx.cli.parse_from_slice` without referencing `cx.serde`, `cx.test`, or `cx.net`.
         \\
-        \\use cx.cli;
+        \\use cx/cli;
         \\
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Minimal declarative CLI flag struct.
@@ -2619,7 +2515,7 @@ test "test_std04_gate6_cli_tree_shaking_cold_start_and_wasm_footprint" {
         \\
         \\// ------------------------------------- PUBLIC API --------------------------------------
         \\/| Parses static `argv` with zero allocations and returns exit code `0`.
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let argv: [str; 2] = ["mini-cli", "-q"];
         \\    match cli.parse_from_slice[MiniCliOpts](&argv) {
         \\        .Ok(opts) => if opts.quiet => 0 else 1,
@@ -2736,7 +2632,7 @@ test "test_std04_gate6_cli_tree_shaking_cold_start_and_wasm_footprint" {
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = mini_wasm_src_path,
         .data =
-        \\use cx.cli;
+        \\use cx/cli;
         \\
         \\@derive(Copy, Equatable)
         \\@cli_command(name: "mini-wasm", version: "0.1.0", about: "Freestanding CLI")
@@ -2746,7 +2642,7 @@ test "test_std04_gate6_cli_tree_shaking_cold_start_and_wasm_footprint" {
         \\}
         \\
         \\@export
-        \\pub fn run_mini_cli() -> i32 {
+        \\pub fn run_mini_cli(): i32 {
         \\    let argv: [str; 2] = ["mini-wasm", "-q"];
         \\    match cli.parse_from_slice[MiniWasmOpts](&argv) {
         \\        .Ok(opts) => if opts.quiet => 0 else 1,
@@ -2799,7 +2695,7 @@ test "test_std04_gate6_cli_tree_shaking_cold_start_and_wasm_footprint" {
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = arg_wasm_src_path,
         .data =
-        \\use cx.cli;
+        \\use cx/cli;
         \\
         \\@derive(Copy, Equatable)
         \\@cli_command(name: "arg-wasm", version: "0.1.0", about: "Freestanding CLI with @arg")
@@ -2811,7 +2707,7 @@ test "test_std04_gate6_cli_tree_shaking_cold_start_and_wasm_footprint" {
         \\}
         \\
         \\@export
-        \\pub fn run_arg_cli() -> i32 {
+        \\pub fn run_arg_cli(): i32 {
         \\    let argv: [str; 3] = ["arg-wasm", "-j", "8"];
         \\    match cli.parse_from_slice[ArgWasmOpts](&argv) {
         \\        .Ok(opts) => if opts.jobs == 8_u16 => 0 else 1,
@@ -2871,21 +2767,21 @@ test "test_std04_redteam_and_audit_regressions" {
 
     // [1] 4-tier parity on explicit `u32`-tag `@derive(Arbitrary)`, borrow-free `swar_eq_byte8`, and `64`/`65` TOML depth:
     const swar_probe_src =
-        \\/# Red-Team SWAR Borrow-Propagation Differential Probe (`cx.__std04_probe`)
+        \\/# Red-Team SWAR Borrow-Propagation Differential Probe (`cx/std04_probe`)
         \\/#
         \\/# Verifies word-for-word `JsonTape` parity between SIMD `parse_tape` and `parse_tape_swar`.
         \\
-        \\use cx.mem.Arena;
-        \\use cx.serde.{__std04_parse_tape_swar, json};
+        \\use cx/mem.Arena;
+        \\use cx/serde/json;
         \\
         \\// ------------------------------------- PUBLIC API --------------------------------------
         \\/| Returns `true` iff `parse_tape` and `parse_tape_swar` succeed with identical `TapeWord`s and `string_buf`.
-        \\pub fn check_swar_parity(raw_utf8: &[u8], /) -> bool {
+        \\pub fn check_swar_parity(raw_utf8: &[u8], /): bool {
         \\    var simd_arena = Arena.new();
         \\    var swar_arena = Arena.new();
         \\    var ok = false;
         \\    if json.parse_tape(&mut simd_arena, raw_utf8) is .Ok(st) {
-        \\        if __std04_parse_tape_swar(&mut swar_arena, raw_utf8) is .Ok(wt) {
+        \\        if json.parse_tape_swar(&mut swar_arena, raw_utf8) is .Ok(wt) {
         \\            let st_w: &[json.TapeWord] = st.words;
         \\            let wt_w: &[json.TapeWord] = wt.words;
         \\            if st_w.len() == wt_w.len() and st.string_buf == wt.string_buf {
@@ -2913,12 +2809,12 @@ test "test_std04_redteam_and_audit_regressions" {
         \\/# Covers explicit `u32`-tag `@derive(Arbitrary)` payload enums, `swar_eq_byte8` adjacent `target ^ 1` lanes,
         \\/# and `MAX_TOML_DEPTH = 64` dotted-key and section-header depth limits.
         \\
-        \\use cx.__std04_probe;
-        \\use cx.cli.{self, ShellKind};
-        \\use cx.mem.Arena;
-        \\use cx.serde;
-        \\use cx.str.String;
-        \\use cx.test.{Arbitrary, ChoiceCursor};
+        \\use cx/cli as cli.{ShellKind};
+        \\use cx/mem.Arena;
+        \\use cx/serde;
+        \\use cx/std04_probe;
+        \\use cx/str.String;
+        \\use cx/test.{Arbitrary, ChoiceCursor};
         \\
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Explicit `u32`-tag fieldless enum verifying `prim_tag_byte_size(e_info.tag_ty)` in `@derive(Arbitrary)`.
@@ -2949,7 +2845,7 @@ test "test_std04_redteam_and_audit_regressions" {
         \\
         \\// -------------------------------------- INTERNALS --------------------------------------
         \\/| Builds `k0.k1.…` with `seg_count` segments as `is_header` (`[k0.…]`) or `k0.… = 1\n`.
-        \\fn make_dotted_toml(seg_count: usize, is_header: bool, /) -> String {
+        \\fn make_dotted_toml(seg_count: usize, is_header: bool, /): String {
         \\    var buf = String.with_capacity(seg_count * 4_usize + 16_usize);
         \\    if is_header {
         \\        buf.push_char('[');
@@ -2971,7 +2867,7 @@ test "test_std04_redteam_and_audit_regressions" {
         \\}
         \\
         \\// ---------------------------------------- MAIN -----------------------------------------
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    // [a] Explicit `u32`-tag enum + payload enum via `@derive(Arbitrary)`:
         \\    let raw_data: [u8; 16] = [1_u8, 1_u8, 0x5A_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8];
         \\    var cur = ChoiceCursor.fast(&raw_data);
@@ -2986,10 +2882,10 @@ test "test_std04_redteam_and_audit_regressions" {
         \\    }
         \\
         \\    // [b] `swar_eq_byte8` adjacent `target` + `(target ^ 1)` reproducers (`,-`, `"#`, `:;`, `\]`):
-        \\    if not __std04_probe.check_swar_parity(b"[true,-0]") { return 21; }
-        \\    if not __std04_probe.check_swar_parity(b"\"#\"") { return 22; }
-        \\    if not __std04_probe.check_swar_parity(b"{\"a\":\";\"}") { return 23; }
-        \\    if not __std04_probe.check_swar_parity(b"\"\\\\]\"") { return 24; }
+        \\    if not std04_probe.check_swar_parity(b"[true,-0]") { return 21; }
+        \\    if not std04_probe.check_swar_parity(b"\"#\"") { return 22; }
+        \\    if not std04_probe.check_swar_parity(b"{\"a\":\";\"}") { return 23; }
+        \\    if not std04_probe.check_swar_parity(b"\"\\\\]\"") { return 24; }
         \\
         \\    // [c] `MAX_TOML_DEPTH = 64` dotted-key and section-header limits:
         \\    var arena = Arena.new();
@@ -3057,12 +2953,14 @@ test "test_std04_redteam_and_audit_regressions" {
         defer db.deinit();
         db.setTargetSpec(TargetSpec.host());
         db.setSastStrict(true);
-        _ = try mountStdCoreAndCxIntoDb(allocator, io, &db, 1, null);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        _ = try mountStdCoreAndCxIntoDb(allocator, io, &db, &vfs_map, 1, null);
 
         const clean_lint_src =
-            \\use cx.cli;
-            \\use cx.mem.Arena;
-            \\use cx.serde.{self, json, toml};
+            \\use cx/cli;
+            \\use cx/mem.Arena;
+            \\use cx/serde as serde.{json, toml};
             \\
             \\@cli_command(name: "lint-clean", version: "0.1.0")
             \\pub struct LintCleanCli {
@@ -3077,7 +2975,7 @@ test "test_std04_redteam_and_audit_regressions" {
             \\    pub id: u32,
             \\}
             \\
-            \\pub fn verify_editor_and_json() -> i32 {
+            \\pub fn verify_editor_and_json(): i32 {
             \\    var parse_arena = Arena.new();
             \\    var ed_arena = Arena.new();
             \\    let payload = LintCleanPayload { id: 7_u32 };
@@ -3097,9 +2995,7 @@ test "test_std04_redteam_and_audit_regressions" {
         ++ "\n";
 
         const lint_fid = FileId.fromInt(0);
-        try db.setFilePackageId(lint_fid, .root);
-        try db.setFilePath(lint_fid, "std04_lint_clean.cx");
-        _ = try db.setInput(lint_fid, clean_lint_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, lint_fid, "src/std04_lint_clean.cx", clean_lint_src);
         try db.setExplicitLintTargetFiles(&.{lint_fid});
 
         const proj_sink = try db.projectFileDiagnostics(lint_fid);
@@ -3114,8 +3010,8 @@ test "test_std04_redteam_and_audit_regressions" {
         allocator,
         io,
         "for_map_without_iter_e0401",
-        \\use cx.col.Map;
-        \\pub fn bad_map_for() -> u32 {
+        \\use cx/col.Map;
+        \\pub fn bad_map_for(): u32 {
         \\    var table = Map[u32, u32].new();
         \\    _ = table.insert(1_u32, 2_u32);
         \\    var sum = 0_u32;
@@ -3135,20 +3031,20 @@ test "test_std04_redteam_and_audit_regressions" {
         io,
         "nominal_trait_no_duck_typing_e0402",
         \\pub trait Ticker {
-        \\    fn tick(&self) -> i32;
+        \\    fn tick(&self): i32;
         \\}
         \\@derive(Copy)
         \\pub struct FakeTraitDuck {
         \\    pub val: i32,
         \\}
         \\impl FakeTraitDuck {
-        \\    pub fn tick(&self) -> i32 = self.val;
+        \\    pub fn tick(&self): i32 => self.val;
         \\}
-        \\fn run_ticker[T: Ticker + Copy](item: T, /) -> i32 = item.tick();
+        \\fn run_ticker[T: Ticker + Copy](item: T, /): i32 => item.tick();
         \\comptime {
         \\    @compile_assert(not @implements[FakeTraitDuck, Ticker](), "inherent method must not duck-match nominal trait");
         \\}
-        \\pub fn bad_duck_call() -> i32 {
+        \\pub fn bad_duck_call(): i32 {
         \\    run_ticker(FakeTraitDuck { val: 9 })
         \\}
     ++ "\n",
@@ -3161,23 +3057,23 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
     const io = std.testing.io;
 
     const closed_fd_probe_src =
-        \\/# Closed-FD SimVfs Reactor Probe (`cx.__std04_probe`)
+        \\/# Closed-FD SimVfs Reactor Probe (`cx/std04_probe`)
         \\/#
         \\/# Verifies `SIM_OP_FS_CLOSE` and `SIM_OP_FS_RENAME_ATOMIC` (`abort`) return `SIM_FAULT_EBADF` (`-9`)
-        \\/# on already-closed `SimVfs` descriptors while keeping `__std04_parse_tape_swar` live.
+        \\/# on already-closed `SimVfs` descriptors while keeping `json.parse_tape_swar` live.
         \\
-        \\use core.async.{IoSubmission, SIM_OP_FS_CLOSE, SIM_OP_FS_RENAME_ATOMIC};
-        \\use cx.mem.Arena;
-        \\use cx.serde.__std04_parse_tape_swar;
+        \\use core/async.{IoSubmission, SIM_OP_FS_CLOSE, SIM_OP_FS_RENAME_ATOMIC};
+        \\use cx/mem.Arena;
+        \\use cx/serde/json;
         \\
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Typed callback signature matching word `3` (`submit_io`) of `ReactorVTable`.
-        \\type ProbeSubmitFn = extern "C" fn(*mut opaque, *IoSubmission) -> i64;
+        \\type ProbeSubmitFn = extern "C" fn(*mut opaque, *IoSubmission): i64;
         \\
         \\// -------------------------------------- INTERNALS --------------------------------------
         \\/| Submits `(op_kind, op_flags, fd_val)` directly to `context.reactor.vtable.submit_io`.
         \\@std_cap_boundary(clears: [ffi, unsafe_op, indirect_opaque])
-        \\fn submit_raw_sim_op(op_kind: u8, op_flags: u8, fd_val: i32, /) -> i64 {
+        \\fn submit_raw_sim_op(op_kind: u8, op_flags: u8, fd_val: i32, /): i64 {
         \\    let reactor_slot = context.reactor;
         \\    let vt_ptr: *u8 = unsafe {
         \\        (&raw reactor_slot as **u8).read()
@@ -3216,9 +3112,9 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\
         \\// ------------------------------------- PUBLIC API --------------------------------------
         \\/| Returns `true` iff `SIM_OP_FS_CLOSE` and `SIM_OP_FS_RENAME_ATOMIC` (`abort`) return `-9` (`EBADF`) on `closed_fd`.
-        \\pub fn is_closed_fd_close_and_abort_ebadf(closed_fd: i32, /) -> bool {
+        \\pub fn is_closed_fd_close_and_abort_ebadf(closed_fd: i32, /): bool {
         \\    var tape_arena = Arena.new();
-        \\    let swar_ok: bool = __std04_parse_tape_swar(&mut tape_arena, b"0") is .Ok(_);
+        \\    let swar_ok: bool = json.parse_tape_swar(&mut tape_arena, b"0") is .Ok(_);
         \\    own tape_arena.release();
         \\    swar_ok
         \\        and submit_raw_sim_op(SIM_OP_FS_CLOSE, 0_u8, closed_fd) == -9_i64
@@ -3234,9 +3130,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\/# `TomlEditor` edit coalescing, `apply_in_memory` OOM/bounds guards, `>= 10,000`-line diagnostic
         \\/# gutter alignment, `SimVfs` `64 MiB` + `EBADF` enforcement, `exempt_depth` resets, and `align: 32` `Arbitrary`.
         \\
-        \\use cx.__std04_probe;
-        \\use cx.cli.{
-        \\    self,
+        \\use cx/cli as cli.{
         \\    ByteTextEdit,
         \\    ColAlign,
         \\    ColumnSpec,
@@ -3246,13 +3140,14 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\    TermCaps,
         \\    TransactionalPatcher,
         \\};
-        \\use cx.env;
-        \\use cx.fs.{File, Mmap, StagedAtomicFile};
-        \\use cx.io.{IoErrorKind, SliceWriter, Writer};
-        \\use cx.mem.Arena;
-        \\use cx.serde;
-        \\use cx.str.{self, String};
-        \\use cx.test.{ChoiceCursor, sim};
+        \\use cx/env;
+        \\use cx/fs.{File, Mmap, StagedAtomicFile};
+        \\use cx/io.{IoErrorKind, SliceWriter, Writer};
+        \\use cx/mem.Arena;
+        \\use cx/serde;
+        \\use cx/std04_probe;
+        \\use cx/str as str.{String};
+        \\use cx/test.{ChoiceCursor, sim};
         \\
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Decoded TOML float quadruple verifying `125`-digit, `324`-digit subnormal, and `1100`-digit lossless parsing.
@@ -3334,7 +3229,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\
         \\// -------------------------------------- INTERNALS --------------------------------------
         \\/| Verifies `[T1-01]`: `skip_ansi_escape` never splits multi-byte UTF-8 scalars after bare `0x1B`.
-        \\fn is_ansi_utf8_truncation_ok() -> bool {
+        \\fn is_ansi_utf8_truncation_ok(): bool {
         \\    var scratch: [u8; 2_048] = [0_u8; 2_048];
         \\    let mono_caps = TermCaps {
         \\        color_enabled: false,
@@ -3366,7 +3261,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\}
         \\
         \\/| Verifies `[T1-02]`: lossless `125`-digit, `324`-digit subnormal, and `1100`-digit TOML floats.
-        \\fn is_arbitrary_toml_floats_ok() -> bool {
+        \\fn is_arbitrary_toml_floats_ok(): bool {
         \\    var doc_buf = String.with_capacity(1_800_usize);
         \\    doc_buf.push_str("f125 = 0.");
         \\    var idx = 0_usize;
@@ -3402,7 +3297,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\}
         \\
         \\/| Verifies `[T1-03]`: nested closed inline-table extension rejection vs dotted-key inline acceptance.
-        \\fn is_nested_inline_sealing_ok() -> bool {
+        \\fn is_nested_inline_sealing_ok(): bool {
         \\    var arena = Arena.new();
         \\    let rejected_ok: bool = match serde.toml.parse_cst(
         \\        &mut arena,
@@ -3423,7 +3318,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\}
         \\
         \\/| Verifies `[T1-04]`: `TomlEditor` overlapping deletion coalescing, `set_key`+`remove_key`, and escaped keys.
-        \\fn is_toml_editor_coalescing_ok() -> bool {
+        \\fn is_toml_editor_coalescing_ok(): bool {
         \\    var cst_arena = Arena.new();
         \\    var ed_arena = Arena.new();
         \\    var patch_arena = Arena.new();
@@ -3472,7 +3367,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\}
         \\
         \\/| Verifies `[T1-05]`: `TransactionalPatcher.apply_in_memory` OOM error return (`0` panic) and bounds guard.
-        \\fn is_patcher_oom_and_bounds_ok() -> bool {
+        \\fn is_patcher_oom_and_bounds_ok(): bool {
         \\    let valid_edits: [ByteTextEdit; 1] = [
         \\        ByteTextEdit { start_byte: 0_u32, end_byte: 5_u32, replacement: "world" },
         \\    ];
@@ -3510,7 +3405,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\}
         \\
         \\/| Verifies `[T1-06]`: `>= 10,000`-line diagnostic gutter alignment across source, caret, and multiline rows.
-        \\fn is_high_line_gutter_aligned_ok() -> bool {
+        \\fn is_high_line_gutter_aligned_ok(): bool {
         \\    var big_src = String.with_capacity(14_600_usize);
         \\    var line_idx = 0_usize;
         \\    while line_idx < 14_500_usize {
@@ -3581,7 +3476,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\}
         \\
         \\/| Verifies `[T1-07]`: `SimVfs` `pwrite` wraparound, `128 MiB` `set_len` cap, and closed-FD `EBADF` checks.
-        \\fn is_sim_vfs_caps_and_ebadf_ok() -> bool {
+        \\fn is_sim_vfs_caps_and_ebadf_ok(): bool {
         \\    let sim_cfg = sim.SimConfig {
         \\        seed: 0x7107_2026_u64,
         \\        schedule_mode: .Pct,
@@ -3615,7 +3510,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\
         \\            sim.crash_remount_vfs();
         \\
-        \\            let close_abort_ebadf: bool = __std04_probe.is_closed_fd_close_and_abort_ebadf(
+        \\            let close_abort_ebadf: bool = std04_probe.is_closed_fd_close_and_abort_ebadf(
         \\                raw_fd_val,
         \\            );
         \\            let sync_ebadf: bool = match vfs_file.sync(.CrashSafe) {
@@ -3658,7 +3553,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\}
         \\
         \\/| Verifies `[T1-08]`: `exempt_depth` resets, `align: 32` `@derive(Arbitrary)`, and `env` `BufferTooSmall`.
-        \\fn is_exempt_reset_and_align32_ok() -> bool {
+        \\fn is_exempt_reset_and_align32_ok(): bool {
         \\    cx.mem.enter_alloc_exempt();
         \\    if cx.mem.snapshot_alloc_telemetry().exempt_depth != 1_u8 {
         \\        cx.mem.disable_alloc_telemetry();
@@ -3732,7 +3627,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\
         \\// ------------------------------------- PUBLIC API --------------------------------------
         \\/| Entrypoint verifying `[T1-01]` through `[T1-08]` across all 4 tiers in `--dev` and `--release`.
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    if not is_ansi_utf8_truncation_ok() {
         \\        return 1;
         \\    }
@@ -3774,7 +3669,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         allocator,
         io,
         "std04_t108_overaligned_cli_subcommand_e0510",
-        \\use cx.cli;
+        \\use cx/cli;
         \\@repr(C, align: 32)
         \\@cli_command(name: "run", version: "0.1.0")
         \\struct Align32SubOpts {
@@ -3786,7 +3681,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\    @cli_subcommand(name: "run")
         \\    Run(Align32SubOpts),
         \\}
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let argv: [str; 2] = ["bad-align32-cli", "run"];
         \\    _ = cli.parse_from_slice[BadAlign32SubCmd](&argv).ok();
         \\    0

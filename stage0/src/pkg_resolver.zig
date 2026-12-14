@@ -798,14 +798,14 @@ fn detectEntryRelPathsFromList(
             path_set.putAssumeCapacity(item, {});
         }
         if (lib_rel == null) {
-            if (path_set.contains("src/root.cx")) {
-                lib_rel = "src/root.cx";
-            } else if (path_set.contains("src/lib.cx")) {
+            if (path_set.contains("src/lib.cx")) {
                 lib_rel = "src/lib.cx";
-            } else if (path_set.contains("root.cx")) {
-                lib_rel = "root.cx";
+            } else if (path_set.contains("src/root.cx")) {
+                lib_rel = "src/root.cx";
             } else if (path_set.contains("lib.cx")) {
                 lib_rel = "lib.cx";
+            } else if (path_set.contains("root.cx")) {
+                lib_rel = "root.cx";
             }
         }
         if (bin_rel == null) {
@@ -6030,10 +6030,11 @@ pub fn resolveProjectGraph(
             var rhs_buf: std.ArrayListUnmanaged(u8) = .empty;
             switch (parsed_inline.source) {
                 .registry => |vr| {
-                    const stripped = if (std.mem.startsWith(u8, inline_imp.spec_text, "registry:"))
-                        inline_imp.spec_text[9..]
+                    const split_spec = vfs_sourcemap.splitInlinePackageSpecSubpath(inline_imp.spec_text);
+                    const stripped = if (std.mem.startsWith(u8, split_spec.base_spec, "registry:"))
+                        split_spec.base_spec[9..]
                     else
-                        inline_imp.spec_text;
+                        split_spec.base_spec;
                     const req_part = if (std.mem.indexOfScalar(u8, stripped, '@')) |at_i| stripped[at_i + 1 ..] else "*";
                     _ = vr;
                     if (std.mem.eql(u8, alias_k_str, pkg_k_str)) {
@@ -7485,20 +7486,20 @@ test "test_pkg_resolver_mvs_feature_reenqueue_weak_deps_pubgrub_exclude_and_e001
 
     // Populate mock registry package sources:
     try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = reg_dir ++ "/packages/corex-codec-1.0.0/src/root.cx",
-        .data = "pub fn codec_v1() -> i32 = 10;\n",
+        .sub_path = reg_dir ++ "/packages/corex-codec-1.0.0/src/lib.cx",
+        .data = "pub fn codec_v1(): i32 => 10;\n",
     });
     try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = reg_dir ++ "/packages/corex-codec-1.1.0/src/root.cx",
-        .data = "pub fn codec_v1() -> i32 = 11;\n",
+        .sub_path = reg_dir ++ "/packages/corex-codec-1.1.0/src/lib.cx",
+        .data = "pub fn codec_v1(): i32 => 11;\n",
     });
     try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = reg_dir ++ "/packages/corex-codec-2.0.0/src/root.cx",
-        .data = "pub fn codec_v2() -> i32 = 20;\n",
+        .sub_path = reg_dir ++ "/packages/corex-codec-2.0.0/src/lib.cx",
+        .data = "pub fn codec_v2(): i32 => 20;\n",
     });
     try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = reg_dir ++ "/packages/corex-mid-1.0.0/src/root.cx",
-        .data = "pub fn mid_fn() -> i32 = 5;\n",
+        .sub_path = reg_dir ++ "/packages/corex-mid-1.0.0/src/lib.cx",
+        .data = "pub fn mid_fn(): i32 => 5;\n",
     });
 
     // Sparse NDJSON index for `corex-codec` (`1.0.0`, `1.1.0`, `2.0.0`) and `corex-mid` (`1.0.0` with weak `corex-codec?/simd`):
@@ -7535,7 +7536,7 @@ test "test_pkg_resolver_mvs_feature_reenqueue_weak_deps_pubgrub_exclude_and_e001
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_toml_path, .data = app_toml });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = app_dir ++ "/src/main.cx",
-        .data = "pub fn main() -> i32 = 0;\n",
+        .data = "pub fn main(): i32 => 0;\n",
     });
 
     var interner = try StringInterner.init(allocator);

@@ -203,7 +203,7 @@ const PreparedPhase10BenchState = struct {
 const BENCH_WARMUP_COUNT: u32 = 5;
 /// Measured iterations per workload (`100`, `>= 30` per `.agents/skills/bench/SKILL.md` §3).
 const BENCH_MEASURED_COUNT: u32 = 100;
-/// Total `.cx` modules generated in the synthetic workspace (`root.cx` + `mod_001`..`mod_249` = `250`).
+/// Total `.cx` modules generated in the synthetic workspace (`lib.cx` + `mod_001`..`mod_249` = `250`).
 const WORKSPACE_MODULE_COUNT: usize = 250;
 /// Exact newline-terminated line count in every generated `.cx` module (`25` items x `16` lines = `400`).
 const LINES_PER_MODULE: usize = 400;
@@ -527,7 +527,7 @@ fn writeSynthetic400LocModule(
             "/| Constructs a `SamplePair` and computes scaled delta for `func_00`.\n" ++
             "/| Enforces zero-allocation and panic-free modular arithmetic contracts.\n" ++
             "@no_alloc @no_panic\n" ++
-            "pub fn func_00(seed_val: i32) -> i32 {{\n" ++
+            "pub fn func_00(seed_val: i32): i32 {{\n" ++
             "    let pair = SamplePair {{ x_metric: seed_val, y_metric: {d} }};\n" ++
             "    let sum_val = pair.x_metric +% pair.y_metric;\n" ++
             "    sum_val ^ 3\n" ++
@@ -542,13 +542,13 @@ fn writeSynthetic400LocModule(
             "\n/| Computes deterministic modular step for `func_{d:0>2}`.\n" ++
                 "/| Enforces zero-allocation and panic-free modular step invariants.\n" ++
                 "@no_alloc @no_panic\n" ++
-                "pub fn func_{d:0>2}(input_val: i32, bias_val: i32) -> i32 {{\n" ++
+                "pub fn func_{d:0>2}(input_val: i32, bias_val: i32): i32 {{\n" ++
                 "    let pair = SamplePair {{ x_metric: input_val, y_metric: bias_val }};\n" ++
                 "    var acc_val: i32 = pair.x_metric +% 10;\n" ++
                 "    if acc_val > 0 {{\n" ++
-                "        acc_val = acc_val +% pair.y_metric;\n" ++
+                "        acc_val +%= pair.y_metric;\n" ++
                 "    }} else {{\n" ++
-                "        acc_val = acc_val -% pair.y_metric;\n" ++
+                "        acc_val -%= pair.y_metric;\n" ++
                 "    }}\n" ++
                 "    let folded_val = acc_val ^ {d};\n" ++
                 "    let prev_val = func_00(folded_val);\n" ++
@@ -568,7 +568,7 @@ fn writeSynthetic400LocModule(
     return lines;
 }
 
-/// Generates `src/root.cx` (`400` lines: `249` `pub mod` items + `7`-line struct + `9` x `16`-line functions).
+/// Generates `src/lib.cx` (`400` lines: `249` `pub use` items + `7`-line struct + `9` x `16`-line functions).
 fn writeSynthetic400LocRootModule(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -584,7 +584,7 @@ fn writeSynthetic400LocRootModule(
 
     var mod_idx: usize = 1;
     while (mod_idx < WORKSPACE_MODULE_COUNT) : (mod_idx += 1) {
-        try writer.print("pub mod mod_{d:0>3};\n", .{mod_idx});
+        try writer.print("pub use ./mod_{d:0>3};\n", .{mod_idx});
     }
 
     // `7` lines (`249 + 7 = 256` lines):
@@ -605,14 +605,14 @@ fn writeSynthetic400LocRootModule(
             "\n/| Aggregates cross-module sample `{d}` from `mod_{d:0>3}`.\n" ++
                 "/| Preserves panic-free cross-module probe invariants.\n" ++
                 "@no_alloc @no_panic\n" ++
-                "pub fn root_probe_{d:0>2}(seed_val: i32) -> i32 {{\n" ++
+                "pub fn root_probe_{d:0>2}(seed_val: i32): i32 {{\n" ++
                 "    let remote_val = mod_{d:0>3}.func_00(seed_val);\n" ++
                 "    let summary = RootSummary {{ checksum: remote_val, sample_count: 1, flags: {d} }};\n" ++
                 "    var total_val: i32 = summary.checksum +% summary.sample_count;\n" ++
                 "    if total_val > 0 {{\n" ++
-                "        total_val = total_val +% summary.flags;\n" ++
+                "        total_val +%= summary.flags;\n" ++
                 "    }} else {{\n" ++
-                "        total_val = total_val -% summary.flags;\n" ++
+                "        total_val -%= summary.flags;\n" ++
                 "    }}\n" ++
                 "    let mixed_val = total_val ^ 5;\n" ++
                 "    mixed_val +% 1\n" ++
@@ -625,7 +625,7 @@ fn writeSynthetic400LocRootModule(
     const lines = countNewlines(content);
     if (lines != LINES_PER_MODULE) return error.UnexpectedRootLineCount;
 
-    const root_path = try std.fmt.allocPrint(allocator, "{s}/root.cx", .{src_dir});
+    const root_path = try std.fmt.allocPrint(allocator, "{s}/lib.cx", .{src_dir});
     defer allocator.free(root_path);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = root_path, .data = content });
     return lines;
@@ -654,7 +654,7 @@ fn preparePhase10BenchState(allocator: std.mem.Allocator, io: std.Io) !PreparedP
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = toml_path,
         .data = "[package]\nname = \"lsp-scale-100k\"\nversion = \"0.1.0\"\n" ++
-            "edition = \"2026\"\n\n[lib]\npath = \"src/root.cx\"\n",
+            "edition = \"2026\"\n\n[lib]\npath = \"src/lib.cx\"\n",
     });
 
     var total_loc: usize = try writeSynthetic400LocRootModule(allocator, io, src_dir);

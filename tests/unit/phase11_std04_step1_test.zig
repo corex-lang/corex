@@ -23,26 +23,12 @@ const FileId = corex.FileId;
 const CompilerDb = corex.CompilerDb;
 const DiagnosticSink = corex.DiagnosticSink;
 const TargetSpec = corex.TargetSpec;
+const VfsSourceMap = corex.VfsSourceMap;
 
 // --------------------------------------- CONSTS ----------------------------------------
 
-/// Canonical Stage-1 `core` source file paths in deterministic module order (`14` files).
-const CORE_MODULE_PATHS = [_][]const u8{
-    "core/root.cx",
-    "core/primitives.cx",
-    "core/mem.cx",
-    "core/atomic.cx",
-    "core/simd.cx",
-    "core/panic.cx",
-    "core/runtime.cx",
-    "core/sys/mod.cx",
-    "core/sys/linux.cx",
-    "core/sys/macos.cx",
-    "core/sys/windows.cx",
-    "core/sys/wasi.cx",
-    "core/ffi.cx",
-    "core/async.cx",
-};
+/// Canonical Stage-1 `core/` kernel module paths (`14` files).
+const CORE_MODULES = corex.query_db.STD_CORE_CANONICAL_MODULES[0..14];
 
 // -------------------------------------- INTERNALS --------------------------------------
 
@@ -119,42 +105,58 @@ fn runOracleDiagnosed(
     };
 }
 
-/// Loads all 14 `core/**/*.cx` files into `db` starting at `base_file_id` and registers `"core"`.
+/// Loads all 14 `core/**/*.cx` files into `db` starting at `base_file_id` and discovers their `use` graph.
 fn loadCoreTreeIntoDb(
     allocator: std.mem.Allocator,
     io: std.Io,
     db: *CompilerDb,
+    vfs_map: *VfsSourceMap,
     base_file_id: u32,
-) ![CORE_MODULE_PATHS.len]FileId {
-    var file_ids: [CORE_MODULE_PATHS.len]FileId = undefined;
-    for (CORE_MODULE_PATHS, 0..) |mod_path, i| {
+) ![CORE_MODULES.len]FileId {
+    var file_ids: [CORE_MODULES.len]FileId = undefined;
+    for (CORE_MODULES, 0..) |mod_path, i| {
         const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(io, mod_path, allocator, .limited(1024 * 1024));
         defer allocator.free(raw_bytes);
         const norm_bytes = try normalizeLfAlloc(allocator, raw_bytes);
         defer allocator.free(norm_bytes);
         const fid = FileId.fromInt(base_file_id + @as(u32, @intCast(i)));
         file_ids[i] = fid;
+        try db.setFilePackageId(fid, .std_core);
+        try db.symbol_table.markCoreKernelFile(fid);
+        try db.setFilePath(fid, mod_path);
         _ = try db.setInput(fid, norm_bytes, .high);
     }
     const core_root_fid = file_ids[0];
     try db.registerRootModule("core", core_root_fid);
-    try db.bindExternalModule(core_root_fid, "primitives", file_ids[1]);
-    try db.bindExternalModule(core_root_fid, "mem", file_ids[2]);
-    try db.bindExternalModule(core_root_fid, "atomic", file_ids[3]);
-    try db.bindExternalModule(core_root_fid, "simd", file_ids[4]);
-    try db.bindExternalModule(core_root_fid, "panic", file_ids[5]);
-    try db.bindExternalModule(core_root_fid, "runtime", file_ids[6]);
-    try db.bindExternalModule(core_root_fid, "sys", file_ids[7]);
-    try db.bindExternalModule(core_root_fid, "ffi", file_ids[12]);
-    try db.bindExternalModule(core_root_fid, "async", file_ids[13]);
-
-    const sys_mod_fid = file_ids[7];
-    try db.bindExternalModule(sys_mod_fid, "linux", file_ids[8]);
-    try db.bindExternalModule(sys_mod_fid, "macos", file_ids[9]);
-    try db.bindExternalModule(sys_mod_fid, "windows", file_ids[10]);
-    try db.bindExternalModule(sys_mod_fid, "wasi", file_ids[11]);
-    for (file_ids) |cfid| try db.setFilePackageId(cfid, .std_core);
+    try db.registerRootModule("cx", core_root_fid);
+    try db.discoverAndMountReachableUseGraph(&file_ids, .{
+        .io = null,
+        .vfs_map = vfs_map,
+        .default_durability = .high,
+    });
+    for (file_ids) |mounted_fid| {
+        _ = try db.parseCst(mounted_fid);
+        _ = try db.resolveSignatures(mounted_fid);
+    }
     return file_ids;
+}
+
+/// Mounts or refreshes a virtual `.cx` source buffer at `rel_path` and resolves its `use` graph.
+fn mountUserSourceIntoDb(
+    io: std.Io,
+    db: *CompilerDb,
+    vfs_map: *VfsSourceMap,
+    fid: FileId,
+    rel_path: []const u8,
+    source_text: []const u8,
+) !void {
+    _ = io;
+    try db.setFilePath(fid, rel_path);
+    _ = try db.setInput(fid, source_text, .low);
+    try db.discoverAndMountReachableUseGraph(&.{fid}, .{
+        .io = null,
+        .vfs_map = vfs_map,
+    });
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -165,36 +167,36 @@ test "test_phase11_std04_step1_generic_field_reflection_static_trait_dispatch_an
 
     const app_src =
         \\pub trait ParseWire {
-        \\    fn parse_wire(code: i32, /) -> Self!str;
-        \\    fn default_wire() -> Self;
-        \\    fn wire_score(&self) -> i32;
+        \\    fn parse_wire(code: i32, /): Self!str;
+        \\    fn default_wire(): Self;
+        \\    fn wire_score(&self): i32;
         \\}
         \\
         \\impl ParseWire for i32 {
-        \\    fn parse_wire(code: i32, /) -> i32!str {
+        \\    fn parse_wire(code: i32, /): i32!str {
         \\        if code < 0 { return .Err("neg"); }
         \\        .Ok(code * 10)
         \\    }
-        \\    fn default_wire() -> i32 { 0 }
-        \\    fn wire_score(&self) -> i32 { self.* }
+        \\    fn default_wire(): i32 { 0 }
+        \\    fn wire_score(&self): i32 { self.* }
         \\}
         \\
         \\impl ParseWire for bool {
-        \\    fn parse_wire(code: i32, /) -> bool!str {
+        \\    fn parse_wire(code: i32, /): bool!str {
         \\        .Ok(code % 2 == 1)
         \\    }
-        \\    fn default_wire() -> bool { false }
-        \\    fn wire_score(&self) -> i32 { if self.* => 7 else 3 }
+        \\    fn default_wire(): bool { false }
+        \\    fn wire_score(&self): i32 { if self.* => 7 else 3 }
         \\}
         \\
         \\impl[T: ParseWire] ParseWire for T? {
-        \\    fn parse_wire(code: i32, /) -> T?!str {
+        \\    fn parse_wire(code: i32, /): T?!str {
         \\        if code == 0 { return .Ok(.None); }
         \\        let inner: T = ParseWire.parse_wire(code)?;
         \\        .Ok(.Some(inner))
         \\    }
-        \\    fn default_wire() -> T? { .None }
-        \\    fn wire_score(&self) -> i32 {
+        \\    fn default_wire(): T? { .None }
+        \\    fn wire_score(&self): i32 {
         \\        if self.* is .Some(&item) => ParseWire.wire_score(item) + 100 else 1
         \\    }
         \\}
@@ -205,7 +207,7 @@ test "test_phase11_std04_step1_generic_field_reflection_static_trait_dispatch_an
         \\    pub bonus: i32? = .None,
         \\}
         \\
-        \\pub fn decode_into_mut[T](out: &mut T, seed: i32) -> unit!str {
+        \\pub fn decode_into_mut[T](out: &mut T, seed: i32): unit!str {
         \\    var step: i32 = seed;
         \\    comptime for field in @type_info[T]().as_struct().fields {
         \\        @field(out, field) = ParseWire.parse_wire(step)?;
@@ -223,7 +225,7 @@ test "test_phase11_std04_step1_generic_field_reflection_static_trait_dispatch_an
         \\    }
         \\}
         \\
-        \\pub fn score_struct[T](row: &T) -> i32 {
+        \\pub fn score_struct[T](row: &T): i32 {
         \\    var total: i32 = 0;
         \\    comptime for field in @type_info[T]().as_struct().fields {
         \\        total += ParseWire.wire_score(&@field(row, field));
@@ -231,7 +233,7 @@ test "test_phase11_std04_step1_generic_field_reflection_static_trait_dispatch_an
         \\    total
         \\}
         \\
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    var row = ConfigRow { .. };
         \\    decode_with_fallback[ConfigRow](&mut row, -5);
         \\    if score_struct[ConfigRow](&row) != 4 { return 91; }
@@ -244,9 +246,11 @@ test "test_phase11_std04_step1_generic_field_reflection_static_trait_dispatch_an
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
     db.setSastStrict(true);
-    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 1);
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 1);
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, app_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", app_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -290,7 +294,7 @@ test "test_phase11_std04_step1_reflection_mirrors_type_info_id_cross_module_attr
         \\    pub tags: &[i32] = &[],
         \\}
         \\
-        \\pub fn make_default_packet() -> Packet {
+        \\pub fn make_default_packet(): Packet {
         \\    Packet { secret_nonce: 99, .. }
         \\}
         \\
@@ -307,7 +311,7 @@ test "test_phase11_std04_step1_reflection_mirrors_type_info_id_cross_module_attr
         \\use schema_mod.WireMeta;
         \\use model_mod.{Cmd, Packet, make_default_packet};
         \\
-        \\comptime fn inspect_packet[T]() -> u32 {
+        \\comptime fn inspect_packet[T](): u32 {
         \\    let info = @type_info[T]();
         \\    var acc: u32 = if info.is_copy => 1 else 0;
         \\    if info.get_attr[WireMeta]() is .Some(meta) {
@@ -330,7 +334,7 @@ test "test_phase11_std04_step1_reflection_mirrors_type_info_id_cross_module_attr
         \\    acc
         \\}
         \\
-        \\comptime fn inspect_enum[E]() -> u32 {
+        \\comptime fn inspect_enum[E](): u32 {
         \\    let info = @type_info[E]();
         \\    var acc: u32 = 0;
         \\    if info.get_attr[WireMeta]() is .Some(emeta) {
@@ -347,7 +351,7 @@ test "test_phase11_std04_step1_reflection_mirrors_type_info_id_cross_module_attr
         \\    acc
         \\}
         \\
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let pkt = make_default_packet();
         \\    let p_score: u32 = comptime inspect_packet[Packet]();
         \\    let e_score: u32 = comptime inspect_enum[Cmd]();
@@ -359,18 +363,27 @@ test "test_phase11_std04_step1_reflection_mirrors_type_info_id_cross_module_attr
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
     db.setSastStrict(true);
-    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
 
     const app_fid = FileId.fromInt(0);
     const schema_fid = FileId.fromInt(1);
     const model_fid = FileId.fromInt(2);
+    try db.setFilePackageId(schema_fid, .std_core);
+    try db.setFilePackageId(model_fid, .std_core);
+    try db.setFilePath(schema_fid, "stdlib/schema_mod.cx");
+    try db.setFilePath(model_fid, "stdlib/model_mod.cx");
+    try db.setFilePath(app_fid, "src/main.cx");
     _ = try db.setInput(schema_fid, schema_src, .medium);
     _ = try db.setInput(model_fid, model_src, .medium);
     _ = try db.setInput(app_fid, app_src, .low);
     try db.registerRootModule("schema_mod", schema_fid);
     try db.registerRootModule("model_mod", model_fid);
-    try db.setFilePackageId(schema_fid, .std_core);
-    try db.setFilePackageId(model_fid, .std_core);
+    try db.discoverAndMountReachableUseGraph(&.{ schema_fid, model_fid, app_fid }, .{
+        .io = io,
+        .vfs_map = &vfs_map,
+    });
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -380,7 +393,7 @@ test "test_phase11_std04_step1_reflection_mirrors_type_info_id_cross_module_attr
     if (sink.diagnostics.items.len > 0) dumpUnexpectedDiagnostics("trap_1c", &sink);
     try std.testing.expectEqual(@as(usize, 0), sink.diagnostics.items.len);
 
-    var all_extra: [CORE_MODULE_PATHS.len + 2]FileId = undefined;
+    var all_extra: [CORE_MODULES.len + 2]FileId = undefined;
     all_extra[0] = schema_fid;
     all_extra[1] = model_fid;
     @memcpy(all_extra[2..], &core_fids);
@@ -426,12 +439,12 @@ test "test_phase11_std04_step1_reflective_specialization_cache_invalidation_memo
         ;
         const lib_src =
             \\use tag_mod.TagAttr;
-            \\pub comptime fn table_code[T]() -> i32 {
+            \\pub comptime fn table_code[T](): i32 {
             \\    let info = @type_info[T]();
             \\    let base: i32 = if info.get_attr[TagAttr]() is .Some(ta) { ta.code } else { 0 };
             \\    base + (info.as_struct().fields.len() as i32)
             \\}
-            \\pub fn runtime_code[T](val: &T) -> i32 {
+            \\pub fn runtime_code[T](val: &T): i32 {
             \\    _ = val;
             \\    const C: i32 = table_code[T]();
             \\    C
@@ -440,7 +453,7 @@ test "test_phase11_std04_step1_reflective_specialization_cache_invalidation_memo
         const app_src =
             \\use types_mod.{Alpha, Beta};
             \\use refl_mod.{runtime_code, table_code};
-            \\pub fn main() -> i32 {
+            \\pub fn main(): i32 {
             \\    let alpha_val = Alpha { x: 1 };
             \\    let beta_val = Beta { x: 2, y: 3 };
             \\    let c_diff: i32 = (comptime table_code[Alpha]()) * 10 + (comptime table_code[Beta]());
@@ -452,12 +465,21 @@ test "test_phase11_std04_step1_reflective_specialization_cache_invalidation_memo
         defer db.deinit();
         db.setTargetSpec(TargetSpec.host());
         db.setSastStrict(true);
-        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
 
         const app_fid = FileId.fromInt(0);
         const schema_fid = FileId.fromInt(1);
         const types_fid = FileId.fromInt(2);
         const lib_fid = FileId.fromInt(3);
+        try db.setFilePackageId(schema_fid, .std_core);
+        try db.setFilePackageId(types_fid, .std_core);
+        try db.setFilePackageId(lib_fid, .std_core);
+        try db.setFilePath(schema_fid, "stdlib/tag_mod.cx");
+        try db.setFilePath(types_fid, "stdlib/types_mod.cx");
+        try db.setFilePath(lib_fid, "stdlib/refl_mod.cx");
+        try db.setFilePath(app_fid, "src/main.cx");
         _ = try db.setInput(schema_fid, schema_src, .medium);
         _ = try db.setInput(types_fid, types_v1_src, .low);
         _ = try db.setInput(lib_fid, lib_src, .medium);
@@ -465,9 +487,10 @@ test "test_phase11_std04_step1_reflective_specialization_cache_invalidation_memo
         try db.registerRootModule("tag_mod", schema_fid);
         try db.registerRootModule("types_mod", types_fid);
         try db.registerRootModule("refl_mod", lib_fid);
-        try db.setFilePackageId(schema_fid, .std_core);
-        try db.setFilePackageId(types_fid, .std_core);
-        try db.setFilePackageId(lib_fid, .std_core);
+        try db.discoverAndMountReachableUseGraph(&.{ schema_fid, types_fid, lib_fid, app_fid }, .{
+            .io = io,
+            .vfs_map = &vfs_map,
+        });
 
         // Verify `MirBody.has_reflective_comptime` is set on `runtime_code`:
         _ = try db.resolveSignatures(lib_fid);
@@ -480,7 +503,7 @@ test "test_phase11_std04_step1_reflective_specialization_cache_invalidation_memo
         }
         try std.testing.expect(found_refl_flag);
 
-        var all_extra: [CORE_MODULE_PATHS.len + 3]FileId = undefined;
+        var all_extra: [CORE_MODULES.len + 3]FileId = undefined;
         all_extra[0] = schema_fid;
         all_extra[1] = types_fid;
         all_extra[2] = lib_fid;
@@ -516,12 +539,12 @@ test "test_phase11_std04_step1_reflective_specialization_cache_invalidation_memo
     // [2] Polymorphic recursion > `MAX_MONOMORPH_DEPTH` (`64`) must deterministically emit `E0508`:
     {
         const poly_rec_src =
-            \\fn blowup[T](x: i32) -> i32 {
+            \\fn blowup[T](x: i32): i32 {
             \\    let sz: usize = comptime @type_info[T]().size;
             \\    if x <= 0 { return sz as i32; }
             \\    blowup[(T, T)](x - 1)
             \\}
-            \\pub fn main() -> i32 {
+            \\pub fn main(): i32 {
             \\    blowup[u8](4)
             \\}
         ;
@@ -529,9 +552,11 @@ test "test_phase11_std04_step1_reflective_specialization_cache_invalidation_memo
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
         db.setTargetSpec(TargetSpec.host());
-        _ = try loadCoreTreeIntoDb(allocator, io, &db, 1);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        _ = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 1);
         const app_fid = FileId.fromInt(0);
-        _ = try db.setInput(app_fid, poly_rec_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", poly_rec_src);
 
         var opt_sink = DiagnosticSink.init(allocator);
         defer opt_sink.deinit();
@@ -552,9 +577,9 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
     try std.testing.expectEqual(@as(usize, 2), @sizeOf(corex.symbol_resolver.DeriveMask));
 
     const cx_root_src =
-        \\pub mod serde;
-        \\pub mod cli;
-        \\pub mod test;
+        \\pub use ./serde;
+        \\pub use ./cli;
+        \\pub use ./test;
     ;
     const cx_serde_src =
         \\@attribute_schema(targets: [.Struct, .Enum, .Field, .Variant])
@@ -567,24 +592,24 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         \\pub struct Serializer { pub written: i32 }
         \\pub struct Deserializer { pub seed: i32 }
         \\pub trait Serialize {
-        \\    fn serialize(&self, ser: &mut Serializer, /) -> unit!SerdeError;
+        \\    fn serialize(&self, ser: &mut Serializer, /): unit!SerdeError;
         \\}
         \\pub trait Deserialize {
-        \\    fn deserialize(de: &mut Deserializer, /) -> Self!SerdeError;
+        \\    fn deserialize(de: &mut Deserializer, /): Self!SerdeError;
         \\}
         \\impl Serialize for i32 {
-        \\    fn serialize(&self, ser: &mut Serializer, /) -> unit!SerdeError {
+        \\    fn serialize(&self, ser: &mut Serializer, /): unit!SerdeError {
         \\        ser.written += self.*;
         \\        .Ok(())
         \\    }
         \\}
         \\impl Deserialize for i32 {
-        \\    fn deserialize(de: &mut Deserializer, /) -> i32!SerdeError {
+        \\    fn deserialize(de: &mut Deserializer, /): i32!SerdeError {
         \\        de.seed += 10;
         \\        .Ok(de.seed)
         \\    }
         \\}
-        \\pub fn derive_serialize[T](val: &T, ser: &mut Serializer) -> unit!SerdeError {
+        \\pub fn derive_serialize[T](val: &T, ser: &mut Serializer): unit!SerdeError {
         \\    comptime for fld in @type_info[T]().as_struct().fields {
         \\        const SKIP: bool = if fld.get_attr[SerdeAttr]() is .Some(sa) { sa.skip } else { false };
         \\        comptime if not SKIP {
@@ -593,7 +618,7 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         \\    }
         \\    .Ok(())
         \\}
-        \\pub fn derive_deserialize[T](de: &mut Deserializer) -> T!SerdeError {
+        \\pub fn derive_deserialize[T](de: &mut Deserializer): T!SerdeError {
         \\    var out: T = @default_init[T]();
         \\    comptime for fld in @type_info[T]().as_struct().fields {
         \\        const SKIP: bool = if fld.get_attr[SerdeAttr]() is .Some(sa) { sa.skip } else { false };
@@ -628,15 +653,15 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         \\pub enum ArbitraryError { Exhausted }
         \\pub struct ChoiceCursor { pub next_val: i32 }
         \\pub trait Arbitrary {
-        \\    fn arbitrary(cursor: &mut ChoiceCursor, /) -> Self!ArbitraryError;
+        \\    fn arbitrary(cursor: &mut ChoiceCursor, /): Self!ArbitraryError;
         \\}
         \\impl Arbitrary for i32 {
-        \\    fn arbitrary(cursor: &mut ChoiceCursor, /) -> i32!ArbitraryError {
+        \\    fn arbitrary(cursor: &mut ChoiceCursor, /): i32!ArbitraryError {
         \\        cursor.next_val += 5;
         \\        .Ok(cursor.next_val)
         \\    }
         \\}
-        \\pub fn derive_arbitrary[T](cursor: &mut ChoiceCursor) -> T!ArbitraryError {
+        \\pub fn derive_arbitrary[T](cursor: &mut ChoiceCursor): T!ArbitraryError {
         \\    var out: T = @default_init[T]();
         \\    comptime for fld in @type_info[T]().as_struct().fields {
         \\        @field(&mut out, fld) = Arbitrary.arbitrary(cursor)?;
@@ -645,13 +670,12 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         \\}
     ;
 
-    // [1] Positive end-to-end `@derive(Serialize, Deserialize, Arbitrary)` + `use cx.cli;` / `use cx.serde;` + `@secret` skip:
+    // [1] Positive end-to-end `@derive(Serialize, Deserialize, Arbitrary)` + `use cx/cli;` / `use cx/serde;` + `@secret` skip:
     {
         const app_src =
-            \\use cx.cli;
-            \\use cx.serde;
-            \\use cx.serde.{Deserialize, Deserializer, SerdeError, Serialize, Serializer};
-            \\use cx.test.{Arbitrary, ArbitraryError, ChoiceCursor};
+            \\use cx/cli;
+            \\use cx/serde as serde.{Deserialize, Deserializer, SerdeError, Serialize, Serializer};
+            \\use cx/test.{Arbitrary, ArbitraryError, ChoiceCursor};
             \\
             \\@secret
             \\pub struct ApiToken { pub raw_val: i32 = 77 }
@@ -680,7 +704,7 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
             \\@bench(warmup_ms: 25, measurement_ms: 100, sample_count: 20, min_iters: 5, outlier_z_threshold: 3.5, ignore: "ci")
             \\bench "configured_bench_attrs" (bencher: &mut Bencher) { _ = bencher; }
             \\
-            \\fn run_serde_roundtrip() -> i32!SerdeError {
+            \\fn run_serde_roundtrip(): i32!SerdeError {
             \\    var de = Deserializer { seed: 100 };
             \\    let opts: ServeOpts = Deserialize.deserialize(&mut de)?;
             \\    var ser = Serializer { written: 0 };
@@ -688,7 +712,7 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
             \\    .Ok(ser.written)
             \\}
             \\
-            \\pub fn main() -> i32 {
+            \\pub fn main(): i32 {
             \\    @compile_assert(@implements[ServeOpts, Serialize]());
             \\    @compile_assert(@implements[ServeOpts, Deserialize]());
             \\    @compile_assert(@implements[PairSample, Arbitrary]());
@@ -710,7 +734,9 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         defer db.deinit();
         db.setTargetSpec(TargetSpec.host());
         db.setSastStrict(true);
-        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
 
         const app_fid = FileId.fromInt(0);
         const cx_root_fid = FileId.fromInt(1);
@@ -720,15 +746,22 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         for ([_]FileId{ cx_root_fid, cx_serde_fid, cx_cli_fid, cx_test_fid }) |sfid| {
             try db.setFilePackageId(sfid, .std_core);
         }
+        try db.setFilePath(cx_root_fid, "stdlib/cx/lib.cx");
+        try db.setFilePath(cx_serde_fid, "stdlib/cx/serde.cx");
+        try db.setFilePath(cx_cli_fid, "stdlib/cx/cli.cx");
+        try db.setFilePath(cx_test_fid, "stdlib/cx/test.cx");
         _ = try db.setInput(cx_root_fid, cx_root_src, .high);
         _ = try db.setInput(cx_serde_fid, cx_serde_src, .high);
         _ = try db.setInput(cx_cli_fid, cx_cli_src, .high);
         _ = try db.setInput(cx_test_fid, cx_test_src, .high);
         try db.registerRootModule("cx", cx_root_fid);
-        try db.bindExternalModule(cx_root_fid, "serde", cx_serde_fid);
-        try db.bindExternalModule(cx_root_fid, "cli", cx_cli_fid);
-        try db.bindExternalModule(cx_root_fid, "test", cx_test_fid);
-        _ = try db.setInput(app_fid, app_src, .low);
+        try db.registerCxStdlibPreludeRoot(cx_root_fid);
+        try db.discoverAndMountReachableUseGraph(&.{ cx_root_fid, cx_serde_fid, cx_cli_fid, cx_test_fid }, .{
+            .io = io,
+            .vfs_map = &vfs_map,
+            .default_durability = .high,
+        });
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", app_src);
 
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();
@@ -738,7 +771,7 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         if (sink.diagnostics.items.len > 0) dumpUnexpectedDiagnostics("group2_positive", &sink);
         try std.testing.expectEqual(@as(usize, 0), sink.diagnostics.items.len);
 
-        var all_extra: [CORE_MODULE_PATHS.len + 4]FileId = undefined;
+        var all_extra: [CORE_MODULES.len + 4]FileId = undefined;
         all_extra[0] = cx_root_fid;
         all_extra[1] = cx_serde_fid;
         all_extra[2] = cx_cli_fid;
@@ -763,7 +796,7 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
     const negative_cases = [_]struct { src: []const u8, expected: []const u8 }{
         .{
             .src =
-            \\use cx.serde.Serialize;
+            \\use cx/serde.Serialize;
             \\@secret
             \\@derive(Serialize)
             \\pub struct LeakyKey { pub x: i32 }
@@ -772,7 +805,7 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         },
         .{
             .src =
-            \\use cx.serde.Serialize;
+            \\use cx/serde.Serialize;
             \\@secret
             \\pub struct RawSecret { pub x: i32 }
             \\@derive(Serialize)
@@ -796,11 +829,11 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         },
         .{
             .src =
-            \\use cx.serde.{SerdeError, Serialize, Serializer};
+            \\use cx/serde.{SerdeError, Serialize, Serializer};
             \\@secret
             \\pub struct SecretKey { pub raw_val: i32 }
             \\impl Serialize for SecretKey {
-            \\    fn serialize(&self, ser: &mut Serializer, /) -> unit!SerdeError {
+            \\    fn serialize(&self, ser: &mut Serializer, /): unit!SerdeError {
             \\        _ = self;
             \\        _ = ser;
             \\        .Ok(())
@@ -811,7 +844,7 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         },
         .{
             .src =
-            \\use cx.serde.Serialize;
+            \\use cx/serde.Serialize;
             \\@secret
             \\pub struct SecretKey { pub raw_val: i32 = 1 }
             \\@derive(Serialize)
@@ -825,11 +858,13 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         },
     };
 
-    for (negative_cases) |nc| {
+    for (negative_cases) |neg_case| {
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
         db.setTargetSpec(TargetSpec.host());
-        _ = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        _ = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
         const cx_root_fid = FileId.fromInt(1);
         const cx_serde_fid = FileId.fromInt(2);
         const cx_cli_fid = FileId.fromInt(3);
@@ -837,21 +872,28 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         for ([_]FileId{ cx_root_fid, cx_serde_fid, cx_cli_fid, cx_test_fid }) |sfid| {
             try db.setFilePackageId(sfid, .std_core);
         }
+        try db.setFilePath(cx_root_fid, "stdlib/cx/lib.cx");
+        try db.setFilePath(cx_serde_fid, "stdlib/cx/serde.cx");
+        try db.setFilePath(cx_cli_fid, "stdlib/cx/cli.cx");
+        try db.setFilePath(cx_test_fid, "stdlib/cx/test.cx");
         _ = try db.setInput(cx_root_fid, cx_root_src, .high);
         _ = try db.setInput(cx_serde_fid, cx_serde_src, .high);
         _ = try db.setInput(cx_cli_fid, cx_cli_src, .high);
         _ = try db.setInput(cx_test_fid, cx_test_src, .high);
         try db.registerRootModule("cx", cx_root_fid);
-        try db.bindExternalModule(cx_root_fid, "serde", cx_serde_fid);
-        try db.bindExternalModule(cx_root_fid, "cli", cx_cli_fid);
-        try db.bindExternalModule(cx_root_fid, "test", cx_test_fid);
+        try db.registerCxStdlibPreludeRoot(cx_root_fid);
+        try db.discoverAndMountReachableUseGraph(&.{ cx_root_fid, cx_serde_fid, cx_cli_fid, cx_test_fid }, .{
+            .io = io,
+            .vfs_map = &vfs_map,
+            .default_durability = .high,
+        });
 
         const app_fid = FileId.fromInt(0);
-        _ = try db.setInput(app_fid, nc.src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", neg_case.src);
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();
         try collectAllDiagnostics(&db, app_fid, &sink);
-        try std.testing.expect(sinkHasCodeStr(&sink, nc.expected));
+        try std.testing.expect(sinkHasCodeStr(&sink, neg_case.expected));
     }
 }
 
@@ -864,12 +906,17 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
         var neg_db = try CompilerDb.init(allocator);
         defer neg_db.deinit();
         neg_db.setTargetSpec(TargetSpec.host());
-        _ = try loadCoreTreeIntoDb(allocator, io, &neg_db, 10);
+        var neg_vfs = VfsSourceMap.init(allocator, &neg_db.interner);
+        defer neg_vfs.deinit(io);
+        _ = try loadCoreTreeIntoDb(allocator, io, &neg_db, &neg_vfs, 10);
         const neg_fid = FileId.fromInt(0);
-        _ = try neg_db.setInput(
+        try mountUserSourceIntoDb(
+            io,
+            &neg_db,
+            &neg_vfs,
             neg_fid,
-            "pub fn touch_priv(bencher: &Bencher) -> *mut opaque { bencher.state_ptr }\n",
-            .low,
+            "src/main.cx",
+            "pub fn touch_priv(bencher: &Bencher): *mut opaque { bencher.state_ptr }\n",
         );
         var neg_sink = DiagnosticSink.init(allocator);
         defer neg_sink.deinit();
@@ -881,19 +928,19 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
     {
         const cx_bench_src =
             \\impl Bencher {
-            \\    pub fn custom_step(&mut self, delta: usize) -> usize {
+            \\    pub fn custom_step(&mut self, delta: usize): usize {
             \\        let raw: *mut opaque = self.state_ptr;
             \\        _ = raw;
             \\        self.batch_iters += delta;
             \\        self.batch_iters
             \\    }
             \\}
-            \\pub fn make_test_bencher(initial: usize) -> Bencher {
+            \\pub fn make_test_bencher(initial: usize): Bencher {
             \\    unsafe { Bencher { state_ptr: @tls_alloc_state(), batch_iters: initial } }
             \\}
         ;
         const app_src =
-            \\use cx_bench.{make_test_bencher};
+            \\use cx_bench.make_test_bencher;
             \\
             \\pub struct BigPair {
             \\    pub lo: u64,
@@ -902,15 +949,15 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
             \\
             \\@no_fuzz_instrument
             \\@inline(always)
-            \\pub fn uninstrumented_twin(x: i32) -> i32 {
+            \\pub fn uninstrumented_twin(x: i32): i32 {
             \\    x + 11
             \\}
             \\
-            \\pub fn instrumented_twin(x: i32) -> i32 {
+            \\pub fn instrumented_twin(x: i32): i32 {
             \\    x + 11
             \\}
             \\
-            \\pub fn check_tls_384() -> i32 {
+            \\pub fn check_tls_384(): i32 {
             \\    unsafe {
             \\        let base = @tls_alloc_state() as *mut u64;
             \\        let last_word = ((base as usize) + 47_usize * 8_usize) as *mut u64;
@@ -919,7 +966,7 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
             \\    }
             \\}
             \\
-            \\pub fn main() -> i32 {
+            \\pub fn main(): i32 {
             \\    var bencher = make_test_bencher(10);
             \\    let stepped = bencher.custom_step(5) + bencher.batch_iters;
             \\    @forget(own bencher);
@@ -935,14 +982,17 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
         defer db.deinit();
         db.setTargetSpec(TargetSpec.host());
         db.setSastStrict(true);
-        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
 
         const app_fid = FileId.fromInt(0);
         const bench_fid = FileId.fromInt(1);
         try db.setFilePackageId(bench_fid, .std_core);
+        try db.setFilePath(bench_fid, "stdlib/cx_bench.cx");
         _ = try db.setInput(bench_fid, cx_bench_src, .high);
         try db.registerRootModule("cx_bench", bench_fid);
-        _ = try db.setInput(app_fid, app_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", app_src);
 
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();
@@ -951,7 +1001,7 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
         if (sink.diagnostics.items.len > 0) dumpUnexpectedDiagnostics("group3", &sink);
         try std.testing.expectEqual(@as(usize, 0), sink.diagnostics.items.len);
 
-        var all_extra: [CORE_MODULE_PATHS.len + 1]FileId = undefined;
+        var all_extra: [CORE_MODULES.len + 1]FileId = undefined;
         all_extra[0] = bench_fid;
         @memcpy(all_extra[1..], &core_fids);
 
@@ -1073,13 +1123,18 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
         var fuzz_db = try CompilerDb.init(allocator);
         defer fuzz_db.deinit();
         fuzz_db.setTargetSpec(TargetSpec.host());
-        _ = try loadCoreTreeIntoDb(allocator, io, &fuzz_db, 10);
+        var fuzz_vfs = VfsSourceMap.init(allocator, &fuzz_db.interner);
+        defer fuzz_vfs.deinit(io);
+        _ = try loadCoreTreeIntoDb(allocator, io, &fuzz_db, &fuzz_vfs, 10);
         const fuzz_fid = FileId.fromInt(0);
-        _ = try fuzz_db.setInput(
+        try mountUserSourceIntoDb(
+            io,
+            &fuzz_db,
+            &fuzz_vfs,
             fuzz_fid,
+            "src/main.cx",
             "@no_fuzz_instrument\n@export\npub fn __sanitizer_cov_8bit_counters_init(" ++
                 "start_ptr: *mut u8, stop_ptr: *mut u8) { _ = start_ptr; _ = stop_ptr; }\n",
-            .low,
         );
         var fuzz_bodies: std.ArrayListUnmanaged(corex.mir.MirBody) = .empty;
         defer {
@@ -1126,7 +1181,7 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
             &inbound,
             "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":" ++
                 "{\"uri\":\"file:///virt/std04_lsp.cx\",\"languageId\":\"corex\",\"version\":1," ++
-                "\"text\":\"@no_fuzz_instrument\\npub fn probe(x: i32) -> i32 {\\n" ++
+                "\"text\":\"@no_fuzz_instrument\\npub fn probe(x: i32): i32 {\\n" ++
                 "    let tls_ptr = unsafe { @tls_alloc_state() };\\n    _ = tls_ptr;\\n" ++
                 "    @black_box(x)\\n}\\n\"}}}",
         );
@@ -1171,7 +1226,7 @@ test "test_phase11_std04_step1_bencher_tls384_black_box_no_fuzz_sancov_split_and
         const all_out = out_alloc.written();
         try std.testing.expect(std.mem.indexOf(u8, all_out, "@no_fuzz_instrument") != null);
         try std.testing.expect(std.mem.indexOf(u8, all_out, "384-byte") != null);
-        try std.testing.expect(std.mem.indexOf(u8, all_out, "@black_box[T](val: own T) -> T") != null);
+        try std.testing.expect(std.mem.indexOf(u8, all_out, "@black_box[T](val: own T): T") != null);
     }
 }
 
@@ -1207,9 +1262,11 @@ test "test_phase11_std04_step1_redteam_c01_c02_m01_sast_spec_cycle_and_cache" {
         defer db.deinit();
         db.setTargetSpec(TargetSpec.host());
         db.setSastStrict(true);
-        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
         const app_fid = FileId.fromInt(0);
-        _ = try db.setInput(app_fid, bad_move_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", bad_move_src);
 
         var check_sink = DiagnosticSink.init(allocator);
         defer check_sink.deinit();
@@ -1235,14 +1292,14 @@ test "test_phase11_std04_step1_redteam_c01_c02_m01_sast_spec_cycle_and_cache" {
         try std.testing.expectError(error.FrontendErrors, build_res);
     }
 
-    // [2] `[C-02]` Cyclic `comptime fn bad[T]() -> usize` polymorphic specialization emits `E0508` with zero stack overflow:
+    // [2] `[C-02]` Cyclic `comptime fn bad[T](): usize` polymorphic specialization emits `E0508` with zero stack overflow:
     {
         const cyclic_comptime_src =
-            \\comptime fn bad[T]() -> usize {
+            \\comptime fn bad[T](): usize {
             \\    const NEXT: usize = bad[(T, T)]();
             \\    @type_info[T]().size + NEXT
             \\}
-            \\pub fn main() -> i32 {
+            \\pub fn main(): i32 {
             \\    (comptime bad[u8]()) as i32
             \\}
         ;
@@ -1250,9 +1307,11 @@ test "test_phase11_std04_step1_redteam_c01_c02_m01_sast_spec_cycle_and_cache" {
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
         db.setTargetSpec(TargetSpec.host());
-        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
         const app_fid = FileId.fromInt(0);
-        _ = try db.setInput(app_fid, cyclic_comptime_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", cyclic_comptime_src);
 
         var check_sink = DiagnosticSink.init(allocator);
         defer check_sink.deinit();
@@ -1274,14 +1333,14 @@ test "test_phase11_std04_step1_redteam_c01_c02_m01_sast_spec_cycle_and_cache" {
     // (with unchanged signature!) AND separates entries across `CfgEnv` (`is_including_tests`):
     {
         const helper_v1_src =
-            \\pub comptime fn compute_factor() -> i32 { 10 }
+            \\pub comptime fn compute_factor(): i32 { 10 }
         ;
         const helper_v2_src =
-            \\pub comptime fn compute_factor() -> i32 { 30 }
+            \\pub comptime fn compute_factor(): i32 { 30 }
         ;
         const lib_src =
             \\use factor_mod.compute_factor;
-            \\pub fn scaled_size[T](sample: &T) -> i32 {
+            \\pub fn scaled_size[T](sample: &T): i32 {
             \\    _ = sample;
             \\    const FACTOR: i32 = compute_factor();
             \\    (@type_info[T]().size as i32) * FACTOR
@@ -1290,7 +1349,7 @@ test "test_phase11_std04_step1_redteam_c01_c02_m01_sast_spec_cycle_and_cache" {
         const app_src =
             \\use scaled_mod.scaled_size;
             \\pub struct WordBox { pub word: u32 }
-            \\pub fn main() -> i32 {
+            \\pub fn main(): i32 {
             \\    let boxed = WordBox { word: 1 };
             \\    scaled_size[WordBox](&boxed)
             \\}
@@ -1299,20 +1358,29 @@ test "test_phase11_std04_step1_redteam_c01_c02_m01_sast_spec_cycle_and_cache" {
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
         db.setTargetSpec(TargetSpec.host());
-        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
 
         const app_fid = FileId.fromInt(0);
         const helper_fid = FileId.fromInt(1);
         const lib_fid = FileId.fromInt(2);
+        try db.setFilePackageId(helper_fid, .std_core);
+        try db.setFilePackageId(lib_fid, .std_core);
+        try db.setFilePath(helper_fid, "stdlib/factor_mod.cx");
+        try db.setFilePath(lib_fid, "stdlib/scaled_mod.cx");
+        try db.setFilePath(app_fid, "src/main.cx");
         _ = try db.setInput(helper_fid, helper_v1_src, .low);
         _ = try db.setInput(lib_fid, lib_src, .medium);
         _ = try db.setInput(app_fid, app_src, .low);
         try db.registerRootModule("factor_mod", helper_fid);
         try db.registerRootModule("scaled_mod", lib_fid);
-        try db.setFilePackageId(helper_fid, .std_core);
-        try db.setFilePackageId(lib_fid, .std_core);
+        try db.discoverAndMountReachableUseGraph(&.{ helper_fid, lib_fid, app_fid }, .{
+            .io = io,
+            .vfs_map = &vfs_map,
+        });
 
-        var all_extra: [CORE_MODULE_PATHS.len + 2]FileId = undefined;
+        var all_extra: [CORE_MODULES.len + 2]FileId = undefined;
         all_extra[0] = helper_fid;
         all_extra[1] = lib_fid;
         @memcpy(all_extra[2..], &core_fids);
@@ -1353,7 +1421,7 @@ test "test_phase11_std04_step1_redteam_h01_field_generic_subst_packed_borrow_bit
             \\pub struct GenericBox[T] {
             \\    pub val: T,
             \\}
-            \\pub fn main() -> i32 {
+            \\pub fn main(): i32 {
             \\    var box_i32 = GenericBox[i32] { val: 35 };
             \\    @field(&mut box_i32, "val") += 7;
             \\    let read_val: i32 = @field(box_i32, "val");
@@ -1365,9 +1433,11 @@ test "test_phase11_std04_step1_redteam_h01_field_generic_subst_packed_borrow_bit
         defer db.deinit();
         db.setTargetSpec(TargetSpec.host());
         db.setSastStrict(true);
-        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
         const app_fid = FileId.fromInt(0);
-        _ = try db.setInput(app_fid, pos_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", pos_src);
 
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();
@@ -1396,7 +1466,7 @@ test "test_phase11_std04_step1_redteam_h01_field_generic_subst_packed_borrow_bit
             \\    pub tag_byte: u8,
             \\    pub u64_f: u64,
             \\}
-            \\pub fn borrow_packed(packed_s: &PackedWire) -> &u64 {
+            \\pub fn borrow_packed(packed_s: &PackedWire): &u64 {
             \\    &@field(packed_s, "u64_f")
             \\}
             ,
@@ -1408,7 +1478,7 @@ test "test_phase11_std04_step1_redteam_h01_field_generic_subst_packed_borrow_bit
             \\    pub ready: bool | 1,
             \\    pub rest: u8 | 7,
             \\}
-            \\pub fn bad_bf_field(bits: StatusBits) -> bool {
+            \\pub fn bad_bf_field(bits: StatusBits): bool {
             \\    @field(bits, "ready")
             \\}
             ,
@@ -1433,9 +1503,11 @@ test "test_phase11_std04_step1_redteam_h01_field_generic_subst_packed_borrow_bit
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
         db.setTargetSpec(TargetSpec.host());
-        _ = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        _ = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
         const app_fid = FileId.fromInt(0);
-        _ = try db.setInput(app_fid, neg_case.src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", neg_case.src);
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();
         try collectAllDiagnostics(&db, app_fid, &sink);
@@ -1531,10 +1603,10 @@ test "test_phase11_std04_step1_redteam_c04_h03_h04_l01_sancov_trees_noinline_icf
         const app_src =
             \\@inline(always)
             \\@no_fuzz_instrument
-            \\pub fn hot_runtime_helper(delta: i32) -> i32 {
+            \\pub fn hot_runtime_helper(delta: i32): i32 {
             \\    delta + 9
             \\}
-            \\pub fn main() -> i32 {
+            \\pub fn main(): i32 {
             \\    let computed = hot_runtime_helper(33);
             \\    if computed == 42 => 0 else 1
             \\}
@@ -1543,15 +1615,18 @@ test "test_phase11_std04_step1_redteam_c04_h03_h04_l01_sancov_trees_noinline_icf
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
         db.setTargetSpec(TargetSpec.host());
-        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
         const app_fid = FileId.fromInt(0);
         const sancov_fid = FileId.fromInt(1);
         try db.setFilePackageId(sancov_fid, .std_core);
+        try db.setFilePath(sancov_fid, "stdlib/cx_sancov.cx");
         _ = try db.setInput(sancov_fid, cx_test_sancov_src, .high);
         try db.registerRootModule("cx_sancov", sancov_fid);
-        _ = try db.setInput(app_fid, app_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", app_src);
 
-        var reach_files: [CORE_MODULE_PATHS.len + 2]FileId = undefined;
+        var reach_files: [CORE_MODULES.len + 2]FileId = undefined;
         reach_files[0] = app_fid;
         reach_files[1] = sancov_fid;
         @memcpy(reach_files[2..], &core_fids);
@@ -1620,7 +1695,7 @@ test "test_phase11_std04_step1_redteam_c04_h03_h04_l01_sancov_trees_noinline_icf
         );
         defer allocator.free(fuzz_exe_path);
 
-        var extra_fids: [CORE_MODULE_PATHS.len + 1]FileId = undefined;
+        var extra_fids: [CORE_MODULES.len + 1]FileId = undefined;
         extra_fids[0] = sancov_fid;
         @memcpy(extra_fids[1..], &core_fids);
 
@@ -1713,25 +1788,26 @@ test "test_step1_intersect_trait_group_generic_fn_call_and_formatting" {
             \\@derive(Copy, Equatable, Debug)
             \\pub struct Coord { pub x: i32, pub y: i32 }
             \\
-            \\pub fn check_pair[T: Equatable + Debug](lhs: &T, rhs: &T, /) -> bool {
+            \\pub fn check_pair[T: Equatable + Debug](lhs: &T, rhs: &T, /): bool {
             \\    lhs.* == rhs.*
             \\}
             \\
-            \\pub fn main() -> i32 {
-            \\    let a: i32 = 42;
-            \\    let b: i32 = 42;
+            \\pub fn main(): i32 {
+            \\    let lhs_val: i32 = 42;
+            \\    let rhs_val: i32 = 42;
             \\    let p1 = Coord { x: 1, y: 2 };
             \\    let p2 = Coord { x: 1, y: 2 };
-            \\    if check_pair(&a, &b) and check_pair(&p1, &p2) => 0 else 1
+            \\    if check_pair(&lhs_val, &rhs_val) and check_pair(&p1, &p2) => 0 else 1
             \\}
         ;
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
         db.setTargetSpec(TargetSpec.host());
-        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
         const fid = FileId.fromInt(200);
-        _ = try db.setInput(fid, src_ok, .low);
-        try db.setFilePath(fid, "intersect_ok.cx");
+        try mountUserSourceIntoDb(io, &db, &vfs_map, fid, "src/intersect_ok.cx", src_ok);
 
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();
@@ -1744,21 +1820,22 @@ test "test_step1_intersect_trait_group_generic_fn_call_and_formatting" {
     {
         const src_bad =
             \\pub struct OpaqueBox { pub val: i32 }
-            \\pub fn check_pair[T: Equatable + Debug](lhs: &T, rhs: &T, /) -> bool {
+            \\pub fn check_pair[T: Equatable + Debug](lhs: &T, rhs: &T, /): bool {
             \\    lhs.* == rhs.*
             \\}
-            \\pub fn probe() -> bool {
-            \\    let b = OpaqueBox { val: 1 };
-            \\    check_pair(&b, &b)
+            \\pub fn probe(): bool {
+            \\    let boxed = OpaqueBox { val: 1 };
+            \\    check_pair(&boxed, &boxed)
             \\}
         ;
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
         db.setTargetSpec(TargetSpec.host());
-        _ = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        _ = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
         const fid = FileId.fromInt(201);
-        _ = try db.setInput(fid, src_bad, .low);
-        try db.setFilePath(fid, "intersect_bad.cx");
+        try mountUserSourceIntoDb(io, &db, &vfs_map, fid, "src/intersect_bad.cx", src_bad);
 
         var sink = DiagnosticSink.init(allocator);
         defer sink.deinit();
@@ -1780,7 +1857,7 @@ test "test_step1_cross_file_generic_nominal_trait_impl_in_derive_arbitrary" {
     const io = std.testing.io;
 
     const cx_root_src =
-        \\pub mod test;
+        \\pub use ./test;
         \\pub struct MiniVec[T] {
         \\    pub first: T,
         \\}
@@ -1790,21 +1867,21 @@ test "test_step1_cross_file_generic_nominal_trait_impl_in_derive_arbitrary" {
         \\pub enum ArbitraryError { Exhausted }
         \\pub struct ChoiceCursor { pub next_val: i32 }
         \\pub trait Arbitrary {
-        \\    fn arbitrary(cursor: &mut ChoiceCursor, /) -> Self!ArbitraryError;
+        \\    fn arbitrary(cursor: &mut ChoiceCursor, /): Self!ArbitraryError;
         \\}
         \\impl Arbitrary for i32 {
-        \\    fn arbitrary(cursor: &mut ChoiceCursor, /) -> i32!ArbitraryError {
+        \\    fn arbitrary(cursor: &mut ChoiceCursor, /): i32!ArbitraryError {
         \\        cursor.next_val += 3;
         \\        .Ok(cursor.next_val)
         \\    }
         \\}
         \\impl[T: Arbitrary] Arbitrary for MiniVec[T] {
-        \\    pub fn arbitrary(cursor: &mut ChoiceCursor, /) -> MiniVec[T]!ArbitraryError {
+        \\    pub fn arbitrary(cursor: &mut ChoiceCursor, /): MiniVec[T]!ArbitraryError {
         \\        let elem: T = Arbitrary.arbitrary(cursor)?;
         \\        .Ok(MiniVec[T] { first: own elem })
         \\    }
         \\}
-        \\pub fn derive_arbitrary[T](cursor: &mut ChoiceCursor, /) -> T!ArbitraryError {
+        \\pub fn derive_arbitrary[T](cursor: &mut ChoiceCursor, /): T!ArbitraryError {
         \\    var out: T = @default_init[T]();
         \\    comptime for fld in @type_info[T]().as_struct().fields {
         \\        @field(&mut out, fld) = Arbitrary.arbitrary(cursor)?;
@@ -1814,7 +1891,7 @@ test "test_step1_cross_file_generic_nominal_trait_impl_in_derive_arbitrary" {
     ;
     const app_src =
         \\use cx.MiniVec;
-        \\use cx.test.{Arbitrary, ChoiceCursor};
+        \\use cx/test.{Arbitrary, ChoiceCursor};
         \\
         \\@derive(Arbitrary)
         \\pub struct VecHolder {
@@ -1822,7 +1899,7 @@ test "test_step1_cross_file_generic_nominal_trait_impl_in_derive_arbitrary" {
         \\    pub items: MiniVec[i32] = MiniVec[i32] { first: 0 },
         \\}
         \\
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    var cur = ChoiceCursor { next_val: 10 };
         \\    let holder: VecHolder = match VecHolder.arbitrary(&mut cur) {
         \\        .Ok(val) => val,
@@ -1836,18 +1913,27 @@ test "test_step1_cross_file_generic_nominal_trait_impl_in_derive_arbitrary" {
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
     db.setSastStrict(true);
-    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
 
     const app_fid = FileId.fromInt(0);
     const cx_root_fid = FileId.fromInt(1);
     const cx_test_fid = FileId.fromInt(2);
     try db.setFilePackageId(cx_root_fid, .std_core);
     try db.setFilePackageId(cx_test_fid, .std_core);
+    try db.setFilePath(cx_root_fid, "stdlib/cx/lib.cx");
+    try db.setFilePath(cx_test_fid, "stdlib/cx/test.cx");
     _ = try db.setInput(cx_root_fid, cx_root_src, .high);
     _ = try db.setInput(cx_test_fid, cx_test_src, .high);
     try db.registerRootModule("cx", cx_root_fid);
-    try db.bindExternalModule(cx_root_fid, "test", cx_test_fid);
-    _ = try db.setInput(app_fid, app_src, .low);
+    try db.registerCxStdlibPreludeRoot(cx_root_fid);
+    try db.discoverAndMountReachableUseGraph(&.{ cx_root_fid, cx_test_fid }, .{
+        .io = io,
+        .vfs_map = &vfs_map,
+        .default_durability = .high,
+    });
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", app_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -1857,7 +1943,7 @@ test "test_step1_cross_file_generic_nominal_trait_impl_in_derive_arbitrary" {
     if (sink.diagnostics.items.len > 0) dumpUnexpectedDiagnostics("cross_file_vec_arbitrary", &sink);
     try std.testing.expectEqual(@as(usize, 0), sink.diagnostics.items.len);
 
-    var all_extra: [CORE_MODULE_PATHS.len + 2]FileId = undefined;
+    var all_extra: [CORE_MODULES.len + 2]FileId = undefined;
     all_extra[0] = cx_root_fid;
     all_extra[1] = cx_test_fid;
     @memcpy(all_extra[2..], &core_fids);
@@ -1880,7 +1966,7 @@ test "test_step1_post_resolution_dedup_preserves_distinct_autodrop_glue_types" {
     const io = std.testing.io;
 
     const app_src =
-        \\fn elem_stride[U]() -> usize {
+        \\fn elem_stride[U](): usize {
         \\    @size_of[U]()
         \\}
         \\
@@ -1898,12 +1984,12 @@ test "test_step1_post_resolution_dedup_preserves_distinct_autodrop_glue_types" {
         \\    }
         \\}
         \\
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    {
-        \\        let a = TrackedBuf[usize] { tag: 101_i64, marker: 1_usize };
-        \\        let b = TrackedBuf[u64] { tag: 202_i64, marker: 2_u64 };
-        \\        _ = a.marker;
-        \\        _ = b.marker;
+        \\        let buf_a = TrackedBuf[usize] { tag: 101_i64, marker: 1_usize };
+        \\        let buf_b = TrackedBuf[u64] { tag: 202_i64, marker: 2_u64 };
+        \\        _ = buf_a.marker;
+        \\        _ = buf_b.marker;
         \\    }
         \\    0
         \\}
@@ -1913,10 +1999,12 @@ test "test_step1_post_resolution_dedup_preserves_distinct_autodrop_glue_types" {
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
     db.setSastStrict(true);
-    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
 
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, app_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", app_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -1958,7 +2046,7 @@ test "test_phase11_std04_option_attr_schema_hir_and_mir_vm_reflection" {
         \\    pub plain: bool = false,
         \\}
         \\
-        \\comptime fn score_opt_attrs[T]() -> i32 {
+        \\comptime fn score_opt_attrs[T](): i32 {
         \\    var total: i32 = 0;
         \\    comptime for fld in @type_info[T]().as_struct().fields {
         \\        comptime if fld.get_attr[OptFlagAttr]() is .Some(fl) {
@@ -1977,7 +2065,7 @@ test "test_phase11_std04_option_attr_schema_hir_and_mir_vm_reflection" {
         \\    total
         \\}
         \\
-        \\pub fn main() -> i32 {
+        \\pub fn main(): i32 {
         \\    let ct_score: i32 = comptime score_opt_attrs[OptSample]();
         \\    ct_score
         \\}
@@ -1987,14 +2075,17 @@ test "test_phase11_std04_option_attr_schema_hir_and_mir_vm_reflection" {
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
     db.setSastStrict(true);
-    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
 
     const app_fid = FileId.fromInt(0);
     const schema_fid = FileId.fromInt(1);
-    _ = try db.setInput(schema_fid, schema_src, .medium);
-    _ = try db.setInput(app_fid, app_src, .low);
-    try db.registerRootModule("opt_schema", schema_fid);
     try db.setFilePackageId(schema_fid, .std_core);
+    try db.setFilePath(schema_fid, "stdlib/opt_schema.cx");
+    _ = try db.setInput(schema_fid, schema_src, .medium);
+    try db.registerRootModule("opt_schema", schema_fid);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", app_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -2003,7 +2094,7 @@ test "test_phase11_std04_option_attr_schema_hir_and_mir_vm_reflection" {
     if (sink.diagnostics.items.len > 0) dumpUnexpectedDiagnostics("opt_attr_refl", &sink);
     try std.testing.expectEqual(@as(usize, 0), sink.diagnostics.items.len);
 
-    var all_extra: [CORE_MODULE_PATHS.len + 1]FileId = undefined;
+    var all_extra: [CORE_MODULES.len + 1]FileId = undefined;
     all_extra[0] = schema_fid;
     @memcpy(all_extra[1..], &core_fids);
 
@@ -2035,19 +2126,19 @@ test "test_phase11_std04_narrow_struct_field_default_no_clobber" {
         \\    pub scale: f32 = 2.5,
         \\}
         \\
-        \\fn make_generic_default[T]() -> T {
+        \\fn make_generic_default[T](): T {
         \\    @default_init[T]()
         \\}
         \\
-        \\pub fn main() -> i32 {
-        \\    let a = make_generic_default[NarrowDefaults]();
-        \\    let b = NarrowDefaults.default();
-        \\    if not a.color or not b.color { return 11; }
-        \\    if a.jobs != 4_u16 or b.jobs != 4_u16 { return 12; }
-        \\    if a.quiet or b.quiet { return 13; }
-        \\    if a.verbose != 7_u8 or b.verbose != 7_u8 { return 14; }
-        \\    if a.delta != -3_i8 or b.delta != -3_i8 { return 15; }
-        \\    if a.scale != 2.5_f32 or b.scale != 2.5_f32 { return 16; }
+        \\pub fn main(): i32 {
+        \\    let def_a = make_generic_default[NarrowDefaults]();
+        \\    let def_b = NarrowDefaults.default();
+        \\    if not def_a.color or not def_b.color { return 11; }
+        \\    if def_a.jobs != 4_u16 or def_b.jobs != 4_u16 { return 12; }
+        \\    if def_a.quiet or def_b.quiet { return 13; }
+        \\    if def_a.verbose != 7_u8 or def_b.verbose != 7_u8 { return 14; }
+        \\    if def_a.delta != -3_i8 or def_b.delta != -3_i8 { return 15; }
+        \\    if def_a.scale != 2.5_f32 or def_b.scale != 2.5_f32 { return 16; }
         \\    42
         \\}
     ;
@@ -2056,10 +2147,12 @@ test "test_phase11_std04_narrow_struct_field_default_no_clobber" {
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
     db.setSastStrict(true);
-    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
 
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, app_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", app_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -2086,27 +2179,27 @@ test "test_phase11_std04_specialized_mir_bundle_survives_recursive_def_mir_growt
     // Regression check that `buildSpecializedDefMirBundle` survives recursive `comptime` growth of `CompilerDb.built_def_mirs`
     // (`>= 24` distinct defs) without dangling `tmpl_mir_fp` or `parsed_snap` pointers:
     const app_src =
-        \\comptime fn h01() -> i32 { 1 }
-        \\comptime fn h02() -> i32 { 1 }
-        \\comptime fn h03() -> i32 { 1 }
-        \\comptime fn h04() -> i32 { 1 }
-        \\comptime fn h05() -> i32 { 1 }
-        \\comptime fn h06() -> i32 { 1 }
-        \\comptime fn h07() -> i32 { 1 }
-        \\comptime fn h08() -> i32 { 1 }
-        \\comptime fn h09() -> i32 { 1 }
-        \\comptime fn h10() -> i32 { 1 }
-        \\comptime fn h11() -> i32 { 1 }
-        \\comptime fn h12() -> i32 { 1 }
-        \\comptime fn h13() -> i32 { 1 }
-        \\comptime fn h14() -> i32 { 1 }
-        \\comptime fn h15() -> i32 { 1 }
-        \\comptime fn h16() -> i32 { 1 }
-        \\comptime fn h17() -> i32 { 1 }
-        \\comptime fn h18() -> i32 { 1 }
-        \\comptime fn h19() -> i32 { 1 }
-        \\comptime fn h20() -> i32 { 1 }
-        \\comptime fn sum_many_helpers() -> i32 {
+        \\comptime fn h01(): i32 { 1 }
+        \\comptime fn h02(): i32 { 1 }
+        \\comptime fn h03(): i32 { 1 }
+        \\comptime fn h04(): i32 { 1 }
+        \\comptime fn h05(): i32 { 1 }
+        \\comptime fn h06(): i32 { 1 }
+        \\comptime fn h07(): i32 { 1 }
+        \\comptime fn h08(): i32 { 1 }
+        \\comptime fn h09(): i32 { 1 }
+        \\comptime fn h10(): i32 { 1 }
+        \\comptime fn h11(): i32 { 1 }
+        \\comptime fn h12(): i32 { 1 }
+        \\comptime fn h13(): i32 { 1 }
+        \\comptime fn h14(): i32 { 1 }
+        \\comptime fn h15(): i32 { 1 }
+        \\comptime fn h16(): i32 { 1 }
+        \\comptime fn h17(): i32 { 1 }
+        \\comptime fn h18(): i32 { 1 }
+        \\comptime fn h19(): i32 { 1 }
+        \\comptime fn h20(): i32 { 1 }
+        \\comptime fn sum_many_helpers(): i32 {
         \\    h01() + h02() + h03() + h04() + h05() + h06() + h07() + h08() + h09() + h10() +
         \\        h11() + h12() + h13() + h14() + h15() + h16() + h17() + h18() + h19() + h20()
         \\}
@@ -2116,7 +2209,7 @@ test "test_phase11_std04_specialized_mir_bundle_survives_recursive_def_mir_growt
         \\    pub y: i32,
         \\}
         \\
-        \\fn refl_sum_with_rehash[T](val: &T) -> i32 {
+        \\fn refl_sum_with_rehash[T](val: &T): i32 {
         \\    let base: i32 = comptime sum_many_helpers();
         \\    var total: i32 = base;
         \\    comptime for fld in @type_info[T]().as_struct().fields {
@@ -2125,9 +2218,9 @@ test "test_phase11_std04_specialized_mir_bundle_survives_recursive_def_mir_growt
         \\    total
         \\}
         \\
-        \\pub fn main() -> i32 {
-        \\    let p = PairSample { x: 10, y: 12 };
-        \\    refl_sum_with_rehash[PairSample](&p)
+        \\pub fn main(): i32 {
+        \\    let pair = PairSample { x: 10, y: 12 };
+        \\    refl_sum_with_rehash[PairSample](&pair)
         \\}
     ;
 
@@ -2135,10 +2228,12 @@ test "test_phase11_std04_specialized_mir_bundle_survives_recursive_def_mir_growt
     defer db.deinit();
     db.setTargetSpec(TargetSpec.host());
     db.setSastStrict(true);
-    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+    const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
 
     const app_fid = FileId.fromInt(0);
-    _ = try db.setInput(app_fid, app_src, .low);
+    try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", app_src);
 
     var sink = DiagnosticSink.init(allocator);
     defer sink.deinit();
@@ -2166,22 +2261,24 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
     {
         const cfg_src =
             \\@cfg(sim_mode)
-            \\fn mode_tag() -> i32 { 10 }
+            \\fn mode_tag(): i32 { 10 }
             \\@cfg(not sim_mode)
-            \\fn mode_tag() -> i32 { 20 }
+            \\fn mode_tag(): i32 { 20 }
             \\@cfg(fuzz_mode)
-            \\fn fuzz_bonus() -> i32 { 5 }
+            \\fn fuzz_bonus(): i32 { 5 }
             \\@cfg(not fuzz_mode)
-            \\fn fuzz_bonus() -> i32 { 1 }
-            \\pub fn main() -> i32 { mode_tag() + fuzz_bonus() }
+            \\fn fuzz_bonus(): i32 { 1 }
+            \\pub fn main(): i32 { mode_tag() + fuzz_bonus() }
         ;
 
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
         db.setTargetSpec(TargetSpec.host());
-        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
         const app_fid = FileId.fromInt(0);
-        _ = try db.setInput(app_fid, cfg_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", cfg_src);
 
         var rep_default = try runOracleDiagnosed(
             allocator,
@@ -2252,7 +2349,7 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
             \\    @SerdeOptAttr(rename: .Some("old"))
             \\    pub value: i32,
             \\}
-            \\fn generic_renamed_len[T]() -> i32 {
+            \\fn generic_renamed_len[T](): i32 {
             \\    const N_LEN: usize = comptime {
             \\        let fld = @type_info[T]().as_struct().fields[0];
             \\        if fld.get_attr[SerdeOptAttr]() is .Some(attr_v) {
@@ -2263,7 +2360,7 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
             \\    };
             \\    N_LEN as i32
             \\}
-            \\pub fn main() -> i32 {
+            \\pub fn main(): i32 {
             \\    const DIRECT_LEN: usize = comptime {
             \\        let fld = @type_info[PayloadRecord]().as_struct().fields[0];
             \\        if fld.get_attr[SerdeOptAttr]() is .Some(attr_v) {
@@ -2284,7 +2381,7 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
             \\    @SerdeOptAttr(rename: .Some("new_name"))
             \\    pub value: i32,
             \\}
-            \\fn generic_renamed_len[T]() -> i32 {
+            \\fn generic_renamed_len[T](): i32 {
             \\    const N_LEN: usize = comptime {
             \\        let fld = @type_info[T]().as_struct().fields[0];
             \\        if fld.get_attr[SerdeOptAttr]() is .Some(attr_v) {
@@ -2295,7 +2392,7 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
             \\    };
             \\    N_LEN as i32
             \\}
-            \\pub fn main() -> i32 {
+            \\pub fn main(): i32 {
             \\    const DIRECT_LEN: usize = comptime {
             \\        let fld = @type_info[PayloadRecord]().as_struct().fields[0];
             \\        if fld.get_attr[SerdeOptAttr]() is .Some(attr_v) {
@@ -2311,9 +2408,11 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
         db.setTargetSpec(TargetSpec.host());
-        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
         const app_fid = FileId.fromInt(0);
-        _ = try db.setInput(app_fid, intra_v1_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", intra_v1_src);
 
         var rep_v1 = try runOracleDiagnosed(
             allocator,
@@ -2353,9 +2452,9 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
             "very_long_reflective_specialization_ident_";
         const long_src = try std.fmt.allocPrint(
             allocator,
-            "fn {s}[T](val: T) -> i32 {{ _ = val; @size_of[T]() as i32 }}\n" ++
-                "fn {s}[T]() -> i32 {{ const SZ: usize = comptime {{ @type_info[T]().size }}; SZ as i32 }}\n" ++
-                "pub fn main() -> i32 {{ {s}[i32](1) + {s}[i64](2) + {s}[i32]() + {s}[i64]() }}\n",
+            "fn {s}[T](val: T): i32 {{ _ = val; @size_of[T]() as i32 }}\n" ++
+                "fn {s}[T](): i32 {{ const SZ: usize = comptime {{ @type_info[T]().size }}; SZ as i32 }}\n" ++
+                "pub fn main(): i32 {{ {s}[i32](1) + {s}[i64](2) + {s}[i32]() + {s}[i64]() }}\n",
             .{ long_ident, long_refl_ident, long_ident, long_ident, long_refl_ident, long_refl_ident },
         );
         defer allocator.free(long_src);
@@ -2363,9 +2462,11 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
         db.setTargetSpec(TargetSpec.host());
-        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, 10);
+        var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+        defer vfs_map.deinit(io);
+        const core_fids = try loadCoreTreeIntoDb(allocator, io, &db, &vfs_map, 10);
         const app_fid = FileId.fromInt(0);
-        _ = try db.setInput(app_fid, long_src, .low);
+        try mountUserSourceIntoDb(io, &db, &vfs_map, app_fid, "src/main.cx", long_src);
 
         const opt_mod = try db.optimizeMirModule(app_fid, false);
         var mono_mangled_count: usize = 0;

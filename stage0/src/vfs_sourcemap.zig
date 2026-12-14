@@ -408,6 +408,24 @@ const LazyCxTreePager = struct {
     }
 };
 
+/// Borrowed `(base_spec, subpath)` split of an inline package `use "<spec>"` string (`DR-30` `ADR-30B.4`).
+pub const InlinePackageSpecSplit = struct {
+    /// Package, repository, or URL specifier up to the end of `@<semver_or_rev>` (or full `raw_spec` when no `/subpath`).
+    base_spec: []const u8,
+    /// Trailing module subpath after `@<semver_or_rev>/` (`""` when no subpath was specified).
+    subpath: []const u8,
+};
+
+/// Lexical root anchor (`drive` letter + leading-slash flag) extracted before splitting path segments.
+const LexicalPathPrefix = struct {
+    /// Lowercase ASCII drive letter (`'a'..'z'`, or `0` when none).
+    drive_lower: u8 = 0,
+    /// `true` when the path starts at the root directory (`/` or `C:/`).
+    is_abs: bool = false,
+    /// Slice following any `\\?\`, drive `X:`, or leading `/` / `\` separators.
+    rest: []const u8,
+};
+
 // --------------------------------------- CONSTS ----------------------------------------
 
 /// Canonical 4-byte magic signature at the start of every `.cxtree` manifest.
@@ -428,6 +446,8 @@ pub const MAX_OPEN_OVERLAY_BYTES: usize = 64 * 1024 * 1024;
 const OVERLAY_SLOT_NONE: u32 = std.math.maxInt(u32);
 /// Standard OS virtual memory page granularity (`4096` bytes) used for `mmap` sentinel checks.
 const OS_PAGE_SIZE: usize = 4096;
+/// Maximum lexical path segment stack depth supported without heap allocation.
+pub const MAX_LEXICAL_PATH_SEGMENTS: usize = 256;
 
 // -------------------------------------- INTERNALS --------------------------------------
 
@@ -477,6 +497,71 @@ fn isValidCxTreeRelativePathImpl(rel_path: []const u8) bool {
         if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
     }
     return true;
+}
+
+/// Strips optional Win32 `\\?\` / `//?/` verbatim prefixes, extracts drive/root metadata, and returns remaining segments.
+fn extractLexicalPathPrefix(raw_path: []const u8) LexicalPathPrefix {
+    var cursor_slice = raw_path;
+    if (cursor_slice.len >= 4 and
+        (cursor_slice[0] == '\\' or cursor_slice[0] == '/') and
+        (cursor_slice[1] == '\\' or cursor_slice[1] == '/') and
+        cursor_slice[2] == '?' and
+        (cursor_slice[3] == '\\' or cursor_slice[3] == '/'))
+    {
+        cursor_slice = cursor_slice[4..];
+    }
+
+    var drive_ch: u8 = 0;
+    var is_abs = false;
+    if (cursor_slice.len >= 2 and std.ascii.isAlphabetic(cursor_slice[0]) and cursor_slice[1] == ':') {
+        drive_ch = std.ascii.toLower(cursor_slice[0]);
+        cursor_slice = cursor_slice[2..];
+        if (cursor_slice.len > 0 and (cursor_slice[0] == '/' or cursor_slice[0] == '\\')) {
+            is_abs = true;
+        }
+    } else if (cursor_slice.len > 0 and (cursor_slice[0] == '/' or cursor_slice[0] == '\\')) {
+        is_abs = true;
+    }
+
+    while (cursor_slice.len > 0 and (cursor_slice[0] == '/' or cursor_slice[0] == '\\')) {
+        cursor_slice = cursor_slice[1..];
+    }
+    return .{
+        .drive_lower = drive_ch,
+        .is_abs = is_abs,
+        .rest = cursor_slice,
+    };
+}
+
+/// Normalizes `raw_path` lexically into `segments_out`, collapsing `.` and non-leading `..` (`false` on cap/root escape).
+fn normalizeLexicalSegments(
+    raw_path: []const u8,
+    segments_out: *[MAX_LEXICAL_PATH_SEGMENTS][]const u8,
+    count_out: *usize,
+) ?LexicalPathPrefix {
+    const prefix = extractLexicalPathPrefix(raw_path);
+    var seg_count: usize = 0;
+    var iter = std.mem.tokenizeAny(u8, prefix.rest, "/\\");
+    while (iter.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (seg_count > 0 and !std.mem.eql(u8, segments_out[seg_count - 1], "..")) {
+                seg_count -= 1;
+            } else if (prefix.is_abs) {
+                return null;
+            } else {
+                if (seg_count >= MAX_LEXICAL_PATH_SEGMENTS) return null;
+                segments_out[seg_count] = seg;
+                seg_count += 1;
+            }
+            continue;
+        }
+        if (seg_count >= MAX_LEXICAL_PATH_SEGMENTS) return null;
+        segments_out[seg_count] = seg;
+        seg_count += 1;
+    }
+    count_out.* = seg_count;
+    return prefix;
 }
 
 /// Marks `target_entry` as corrupted in `target_pager` and returns `error.CacheIntegrityMismatch`.
@@ -1693,6 +1778,212 @@ pub const VfsSourceMap = struct {
 /// Canonical alias for `VfsSourceMap`.
 pub const SourceMap = VfsSourceMap;
 
+/// Returns `true` when `path`'s basename is a forbidden hub file (`"mod.cx"` or `"index.cx"`, `DR-30` `E0023`).
+pub fn isForbiddenHubBasename(path: []const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, path, "/\\");
+    const base = if (std.mem.lastIndexOfAny(u8, trimmed, "/\\")) |sep_idx|
+        trimmed[sep_idx + 1 ..]
+    else
+        trimmed;
+    return std.mem.eql(u8, base, "mod.cx") or std.mem.eql(u8, base, "index.cx");
+}
+
+/// Verifies that `requested_path`'s normalized path segments match the canonical host filesystem casing byte-for-byte.
+pub fn verifyExactDiskPathCase(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    requested_path: []const u8,
+) bool {
+    const real_os_path = std.Io.Dir.cwd().realPathFileAlloc(io, requested_path, allocator) catch {
+        return true;
+    };
+    defer allocator.free(real_os_path);
+
+    const req_prefix = extractLexicalPathPrefix(requested_path);
+    var req_segs: [MAX_LEXICAL_PATH_SEGMENTS][]const u8 = undefined;
+    var req_len: usize = 0;
+    var req_iter = std.mem.tokenizeAny(u8, req_prefix.rest, "/\\");
+    while (req_iter.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (req_len > 0) req_len -= 1;
+            continue;
+        }
+        if (req_len >= MAX_LEXICAL_PATH_SEGMENTS) return false;
+        req_segs[req_len] = seg;
+        req_len += 1;
+    }
+
+    const real_prefix = extractLexicalPathPrefix(real_os_path);
+    if (req_prefix.drive_lower != 0 and real_prefix.drive_lower != 0 and
+        req_prefix.drive_lower != real_prefix.drive_lower)
+    {
+        return false;
+    }
+
+    var real_segs: [MAX_LEXICAL_PATH_SEGMENTS][]const u8 = undefined;
+    var real_len: usize = 0;
+    var real_iter = std.mem.tokenizeAny(u8, real_prefix.rest, "/\\");
+    while (real_iter.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (real_len >= MAX_LEXICAL_PATH_SEGMENTS) return false;
+        real_segs[real_len] = seg;
+        real_len += 1;
+    }
+
+    if (real_len < req_len) return false;
+    return verifySuffixCaseSegments(req_segs[0..req_len], real_segs[0..real_len], req_len);
+}
+
+/// Verifies exact on-disk filename and intra-package directory casing for the trailing `max_segments` of `requested_path`.
+pub fn verifyExactDiskPathCaseWithinSegments(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    requested_path: []const u8,
+    max_segments: usize,
+) bool {
+    if (max_segments == 0) return true;
+    const real_os_path = std.Io.Dir.cwd().realPathFileAlloc(io, requested_path, allocator) catch return true;
+    defer allocator.free(real_os_path);
+
+    const req_prefix = extractLexicalPathPrefix(requested_path);
+    var req_segs: [MAX_LEXICAL_PATH_SEGMENTS][]const u8 = undefined;
+    var req_len: usize = 0;
+    var req_iter = std.mem.tokenizeAny(u8, req_prefix.rest, "/\\");
+    while (req_iter.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (req_len > 0) req_len -= 1;
+            continue;
+        }
+        if (req_len >= MAX_LEXICAL_PATH_SEGMENTS) return false;
+        req_segs[req_len] = seg;
+        req_len += 1;
+    }
+
+    var real_segs: [MAX_LEXICAL_PATH_SEGMENTS][]const u8 = undefined;
+    var real_len: usize = 0;
+    var real_iter = std.mem.tokenizeAny(u8, extractLexicalPathPrefix(real_os_path).rest, "/\\");
+    while (real_iter.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (real_len >= MAX_LEXICAL_PATH_SEGMENTS) return false;
+        real_segs[real_len] = seg;
+        real_len += 1;
+    }
+
+    const check_count = @min(req_len, max_segments);
+    if (real_len < check_count) return false;
+    return verifySuffixCaseSegments(req_segs[0..req_len], real_segs[0..real_len], check_count);
+}
+
+/// Compares the trailing `check_count` segments of `req_segs` and `real_segs` byte-for-byte.
+fn verifySuffixCaseSegments(
+    req_segs: []const []const u8,
+    real_segs: []const []const u8,
+    check_count: usize,
+) bool {
+    var offset: usize = 0;
+    while (offset < check_count) : (offset += 1) {
+        if (!std.mem.eql(u8, req_segs[req_segs.len - 1 - offset], real_segs[real_segs.len - 1 - offset])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Returns `true` iff resolving `candidate_path` enters `root_dir` and never escapes above `root_dir` via `..` (`E0024`).
+pub fn isPathWithinRoot(root_dir: []const u8, candidate_path: []const u8) bool {
+    var root_segs: [MAX_LEXICAL_PATH_SEGMENTS][]const u8 = undefined;
+    var root_len: usize = 0;
+    const root_prefix = normalizeLexicalSegments(root_dir, &root_segs, &root_len) orelse return false;
+
+    const cand_prefix = extractLexicalPathPrefix(candidate_path);
+    if (cand_prefix.drive_lower != root_prefix.drive_lower or cand_prefix.is_abs != root_prefix.is_abs) {
+        return false;
+    }
+
+    var cand_segs: [MAX_LEXICAL_PATH_SEGMENTS][]const u8 = undefined;
+    var cand_len: usize = 0;
+    var has_entered_root = (root_len == 0);
+
+    var iter = std.mem.tokenizeAny(u8, cand_prefix.rest, "/\\");
+    while (iter.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (cand_len > 0 and !std.mem.eql(u8, cand_segs[cand_len - 1], "..")) {
+                if (has_entered_root and cand_len == root_len) {
+                    return false;
+                }
+                cand_len -= 1;
+            } else {
+                if (has_entered_root or cand_prefix.is_abs) return false;
+                if (cand_len >= MAX_LEXICAL_PATH_SEGMENTS) return false;
+                cand_segs[cand_len] = seg;
+                cand_len += 1;
+                if (!has_entered_root and cand_len == root_len) {
+                    var matches = true;
+                    for (root_segs[0..root_len], cand_segs[0..root_len]) |root_s, cand_s| {
+                        if (!std.mem.eql(u8, root_s, cand_s)) {
+                            matches = false;
+                            break;
+                        }
+                    }
+                    if (matches) has_entered_root = true;
+                }
+            }
+            continue;
+        }
+
+        if (cand_len >= MAX_LEXICAL_PATH_SEGMENTS) return false;
+        cand_segs[cand_len] = seg;
+        cand_len += 1;
+        if (!has_entered_root and cand_len == root_len) {
+            var matches = true;
+            for (root_segs[0..root_len], cand_segs[0..root_len]) |root_s, cand_s| {
+                if (!std.mem.eql(u8, root_s, cand_s)) {
+                    matches = false;
+                    break;
+                }
+            }
+            if (matches) has_entered_root = true;
+        }
+    }
+    return has_entered_root;
+}
+
+/// Splits an inline package specifier (`"pkg@1.2.0/sub/mod"`, `"github.com/org/repo@1.2.0/sub"`) into `(base_spec, subpath)`.
+pub fn splitInlinePackageSpecSubpath(raw_spec: []const u8) InlinePackageSpecSplit {
+    if (std.mem.startsWith(u8, raw_spec, "./") or std.mem.startsWith(u8, raw_spec, "../")) {
+        return .{ .base_spec = raw_spec, .subpath = "" };
+    }
+
+    const search_start: usize = if (std.mem.indexOf(u8, raw_spec, "://")) |scheme_idx|
+        (std.mem.indexOfScalarPos(u8, raw_spec, scheme_idx + 3, '/') orelse return .{
+            .base_spec = raw_spec,
+            .subpath = "",
+        }) + 1
+    else
+        0;
+
+    if (search_start >= raw_spec.len) {
+        return .{ .base_spec = raw_spec, .subpath = "" };
+    }
+
+    const ver_sep_idx = std.mem.indexOfAnyPos(u8, raw_spec, search_start, "@#") orelse {
+        return .{ .base_spec = raw_spec, .subpath = "" };
+    };
+    const slash_idx = std.mem.indexOfScalarPos(u8, raw_spec, ver_sep_idx + 1, '/') orelse {
+        return .{ .base_spec = raw_spec, .subpath = "" };
+    };
+    if (slash_idx == ver_sep_idx + 1 or slash_idx + 1 >= raw_spec.len) {
+        return .{ .base_spec = raw_spec, .subpath = "" };
+    }
+    return .{
+        .base_spec = raw_spec[0..slash_idx],
+        .subpath = raw_spec[slash_idx + 1 ..],
+    };
+}
+
 // ------------------------- Unit Tests -------------------------
 
 test "test_line_index_lf_crlf_and_utf8_utf16_columns" {
@@ -1899,4 +2190,82 @@ test "test_vfs_drive_canonicalization_and_dual_bounded_overlay_cache" {
     try std.testing.expectEqualStrings("", byte_vfs.getFileSource(first_big_id).?);
     try std.testing.expectEqual(@as(usize, 44 * 1024 * 1024), byte_vfs.getFileSource(second_big_id).?.len);
     try std.testing.expectEqual(@as(u8, 'b'), byte_vfs.getFileSource(second_big_id).?[0]);
+}
+
+test "test_dr30_vfs_hub_basename_disk_case_root_jail_and_inline_subpath_split" {
+    // [1] `isForbiddenHubBasename` rejects `mod.cx` and `index.cx`:
+    try std.testing.expect(isForbiddenHubBasename("mod.cx"));
+    try std.testing.expect(isForbiddenHubBasename("src/net/mod.cx"));
+    try std.testing.expect(isForbiddenHubBasename("src\\ui\\index.cx"));
+    try std.testing.expect(!isForbiddenHubBasename("src/net/model.cx"));
+    try std.testing.expect(!isForbiddenHubBasename("src/lib.cx"));
+
+    // [2] `isPathWithinRoot` enforces module-root lexical containment without `..` bounce-out:
+    try std.testing.expect(isPathWithinRoot("src", "src/net/http.cx"));
+    try std.testing.expect(isPathWithinRoot("src/", "src/net/../http.cx"));
+    try std.testing.expect(!isPathWithinRoot("src", "src/../outside.cx"));
+    try std.testing.expect(!isPathWithinRoot("src", "src/../src/http.cx"));
+    try std.testing.expect(!isPathWithinRoot("src", "src_other/http.cx"));
+    try std.testing.expect(isPathWithinRoot(".", "./sub/../helper.cx"));
+    try std.testing.expect(!isPathWithinRoot(".", "../escape.cx"));
+    try std.testing.expect(isPathWithinRoot("D:\\Repo\\stdlib\\cx", "d:/Repo/stdlib/cx/io/../fs.cx"));
+    try std.testing.expect(!isPathWithinRoot("D:\\Repo\\stdlib\\cx", "d:/Repo/stdlib/cx/../other.cx"));
+
+    // [3] `verifyExactDiskPathCase` compares canonical OS casing byte-for-byte:
+    try std.testing.expect(verifyExactDiskPathCase(std.testing.io, std.testing.allocator, "virtual/nonexistent.cx"));
+    try std.testing.expect(verifyExactDiskPathCase(std.testing.io, std.testing.allocator, "stage0/src/vfs_sourcemap.zig"));
+    try std.testing.expect(verifyExactDiskPathCase(
+        std.testing.io,
+        std.testing.allocator,
+        "stage0/src/diag/../vfs_sourcemap.zig",
+    ));
+    const scratch_dir = ".zig-cache/test_vfs_case_check";
+    std.Io.Dir.cwd().deleteTree(std.testing.io, scratch_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, scratch_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, scratch_dir);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = scratch_dir ++ "/lower_mod.cx",
+        .data = "pub fn ok(): i32 => 1;\n",
+    });
+    try std.testing.expect(verifyExactDiskPathCase(
+        std.testing.io,
+        std.testing.allocator,
+        scratch_dir ++ "/lower_mod.cx",
+    ));
+    // On case-insensitive Windows/macOS filesystems `realPathFileAlloc` succeeds on `Lower_Mod.cx`
+    // and `verifyExactDiskPathCase` must reject the mismatch; on case-sensitive Linux `realPathFileAlloc`
+    // errors (already non-existent on disk before this check):
+    if (std.Io.Dir.cwd().realPathFileAlloc(
+        std.testing.io,
+        scratch_dir ++ "/Lower_Mod.cx",
+        std.testing.allocator,
+    )) |mismatched_real| {
+        std.testing.allocator.free(mismatched_real);
+        try std.testing.expect(!verifyExactDiskPathCase(
+            std.testing.io,
+            std.testing.allocator,
+            scratch_dir ++ "/Lower_Mod.cx",
+        ));
+    } else |_| {}
+
+    // [4] `splitInlinePackageSpecSubpath` handles registry, domain, and `git+ssh://git@…` specs:
+    const split_reg = splitInlinePackageSpecSubpath("serde-json@^1.4.0/value/de");
+    try std.testing.expectEqualStrings("serde-json@^1.4.0", split_reg.base_spec);
+    try std.testing.expectEqualStrings("value/de", split_reg.subpath);
+
+    const split_plain = splitInlinePackageSpecSubpath("serde-json@1.4.0");
+    try std.testing.expectEqualStrings("serde-json@1.4.0", split_plain.base_spec);
+    try std.testing.expectEqualStrings("", split_plain.subpath);
+
+    const split_gh = splitInlinePackageSpecSubpath("github.com/org/repo@1.2.0/sub/mod");
+    try std.testing.expectEqualStrings("github.com/org/repo@1.2.0", split_gh.base_spec);
+    try std.testing.expectEqualStrings("sub/mod", split_gh.subpath);
+
+    const split_ssh = splitInlinePackageSpecSubpath("git+ssh://git@github.com/org/repo@v1.2.0/sub");
+    try std.testing.expectEqualStrings("git+ssh://git@github.com/org/repo@v1.2.0", split_ssh.base_spec);
+    try std.testing.expectEqualStrings("sub", split_ssh.subpath);
+
+    const split_ssh_no_ver = splitInlinePackageSpecSubpath("git+ssh://git@github.com/org/repo");
+    try std.testing.expectEqualStrings("git+ssh://git@github.com/org/repo", split_ssh_no_ver.base_spec);
+    try std.testing.expectEqualStrings("", split_ssh_no_ver.subpath);
 }

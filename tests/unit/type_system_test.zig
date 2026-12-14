@@ -3,9 +3,9 @@
 //! Exercises the 14-byte SoA `TypeNode`, `InternPool` (`TypeArena`) static slots `0..63`, $O(1)$
 //! `TypeGroupMask` algebra, Bind-Once (`E0404`) vs. Bind-Many (`any Group`) generics, `distinct`
 //! newtype isolation (`E0405`), `~T` underlying-type approximation (`E0402`), `is` range refinements
-//! (`E0406`), `bit_field` width verification, `#soa` column slice projection, contextual `.Variant`
+//! (`E0406`), `bit_field` width verification, `@soa` column slice projection, contextual `.Variant`
 //! inference (`E0407`), `@overload` disambiguation (`E0400`), `Result[T, E]` / `T?` postfix `?`
-//! (`E0410`) with `@from` upcasting (`E0411`), `catch |err|`, `let … else` divergence (`E0412`),
+//! (`E0410`) with `@from` upcasting (`E0411`), `catch |err|`, `defer` control-flow escape (`E0412`),
 //! `@must_use` / `Result` discard checks (`E0413` / `E0414`), Maranget exhaustiveness (`E0415` /
 //! `W0401`), integer literal overflow (`E0502`), and `CompilerDb` incremental body type-checking.
 
@@ -106,21 +106,20 @@ test "test_type_system_bind_once_e0404_vs_bind_many_and_composite_unification" {
     // [1] Valid Bind-Once, Bind-Many, and composite slice `[Number]` calls:
     {
         const valid_src =
-            "pub fn add_same(lhs: Number, rhs: Number) -> Number {\n" ++
+            "pub fn add_same(lhs: Number, rhs: Number): Number {\n" ++
             "    return lhs + rhs;\n" ++
             "}\n" ++
-            "pub fn compare_any(lhs: any Number, rhs: any Number) -> bool {\n" ++
-            "    let _keep_lhs = lhs;\n" ++
-            "    let _keep_rhs = rhs;\n" ++
+            "pub fn compare_any(lhs: any Number, rhs: any Number): bool {\n" ++
+            "    _ = (lhs, rhs);\n" ++
             "    return true;\n" ++
             "}\n" ++
-            "pub fn first_same(xs: &[Number], ys: &[Number]) -> Number {\n" ++
-            "    let _keep_ys = ys;\n" ++
+            "pub fn first_same(xs: &[Number], ys: &[Number]): Number {\n" ++
+            "    _ = ys;\n" ++
             "    return xs[0];\n" ++
             "}\n" ++
-            "pub fn caller(a32: i32, b32: i32, c8: i8, d64: i64, s1: &[i32], s2: &[i32]) -> i32 {\n" ++
+            "pub fn caller(a32: i32, b32: i32, c8: i8, d64: i64, s1: &[i32], s2: &[i32]): i32 {\n" ++
             "    let sum = add_same(a32, b32);\n" ++
-            "    let _ok = compare_any(c8, d64);\n" ++
+            "    _ = compare_any(c8, d64);\n" ++
             "    let elem = first_same(s1, s2);\n" ++
             "    return sum + elem;\n" ++
             "}\n";
@@ -133,10 +132,10 @@ test "test_type_system_bind_once_e0404_vs_bind_many_and_composite_unification" {
     // [2] Passing mismatched types (`i32` and `i64`) to Bind-Once `Number` emits `E0404`:
     {
         const conflict_src =
-            "pub fn add_same(lhs: Number, rhs: Number) -> Number {\n" ++
+            "pub fn add_same(lhs: Number, rhs: Number): Number {\n" ++
             "    return lhs + rhs;\n" ++
             "}\n" ++
-            "pub fn bad_caller(lhs: i32, rhs: i64) -> i32 {\n" ++
+            "pub fn bad_caller(lhs: i32, rhs: i64): i32 {\n" ++
             "    return add_same(lhs, rhs);\n" ++
             "}\n";
 
@@ -148,11 +147,11 @@ test "test_type_system_bind_once_e0404_vs_bind_many_and_composite_unification" {
     // [3] Passing mismatched slices (`&[i32]` and `&[i64]`) to composite `&[Number]` emits `E0404`:
     {
         const slice_conflict_src =
-            "pub fn pair_slices(xs: &[Number], ys: &[Number]) -> Number {\n" ++
-            "    let _keep = ys;\n" ++
+            "pub fn pair_slices(xs: &[Number], ys: &[Number]): Number {\n" ++
+            "    _ = ys;\n" ++
             "    return xs[0];\n" ++
             "}\n" ++
-            "pub fn bad_slice_caller(xs: &[i32], ys: &[i64]) -> i32 {\n" ++
+            "pub fn bad_slice_caller(xs: &[i32], ys: &[i64]): i32 {\n" ++
             "    return pair_slices(xs, ys);\n" ++
             "}\n";
 
@@ -161,10 +160,10 @@ test "test_type_system_bind_once_e0404_vs_bind_many_and_composite_unification" {
         try std.testing.expect(hasDiag(&res.diagnostics, .e0404_bind_once_group_conflict));
     }
 
-    // [4] `-> any Group` in return position is rejected with `E0402`:
+    // [4] `: any Group` in return position is rejected with `E0402`:
     {
         const bad_ret_src =
-            "pub fn invalid_return(val: i32) -> any Number {\n" ++
+            "pub fn invalid_return(val: i32): any Number {\n" ++
             "    return val;\n" ++
             "}\n";
 
@@ -182,8 +181,8 @@ test "test_type_system_distinct_newtypes_e0405_tilde_approximation_and_user_grou
         const distinct_err_src =
             "pub type UserId = distinct u64;\n" ++
             "pub type OrderId = distinct u64;\n" ++
-            "pub fn mix_ids(user_id: UserId, order_id: OrderId, raw_val: u64) -> UserId {\n" ++
-            "    let _bad_cmp = user_id == order_id;\n" ++
+            "pub fn mix_ids(user_id: UserId, order_id: OrderId, raw_val: u64): UserId {\n" ++
+            "    _ = user_id == order_id;\n" ++
             "    return user_id + raw_val;\n" ++
             "}\n";
 
@@ -197,16 +196,16 @@ test "test_type_system_distinct_newtypes_e0405_tilde_approximation_and_user_grou
         const tilde_ok_src =
             "pub type UserId = distinct u64;\n" ++
             "pub type AnyU64Id = u32 | ~u64;\n" ++
-            "pub fn accept_tilde_prim(val: ~u64) -> ~u64 {\n" ++
+            "pub fn accept_tilde_prim(val: ~u64): ~u64 {\n" ++
             "    return val;\n" ++
             "}\n" ++
-            "pub fn accept_tilde_group(val: ~Unsigned) -> ~Unsigned {\n" ++
+            "pub fn accept_tilde_group(val: ~Unsigned): ~Unsigned {\n" ++
             "    return val;\n" ++
             "}\n" ++
-            "pub fn accept_user_group(val: AnyU64Id) -> AnyU64Id {\n" ++
+            "pub fn accept_user_group(val: AnyU64Id): AnyU64Id {\n" ++
             "    return val;\n" ++
             "}\n" ++
-            "pub fn test_caller(uid: UserId) -> UserId {\n" ++
+            "pub fn test_caller(uid: UserId): UserId {\n" ++
             "    let step1: UserId = accept_tilde_prim(uid);\n" ++
             "    let step2: UserId = accept_tilde_group(step1);\n" ++
             "    return accept_user_group(step2);\n" ++
@@ -220,10 +219,10 @@ test "test_type_system_distinct_newtypes_e0405_tilde_approximation_and_user_grou
     {
         const bare_group_reject_src =
             "pub type UserId = distinct u64;\n" ++
-            "pub fn require_bare_unsigned(val: Unsigned) -> Unsigned {\n" ++
+            "pub fn require_bare_unsigned(val: Unsigned): Unsigned {\n" ++
             "    return val;\n" ++
             "}\n" ++
-            "pub fn bad_caller(uid: UserId) -> UserId {\n" ++
+            "pub fn bad_caller(uid: UserId): UserId {\n" ++
             "    return require_bare_unsigned(uid);\n" ++
             "}\n";
 
@@ -233,7 +232,7 @@ test "test_type_system_distinct_newtypes_e0405_tilde_approximation_and_user_grou
     }
 }
 
-// -------- Range Refinements (E0406), bit_field & #soa ---------
+// -------- Range Refinements (E0406), bit_field & @soa ---------
 
 test "test_type_system_range_refinements_e0406_bit_field_soa_and_overflow_e0502" {
     // [1] `is` range refinements: in-range literal & subrange widening succeed; out-of-range emits `E0406`:
@@ -241,11 +240,11 @@ test "test_type_system_range_refinements_e0406_bit_field_soa_and_overflow_e0502"
         const refine_ok_src =
             "pub type WellKnownPort = u16 is 1..=1024;\n" ++
             "pub type NonZeroPort = u16 is 1..=65535;\n" ++
-            "pub fn widen_port(port: WellKnownPort) -> NonZeroPort {\n" ++
+            "pub fn widen_port(port: WellKnownPort): NonZeroPort {\n" ++
             "    let _raw_u16: u16 = port;\n" ++
             "    return port;\n" ++
             "}\n" ++
-            "pub fn make_http_port() -> WellKnownPort {\n" ++
+            "pub fn make_http_port(): WellKnownPort {\n" ++
             "    return 80;\n" ++
             "}\n";
 
@@ -257,7 +256,7 @@ test "test_type_system_range_refinements_e0406_bit_field_soa_and_overflow_e0502"
     {
         const refine_err_src =
             "pub type WellKnownPort = u16 is 1..=1024;\n" ++
-            "pub fn bad_port() -> WellKnownPort {\n" ++
+            "pub fn bad_port(): WellKnownPort {\n" ++
             "    return 8080;\n" ++
             "}\n";
 
@@ -274,7 +273,7 @@ test "test_type_system_range_refinements_e0406_bit_field_soa_and_overflow_e0502"
             "    pub status: u8 | 4,\n" ++
             "    pub active: bool | 1,\n" ++
             "}\n" ++
-            "pub fn read_mode(flags: Flags8) -> u8 {\n" ++
+            "pub fn read_mode(flags: Flags8): u8 {\n" ++
             "    return flags.mode;\n" ++
             "}\n";
 
@@ -295,14 +294,14 @@ test "test_type_system_range_refinements_e0406_bit_field_soa_and_overflow_e0502"
         try std.testing.expect(hasDiag(&res.diagnostics, .e0423_invalid_bitfield_or_enum_cast));
     }
 
-    // [3] `#soa [Particle]` column slice projection (`particles.vx` has type `[f32]`):
+    // [3] `&@soa [Particle]` column slice projection (`particles.vx` has type `[f32]`):
     {
         const soa_src =
             "pub struct Particle {\n" ++
             "    pub vx: f32,\n" ++
             "    pub vy: f32,\n" ++
             "}\n" ++
-            "pub fn first_velocity_x(particles: #soa [Particle]) -> f32 {\n" ++
+            "pub fn first_velocity_x(particles: &@soa [Particle]): f32 {\n" ++
             "    let vx_col: [f32] = particles.vx;\n" ++
             "    return vx_col[0];\n" ++
             "}\n";
@@ -325,7 +324,7 @@ test "test_type_system_range_refinements_e0406_bit_field_soa_and_overflow_e0502"
 
     {
         const overflow_src =
-            "pub fn bad_byte() -> u8 {\n" ++
+            "pub fn bad_byte(): u8 {\n" ++
             "    return 256;\n" ++
             "}\n";
 
@@ -342,7 +341,7 @@ test "test_type_system_contextual_variants_overload_try_from_error_and_must_use"
     {
         const ctx_ok_src =
             "pub enum State { Idle, Running(u32) }\n" ++
-            "pub fn check_state(cur: State) -> u32? {\n" ++
+            "pub fn check_state(cur: State): u32? {\n" ++
             "    if cur == .Idle {\n" ++
             "        return .None;\n" ++
             "    }\n" ++
@@ -357,7 +356,7 @@ test "test_type_system_contextual_variants_overload_try_from_error_and_must_use"
     {
         const ctx_bad_src =
             "pub enum State { Idle, Running }\n" ++
-            "pub fn invalid_state() -> State {\n" ++
+            "pub fn invalid_state(): State {\n" ++
             "    return .NonExistent;\n" ++
             "}\n";
 
@@ -370,16 +369,16 @@ test "test_type_system_contextual_variants_overload_try_from_error_and_must_use"
     {
         const ambig_src =
             "@overload\n" ++
-            "pub fn process_num(val: Integer) -> i32 {\n" ++
-            "    let _keep = val;\n" ++
+            "pub fn process_num(val: Integer): i32 {\n" ++
+            "    _ = val;\n" ++
             "    return 1;\n" ++
             "}\n" ++
             "@overload\n" ++
-            "pub fn process_num(val: Signed) -> i32 {\n" ++
-            "    let _keep = val;\n" ++
+            "pub fn process_num(val: Signed): i32 {\n" ++
+            "    _ = val;\n" ++
             "    return 2;\n" ++
             "}\n" ++
-            "pub fn call_ambig(arg: i32) -> i32 {\n" ++
+            "pub fn call_ambig(arg: i32): i32 {\n" ++
             "    return process_num(arg);\n" ++
             "}\n";
 
@@ -396,11 +395,11 @@ test "test_type_system_contextual_variants_overload_try_from_error_and_must_use"
             "    @from Io(IoError),\n" ++
             "    Other,\n" ++
             "}\n" ++
-            "pub fn read_low(flag: bool) -> i32!IoError {\n" ++
+            "pub fn read_low(flag: bool): i32!IoError {\n" ++
             "    if flag { return .Ok(10); }\n" ++
             "    return .Err(IoError { code: 1 });\n" ++
             "}\n" ++
-            "pub fn run_app(flag: bool) -> i32!AppError {\n" ++
+            "pub fn run_app(flag: bool): i32!AppError {\n" ++
             "    let val = read_low(flag)?;\n" ++
             "    return .Ok(val + 1);\n" ++
             "}\n";
@@ -414,10 +413,10 @@ test "test_type_system_contextual_variants_overload_try_from_error_and_must_use"
         const missing_from_src =
             "pub struct IoError { pub code: i32 }\n" ++
             "pub struct DbError { pub code: i32 }\n" ++
-            "pub fn query_db() -> i32!DbError {\n" ++
+            "pub fn query_db(): i32!DbError {\n" ++
             "    return .Ok(1);\n" ++
             "}\n" ++
-            "pub fn handler() -> i32!IoError {\n" ++
+            "pub fn handler(): i32!IoError {\n" ++
             "    let val = query_db()?;\n" ++
             "    return .Ok(val);\n" ++
             "}\n";
@@ -429,10 +428,10 @@ test "test_type_system_contextual_variants_overload_try_from_error_and_must_use"
 
     {
         const try_in_infallible_src =
-            "pub fn fallible() -> i32!i32 {\n" ++
+            "pub fn fallible(): i32!i32 {\n" ++
             "    return .Ok(1);\n" ++
             "}\n" ++
-            "pub fn infallible() -> i32 {\n" ++
+            "pub fn infallible(): i32 {\n" ++
             "    return fallible()?;\n" ++
             "}\n";
 
@@ -441,19 +440,17 @@ test "test_type_system_contextual_variants_overload_try_from_error_and_must_use"
         try std.testing.expect(hasDiag(&res.diagnostics, .e0410_try_outside_fallible_fn));
     }
 
-    // [4] `let … else` non-diverging `else` block (`E0412`), unused `Result` (`E0413`), and wildcard `_ = fallible()` (`E0414`):
+    // [4] `return` inside `defer` (`E0412`), unused `Result` (`E0413`), and wildcard `_ = fallible()` (`E0414`):
     {
         const err_sem_src =
-            "pub fn compute_res(val: i32) -> i32!i32 {\n" ++
+            "pub fn compute_res(val: i32): i32!i32 {\n" ++
             "    return .Ok(val);\n" ++
             "}\n" ++
-            "pub fn bad_semantics(opt_val: i32?) -> i32 {\n" ++
+            "pub fn bad_semantics(opt_val: i32?): i32 {\n" ++
             "    compute_res(1);\n" ++
             "    _ = compute_res(2);\n" ++
-            "    let .Some(unwrapped) = opt_val else {\n" ++
-            "        let _non_diverging: i32 = 0;\n" ++
-            "    };\n" ++
-            "    return unwrapped;\n" ++
+            "    defer { return 0; }\n" ++
+            "    return opt_val orelse 0;\n" ++
             "}\n";
 
         var res = try runFullTypecheck(std.testing.allocator, err_sem_src);
@@ -470,7 +467,7 @@ test "test_type_system_maranget_exhaustiveness_e0415_w0401_and_incremental_query
     // [1] Non-exhaustive `match` on integer range (`E0415`) and unreachable duplicate arm (`W0401`):
     {
         const match_src =
-            "pub fn classify_byte(val: u8) -> i32 {\n" ++
+            "pub fn classify_byte(val: u8): i32 {\n" ++
             "    return match val {\n" ++
             "        0..=100 => 1,\n" ++
             "        50..=80 => 2,\n" ++
@@ -487,7 +484,7 @@ test "test_type_system_maranget_exhaustiveness_e0415_w0401_and_incremental_query
     // [2] Refutable nested pattern `.Some(1)` followed by `.Some(_)` and `.None` is exhaustive without false `W0401`:
     {
         const nested_match_src =
-            "pub fn inspect_opt(opt: u8?) -> i32 {\n" ++
+            "pub fn inspect_opt(opt: u8?): i32 {\n" ++
             "    return match opt {\n" ++
             "        .Some(1) => 10,\n" ++
             "        .Some(_) => 20,\n" ++
@@ -510,10 +507,10 @@ test "test_type_system_maranget_exhaustiveness_e0415_w0401_and_incremental_query
         const rev1_src =
             "pub struct LowErr { pub code: i32 }\n" ++
             "pub enum TopErr { @from Wrap(LowErr), Other }\n" ++
-            "pub fn first_fn(val: i32) -> i32!LowErr {\n" ++
+            "pub fn first_fn(val: i32): i32!LowErr {\n" ++
             "    return .Ok(val + 1);\n" ++
             "}\n" ++
-            "pub fn second_fn(val: i32) -> i32!TopErr {\n" ++
+            "pub fn second_fn(val: i32): i32!TopErr {\n" ++
             "    let step = first_fn(val)?;\n" ++
             "    return .Ok(step * 2);\n" ++
             "}\n";
@@ -532,14 +529,14 @@ test "test_type_system_maranget_exhaustiveness_e0415_w0401_and_incremental_query
         const rev2_src =
             "pub struct LowErr { pub code: i32 }\n" ++
             "pub enum TopErr { @from Wrap(LowErr), Other }\n" ++
-            "pub fn first_fn(val: i32) -> i32!LowErr {\n" ++
+            "pub fn first_fn(val: i32): i32!LowErr {\n" ++
             "    let s1 = val + 1;\n" ++
             "    let s2 = s1 + 2;\n" ++
             "    let s3 = s2 + 3;\n" ++
             "    let s4 = s3 + 4;\n" ++
             "    return .Ok(s4);\n" ++
             "}\n" ++
-            "pub fn second_fn(val: i32) -> i32!TopErr {\n" ++
+            "pub fn second_fn(val: i32): i32!TopErr {\n" ++
             "    let step = first_fn(val)?;\n" ++
             "    return .Ok(step * 2);\n" ++
             "}\n";
@@ -556,9 +553,9 @@ test "test_type_system_maranget_exhaustiveness_e0415_w0401_and_incremental_query
         const exhaustive_enum_src =
             "pub enum Mode { Alpha, Beta(i32) }\n" ++
             "impl Mode {\n" ++
-            "    pub fn weight(&self) -> i32 { return 1; }\n" ++
+            "    pub fn weight(&self): i32 { return 1; }\n" ++
             "}\n" ++
-            "pub fn eval_mode(mode: Mode) -> i32 {\n" ++
+            "pub fn eval_mode(mode: Mode): i32 {\n" ++
             "    return match mode {\n" ++
             "        .Alpha => 0,\n" ++
             "        .Beta(val) => val,\n" ++
@@ -572,7 +569,7 @@ test "test_type_system_maranget_exhaustiveness_e0415_w0401_and_incremental_query
 
         const missing_alpha_src =
             "pub enum Mode { Alpha, Beta(i32) }\n" ++
-            "pub fn eval_missing(mode: Mode) -> i32 {\n" ++
+            "pub fn eval_missing(mode: Mode): i32 {\n" ++
             "    return match mode {\n" ++
             "        .Beta(val) => val,\n" ++
             "    };\n" ++
@@ -585,11 +582,11 @@ test "test_type_system_maranget_exhaustiveness_e0415_w0401_and_incremental_query
         try std.testing.expect(std.mem.indexOf(u8, err_res.diagnostics.diagnostics.items[0].message, ".Self") == null);
     }
 
-    // [5] `DR-21` positive typing (`orelse`, `:=`, `$`, `= expr;`, named/default args) & negative `E0214`/`E0416`/`E0418`/`E0419`:
+    // [5] `DR-21` positive typing (`orelse`, `:=`, `$`, `=> expr;`, named/default args) & negative `E0214`/`E0416`/`E0418`/`E0419`:
     {
         const dr21_ok_src =
-            "pub fn add_scaled(base: i32, scale: i32 = 2, bias: i32 = 1) -> i32 = base * scale + bias;\n" ++
-            "pub fn check_dr21(opt: i32?, slice: &[i32]) -> i32 {\n" ++
+            "pub fn add_scaled(base: i32, scale: i32 = 2, bias: i32 = 1): i32 => base * scale + bias;\n" ++
+            "pub fn check_dr21(opt: i32?, slice: &[i32]): i32 {\n" ++
             "    let fallback = opt orelse 10;\n" ++
             "    if (len_val := slice.len()) >= 2 {\n" ++
             "        let last_elem = slice[$-1];\n" ++
@@ -602,7 +599,7 @@ test "test_type_system_maranget_exhaustiveness_e0415_w0401_and_incremental_query
         try std.testing.expect(!ok_res.diagnostics.hasErrors());
 
         const e0214_src =
-            "pub fn bad_cond_bind(opt: i32?) -> i32 {\n" ++
+            "pub fn bad_cond_bind(opt: i32?): i32 {\n" ++
             "    if opt is .Some(val) or true { return 1; }\n" ++
             "    return 0;\n" ++
             "}\n";
@@ -611,7 +608,7 @@ test "test_type_system_maranget_exhaustiveness_e0415_w0401_and_incremental_query
         try std.testing.expect(hasDiag(&e0214_res.diagnostics, .e0214_invalid_condition_binding));
 
         const e0416_src =
-            "pub fn bad_dollar() -> usize {\n" ++
+            "pub fn bad_dollar(): usize {\n" ++
             "    return $;\n" ++
             "}\n";
         var e0416_res = try runFullTypecheck(std.testing.allocator, e0416_src);
@@ -619,7 +616,7 @@ test "test_type_system_maranget_exhaustiveness_e0415_w0401_and_incremental_query
         try std.testing.expect(hasDiag(&e0416_res.diagnostics, .e0416_invalid_dollar_length_expr));
 
         const e0418_src =
-            "pub fn bad_irrefutable_is(val: i32) -> i32 {\n" ++
+            "pub fn bad_irrefutable_is(val: i32): i32 {\n" ++
             "    if val is bound { return bound; }\n" ++
             "    return 0;\n" ++
             "}\n";
@@ -628,8 +625,8 @@ test "test_type_system_maranget_exhaustiveness_e0415_w0401_and_incremental_query
         try std.testing.expect(hasDiag(&e0418_res.diagnostics, .e0418_irrefutable_is_binding));
 
         const e0419_src =
-            "pub fn pair_sum(left: i32, right: i32) -> i32 = left + right;\n" ++
-            "pub fn bad_call() -> i32 {\n" ++
+            "pub fn pair_sum(left: i32, right: i32): i32 => left + right;\n" ++
+            "pub fn bad_call(): i32 {\n" ++
             "    return pair_sum(left: 1, 2);\n" ++
             "}\n";
         var e0419_res = try runFullTypecheck(std.testing.allocator, e0419_src);
@@ -642,20 +639,20 @@ test "test_type_system_maranget_exhaustiveness_e0415_w0401_and_incremental_query
 
 test "test_type_system_walrus_dominance_rejects_negated_equality_call_args_and_nested_rhs" {
     const cases = [_][]const u8{
-        "pub fn leak_eq_false(cond: bool) -> i32 {\n" ++
+        "pub fn leak_eq_false(cond: bool): i32 {\n" ++
             "    if (cond and (leaked := 0x7777) > 0) == false { return leaked; }\n" ++
             "    return 0;\n" ++
             "}\n",
-        "pub fn ignore_flag(_flag: bool) -> bool = true;\n" ++
-            "pub fn leak_call_arg(cond: bool) -> i32 {\n" ++
+        "pub fn ignore_flag(_flag: bool): bool => true;\n" ++
+            "pub fn leak_call_arg(cond: bool): i32 {\n" ++
             "    if ignore_flag(cond and (leaked := 42) > 0) { return leaked; }\n" ++
             "    return 0;\n" ++
             "}\n",
-        "pub fn leak_walrus_rhs() -> i32 {\n" ++
+        "pub fn leak_walrus_rhs(): i32 {\n" ++
             "    if (outer := ((inner := 1) + 2)) > 0 { return outer + inner; }\n" ++
             "    return 0;\n" ++
             "}\n",
-        "pub fn leak_orelse(opt_flag: bool?) -> i32 {\n" ++
+        "pub fn leak_orelse(opt_flag: bool?): i32 {\n" ++
             "    if (opt_flag orelse ((leaked := 7) > 0)) { return leaked; }\n" ++
             "    return 0;\n" ++
             "}\n",
@@ -674,7 +671,7 @@ test "test_type_system_default_param_rejects_non_copy_earlier_param_e0304" {
         "pub struct LinearTok {\n" ++
         "    pub handle: i32,\n" ++
         "}\n" ++
-        "pub fn consume_pair(tok: own LinearTok, dup_tok: own LinearTok = tok) -> i32 {\n" ++
+        "pub fn consume_pair(tok: own LinearTok, dup_tok: own LinearTok = tok): i32 {\n" ++
         "    let LinearTok { handle: h1 } = tok;\n" ++
         "    let LinearTok { handle: h2 } = dup_tok;\n" ++
         "    return h1 + h2;\n" ++
@@ -684,7 +681,7 @@ test "test_type_system_default_param_rejects_non_copy_earlier_param_e0304" {
     try std.testing.expect(hasDiag(&bad_res.diagnostics, .e0304_resource_or_memory_leak));
 
     const ok_copy_default_src =
-        "pub fn add_adjacent(base: i32, next: i32 = base + 1) -> i32 = base + next;\n";
+        "pub fn add_adjacent(base: i32, next: i32 = base + 1): i32 => base + next;\n";
     var ok_res = try runFullTypecheck(std.testing.allocator, ok_copy_default_src);
     defer ok_res.deinit();
     try std.testing.expect(!ok_res.diagnostics.hasErrors());
@@ -693,7 +690,7 @@ test "test_type_system_default_param_rejects_non_copy_earlier_param_e0304" {
 test "test_type_system_retired_option_unwrap_suggested_fix_span_past_offset_50" {
     const unwrap_or_src =
         "// Padding comment so method call starts well past byte offset fifty!\n" ++
-        "pub fn migrate_unwrap_or(opt_val: i32?) -> i32 {\n" ++
+        "pub fn migrate_unwrap_or(opt_val: i32?): i32 {\n" ++
         "    return opt_val.unwrap_or(99);\n" ++
         "}\n";
     var res_or = try runFullTypecheck(std.testing.allocator, unwrap_or_src);
@@ -716,7 +713,7 @@ test "test_type_system_retired_option_unwrap_suggested_fix_span_past_offset_50" 
 
     const unwrap_src =
         "// Padding comment so method call starts well past byte offset fifty!\n" ++
-        "pub fn migrate_unwrap(opt_val: i32?) -> i32 {\n" ++
+        "pub fn migrate_unwrap(opt_val: i32?): i32 {\n" ++
         "    return opt_val.unwrap();\n" ++
         "}\n";
     var res_unw = try runFullTypecheck(std.testing.allocator, unwrap_src);
@@ -743,26 +740,23 @@ test "test_type_system_inline_core_dot_access_emits_e0218_without_cascading_e040
 
     const core_fid = FileId.fromInt(20);
     const user_fid = FileId.fromInt(21);
-    const core_stub_src =
-        "pub mod mem {\n" ++
-        "    pub fn size_of_type[T]() -> usize = 8;\n" ++
-        "}\n";
+    const core_stub_src = "pub fn size_of_type[T](): usize => 8;\n";
     _ = try db.setInput(core_fid, core_stub_src, .high);
     try db.registerRootModule("core", core_fid);
     try db.registerRootModule("cx", core_fid);
 
-    // [1] Inline `core.mem.size_of_type[u64]()` emits `E0218` with zero cascading `E0403`:
-    _ = try db.setInput(user_fid, "pub fn entry() -> usize = core.mem.size_of_type[u64]();\n", .low);
+    // [1] Inline `core.size_of_type[u64]()` emits `E0218` with zero cascading `E0403`:
+    _ = try db.setInput(user_fid, "pub fn entry(): usize => core.size_of_type[u64]();\n", .low);
     const body_art = try db.typecheckBody(DefId.init(user_fid, 0));
     try std.testing.expect(body_art.error_count >= 1);
     const body_sink = db.getBodyDiagnostics(DefId.init(user_fid, 0)).?;
     try std.testing.expect(hasDiag(body_sink, .e0218_direct_core_import_forbidden));
     try std.testing.expect(!hasDiag(body_sink, .e0403_unresolved_symbol));
 
-    // [2] Non-root `dummy.core.mem.*` does not fall back to `named_module_scopes`:
+    // [2] Non-root `dummy.core` does not fall back to `core` root module:
     const dummy_inline_src =
-        "mod dummy {}\n" ++
-        "pub fn entry() -> usize = dummy.core.mem.size_of_type[u64]();\n";
+        "pub struct Dummy { pub val: usize }\n" ++
+        "pub fn entry(dummy: Dummy): usize => dummy.core;\n";
     _ = try db.setInput(user_fid, dummy_inline_src, .low);
     _ = try db.typecheckBody(DefId.init(user_fid, 1));
     const dummy_sink = db.getBodyDiagnostics(DefId.init(user_fid, 1)).?;
@@ -773,7 +767,7 @@ test "test_type_system_const_patterns_irrefutable_is_e0418_and_linear_tuple_guar
     // [1] Bare `SCREAMING_SNAKE_CASE` constants in `is` and `match` match constant values instead of shadowing:
     const const_match_ok_src =
         "pub const MAX_RETRIES: i32 = 3;\n" ++
-        "pub fn classify_attempt(attempt: i32) -> i32 {\n" ++
+        "pub fn classify_attempt(attempt: i32): i32 {\n" ++
         "    if attempt is MAX_RETRIES {\n" ++
         "        return 100;\n" ++
         "    }\n" ++
@@ -788,7 +782,7 @@ test "test_type_system_const_patterns_irrefutable_is_e0418_and_linear_tuple_guar
 
     const non_exhaustive_const_src =
         "pub const ONLY_TRUE: bool = true;\n" ++
-        "pub fn bad_const_match(flag: bool) -> i32 {\n" ++
+        "pub fn bad_const_match(flag: bool): i32 {\n" ++
         "    return match flag {\n" ++
         "        ONLY_TRUE => 1,\n" ++
         "    };\n" ++
@@ -799,16 +793,16 @@ test "test_type_system_const_patterns_irrefutable_is_e0418_and_linear_tuple_guar
 
     // [2] Irrefutable composite patterns in `is` (`(a, b)`, `Point { x, y }`, `.Some(_) | _`) emit `E0418`:
     const irrefutable_cases = [_][]const u8{
-        "pub fn bad_tuple_is(pair: (i32, i32)) -> i32 {\n" ++
+        "pub fn bad_tuple_is(pair: (i32, i32)): i32 {\n" ++
             "    if pair is (left, right) { return left + right; }\n" ++
             "    return 0;\n" ++
             "}\n",
         "pub struct Point { pub x: i32, pub y: i32 }\n" ++
-            "pub fn bad_struct_is(pt: Point) -> i32 {\n" ++
+            "pub fn bad_struct_is(pt: Point): i32 {\n" ++
             "    if pt is (Point { x, y }) { return x + y; }\n" ++
             "    return 0;\n" ++
             "}\n",
-        "pub fn bad_or_wildcard_is(opt: i32?) -> i32 {\n" ++
+        "pub fn bad_or_wildcard_is(opt: i32?): i32 {\n" ++
             "    if opt is (.Some(_) | _) { return 1; }\n" ++
             "    return 0;\n" ++
             "}\n",
@@ -824,7 +818,7 @@ test "test_type_system_const_patterns_irrefutable_is_e0418_and_linear_tuple_guar
         "@linear\n" ++
         "pub struct Handle { pub fd: i32 }\n" ++
         "pub enum Slot { Active(Handle), Empty }\n" ++
-        "pub fn check_slot(pair_lin: own (Slot, i32)) -> i32 {\n" ++
+        "pub fn check_slot(pair_lin: own (Slot, i32)): i32 {\n" ++
         "    var res: i32 = 0;\n" ++
         "    if pair_lin is (.Active(&_h), copy_val) and copy_val > 0 {\n" ++
         "        res = copy_val;\n" ++
@@ -847,7 +841,7 @@ test "test_type_system_const_patterns_irrefutable_is_e0418_and_linear_tuple_guar
         "@linear\n" ++
         "pub struct Handle { pub fd: i32 }\n" ++
         "pub enum Slot { Active(Handle), Empty }\n" ++
-        "pub fn bad_slot(pair_lin: own (Slot, i32)) -> i32 {\n" ++
+        "pub fn bad_slot(pair_lin: own (Slot, i32)): i32 {\n" ++
         "    if pair_lin is (.Active(moved_h), copy_val) and copy_val > 0 {\n" ++
         "        let Handle { fd } = moved_h;\n" ++
         "        return fd + copy_val;\n" ++
@@ -866,13 +860,13 @@ test "test_type_system_overload_named_defaults_generic_default_subst_and_tuple_v
     const file_id = FileId.fromInt(30);
     const overload_src =
         "@overload\n" ++
-        "pub fn format_metric(val: i32, scale: i32 = 10) -> i32 = val * scale;\n" ++
+        "pub fn format_metric(val: i32, scale: i32 = 10): i32 => val * scale;\n" ++
         "@overload\n" ++
-        "pub fn format_metric(tag: str, bonus: i32 = 5) -> i32 {\n" ++
+        "pub fn format_metric(tag: str, bonus: i32 = 5): i32 {\n" ++
         "    _ = tag;\n" ++
         "    return bonus;\n" ++
         "}\n" ++
-        "pub fn caller() -> i32 {\n" ++
+        "pub fn caller(): i32 {\n" ++
         "    return format_metric(scale: 3, val: 4) + format_metric(tag: \"ok\");\n" ++
         "}\n";
     _ = try db.setInput(file_id, overload_src, .low);
@@ -884,25 +878,25 @@ test "test_type_system_overload_named_defaults_generic_default_subst_and_tuple_v
 
     // [2] Generic function with omitted default validates `subst(param_ty)` against default initializer type:
     const bad_generic_default_src =
-        "pub fn with_zero[T](seed: T = 0) -> T = seed;\n" ++
-        "pub fn bad_bool_caller() -> bool = with_zero[bool]();\n";
+        "pub fn with_zero[T](seed: T = 0): T => seed;\n" ++
+        "pub fn bad_bool_caller(): bool => with_zero[bool]();\n";
     var bad_gen_res = try runFullTypecheck(std.testing.allocator, bad_generic_default_src);
     defer bad_gen_res.deinit();
     try std.testing.expect(hasDiag(&bad_gen_res.diagnostics, .e0401_type_mismatch));
 
     const ok_generic_default_src =
-        "pub fn with_zero[T](seed: T = 0) -> T = seed;\n" ++
-        "pub fn ok_int_caller() -> i64 = with_zero[i64]();\n";
+        "pub fn with_zero[T](seed: T = 0): T => seed;\n" ++
+        "pub fn ok_int_caller(): i64 => with_zero[i64]();\n";
     var ok_gen_res = try runFullTypecheck(std.testing.allocator, ok_generic_default_src);
     defer ok_gen_res.deinit();
     try std.testing.expect(!ok_gen_res.diagnostics.hasErrors());
 
     // [3] Tuple-variant constructors reject bogus `.named_arg` labels with `E0419`:
     const tuple_variant_cases = [_][]const u8{
-        "pub fn bad_ctx_some() -> i32? = .Some(fake: 5);\n",
-        "pub fn bad_qual_some() -> i32? = Option[i32].Some(fake: 5);\n",
+        "pub fn bad_ctx_some(): i32? => .Some(fake: 5);\n",
+        "pub fn bad_qual_some(): i32? => Option[i32].Some(fake: 5);\n",
         "pub enum Boxed { Item(i32) }\n" ++
-            "pub fn bad_enum_ctor() -> Boxed = Boxed.Item(fake: 5);\n",
+            "pub fn bad_enum_ctor(): Boxed => Boxed.Item(fake: 5);\n",
     };
     for (tuple_variant_cases) |bad_ctor_src| {
         var ctor_res = try runFullTypecheck(std.testing.allocator, bad_ctor_src);
@@ -915,24 +909,27 @@ test "test_type_system_tuple_leading_zero_loop_labels_break_typing_and_context_l
     // [1] Tuple index with leading zero (`tup.00`) emits `E0403`:
     var tup_res = try runFullTypecheck(
         std.testing.allocator,
-        "pub fn bad_tup(tup: (i32, i32)) -> i32 = tup.00;\n",
+        "pub fn bad_tup(tup: (i32, i32)): i32 => tup.00;\n",
     );
     defer tup_res.deinit();
     try std.testing.expect(hasDiag(&tup_res.diagnostics, .e0403_unresolved_symbol));
 
-    // [2] Unknown `:label` (`E0403`) and value `break` targeting `comptime for` (`E0412`):
+    // [2] Unknown `^label` (`E0403` / `E0456`) and value `break` targeting `comptime for` (`E0412`):
     var unknown_lbl_res = try runFullTypecheck(
         std.testing.allocator,
-        "pub fn unknown_lbl() {\n    while true { break :missing; }\n}\n",
+        "pub fn unknown_lbl() {\n    while true { break ^missing; }\n}\n",
     );
     defer unknown_lbl_res.deinit();
-    try std.testing.expect(hasDiag(&unknown_lbl_res.diagnostics, .e0403_unresolved_symbol));
+    try std.testing.expect(
+        hasDiag(&unknown_lbl_res.diagnostics, .e0403_unresolved_symbol) or
+            hasDiag(&unknown_lbl_res.diagnostics, .e0456_invalid_control_label_target),
+    );
 
     var ct_val_break_res = try runFullTypecheck(
         std.testing.allocator,
-        "pub fn comptime_val_break() -> i32? {\n" ++
-            "    return ct_loop: comptime for idx in 0..3 {\n" ++
-            "        if idx == 1 { break :ct_loop 42; }\n" ++
+        "pub fn comptime_val_break(): i32? {\n" ++
+            "    return ^ct_loop comptime for idx in 0..3 {\n" ++
+            "        if idx == 1 { break ^ct_loop 42; }\n" ++
             "    };\n" ++
             "}\n",
     );
@@ -973,13 +970,13 @@ test "test_type_system_tuple_leading_zero_loop_labels_break_typing_and_context_l
     // [4] Reject unrelated `&Struct` on `with context.logger` and reject `context` inside `extern "C" fn`:
     const bad_context_cases = [_][]const u8{
         "pub struct Unrelated { pub code: i32 }\n" ++
-            "pub fn bad_logger_override(unrel: &Unrelated) -> i32 {\n" ++
+            "pub fn bad_logger_override(unrel: &Unrelated): i32 {\n" ++
             "    return with context.logger = unrel { 1 };\n" ++
             "}\n",
-        "extern \"C\" fn bad_extern_ctx() -> u64 {\n" ++
+        "extern \"C\" fn bad_extern_ctx(): u64 {\n" ++
             "    return context.rng_seed;\n" ++
             "}\n",
-        "extern \"C\" fn bad_extern_with(raw_ptr: *mut u8) -> i32 {\n" ++
+        "extern \"C\" fn bad_extern_with(raw_ptr: *mut u8): i32 {\n" ++
             "    return with context.logger = raw_ptr { 0 };\n" ++
             "}\n",
     };
@@ -992,7 +989,7 @@ test "test_type_system_tuple_leading_zero_loop_labels_break_typing_and_context_l
     // [5] Populated `Context` layout matches 10-field struct layout (`80B` on 64-bit, `40B` on `wasm32`):
     var ctx_layout_res = try runFullTypecheck(
         std.testing.allocator,
-        "pub fn capture_ctx() -> u64 { let snap = context; return snap.rng_seed; }\n",
+        "pub fn capture_ctx(): u64 { let snap = context; return snap.rng_seed; }\n",
     );
     defer ctx_layout_res.deinit();
     try std.testing.expect(!ctx_layout_res.diagnostics.hasErrors());
@@ -1028,8 +1025,8 @@ test "test_type_system_tuple_leading_zero_loop_labels_break_typing_and_context_l
 test "test_type_system_float_pi_and_tau_associated_constants_and_retired_std" {
     // [1] `f32.PI`, `f32.TAU`, `f64.PI`, and `f64.TAU` synthesize exact `f32` and `f64` types (`0` errors):
     const float_const_src =
-        "pub fn circle_f32(radius: f32) -> f32 = (f32.PI * radius * radius) + (f32.TAU * radius);\n" ++
-        "pub fn circle_f64(radius: f64) -> f64 = (f64.PI * radius * radius) + (f64.TAU * radius);\n";
+        "pub fn circle_f32(radius: f32): f32 => (f32.PI * radius * radius) + (f32.TAU * radius);\n" ++
+        "pub fn circle_f64(radius: f64): f64 => (f64.PI * radius * radius) + (f64.TAU * radius);\n";
     var float_ok_res = try runFullTypecheck(std.testing.allocator, float_const_src);
     defer float_ok_res.deinit();
     try std.testing.expect(!float_ok_res.diagnostics.hasErrors());
@@ -1037,22 +1034,22 @@ test "test_type_system_float_pi_and_tau_associated_constants_and_retired_std" {
     // [2] Integer primitives reject float-only `PI` and `TAU` associated constants with `E0403`:
     var bad_int_pi = try runFullTypecheck(
         std.testing.allocator,
-        "pub fn bad_pi() -> i32 = i32.PI;\n",
+        "pub fn bad_pi(): i32 => i32.PI;\n",
     );
     defer bad_int_pi.deinit();
     try std.testing.expect(hasDiag(&bad_int_pi.diagnostics, .e0403_unresolved_symbol));
 
-    // [3] Inline `std.meta` root access is rejected (`E0403`), whereas `cx.atomic.Ordering` resolves in $O(1)$:
+    // [3] Inline `std.TypeInfo` root access is rejected (`E0403`), whereas `use cx/atomic.Ordering;` resolves in $O(1)$:
     var bad_std_inline = try runFullTypecheck(
         std.testing.allocator,
-        "pub fn bad_std(_info: std.meta.TypeInfo) -> i32 = 0;\n",
+        "pub fn bad_std(_info: std.TypeInfo): i32 => 0;\n",
     );
     defer bad_std_inline.deinit();
     try std.testing.expect(hasDiag(&bad_std_inline.diagnostics, .e0403_unresolved_symbol));
 
     var ok_cx_atomic = try runFullTypecheck(
         std.testing.allocator,
-        "pub fn ok_atomic() -> cx.atomic.Ordering = cx.atomic.Ordering.SeqCst;\n",
+        "use cx/atomic.Ordering;\npub fn ok_atomic(): Ordering => Ordering.SeqCst;\n",
     );
     defer ok_cx_atomic.deinit();
     try std.testing.expect(!ok_cx_atomic.diagnostics.hasErrors());
@@ -1061,7 +1058,7 @@ test "test_type_system_float_pi_and_tau_associated_constants_and_retired_std" {
 // ------------ Phase 7.6 (DR-22) Sema & Diagnostics ------------
 
 test "test_type_system_dr22_positive_features_and_e0420_through_e0437_diagnostics" {
-    // [1] Positive `DR-22` Sema (`T!E` == `Result[T, E]`, `@derive(From)`, zones, `FmtArgs`, `..own`, `subscript`, `@builder`, `:fsm`):
+    // [1] Positive `DR-22` Sema (`T!E` == `Result[T, E]`, `@derive(From)`, zones, `FmtArgs`, `..own`, `subscript`, `@builder`, `^fsm`):
     const valid_dr22_src =
         "pub struct IoFail { pub code: i32 }\n" ++
         "@derive(From)\n" ++
@@ -1072,27 +1069,27 @@ test "test_type_system_dr22_positive_features_and_e0420_through_e0437_diagnostic
         "pub fn add_row(scope: &mut PanelScope, weight: u32) {\n" ++
         "    scope.total = scope.total + weight;\n" ++
         "}\n" ++
-        "pub fn render_panel(body: @builder |&mut PanelScope|) -> u32 {\n" ++
+        "pub fn render_panel(body: @builder |&mut PanelScope|): u32 {\n" ++
         "    var scope = PanelScope { total: 0 };\n" ++
         "    body(&mut scope);\n" ++
         "    return scope.total;\n" ++
         "}\n" ++
         "pub struct Grid2 { pub cells: [i32; 4] }\n" ++
         "impl Grid2 {\n" ++
-        "    pub subscript(row: usize, col: usize) -> i32 {\n" ++
+        "    pub subscript(row: usize, col: usize): i32 {\n" ++
         "        let { yield self.cells[row * 2 + col]; }\n" ++
         "        inout { yield &mut self.cells[row * 2 + col]; }\n" ++
         "    }\n" ++
         "}\n" ++
         "pub enum FsmStep { Start, Done(i32) }\n" ++
-        "pub fn parse_sugar() -> i32!IoFail = .Ok(1);\n" ++
-        "pub fn parse_canon() -> Result[i32, IoFail] = .Ok(1);\n" ++
-        "pub fn dial(host: str, /, port: u16 = 443, *, is_tls: bool = true) -> u16 {\n" ++
+        "pub fn parse_sugar(): i32!IoFail => .Ok(1);\n" ++
+        "pub fn parse_canon(): Result[i32, IoFail] => .Ok(1);\n" ++
+        "pub fn dial(host: str, /, port: u16 = 443, *, is_tls: bool = true): u16 {\n" ++
         "    _ = (host, is_tls);\n" ++
         "    return port;\n" ++
         "}\n" ++
-        "pub fn trace_loc(loc: SourceLoc = @caller_location()) -> u32 = loc.line;\n" ++
-        "pub fn run_dr22() -> i32!AppFail {\n" ++
+        "pub fn trace_loc(loc: SourceLoc = @caller_location()): u32 => loc.line;\n" ++
+        "pub fn run_dr22(): i32!AppFail {\n" ++
         "    var grid = Grid2 { cells: [1, 2, 3, 4] };\n" ++
         "    grid[0, 1] = 9;\n" ++
         "    let moved_grid = Grid2 { ..own grid };\n" ++
@@ -1102,8 +1099,8 @@ test "test_type_system_dr22_positive_features_and_e0420_through_e0437_diagnostic
         "    let loc_line = trace_loc();\n" ++
         "    let msg: str = f\"v={step_val=:#04x}\";\n" ++
         "    _ = (moved_grid, panel_sum, port_num, loc_line, msg);\n" ++
-        "    let out_val = fsm: match FsmStep.Start {\n" ++
-        "        .Start => continue :fsm .Done(step_val),\n" ++
+        "    let out_val = ^fsm match FsmStep.Start {\n" ++
+        "        .Start => continue ^fsm .Done(step_val),\n" ++
         "        .Done(res) => res,\n" ++
         "    };\n" ++
         "    return .Ok(out_val);\n" ++
@@ -1127,11 +1124,11 @@ test "test_type_system_dr22_positive_features_and_e0420_through_e0437_diagnostic
     // [2] Ownership, `&out`, `bit_field`, `.len`, and `opaque` (`E0420`–`E0425`):
     const e0420_to_e0425_src =
         "pub struct Vec[T] { pub len: usize }\n" ++
-        "pub fn bad_val_param(buf: Vec[u8]) -> usize { return buf.len; }\n" ++
-        "pub fn take_vec(buf: own Vec[u8]) -> usize { return buf.len; }\n" ++
+        "pub fn bad_val_param(buf: Vec[u8]): usize { return buf.len; }\n" ++
+        "pub fn take_vec(buf: own Vec[u8]): usize { return buf.len; }\n" ++
         "pub fn init_slot(dst: &out i32) { dst.* = 7; }\n" ++
         "pub enum WideOp: u16 { Alpha = 1 }\n" ++
-        "pub fn trigger_e0420_to_e0425(slice: &[u8], op: WideOp, void_p: *opaque) -> usize {\n" ++
+        "pub fn trigger_e0420_to_e0425(slice: &[u8], op: WideOp, void_p: *opaque): usize {\n" ++
         "    let local_vec = Vec { len: 1 };\n" ++
         "    _ = take_vec(local_vec);\n" ++
         "    let immut_slot: i32 = 0;\n" ++
@@ -1154,9 +1151,9 @@ test "test_type_system_dr22_positive_features_and_e0420_through_e0437_diagnostic
         "pub struct BadGen[T = u8, U] { pub first: T, pub second: U }\n" ++
         "@derive(From)\n" ++
         "pub enum DupErr { Left(i32), Right(i32) }\n" ++
-        "pub fn bad_default_order(opt_x: i32 = 1, req_y: i32) -> i32 = opt_x + req_y;\n" ++
-        "pub fn zoned(pos_only: i32, /, *, kw_only: i32) -> i32 = pos_only + kw_only;\n" ++
-        "pub fn bad_zone_calls() -> i32 {\n" ++
+        "pub fn bad_default_order(opt_x: i32 = 1, req_y: i32): i32 => opt_x + req_y;\n" ++
+        "pub fn zoned(pos_only: i32, /, *, kw_only: i32): i32 => pos_only + kw_only;\n" ++
+        "pub fn bad_zone_calls(): i32 {\n" ++
         "    return zoned(pos_only: 1, kw_only: 2) + zoned(1, 2);\n" ++
         "}\n";
     var res_b = try runFullTypecheck(std.testing.allocator, e0426_to_e0430_src);
@@ -1167,40 +1164,51 @@ test "test_type_system_dr22_positive_features_and_e0420_through_e0437_diagnostic
     try std.testing.expect(hasDiag(&res_b.diagnostics, .e0429_positional_arg_for_keyword_only));
     try std.testing.expect(hasDiag(&res_b.diagnostics, .e0430_non_default_after_default_param));
 
-    // [4] Format specs, missing struct fields, field visibility, parallel assign, `@cfg`, `@builder_item`, `:fsm` (`E0431`–`E0437`):
+    // [4] Format specs, missing struct fields, field visibility, parallel assign, `@cfg`, `@builder_item`, `^fsm` (`E0431`–`E0437`):
+    var db_c = try CompilerDb.init(std.testing.allocator);
+    defer db_c.deinit();
+    var vfs_c = corex.VfsSourceMap.init(std.testing.allocator, &db_c.interner);
+    defer vfs_c.deinit(std.testing.io);
+    try db_c.setPackageSourceRoot(.root, "src");
+    const fid_c_root = FileId.fromInt(90);
+    const fid_c_locked = FileId.fromInt(91);
+    try db_c.setFilePackageId(fid_c_root, .root);
+    try db_c.setFilePackageId(fid_c_locked, .root);
+    try db_c.setFilePath(fid_c_root, "src/lib.cx");
+    try db_c.setFilePath(fid_c_locked, "src/locked_mod.cx");
     const e0431_to_e0437_src =
+        "use ./locked_mod;\n" ++
         "@cfg(42)\n" ++
         "pub fn bad_cfg_fn() {}\n" ++
-        "pub mod locked_mod {\n" ++
-        "    pub struct Locked { secret_id: i32 }\n" ++
-        "}\n" ++
         "pub struct PairReq { pub left: i32, pub right: i32 }\n" ++
         "pub struct ScopeBox { pub count: u32 }\n" ++
         "@builder_item\n" ++
         "pub fn add_box_item(scope: &mut ScopeBox, delta: u32) { scope.count += delta; }\n" ++
         "pub enum FsmTag { Alpha, Beta }\n" ++
-        "pub fn trigger_e0431_to_e0437(flag: bool) -> str {\n" ++
+        "pub fn trigger_e0431_to_e0437(flag: bool): str {\n" ++
         "    _ = PairReq { left: 1 };\n" ++
         "    _ = locked_mod.Locked { secret_id: 9 };\n" ++
         "    let immut_lhs: i32 = 1;\n" ++
         "    var mut_rhs: i32 = 2;\n" ++
         "    (immut_lhs, mut_rhs) = (3, 4);\n" ++
         "    add_box_item(5);\n" ++
-        "    _ = fsm: match FsmTag.Alpha {\n" ++
-        "        .Alpha => continue :fsm,\n" ++
+        "    _ = ^fsm match FsmTag.Alpha {\n" ++
+        "        .Alpha => continue ^fsm,\n" ++
         "        .Beta => 0,\n" ++
         "    };\n" ++
         "    return f\"{flag:#x}\";\n" ++
         "}\n";
-    var res_c = try runFullTypecheck(std.testing.allocator, e0431_to_e0437_src);
-    defer res_c.deinit();
-    try std.testing.expect(hasDiag(&res_c.diagnostics, .e0431_invalid_format_specifier));
-    try std.testing.expect(hasDiag(&res_c.diagnostics, .e0432_missing_struct_field_initializer));
-    try std.testing.expect(hasDiag(&res_c.diagnostics, .e0433_inaccessible_field_or_visibility));
-    try std.testing.expect(hasDiag(&res_c.diagnostics, .e0434_invalid_parallel_assign_target));
-    try std.testing.expect(hasDiag(&res_c.diagnostics, .e0435_invalid_cfg_predicate));
-    try std.testing.expect(hasDiag(&res_c.diagnostics, .e0436_builder_item_outside_scope));
-    try std.testing.expect(hasDiag(&res_c.diagnostics, .e0437_invalid_labeled_match_continue));
+    _ = try db_c.setInput(fid_c_locked, "pub struct Locked { secret_id: i32 }\n", .low);
+    _ = try db_c.setInput(fid_c_root, e0431_to_e0437_src, .low);
+    try db_c.discoverAndMountReachableUseGraph(&.{ fid_c_root, fid_c_locked }, .{ .vfs_map = &vfs_c });
+    const sink_c = try db_c.projectFileDiagnostics(fid_c_root);
+    try std.testing.expect(hasDiag(sink_c, .e0431_invalid_format_specifier));
+    try std.testing.expect(hasDiag(sink_c, .e0432_missing_struct_field_initializer));
+    try std.testing.expect(hasDiag(sink_c, .e0433_inaccessible_field_or_visibility));
+    try std.testing.expect(hasDiag(sink_c, .e0434_invalid_parallel_assign_target));
+    try std.testing.expect(hasDiag(sink_c, .e0435_invalid_cfg_predicate));
+    try std.testing.expect(hasDiag(sink_c, .e0436_builder_item_outside_scope));
+    try std.testing.expect(hasDiag(sink_c, .e0437_invalid_labeled_match_continue));
 }
 
 // ----------- Phase 10.6 (DR-23) Discard & Typo Sema -----------
@@ -1210,10 +1218,10 @@ test "test_type_system_dr23_five_tier_discard_lattice_e0439_and_foreign_scalar_e
     {
         const clean_must_use_discard_src =
             "@must_use\n" ++
-            "pub fn compute_checksum(seed: u32) -> u32 = seed ^ 0xA5A5_u32;\n" ++
+            "pub fn compute_checksum(seed: u32): u32 => seed ^ 0xA5A5_u32;\n" ++
             "pub struct Sensor { pub id: u32 }\n" ++
             "impl Sensor {\n" ++
-            "    pub fn nop_ping(&self, unused_param: u32, *, loc: SourceLoc = @caller_location()) -> u32 {\n" ++
+            "    pub fn nop_ping(&self, unused_param: u32, *, loc: SourceLoc = @caller_location()): u32 {\n" ++
             "        _ = self;\n" ++
             "        _ = unused_param;\n" ++
             "        _ = loc;\n" ++
@@ -1235,7 +1243,7 @@ test "test_type_system_dr23_five_tier_discard_lattice_e0439_and_foreign_scalar_e
         const bare_fid = FileId.fromInt(80);
         const bare_must_use_src =
             "@must_use\n" ++
-            "pub fn compute_checksum(seed: u32) -> u32 = seed ^ 0xA5A5_u32;\n" ++
+            "pub fn compute_checksum(seed: u32): u32 => seed ^ 0xA5A5_u32;\n" ++
             "pub fn bad_bare_call() {\n" ++
             "    compute_checksum(7_u32);\n" ++
             "}\n";
@@ -1261,7 +1269,7 @@ test "test_type_system_dr23_five_tier_discard_lattice_e0439_and_foreign_scalar_e
     // [2] `_ = fallible();` still emits `E0414`, and `_ = linear_handle;` still emits `E0304`:
     {
         const fallible_discard_src =
-            "pub fn fallible_op() -> u32!u32 = .Ok(1_u32);\n" ++
+            "pub fn fallible_op(): u32!u32 => .Ok(1_u32);\n" ++
             "pub fn reject_result_discard() {\n" ++
             "    _ = fallible_op();\n" ++
             "}\n";
@@ -1290,8 +1298,8 @@ test "test_type_system_dr23_five_tier_discard_lattice_e0439_and_foreign_scalar_e
     {
         const e0439_cases = [_][]const u8{
             "pub fn unit_fn() {}\npub fn bad_unit_discard() {\n    _ = unit_fn();\n}\n",
-            "pub fn discard_before_read(x: u32) -> u32 {\n    _ = x;\n    return x;\n}\n",
-            "pub fn discard_after_read(x: u32) -> u32 {\n    let y = x;\n    _ = x;\n    return y;\n}\n",
+            "pub fn discard_before_read(x: u32): u32 {\n    _ = x;\n    return x;\n}\n",
+            "pub fn discard_after_read(x: u32): u32 {\n    let y = x;\n    _ = x;\n    return y;\n}\n",
         };
         for (e0439_cases) |bad_discard_src| {
             var res_e0439 = try runFullTypecheck(std.testing.allocator, bad_discard_src);
@@ -1306,7 +1314,7 @@ test "test_type_system_dr23_five_tier_discard_lattice_e0439_and_foreign_scalar_e
         defer db.deinit();
         const foreign_fid = FileId.fromInt(82);
         const foreign_scalar_src =
-            "pub fn bad_foreign_scalars(x: UInt32, y: Bool, z: U8) -> u32 {\n" ++
+            "pub fn bad_foreign_scalars(x: UInt32, y: Bool, z: U8): u32 {\n" ++
             "    _ = (x, y, z);\n" ++
             "    return 0_u32;\n" ++
             "}\n";
@@ -1356,12 +1364,12 @@ test "test_type_system_dr24_repr_e0440_packed_borrow_e0441_w0120_w0333_and_inlin
         \\}
         \\
         \\@inline
-        \\pub fn exported_step(val: u32) -> u32 {
+        \\pub fn exported_step(val: u32): u32 {
         \\    let bumped = val + 1;
         \\    return bumped * 2;
         \\}
         \\
-        \\pub fn verify_dr24_positive(hdr: &CachePackedHeader, opt_port: u16?) -> usize {
+        \\pub fn verify_dr24_positive(hdr: &CachePackedHeader, opt_port: u16?): usize {
         \\    let plain_hole: str = "{not_a_hole}";
         \\    let plain_braces: str = "{{}}";
         \\    let chosen_port: u16 = if opt_port is .Some(port) and (next_port := port +% 1_u16) > 0_u16 => next_port
@@ -1426,7 +1434,7 @@ test "test_type_system_dr24_repr_e0440_packed_borrow_e0441_w0120_w0333_and_inlin
         \\pub fn empty_link_args() {}
         \\
         \\@inline(bogus)
-        \\pub fn invalid_inline_mode() -> u32 = 1;
+        \\pub fn invalid_inline_mode(): u32 => 1;
         \\
         \\@repr(C, packed: true)
         \\pub struct PackedPacket {
@@ -1435,16 +1443,16 @@ test "test_type_system_dr24_repr_e0440_packed_borrow_e0441_w0120_w0333_and_inlin
         \\}
         \\
         \\@inline
-        \\fn redundant_private_inline(val: u32) -> u32 {
+        \\fn redundant_private_inline(val: u32): u32 {
         \\    let stepped = val + 1;
         \\    return stepped;
         \\}
         \\
         \\@inline
-        \\pub fn redundant_expr_inline(val: u32) -> u32 = val + 1;
+        \\pub fn redundant_expr_inline(val: u32): u32 => val + 1;
         \\
         \\@inline
-        \\pub fn redundant_generic_inline[T: Copy](val: T) -> T {
+        \\pub fn redundant_generic_inline[T: Copy](val: T): T {
         \\    return val;
         \\}
         \\
@@ -1452,7 +1460,7 @@ test "test_type_system_dr24_repr_e0440_packed_borrow_e0441_w0120_w0333_and_inlin
         \\    _ = args;
         \\}
         \\
-        \\pub fn trigger_sema_dr24(pkt: &mut PackedPacket) -> u32 {
+        \\pub fn trigger_sema_dr24(pkt: &mut PackedPacket): u32 {
         \\    let port: u16 = 443;
         \\    accept_fmt("uninterpolated {port}");
         \\    let bad_shared: &u32 = &pkt.payload_word;
@@ -1503,7 +1511,7 @@ test "test_type_system_dr24_fhash_multi_hole_packed_slice_subscript_transparent_
         \\}
         \\
         \\trait Stepper {
-        \\    fn step(&self) -> u32;
+        \\    fn step(&self): u32;
         \\}
         \\
         \\struct PrivCounter {
@@ -1512,7 +1520,7 @@ test "test_type_system_dr24_fhash_multi_hole_packed_slice_subscript_transparent_
         \\
         \\impl Stepper for PrivCounter {
         \\    @inline
-        \\    fn step(&self) -> u32 {
+        \\    fn step(&self): u32 {
         \\        let next_val = self.val + 1;
         \\        return next_val;
         \\    }
@@ -1537,7 +1545,7 @@ test "test_type_system_dr24_fhash_multi_hole_packed_slice_subscript_transparent_
         \\    last: str,
         \\    third: u32,
         \\    user_id: u64,
-        \\) -> str {
+        \\): str {
         \\    let two_holes: str = f"{first} {last}";
         \\    let three_holes: str = f"{first} {last} {third}";
         \\    let cooked_guard: str = f#"{{"k": "{first}"}}\n"#;
@@ -1635,7 +1643,7 @@ test "test_type_system_dr24_fhash_multi_hole_packed_slice_subscript_transparent_
         \\    pub words: [u32; 2],
         \\}
         \\impl SubBox {
-        \\    pub subscript(idx: usize) -> u32 {
+        \\    pub subscript(idx: usize): u32 {
         \\        let {
         \\            yield self.words[idx];
         \\        }
@@ -1675,7 +1683,7 @@ test "test_type_system_dr24_fhash_multi_hole_packed_slice_subscript_transparent_
         \\    _ = args;
         \\}
         \\
-        \\pub fn trigger_errors(pkt: &MisalignedPacket, val: u32) -> u32 {
+        \\pub fn trigger_errors(pkt: &MisalignedPacket, val: u32): u32 {
         \\    let bad_slice: &[u32] = pkt.words[0..2];
         \\    let bad_sub: u32 = pkt.sub_box[0];
         \\    let empty_hole: str = f"{}";

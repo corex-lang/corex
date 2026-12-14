@@ -1,0 +1,778 @@
+/# Constant-Time NIST P-256 (`secp256r1`) Key Exchange and ECDSA (`cx.crypto.p256`)
+/#
+/# Implements constant-time 4-limb Montgomery P-256 scalar multiplication, SEC1 public-key
+/# validation, ECDH shared-secret derivation, and strict ASN.1 DER ECDSA verification (`STD-03` §2.1.3).
+
+use ../crypto.{
+    CryptoError,
+    add_carry_u64,
+    constant_time_eq,
+    mul_add2_u64,
+    sub_borrow_u64,
+};
+use ./sha256;
+
+// ---------------------------------------- TYPES ----------------------------------------
+/| 256-bit unsigned integer stored as 4 little-endian `u64` limbs.
+type U256 = [u64; 4];
+
+/| Jacobian projective point `(X : Y : Z)` on `y^2 = x^3 - 3x + b (mod p_256)` (`Z == 0` at infinity).
+@repr(C) @derive(Copy)
+struct JacPoint256 {
+    /| Montgomery-domain projective `X` coordinate.
+    x: U256,
+    /| Montgomery-domain projective `Y` coordinate.
+    y: U256,
+    /| Montgomery-domain projective `Z` coordinate (`0` at infinity).
+    z: U256,
+}
+
+// --------------------------------------- CONSTS ----------------------------------------
+/| NIST P-256 field prime `p = 2^256 - 2^224 + 2^192 + 2^96 - 1`.
+const P256_MOD: U256 = [
+    0xFFFF_FFFF_FFFF_FFFF_u64,
+    0x0000_0000_FFFF_FFFF_u64,
+    0x0000_0000_0000_0000_u64,
+    0xFFFF_FFFF_0000_0001_u64,
+];
+
+/| NIST P-256 prime group order `n`.
+const P256_ORDER: U256 = [
+    0xF3B9_CAC2_FC63_2551_u64,
+    0xBCE6_FAAD_A717_9E84_u64,
+    0xFFFF_FFFF_FFFF_FFFF_u64,
+    0xFFFF_FFFF_0000_0000_u64,
+];
+
+/| NIST P-256 curve parameter `b` (canonical standard domain).
+const P256_B: U256 = [
+    0x3BCE_3C3E_27D2_604B_u64,
+    0x651D_06B0_CC53_B0F6_u64,
+    0xB3EB_BD55_7698_86BC_u64,
+    0x5AC6_35D8_AA3A_93E7_u64,
+];
+
+/| NIST P-256 base-point affine `G_x` (canonical standard domain).
+const P256_GX: U256 = [
+    0xF4A1_3945_D898_C296_u64,
+    0x7703_7D81_2DEB_33A0_u64,
+    0xF8BC_E6E5_63A4_40F2_u64,
+    0x6B17_D1F2_E12C_4247_u64,
+];
+
+/| NIST P-256 base-point affine `G_y` (canonical standard domain).
+const P256_GY: U256 = [
+    0xCBB6_4068_37BF_51F5_u64,
+    0x2BCE_3357_6B31_5ECE_u64,
+    0x8EE7_EB4A_7C0F_9E16_u64,
+    0x4FE3_42E2_FE1A_7F9B_u64,
+];
+
+/| Zero `U256` constant.
+const U256_ZERO: U256 = [0, 0, 0, 0];
+/| One `U256` constant.
+const U256_ONE: U256 = [1, 0, 0, 0];
+
+// -------------------------------------- INTERNALS --------------------------------------
+/| Computes `-m0^(-1) mod 2^64` for any odd 64-bit word `m0` via 6 Newton-Raphson doublings.
+pub(super) fn inv_neg_u64(m0: u64, /): u64 {
+    var inv: u64 = 1;
+    var step: usize = 0;
+    while step < 6 {
+        inv *%= (2_u64 -% (m0 *% inv));
+        step +%= 1;
+    }
+    0_u64 -% inv
+}
+
+/| Parses a strict minimal ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }` into two fixed big-endian buffers.
+pub(super) fn parse_ecdsa_der_pair(
+    sig_der: &[u8],
+    coord_len: usize,
+    out_r_be: &mut [u8],
+    out_s_be: &mut [u8],
+    /,
+): unit!CryptoError {
+    if sig_der.len() < 8
+        or sig_der.len() > 127
+        or coord_len > 64
+        or out_r_be.len() < coord_len
+        or out_s_be.len() < coord_len {
+        return .Err(.InvalidSignature);
+    }
+    if sig_der[0] != 0x30_u8 {
+        return .Err(.InvalidSignature);
+    }
+    let seq_len = sig_der[1] as usize;
+    if (seq_len & 0x80_usize) != 0_usize or 2 +% seq_len != sig_der.len() {
+        return .Err(.InvalidSignature);
+    }
+
+    var cursor: usize = 2;
+    var part_idx: usize = 0;
+    while part_idx < 2 {
+        let len_idx: usize = cursor +% 1;
+        if cursor >= sig_der.len() or len_idx >= sig_der.len() {
+            return .Err(.InvalidSignature);
+        }
+        if sig_der[cursor] != 0x02_u8 {
+            return .Err(.InvalidSignature);
+        }
+        let int_len = sig_der[len_idx] as usize;
+        cursor +%= 2;
+        if int_len == 0
+            or int_len > coord_len +% 1
+            or cursor >= sig_der.len()
+            or sig_der.len() -% cursor < int_len {
+            return .Err(.InvalidSignature);
+        }
+        let first_b: u8 = sig_der[cursor];
+        if (first_b & 0x80_u8) != 0_u8 {
+            return .Err(.InvalidSignature);
+        }
+        let next_idx: usize = cursor +% 1;
+        if int_len > 1
+            and first_b == 0_u8
+            and next_idx < sig_der.len()
+            and (sig_der[next_idx] & 0x80_u8) == 0_u8 {
+            return .Err(.InvalidSignature);
+        }
+        var trimmed_off: usize = cursor;
+        var trimmed_len: usize = int_len;
+        if trimmed_len > 1 and first_b == 0_u8 {
+            trimmed_off +%= 1;
+            trimmed_len -%= 1;
+        }
+        if trimmed_len > coord_len {
+            return .Err(.InvalidSignature);
+        }
+        let dst_pad: usize = coord_len -% trimmed_len;
+        var i: usize = 0;
+        while i < coord_len {
+            var val_b: u8 = 0;
+            if i >= dst_pad {
+                let src_idx: usize = trimmed_off +% (i -% dst_pad);
+                if src_idx < sig_der.len() {
+                    val_b = sig_der[src_idx];
+                }
+            }
+            if part_idx == 0 {
+                if i < out_r_be.len() {
+                    out_r_be[i] = val_b;
+                }
+            } else if i < out_s_be.len() {
+                out_s_be[i] = val_b;
+            }
+            i +%= 1;
+        }
+        cursor +%= int_len;
+        part_idx +%= 1;
+    }
+
+    if cursor != sig_der.len() {
+        return .Err(.InvalidSignature);
+    }
+    .Ok(())
+}
+
+/| Decodes 32 big-endian bytes into 4 little-endian `u64` limbs.
+fn u256_from_be(raw: &[u8; 32], /): U256 {
+    var out: U256 = [0; 4];
+    var i: usize = 0;
+    while i < 4 {
+        let b0: usize = (3 -% i) *% 8;
+        let b1: usize = b0 +% 1;
+        let b2: usize = b0 +% 2;
+        let b3: usize = b0 +% 3;
+        let b4: usize = b0 +% 4;
+        let b5: usize = b0 +% 5;
+        let b6: usize = b0 +% 6;
+        let b7: usize = b0 +% 7;
+        if b0 < 32
+            and b1 < 32
+            and b2 < 32
+            and b3 < 32
+            and b4 < 32
+            and b5 < 32
+            and b6 < 32
+            and b7 < 32 {
+            out[i] = @from_be_bytes[u64](
+                [raw[b0], raw[b1], raw[b2], raw[b3], raw[b4], raw[b5], raw[b6], raw[b7]],
+            );
+        }
+        i +%= 1;
+    }
+    out
+}
+
+/| Encodes 4 little-endian `u64` limbs into 32 big-endian bytes.
+fn u256_to_be(val: &U256, /): [u8; 32] {
+    var out: [u8; 32] = [0; 32];
+    var i: usize = 0;
+    while i < 4 {
+        let limb_idx: usize = 3 -% i;
+        if limb_idx < 4 {
+            let word_be: [u8; 8] = @to_be_bytes(val[limb_idx]);
+            let base: usize = i *% 8;
+            var b_i: usize = 0;
+            while b_i < 8 {
+                let dst_idx: usize = base +% b_i;
+                if dst_idx < 32 {
+                    out[dst_idx] = word_be[b_i];
+                }
+                b_i +%= 1;
+            }
+        }
+        i +%= 1;
+    }
+    out
+}
+
+/| Branchless constant-time select between two `U256` values (`choice in {0, 1}`).
+fn u256_select(choice: u64, when_zero: &U256, when_one: &U256, /): U256 {
+    let mask: u64 = 0_u64 -% (choice & 1_u64);
+    [
+        when_zero[0] ^ ((when_zero[0] ^ when_one[0]) & mask),
+        when_zero[1] ^ ((when_zero[1] ^ when_one[1]) & mask),
+        when_zero[2] ^ ((when_zero[2] ^ when_one[2]) & mask),
+        when_zero[3] ^ ((when_zero[3] ^ when_one[3]) & mask),
+    ]
+}
+
+/| Returns `1` in constant time iff `val == 0`, else `0`.
+fn u256_is_zero_ct(val: &U256, /): u64 {
+    let folded: u64 = val[0] | val[1] | val[2] | val[3];
+    ((~(folded | (0_u64 -% folded))) >> 63_u64) & 1_u64
+}
+
+/| Returns `1` in constant time iff `lhs == rhs`, else `0`.
+fn u256_eq_ct(lhs: &U256, rhs: &U256, /): u64 {
+    let diff: U256 = [lhs[0] ^ rhs[0], lhs[1] ^ rhs[1], lhs[2] ^ rhs[2], lhs[3] ^ rhs[3]];
+    u256_is_zero_ct(&diff)
+}
+
+/| Returns `1` in constant time iff `lhs < rhs`, else `0`.
+fn u256_lt_ct(lhs: &U256, rhs: &U256, /): u64 {
+    var borrow: u64 = 0;
+    var i: usize = 0;
+    while i < 4 {
+        let (_, next_b) = sub_borrow_u64(lhs[i], rhs[i], borrow);
+        borrow = next_b;
+        i +%= 1;
+    }
+    borrow
+}
+
+/| Constant-time modular addition `(lhs + rhs) mod mod_m`.
+fn u256_add_mod(lhs: &U256, rhs: &U256, mod_m: &U256, /): U256 {
+    var sum: U256 = [0; 4];
+    var carry: u64 = 0;
+    var i: usize = 0;
+    while i < 4 {
+        let (s_limb, next_c) = add_carry_u64(lhs[i], rhs[i], carry);
+        sum[i] = s_limb;
+        carry = next_c;
+        i +%= 1;
+    }
+    var diff: U256 = [0; 4];
+    var borrow: u64 = 0;
+    i = 0;
+    while i < 4 {
+        let (d_limb, next_b) = sub_borrow_u64(sum[i], mod_m[i], borrow);
+        diff[i] = d_limb;
+        borrow = next_b;
+        i +%= 1;
+    }
+    let need_sub: u64 = carry | (1_u64 -% borrow);
+    u256_select(need_sub, &sum, &diff)
+}
+
+/| Constant-time modular subtraction `(lhs - rhs) mod mod_m`.
+fn u256_sub_mod(lhs: &U256, rhs: &U256, mod_m: &U256, /): U256 {
+    var diff: U256 = [0; 4];
+    var borrow: u64 = 0;
+    var i: usize = 0;
+    while i < 4 {
+        let (d_limb, next_b) = sub_borrow_u64(lhs[i], rhs[i], borrow);
+        diff[i] = d_limb;
+        borrow = next_b;
+        i +%= 1;
+    }
+    var corrected: U256 = [0; 4];
+    var carry: u64 = 0;
+    i = 0;
+    while i < 4 {
+        let (c_limb, next_c) = add_carry_u64(diff[i], mod_m[i], carry);
+        corrected[i] = c_limb;
+        carry = next_c;
+        i +%= 1;
+    }
+    u256_select(borrow, &diff, &corrected)
+}
+
+/| Constant-time CIOS word-by-word Montgomery multiplication `lhs * rhs * R^(-1) mod mod_m`.
+fn u256_mont_mul(lhs: &U256, rhs: &U256, mod_m: &U256, neg_inv: u64, /): U256 {
+    var acc: [u64; 6] = [0; 6];
+    var i: usize = 0;
+    while i < 4 {
+        var carry1: u64 = 0;
+        var j: usize = 0;
+        while j < 4 {
+            let (lo1, hi1) = mul_add2_u64(acc[j], lhs[i], rhs[j], carry1);
+            acc[j] = lo1;
+            carry1 = hi1;
+            j +%= 1;
+        }
+        let (top1_lo, top1_hi) = add_carry_u64(acc[4], carry1, 0_u64);
+        acc[4] = top1_lo;
+        acc[5] = top1_hi;
+
+        let quot: u64 = acc[0] *% neg_inv;
+        let (_, init_c2) = mul_add2_u64(acc[0], quot, mod_m[0], 0_u64);
+        var carry2: u64 = init_c2;
+        var k: usize = 1;
+        while k < 4 {
+            let (lo2, hi2) = mul_add2_u64(acc[k], quot, mod_m[k], carry2);
+            let dst_k: usize = k -% 1;
+            if dst_k < 6 {
+                acc[dst_k] = lo2;
+            }
+            carry2 = hi2;
+            k +%= 1;
+        }
+        let (top2_lo, top2_hi) = add_carry_u64(acc[4], carry2, 0_u64);
+        acc[3] = top2_lo;
+        acc[4] = acc[5] +% top2_hi;
+        acc[5] = 0_u64;
+        i +%= 1;
+    }
+
+    let res_lo: U256 = [acc[0], acc[1], acc[2], acc[3]];
+    var diff: U256 = [0; 4];
+    var borrow: u64 = 0;
+    var m_i: usize = 0;
+    while m_i < 4 {
+        let (d_limb, next_b) = sub_borrow_u64(res_lo[m_i], mod_m[m_i], borrow);
+        diff[m_i] = d_limb;
+        borrow = next_b;
+        m_i +%= 1;
+    }
+    let need_sub: u64 = (if acc[4] != 0_u64 => 1_u64 else 0_u64) | (1_u64 -% borrow);
+    u256_select(need_sub, &res_lo, &diff)
+}
+
+/| Computes `R^2 = 2^512 mod mod_m` for converting standard `U256` integers into Montgomery form.
+fn u256_compute_r2(mod_m: &U256, /): U256 {
+    var cur: U256 = U256_ONE;
+    var step: usize = 0;
+    while step < 512 {
+        cur = u256_add_mod(&cur, &cur, mod_m);
+        step +%= 1;
+    }
+    cur
+}
+
+/| Constant-time Fermat inversion `val^(mod_m - 2)` in Montgomery domain.
+fn u256_mont_inv(val_mont: &U256, mod_m: &U256, neg_inv: u64, r2: &U256, /): U256 {
+    let mont_one: U256 = u256_mont_mul(&U256_ONE, r2, mod_m, neg_inv);
+    var exp_m2: U256 = mod_m.*;
+    let (sub0, b0) = sub_borrow_u64(exp_m2[0], 2_u64, 0_u64);
+    exp_m2[0] = sub0;
+    exp_m2[1] -%= b0;
+
+    var acc: U256 = mont_one;
+    var bit_pos: usize = 256;
+    while bit_pos > 0 {
+        bit_pos -%= 1;
+        acc = u256_mont_mul(&acc, &acc, mod_m, neg_inv);
+        let prod: U256 = u256_mont_mul(&acc, val_mont, mod_m, neg_inv);
+        let limb_idx: usize = bit_pos >> 6;
+        let bit_shift = ((bit_pos & 63) as u64) & 63_u64;
+        let bit: u64 = if limb_idx < 4 => (exp_m2[limb_idx] >> bit_shift) & 1_u64 else 0_u64;
+        acc = u256_select(bit, &acc, &prod);
+    }
+    acc
+}
+
+/| Jacobian point at infinity `(1 : 1 : 0)` in Montgomery domain.
+fn jac256_infinity(mont_one: &U256, /): JacPoint256 {
+    JacPoint256 {
+        x: mont_one.*,
+        y: mont_one.*,
+        z: U256_ZERO,
+    }
+}
+
+/| Branchless constant-time Jacobian point selector.
+fn jac256_select(choice: u64, when_zero: &JacPoint256, when_one: &JacPoint256, /): JacPoint256 {
+    JacPoint256 {
+        x: u256_select(choice, &when_zero.x, &when_one.x),
+        y: u256_select(choice, &when_zero.y, &when_one.y),
+        z: u256_select(choice, &when_zero.z, &when_one.z),
+    }
+}
+
+/| Jacobian point doubling (`dbl-2001-b`, `a = -3`) in Montgomery domain over `P256_MOD`.
+fn jac256_double(pt: &JacPoint256, neg_inv: u64, /): JacPoint256 {
+    let delta: U256 = u256_mont_mul(&pt.z, &pt.z, &P256_MOD, neg_inv);
+    let gamma: U256 = u256_mont_mul(&pt.y, &pt.y, &P256_MOD, neg_inv);
+    let beta: U256 = u256_mont_mul(&pt.x, &gamma, &P256_MOD, neg_inv);
+    let x_sub_d: U256 = u256_sub_mod(&pt.x, &delta, &P256_MOD);
+    let x_add_d: U256 = u256_add_mod(&pt.x, &delta, &P256_MOD);
+    let prod_xd: U256 = u256_mont_mul(&x_sub_d, &x_add_d, &P256_MOD, neg_inv);
+    let two_xd: U256 = u256_add_mod(&prod_xd, &prod_xd, &P256_MOD);
+    let alpha: U256 = u256_add_mod(&two_xd, &prod_xd, &P256_MOD);
+
+    let two_beta: U256 = u256_add_mod(&beta, &beta, &P256_MOD);
+    let four_beta: U256 = u256_add_mod(&two_beta, &two_beta, &P256_MOD);
+    let eight_beta: U256 = u256_add_mod(&four_beta, &four_beta, &P256_MOD);
+    let alpha2: U256 = u256_mont_mul(&alpha, &alpha, &P256_MOD, neg_inv);
+    let x3: U256 = u256_sub_mod(&alpha2, &eight_beta, &P256_MOD);
+
+    let y_plus_z: U256 = u256_add_mod(&pt.y, &pt.z, &P256_MOD);
+    let yz_sq: U256 = u256_mont_mul(&y_plus_z, &y_plus_z, &P256_MOD, neg_inv);
+    let z3: U256 = u256_sub_mod(&u256_sub_mod(&yz_sq, &gamma, &P256_MOD), &delta, &P256_MOD);
+
+    let gamma2: U256 = u256_mont_mul(&gamma, &gamma, &P256_MOD, neg_inv);
+    let two_g2: U256 = u256_add_mod(&gamma2, &gamma2, &P256_MOD);
+    let four_g2: U256 = u256_add_mod(&two_g2, &two_g2, &P256_MOD);
+    let eight_g2: U256 = u256_add_mod(&four_g2, &four_g2, &P256_MOD);
+    let y3_lhs: U256 = u256_mont_mul(
+        &alpha,
+        &u256_sub_mod(&four_beta, &x3, &P256_MOD),
+        &P256_MOD,
+        neg_inv,
+    );
+    let y3: U256 = u256_sub_mod(&y3_lhs, &eight_g2, &P256_MOD);
+    JacPoint256 { x: x3, y: y3, z: z3 }
+}
+
+/| Complete constant-time Jacobian point addition handling `O + Q`, `P + O`, `P + P`, and `P + (-P)`.
+fn jac256_add_ct(pt_p: &JacPoint256, pt_q: &JacPoint256, neg_inv: u64, mont_one: &U256, /): JacPoint256 {
+    let dbl_p: JacPoint256 = jac256_double(pt_p, neg_inv);
+    let z1z1: U256 = u256_mont_mul(&pt_p.z, &pt_p.z, &P256_MOD, neg_inv);
+    let z2z2: U256 = u256_mont_mul(&pt_q.z, &pt_q.z, &P256_MOD, neg_inv);
+    let u1: U256 = u256_mont_mul(&pt_p.x, &z2z2, &P256_MOD, neg_inv);
+    let u2: U256 = u256_mont_mul(&pt_q.x, &z1z1, &P256_MOD, neg_inv);
+    let s1: U256 = u256_mont_mul(
+        &pt_p.y,
+        &u256_mont_mul(&pt_q.z, &z2z2, &P256_MOD, neg_inv),
+        &P256_MOD,
+        neg_inv,
+    );
+    let s2: U256 = u256_mont_mul(
+        &pt_q.y,
+        &u256_mont_mul(&pt_p.z, &z1z1, &P256_MOD, neg_inv),
+        &P256_MOD,
+        neg_inv,
+    );
+
+    let val_h: U256 = u256_sub_mod(&u2, &u1, &P256_MOD);
+    let two_h: U256 = u256_add_mod(&val_h, &val_h, &P256_MOD);
+    let val_i: U256 = u256_mont_mul(&two_h, &two_h, &P256_MOD, neg_inv);
+    let val_j: U256 = u256_mont_mul(&val_h, &val_i, &P256_MOD, neg_inv);
+    let s_diff: U256 = u256_sub_mod(&s2, &s1, &P256_MOD);
+    let val_r: U256 = u256_add_mod(&s_diff, &s_diff, &P256_MOD);
+    let val_v: U256 = u256_mont_mul(&u1, &val_i, &P256_MOD, neg_inv);
+
+    let r2_sq: U256 = u256_mont_mul(&val_r, &val_r, &P256_MOD, neg_inv);
+    let two_v: U256 = u256_add_mod(&val_v, &val_v, &P256_MOD);
+    let x3: U256 = u256_sub_mod(&u256_sub_mod(&r2_sq, &val_j, &P256_MOD), &two_v, &P256_MOD);
+
+    let s1_j: U256 = u256_mont_mul(&s1, &val_j, &P256_MOD, neg_inv);
+    let two_s1_j: U256 = u256_add_mod(&s1_j, &s1_j, &P256_MOD);
+    let y3_lhs: U256 = u256_mont_mul(
+        &val_r,
+        &u256_sub_mod(&val_v, &x3, &P256_MOD),
+        &P256_MOD,
+        neg_inv,
+    );
+    let y3: U256 = u256_sub_mod(&y3_lhs, &two_s1_j, &P256_MOD);
+
+    let z_sum: U256 = u256_add_mod(&pt_p.z, &pt_q.z, &P256_MOD);
+    let z_sum_sq: U256 = u256_mont_mul(&z_sum, &z_sum, &P256_MOD, neg_inv);
+    let two_z1z2: U256 = u256_sub_mod(
+        &u256_sub_mod(&z_sum_sq, &z1z1, &P256_MOD),
+        &z2z2,
+        &P256_MOD,
+    );
+    let z3: U256 = u256_mont_mul(&two_z1z2, &val_h, &P256_MOD, neg_inv);
+    let gen_pt = JacPoint256 { x: x3, y: y3, z: z3 };
+
+    let inf_pt: JacPoint256 = jac256_infinity(mont_one);
+    let p_is_inf: u64 = u256_is_zero_ct(&pt_p.z);
+    let q_is_inf: u64 = u256_is_zero_ct(&pt_q.z);
+    let u_eq: u64 = u256_eq_ct(&u1, &u2);
+    let s_eq: u64 = u256_eq_ct(&s1, &s2);
+
+    var out: JacPoint256 = gen_pt;
+    out = jac256_select(u_eq & (1_u64 -% s_eq), &out, &inf_pt);
+    out = jac256_select(u_eq & s_eq, &out, &dbl_p);
+    out = jac256_select(q_is_inf, &out, pt_p);
+    out = jac256_select(p_is_inf, &out, pt_q);
+    out
+}
+
+/| Constant-time 4-bit fixed-window Jacobian scalar multiplication `[scalar] * base_pt`.
+fn jac256_scalar_mul_ct(
+    scalar: &U256,
+    base_pt: &JacPoint256,
+    neg_inv: u64,
+    mont_one: &U256,
+    /,
+): JacPoint256 {
+    let inf_pt: JacPoint256 = jac256_infinity(mont_one);
+    var table: [JacPoint256; 16] = [inf_pt; 16];
+    table[1] = base_pt.*;
+    var t_i: usize = 2;
+    while t_i < 16 {
+        let prev_idx: usize = t_i -% 1;
+        if prev_idx < 16 {
+            let prev_pt: JacPoint256 = table[prev_idx];
+            table[t_i] = jac256_add_ct(&prev_pt, base_pt, neg_inv, mont_one);
+        }
+        t_i +%= 1;
+    }
+
+    var acc: JacPoint256 = inf_pt;
+    var nib_idx: usize = 64;
+    while nib_idx > 0 {
+        nib_idx -%= 1;
+        acc = jac256_double(&acc, neg_inv);
+        acc = jac256_double(&acc, neg_inv);
+        acc = jac256_double(&acc, neg_inv);
+        acc = jac256_double(&acc, neg_inv);
+
+        let limb_idx: usize = nib_idx >> 4;
+        let bit_shift = (((nib_idx & 15) *% 4) as u64) & 63_u64;
+        let nibble: u64 = if limb_idx < 4 => (scalar[limb_idx] >> bit_shift) & 0xF_u64 else 0_u64;
+        var chosen: JacPoint256 = inf_pt;
+        var k: usize = 0;
+        while k < 16 {
+            let eq_bit: u64 = if nibble == (k as u64) => 1_u64 else 0_u64;
+            chosen = jac256_select(eq_bit, &chosen, &table[k]);
+            k +%= 1;
+        }
+        acc = jac256_add_ct(&acc, &chosen, neg_inv, mont_one);
+    }
+    acc
+}
+
+/| Validates a 65-byte uncompressed SEC1 P-256 public key `0x04 || X || Y` and converts to `JacPoint256`.
+fn decode_sec1_p256(
+    pub_sec1: &[u8],
+    neg_inv_p: u64,
+    r2_p: &U256,
+    mont_one_p: &U256,
+    /,
+): JacPoint256!CryptoError {
+    if pub_sec1.len() != 65 or pub_sec1[0] != 0x04_u8 {
+        return .Err(.InvalidPublicKey);
+    }
+    var x_raw: [u8; 32] = [0; 32];
+    var y_raw: [u8; 32] = [0; 32];
+    var i: usize = 0;
+    while i < 32 {
+        let x_src: usize = 1 +% i;
+        let y_src: usize = 33 +% i;
+        if x_src < pub_sec1.len() and y_src < pub_sec1.len() {
+            x_raw[i] = pub_sec1[x_src];
+            y_raw[i] = pub_sec1[y_src];
+        }
+        i +%= 1;
+    }
+    let x_val: U256 = u256_from_be(&x_raw);
+    let y_val: U256 = u256_from_be(&y_raw);
+    if u256_lt_ct(&x_val, &P256_MOD) == 0_u64 or u256_lt_ct(&y_val, &P256_MOD) == 0_u64 {
+        return .Err(.InvalidPublicKey);
+    }
+
+    let x_m: U256 = u256_mont_mul(&x_val, r2_p, &P256_MOD, neg_inv_p);
+    let y_m: U256 = u256_mont_mul(&y_val, r2_p, &P256_MOD, neg_inv_p);
+    let b_m: U256 = u256_mont_mul(&P256_B, r2_p, &P256_MOD, neg_inv_p);
+
+    let y2_m: U256 = u256_mont_mul(&y_m, &y_m, &P256_MOD, neg_inv_p);
+    let x2_m: U256 = u256_mont_mul(&x_m, &x_m, &P256_MOD, neg_inv_p);
+    let x3_m: U256 = u256_mont_mul(&x2_m, &x_m, &P256_MOD, neg_inv_p);
+    let two_x: U256 = u256_add_mod(&x_m, &x_m, &P256_MOD);
+    let three_x: U256 = u256_add_mod(&two_x, &x_m, &P256_MOD);
+    let rhs_m: U256 = u256_add_mod(&u256_sub_mod(&x3_m, &three_x, &P256_MOD), &b_m, &P256_MOD);
+    if u256_eq_ct(&y2_m, &rhs_m) == 0_u64 {
+        return .Err(.InvalidPublicKey);
+    }
+    .Ok(JacPoint256 { x: x_m, y: y_m, z: mont_one_p.* })
+}
+
+// ------------------------------------- PUBLIC API --------------------------------------
+/| Derives the 65-byte uncompressed SEC1 public key `0x04 || X || Y` from 32-byte big-endian `secret`.
+@no_alloc @no_panic @no_block
+pub fn public_from_secret(secret: &[u8; 32], /): [u8; 65]!CryptoError {
+    let scalar_d: U256 = u256_from_be(secret);
+    if u256_is_zero_ct(&scalar_d) == 1_u64 or u256_lt_ct(&scalar_d, &P256_ORDER) == 0_u64 {
+        return .Err(.InvalidKeyLength);
+    }
+
+    let neg_inv_p: u64 = inv_neg_u64(P256_MOD[0]);
+    let r2_p: U256 = u256_compute_r2(&P256_MOD);
+    let mont_one_p: U256 = u256_mont_mul(&U256_ONE, &r2_p, &P256_MOD, neg_inv_p);
+    let base_g = JacPoint256 {
+        x: u256_mont_mul(&P256_GX, &r2_p, &P256_MOD, neg_inv_p),
+        y: u256_mont_mul(&P256_GY, &r2_p, &P256_MOD, neg_inv_p),
+        z: mont_one_p,
+    };
+
+    let pub_jac: JacPoint256 = jac256_scalar_mul_ct(&scalar_d, &base_g, neg_inv_p, &mont_one_p);
+    if u256_is_zero_ct(&pub_jac.z) == 1_u64 {
+        return .Err(.InvalidKeyLength);
+    }
+    let z_inv: U256 = u256_mont_inv(&pub_jac.z, &P256_MOD, neg_inv_p, &r2_p);
+    let z_inv2: U256 = u256_mont_mul(&z_inv, &z_inv, &P256_MOD, neg_inv_p);
+    let z_inv3: U256 = u256_mont_mul(&z_inv2, &z_inv, &P256_MOD, neg_inv_p);
+    let aff_x: U256 = u256_mont_mul(
+        &u256_mont_mul(&pub_jac.x, &z_inv2, &P256_MOD, neg_inv_p),
+        &U256_ONE,
+        &P256_MOD,
+        neg_inv_p,
+    );
+    let aff_y: U256 = u256_mont_mul(
+        &u256_mont_mul(&pub_jac.y, &z_inv3, &P256_MOD, neg_inv_p),
+        &U256_ONE,
+        &P256_MOD,
+        neg_inv_p,
+    );
+
+    let x_be: [u8; 32] = u256_to_be(&aff_x);
+    let y_be: [u8; 32] = u256_to_be(&aff_y);
+    var out: [u8; 65] = [0; 65];
+    out[0] = 0x04_u8;
+    var i: usize = 0;
+    while i < 32 {
+        let x_dst: usize = 1 +% i;
+        let y_dst: usize = 33 +% i;
+        if x_dst < 65 and y_dst < 65 {
+            out[x_dst] = x_be[i];
+            out[y_dst] = y_be[i];
+        }
+        i +%= 1;
+    }
+    .Ok(out)
+}
+
+/| Computes constant-time P-256 ECDH with `peer_sec1_65`, returning big-endian affine `X`.
+@no_alloc @no_panic @no_block
+pub fn diffie_hellman(secret: &[u8; 32], peer_sec1_65: &[u8; 65], /): [u8; 32]!CryptoError {
+    let scalar_d: U256 = u256_from_be(secret);
+    if u256_is_zero_ct(&scalar_d) == 1_u64 or u256_lt_ct(&scalar_d, &P256_ORDER) == 0_u64 {
+        return .Err(.InvalidKeyLength);
+    }
+
+    let neg_inv_p: u64 = inv_neg_u64(P256_MOD[0]);
+    let r2_p: U256 = u256_compute_r2(&P256_MOD);
+    let mont_one_p: U256 = u256_mont_mul(&U256_ONE, &r2_p, &P256_MOD, neg_inv_p);
+    let peer_jac: JacPoint256 = decode_sec1_p256(peer_sec1_65, neg_inv_p, &r2_p, &mont_one_p)?;
+
+    let shared_jac: JacPoint256 = jac256_scalar_mul_ct(
+        &scalar_d,
+        &peer_jac,
+        neg_inv_p,
+        &mont_one_p,
+    );
+    if u256_is_zero_ct(&shared_jac.z) == 1_u64 {
+        return .Err(.InvalidPublicKey);
+    }
+    let z_inv: U256 = u256_mont_inv(&shared_jac.z, &P256_MOD, neg_inv_p, &r2_p);
+    let z_inv2: U256 = u256_mont_mul(&z_inv, &z_inv, &P256_MOD, neg_inv_p);
+    let aff_x: U256 = u256_mont_mul(
+        &u256_mont_mul(&shared_jac.x, &z_inv2, &P256_MOD, neg_inv_p),
+        &U256_ONE,
+        &P256_MOD,
+        neg_inv_p,
+    );
+    .Ok(u256_to_be(&aff_x))
+}
+
+/| Strictly verifies an ASN.1 DER ECDSA-P256 signature over prehashed 32-byte `digest32`.
+@no_alloc @no_panic @no_block
+pub fn verify_prehashed_der(
+    pub_sec1_65: &[u8],
+    digest32: &[u8; 32],
+    sig_der: &[u8],
+    /,
+): unit!CryptoError {
+    let neg_inv_p: u64 = inv_neg_u64(P256_MOD[0]);
+    let r2_p: U256 = u256_compute_r2(&P256_MOD);
+    let mont_one_p: U256 = u256_mont_mul(&U256_ONE, &r2_p, &P256_MOD, neg_inv_p);
+    let pub_q: JacPoint256 = decode_sec1_p256(pub_sec1_65, neg_inv_p, &r2_p, &mont_one_p)?;
+
+    var r_be: [u8; 32] = [0; 32];
+    var s_be: [u8; 32] = [0; 32];
+    parse_ecdsa_der_pair(sig_der, 32_usize, &mut r_be, &mut s_be)?;
+    let sig_r: U256 = u256_from_be(&r_be);
+    let sig_s: U256 = u256_from_be(&s_be);
+    if u256_is_zero_ct(&sig_r) == 1_u64 or u256_lt_ct(&sig_r, &P256_ORDER) == 0_u64 {
+        return .Err(.InvalidSignature);
+    }
+    if u256_is_zero_ct(&sig_s) == 1_u64 or u256_lt_ct(&sig_s, &P256_ORDER) == 0_u64 {
+        return .Err(.InvalidSignature);
+    }
+
+    let neg_inv_n: u64 = inv_neg_u64(P256_ORDER[0]);
+    let r2_n: U256 = u256_compute_r2(&P256_ORDER);
+    var hash_e: U256 = u256_from_be(digest32);
+    if u256_lt_ct(&hash_e, &P256_ORDER) == 0_u64 {
+        hash_e = u256_sub_mod(&hash_e, &P256_ORDER, &P256_ORDER);
+    }
+
+    let s_m: U256 = u256_mont_mul(&sig_s, &r2_n, &P256_ORDER, neg_inv_n);
+    let w_m: U256 = u256_mont_inv(&s_m, &P256_ORDER, neg_inv_n, &r2_n);
+    let e_m: U256 = u256_mont_mul(&hash_e, &r2_n, &P256_ORDER, neg_inv_n);
+    let r_m: U256 = u256_mont_mul(&sig_r, &r2_n, &P256_ORDER, neg_inv_n);
+    let u1: U256 = u256_mont_mul(
+        &u256_mont_mul(&e_m, &w_m, &P256_ORDER, neg_inv_n),
+        &U256_ONE,
+        &P256_ORDER,
+        neg_inv_n,
+    );
+    let u2: U256 = u256_mont_mul(
+        &u256_mont_mul(&r_m, &w_m, &P256_ORDER, neg_inv_n),
+        &U256_ONE,
+        &P256_ORDER,
+        neg_inv_n,
+    );
+
+    let base_g = JacPoint256 {
+        x: u256_mont_mul(&P256_GX, &r2_p, &P256_MOD, neg_inv_p),
+        y: u256_mont_mul(&P256_GY, &r2_p, &P256_MOD, neg_inv_p),
+        z: mont_one_p,
+    };
+    let pt1: JacPoint256 = jac256_scalar_mul_ct(&u1, &base_g, neg_inv_p, &mont_one_p);
+    let pt2: JacPoint256 = jac256_scalar_mul_ct(&u2, &pub_q, neg_inv_p, &mont_one_p);
+    let pt_r: JacPoint256 = jac256_add_ct(&pt1, &pt2, neg_inv_p, &mont_one_p);
+    if u256_is_zero_ct(&pt_r.z) == 1_u64 {
+        return .Err(.InvalidSignature);
+    }
+
+    let z_inv: U256 = u256_mont_inv(&pt_r.z, &P256_MOD, neg_inv_p, &r2_p);
+    let z_inv2: U256 = u256_mont_mul(&z_inv, &z_inv, &P256_MOD, neg_inv_p);
+    var rx: U256 = u256_mont_mul(
+        &u256_mont_mul(&pt_r.x, &z_inv2, &P256_MOD, neg_inv_p),
+        &U256_ONE,
+        &P256_MOD,
+        neg_inv_p,
+    );
+    if u256_lt_ct(&rx, &P256_ORDER) == 0_u64 {
+        rx = u256_sub_mod(&rx, &P256_ORDER, &P256_ORDER);
+    }
+    let rx_be: [u8; 32] = u256_to_be(&rx);
+    if not constant_time_eq(&rx_be, &r_be) {
+        return .Err(.InvalidSignature);
+    }
+    .Ok(())
+}
+
+/| Hashes `msg` with SHA-256 and verifies strict ASN.1 DER ECDSA-P256 `sig_der` under `pub_sec1_65`.
+@no_alloc @no_panic @no_block
+pub fn verify_sha256_der(pub_sec1_65: &[u8], msg: &[u8], sig_der: &[u8], /): unit!CryptoError {
+    let digest: [u8; 32] = sha256.hash(msg);
+    verify_prehashed_der(pub_sec1_65, &digest, sig_der)
+}

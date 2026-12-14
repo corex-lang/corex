@@ -6,7 +6,7 @@
 /# Clock queries and sleeps route through `context.reactor` (`ReactorVTable`) for zero-latency
 /# deterministic `corex test --sim` execution before falling back to native OS and WASI clock syscalls.
 
-use cx.async.{
+use core/async.{
     IoSubmission,
     Reactor,
     ReactorCtx,
@@ -22,13 +22,13 @@ type SubsecNanos = u32 is 0..=999_999_999;
 @repr(C)
 struct TimeReactorSlots {
     /| Optional monotonic nanosecond clock callback (`word 0`: `monotonic_ns`).
-    monotonic_ns: (extern "C" fn(*mut opaque) -> u64)?,
+    monotonic_ns: (extern "C" fn(*mut opaque): u64)?,
     /| Optional signed Unix-epoch nanosecond wall-clock callback (`word 1`: `wall_epoch_ns`).
-    wall_epoch_ns: (extern "C" fn(*mut opaque) -> i64)?,
+    wall_epoch_ns: (extern "C" fn(*mut opaque): i64)?,
     /| Unused PRNG byte-fill slot (`word 2`: `fill_rng`).
     fill_rng: usize,
     /| Optional synchronous/simulated I/O and sleep submission callback (`word 3`: `submit_io`).
-    submit_io: (extern "C" fn(*mut opaque, *IoSubmission) -> i64)?,
+    submit_io: (extern "C" fn(*mut opaque, *IoSubmission): i64)?,
 }
 
 /| Unsigned 64-bit nanosecond time span (`0 ns .. ~584.5 years`, `8 B`).
@@ -118,7 +118,7 @@ const WASI_ERRNO_INTR_CODE: u16 = 27;
 // -------------------------------------- INTERNALS --------------------------------------
 // ------------------------ Time Scaling ------------------------
 /| Scales `ticks` at `freq_hz` to nanoseconds with zero `u64` overflow across `584.5` years.
-fn scale_ticks_to_nanos_hz_inner(ticks: u64, freq_hz: u64, /) -> u64 {
+fn scale_ticks_to_nanos_hz_inner(ticks: u64, freq_hz: u64, /): u64 {
     if freq_hz == 0_u64 {
         return 0_u64;
     }
@@ -139,7 +139,7 @@ fn scale_ticks_to_nanos_hz_inner(ticks: u64, freq_hz: u64, /) -> u64 {
 }
 
 /| Scales Darwin Mach `ticks` by `(numer / denom)` to saturating `u64` nanoseconds.
-fn scale_mach_ticks_to_nanos_inner(ticks: u64, numer: u32, denom: u32, /) -> u64 {
+fn scale_mach_ticks_to_nanos_inner(ticks: u64, numer: u32, denom: u32, /): u64 {
     if denom == 0_u32 {
         return 0_u64;
     }
@@ -151,19 +151,19 @@ fn scale_mach_ticks_to_nanos_inner(ticks: u64, numer: u32, denom: u32, /) -> u64
 }
 
 /| Extracts the active `TimeReactorSlots` pointer from `context.reactor` (`null` when unset).
-fn active_reactor_slots() -> *TimeReactorSlots {
+fn active_reactor_slots(): *TimeReactorSlots {
     let reactor_handle: Reactor = context.reactor;
     reactor_handle.vtable as *TimeReactorSlots
 }
 
 /| Extracts the active mutable state pointer from `context.reactor_ctx` (`null` when unset).
-fn active_reactor_ctx() -> *mut opaque {
+fn active_reactor_ctx(): *mut opaque {
     let reactor_ctx: ReactorCtx = context.reactor_ctx;
     reactor_ctx.state
 }
 
 /| Converts signed Unix-epoch nanoseconds `epoch_ns` into Euclidean `(secs, subsec_nanos)`.
-fn system_time_from_epoch_nanos_i64(epoch_ns: i64, /) -> SystemTime {
+fn system_time_from_epoch_nanos_i64(epoch_ns: i64, /): SystemTime {
     if epoch_ns >= 0 {
         let pos_ns = epoch_ns as u64;
         let whole_secs = (pos_ns / NANOS_PER_SEC) as i64;
@@ -199,7 +199,7 @@ fn system_time_from_epoch_nanos_i64(epoch_ns: i64, /) -> SystemTime {
 }
 
 /| Normalizes POSIX `(tv_sec, tv_nsec)` into Euclidean `SystemTime` (`subsec_nanos in 0..=999_999_999`).
-fn system_time_from_posix_timespec(tv_sec: i64, tv_nsec: i64, /) -> SystemTime {
+fn system_time_from_posix_timespec(tv_sec: i64, tv_nsec: i64, /): SystemTime {
     if tv_nsec >= 0 and tv_nsec <= 999_999_999 {
         let nsec_u32 = tv_nsec as u32;
         if nsec_u32 <= 999_999_999_u32 {
@@ -244,7 +244,7 @@ fn system_time_from_posix_timespec(tv_sec: i64, tv_nsec: i64, /) -> SystemTime {
 }
 
 /| Converts Win32 100-ns `FILETIME` ticks since `1601-01-01T00:00:00Z` into Euclidean `SystemTime`.
-fn system_time_from_win32_filetime(filetime_ticks: u64, /) -> SystemTime {
+fn system_time_from_win32_filetime(filetime_ticks: u64, /): SystemTime {
     if filetime_ticks >= WIN32_TO_UNIX_EPOCH_TICKS_U64 {
         let unix_ticks: u64 = filetime_ticks -% WIN32_TO_UNIX_EPOCH_TICKS_U64;
         let whole_secs = (unix_ticks / FILETIME_TICKS_PER_SEC) as i64;
@@ -288,7 +288,7 @@ fn set_ascii_byte(out_buf: &mut [u8], pos: usize, byte_val: u8, /) {
 }
 
 /| Appends `byte_val` to `out_buf` at `pos` when in bounds, returning the updated cursor.
-fn push_ascii_byte(out_buf: &mut [u8], pos: usize, byte_val: u8, /) -> usize {
+fn push_ascii_byte(out_buf: &mut [u8], pos: usize, byte_val: u8, /): usize {
     if pos < out_buf.len() {
         out_buf[pos] = byte_val;
         return pos +% 1_usize;
@@ -297,7 +297,7 @@ fn push_ascii_byte(out_buf: &mut [u8], pos: usize, byte_val: u8, /) -> usize {
 }
 
 /| Reads the byte at `pos` from `in_buf` when in bounds (`0` otherwise).
-fn read_ascii_byte(in_buf: &[u8], pos: usize, /) -> u8 {
+fn read_ascii_byte(in_buf: &[u8], pos: usize, /): u8 {
     if pos < in_buf.len() {
         return in_buf[pos];
     }
@@ -305,7 +305,7 @@ fn read_ascii_byte(in_buf: &[u8], pos: usize, /) -> u8 {
 }
 
 /| Appends unsigned decimal `val` into `out_buf` starting at `start_pos`, returning the updated cursor.
-fn append_u64_decimal(out_buf: &mut [u8], start_pos: usize, val: u64, /) -> usize {
+fn append_u64_decimal(out_buf: &mut [u8], start_pos: usize, val: u64, /): usize {
     if val == 0_u64 {
         return push_ascii_byte(out_buf, start_pos, b'0');
     }
@@ -334,7 +334,7 @@ fn format_duration_human(
     nanos: u64,
     precision_opt: u16?,
     /,
-) -> usize {
+): usize {
     var whole_val: u64 = nanos;
     var frac_val: u64 = 0;
     var frac_width: usize = 0;
@@ -409,7 +409,7 @@ fn format_duration_human(
 // ----------------- OS Clock & Sleep Backends ------------------
 /| Queries `CLOCK_MONOTONIC` on Linux and converts to saturating `u64` nanoseconds.
 @cfg(target.os == "linux")
-fn host_monotonic_nanos() -> u64 {
+fn host_monotonic_nanos(): u64 {
     var ts = core.sys.linux.PosixTimespec { tv_sec: 0, tv_nsec: 0 };
     let rc: i32 = unsafe {
         core.sys.linux.linux_clock_gettime(core.sys.linux.CLOCK_MONOTONIC, &raw mut ts)
@@ -422,7 +422,7 @@ fn host_monotonic_nanos() -> u64 {
 
 /| Queries `mach_continuous_time()` on macOS and scales via atomic-cached `mach_timebase_info`.
 @cfg(target.os == "macos")
-fn host_monotonic_nanos() -> u64 {
+fn host_monotonic_nanos(): u64 {
     let raw_ticks: u64 = unsafe {
         core.sys.macos.darwin_mach_continuous_time()
     };
@@ -464,7 +464,7 @@ fn host_monotonic_nanos() -> u64 {
 
 /| Queries `QueryPerformanceCounter` on Windows and scales via atomic-cached `QueryPerformanceFrequency`.
 @cfg(target.os == "windows")
-fn host_monotonic_nanos() -> u64 {
+fn host_monotonic_nanos(): u64 {
     var raw_counter: i64 = 0;
     let ok_cnt: i32 = unsafe {
         core.sys.windows.win32_query_performance_counter(&raw mut raw_counter)
@@ -503,7 +503,7 @@ fn host_monotonic_nanos() -> u64 {
 
 /| Queries `WASI_CLOCKID_MONOTONIC` (`precision = 1 ns`) on `wasm32-wasi`.
 @cfg(target.os == "wasi")
-fn host_monotonic_nanos() -> u64 {
+fn host_monotonic_nanos(): u64 {
     var out_ns: u64 = 0;
     let errno_rc: u16 = unsafe {
         core.sys.wasi.wasi_clock_time_get(
@@ -517,11 +517,11 @@ fn host_monotonic_nanos() -> u64 {
 
 /| Returns `0` on freestanding targets lacking an OS monotonic clock.
 @cfg(target.os == "freestanding")
-fn host_monotonic_nanos() -> u64 = 0_u64;
+fn host_monotonic_nanos(): u64 => 0_u64;
 
 /| Queries `CLOCK_REALTIME` on Linux and normalizes to `SystemTime`.
 @cfg(target.os == "linux")
-fn host_system_time_now() -> SystemTime {
+fn host_system_time_now(): SystemTime {
     var ts = core.sys.linux.PosixTimespec { tv_sec: 0, tv_nsec: 0 };
     let rc: i32 = unsafe {
         core.sys.linux.linux_clock_gettime(core.sys.linux.CLOCK_REALTIME, &raw mut ts)
@@ -534,7 +534,7 @@ fn host_system_time_now() -> SystemTime {
 
 /| Queries `CLOCK_REALTIME` on macOS and normalizes to `SystemTime`.
 @cfg(target.os == "macos")
-fn host_system_time_now() -> SystemTime {
+fn host_system_time_now(): SystemTime {
     var ts = core.sys.macos.PosixTimespec { tv_sec: 0, tv_nsec: 0 };
     let rc: i32 = unsafe {
         core.sys.macos.darwin_clock_gettime(core.sys.macos.CLOCK_REALTIME, &raw mut ts)
@@ -547,7 +547,7 @@ fn host_system_time_now() -> SystemTime {
 
 /| Queries `GetSystemTimePreciseAsFileTime` on Windows and converts to Unix-epoch `SystemTime`.
 @cfg(target.os == "windows")
-fn host_system_time_now() -> SystemTime {
+fn host_system_time_now(): SystemTime {
     var ft = core.sys.windows.Win32FileTime { low_date_time: 0, high_date_time: 0 };
     unsafe {
         core.sys.windows.win32_get_system_time_precise_as_file_time(&raw mut ft);
@@ -558,7 +558,7 @@ fn host_system_time_now() -> SystemTime {
 
 /| Queries `WASI_CLOCKID_REALTIME` (`precision = 1_000 ns`) on `wasm32-wasi`.
 @cfg(target.os == "wasi")
-fn host_system_time_now() -> SystemTime {
+fn host_system_time_now(): SystemTime {
     var out_ns: u64 = 0;
     let errno_rc: u16 = unsafe {
         core.sys.wasi.wasi_clock_time_get(
@@ -584,7 +584,7 @@ fn host_system_time_now() -> SystemTime {
 
 /| Returns `SystemTime.UNIX_EPOCH` on freestanding targets lacking an OS wall clock.
 @cfg(target.os == "freestanding")
-fn host_system_time_now() -> SystemTime = SystemTime.UNIX_EPOCH;
+fn host_system_time_now(): SystemTime => SystemTime.UNIX_EPOCH;
 
 /| Sleeps for non-zero `dur` on Linux via `nanosleep`, recomputing monotonic `deadline` remainder on `EINTR`.
 @cfg(target.os == "linux")
@@ -729,89 +729,89 @@ impl Duration {
 
     /| Constructs a `Duration` from exact `nanos` nanoseconds.
     @no_alloc @no_panic
-    pub fn from_nanos(nanos: u64, /) -> Duration = Duration { nanos };
+    pub fn from_nanos(nanos: u64, /): Duration => Duration { nanos };
 
     /| Constructs a `Duration` from `micros` microseconds, saturating at `Duration.MAX`.
     @no_alloc @no_panic
-    pub fn from_micros(micros: u64, /) -> Duration = Duration { nanos: micros *| NANOS_PER_MICRO };
+    pub fn from_micros(micros: u64, /): Duration => Duration { nanos: micros *| NANOS_PER_MICRO };
 
     /| Constructs a `Duration` from `millis` milliseconds, saturating at `Duration.MAX`.
     @no_alloc @no_panic
-    pub fn from_millis(millis: u64, /) -> Duration = Duration { nanos: millis *| NANOS_PER_MILLI };
+    pub fn from_millis(millis: u64, /): Duration => Duration { nanos: millis *| NANOS_PER_MILLI };
 
     /| Constructs a `Duration` from `secs` whole seconds, saturating at `Duration.MAX`.
     @no_alloc @no_panic
-    pub fn from_secs(secs: u64, /) -> Duration = Duration { nanos: secs *| NANOS_PER_SEC };
+    pub fn from_secs(secs: u64, /): Duration => Duration { nanos: secs *| NANOS_PER_SEC };
 
     /| Returns the total number of nanoseconds in `self`.
     @no_alloc @no_panic
-    pub fn as_nanos(self) -> u64 = self.nanos;
+    pub fn as_nanos(self): u64 => self.nanos;
 
     /| Returns the total number of whole microseconds in `self` (`nanos / 1_000`).
     @no_alloc @no_panic
-    pub fn as_micros(self) -> u64 = self.nanos / NANOS_PER_MICRO;
+    pub fn as_micros(self): u64 => self.nanos / NANOS_PER_MICRO;
 
     /| Returns the total number of whole milliseconds in `self` (`nanos / 1_000_000`).
     @no_alloc @no_panic
-    pub fn as_millis(self) -> u64 = self.nanos / NANOS_PER_MILLI;
+    pub fn as_millis(self): u64 => self.nanos / NANOS_PER_MILLI;
 
     /| Returns the total number of whole seconds in `self` (`nanos / 1_000_000_000`).
     @no_alloc @no_panic
-    pub fn as_secs(self) -> u64 = self.nanos / NANOS_PER_SEC;
+    pub fn as_secs(self): u64 => self.nanos / NANOS_PER_SEC;
 
     /| Returns the fractional nanosecond part of `self` in `0..=999_999_999`.
     @no_alloc @no_panic
-    pub fn subsec_nanos(self) -> u32 = (self.nanos % NANOS_PER_SEC) as u32;
+    pub fn subsec_nanos(self): u32 => (self.nanos % NANOS_PER_SEC) as u32;
 
     /| Returns the fractional microsecond part of `self` in `0..=999_999`.
     @no_alloc @no_panic
-    pub fn subsec_micros(self) -> u32 = ((self.nanos % NANOS_PER_SEC) / NANOS_PER_MICRO) as u32;
+    pub fn subsec_micros(self): u32 => ((self.nanos % NANOS_PER_SEC) / NANOS_PER_MICRO) as u32;
 
     /| Returns the fractional millisecond part of `self` in `0..=999`.
     @no_alloc @no_panic
-    pub fn subsec_millis(self) -> u32 = ((self.nanos % NANOS_PER_SEC) / NANOS_PER_MILLI) as u32;
+    pub fn subsec_millis(self): u32 => ((self.nanos % NANOS_PER_SEC) / NANOS_PER_MILLI) as u32;
 
     /| Converts `self` to floating-point seconds (`nanos * 1e-9`).
     @no_alloc @no_panic
-    pub fn as_secs_f64(self) -> f64 = (self.nanos as f64) * NANOS_TO_SECS_F64;
+    pub fn as_secs_f64(self): f64 => (self.nanos as f64) * NANOS_TO_SECS_F64;
 
     /| Returns `true` iff `self` equals `Duration.ZERO`.
     @no_alloc @no_panic
-    pub fn is_zero(self) -> bool = self.nanos == 0_u64;
+    pub fn is_zero(self): bool => self.nanos == 0_u64;
 
     /| Computes `self + rhs`, returning `.None` on `u64` nanosecond overflow.
     @inline @no_alloc @no_panic
-    pub fn checked_add(self, rhs: Duration, /) -> Duration? {
+    pub fn checked_add(self, rhs: Duration, /): Duration? {
         let sum_ns: u64 = self.nanos +% rhs.nanos;
         if sum_ns < self.nanos => .None else .Some(Duration { nanos: sum_ns })
     }
 
     /| Computes `self - rhs`, returning `.None` when `self < rhs`.
     @inline @no_alloc @no_panic
-    pub fn checked_sub(self, rhs: Duration, /) -> Duration? {
+    pub fn checked_sub(self, rhs: Duration, /): Duration? {
         if self.nanos < rhs.nanos => .None else .Some(Duration { nanos: self.nanos -% rhs.nanos })
     }
 
     /| Computes `self + rhs`, saturating at `Duration.MAX` on overflow.
     @no_alloc @no_panic
-    pub fn saturating_add(self, rhs: Duration, /) -> Duration =
+    pub fn saturating_add(self, rhs: Duration, /): Duration =>
         Duration { nanos: self.nanos +| rhs.nanos };
 
     /| Computes `self - rhs`, saturating at `Duration.ZERO` when `self < rhs`.
     @no_alloc @no_panic
-    pub fn saturating_sub(self, rhs: Duration, /) -> Duration =
+    pub fn saturating_sub(self, rhs: Duration, /): Duration =>
         Duration { nanos: self.nanos -| rhs.nanos };
 
     /| Multiplies `self` by scalar `factor`, saturating at `Duration.MAX` on overflow.
     @no_alloc @no_panic
-    pub fn saturating_mul(self, factor: u32, /) -> Duration =
+    pub fn saturating_mul(self, factor: u32, /): Duration =>
         Duration { nanos: self.nanos *| (factor as u64) };
 }
 
 impl Display for Duration {
     /| Formats `self` as a zero-allocation human-readable unit string (`450ns`, `12.345ms`, `1.5s`).
     @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         var raw_buf: [u8; 32] = [0_u8; 32];
         let written: usize = format_duration_human(&mut raw_buf, self.*.nanos, spec.precision());
         if written <= 32_usize {
@@ -824,7 +824,7 @@ impl Display for Duration {
 impl Debug for Duration {
     /| Formats `self` in developer debug output using its human-readable unit representation.
     @no_alloc
-    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         self.fmt(out, spec)
     }
 }
@@ -843,7 +843,7 @@ impl Instant {
         blocking_sync,
     ],)
     @inline @no_alloc @no_panic
-    pub fn now() -> Instant {
+    pub fn now(): Instant {
         // [1] Route through `context.reactor` when a virtual/proactor clock hook is installed:
         let slots_ptr: *TimeReactorSlots = active_reactor_slots();
         if not slots_ptr.is_null() {
@@ -863,21 +863,20 @@ impl Instant {
     }
 
     /| Constructs an `Instant` directly from raw monotonic nanoseconds (`cx` package internal).
-    @expect(unused-pkg-visibility, reason: "used by cx.fs and cx.bench in Phase 11.2a–11.3")
-    pub(pkg) fn from_raw_nanos(mono_ns: u64, /) -> Instant = Instant { mono_ns };
+    pub(pkg) fn from_raw_nanos(mono_ns: u64, /): Instant => Instant { mono_ns };
 
     /| Extracts the raw monotonic nanosecond count (`cx` package internal).
     @expect(unused-pkg-visibility, reason: "used by cx.fs and cx.bench in Phase 11.2a–11.3")
-    pub(pkg) fn as_raw_nanos(self) -> u64 = self.mono_ns;
+    pub(pkg) fn as_raw_nanos(self): u64 => self.mono_ns;
 
     /| Returns the time elapsed from `earlier` to `self`, saturating to `Duration.ZERO` if `self < earlier`.
     @no_alloc @no_panic
-    pub fn duration_since(self, earlier: Instant, /) -> Duration =
+    pub fn duration_since(self, earlier: Instant, /): Duration =>
         Duration { nanos: self.mono_ns -| earlier.mono_ns };
 
     /| Returns the time elapsed from `earlier` to `self`, or `.None` if `self < earlier`.
     @inline @no_alloc @no_panic
-    pub fn checked_duration_since(self, earlier: Instant, /) -> Duration? {
+    pub fn checked_duration_since(self, earlier: Instant, /): Duration? {
         if self.mono_ns < earlier.mono_ns {
             return .None;
         }
@@ -886,18 +885,18 @@ impl Instant {
 
     /| Returns the monotonic `Duration` elapsed since `self` was captured (`Instant.now() - self`).
     @no_alloc @no_panic
-    pub fn elapsed(self) -> Duration = Instant.now().duration_since(self);
+    pub fn elapsed(self): Duration => Instant.now().duration_since(self);
 
     /| Advances `self` by `dur`, returning `.None` on `u64` nanosecond overflow.
     @inline @no_alloc @no_panic
-    pub fn checked_add(self, dur: Duration, /) -> Instant? {
+    pub fn checked_add(self, dur: Duration, /): Instant? {
         let sum_ns: u64 = self.mono_ns +% dur.nanos;
         if sum_ns < self.mono_ns => .None else .Some(Instant { mono_ns: sum_ns })
     }
 
     /| Rewinds `self` by `dur`, returning `.None` on underflow below monotonic origin `0`.
     @inline @no_alloc @no_panic
-    pub fn checked_sub(self, dur: Duration, /) -> Instant? {
+    pub fn checked_sub(self, dur: Duration, /): Instant? {
         if self.mono_ns < dur.nanos {
             return .None;
         }
@@ -906,19 +905,19 @@ impl Instant {
 
     /| Advances `self` by `dur`, saturating at `u64.MAX` nanoseconds.
     @no_alloc @no_panic
-    pub fn saturating_add(self, dur: Duration, /) -> Instant =
+    pub fn saturating_add(self, dur: Duration, /): Instant =>
         Instant { mono_ns: self.mono_ns +| dur.nanos };
 
     /| Rewinds `self` by `dur`, saturating at `0` nanoseconds.
     @no_alloc @no_panic
-    pub fn saturating_sub(self, dur: Duration, /) -> Instant =
+    pub fn saturating_sub(self, dur: Duration, /): Instant =>
         Instant { mono_ns: self.mono_ns -| dur.nanos };
 }
 
 impl Debug for Instant {
     /| Formats `self` as `Instant(<mono_ns>ns)` into `out`.
     @no_alloc
-    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         _ = spec;
         @fmt_write(out, f"Instant({self.*.mono_ns}ns)")
     }
@@ -930,7 +929,7 @@ impl TrivialDrop for Instant {}
 impl Display for TimeError {
     /| Streams a concise human-readable description of `self` into `out`.
     @no_alloc
-    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         let msg: str = match self.* {
             .SystemClockBeforeEarlier => "system clock timestamp precedes earlier reference timestamp",
             .TimestampOverflow => "system clock timestamp arithmetic overflowed representable range",
@@ -951,7 +950,7 @@ impl SystemTime {
 
     /| Constructs a `SystemTime` from signed Unix `secs` and `subsec_nanos` (`None` if `>= 1_000_000_000`).
     @inline @no_alloc @no_panic
-    pub fn from_unix_timestamp(secs: i64, subsec_nanos: u32, /) -> SystemTime? {
+    pub fn from_unix_timestamp(secs: i64, subsec_nanos: u32, /): SystemTime? {
         if subsec_nanos <= 999_999_999_u32 {
             return .Some(
                 SystemTime {
@@ -974,7 +973,7 @@ impl SystemTime {
         blocking_sync,
     ],)
     @inline @no_alloc @no_panic
-    pub fn now() -> SystemTime {
+    pub fn now(): SystemTime {
         // [1] Route through `context.reactor` when a virtual wall-clock hook is installed:
         let slots_ptr: *TimeReactorSlots = active_reactor_slots();
         if not slots_ptr.is_null() {
@@ -995,7 +994,7 @@ impl SystemTime {
 
     /| Computes `self - earlier`, returning `.Err(.SystemClockBeforeEarlier)` on clock regression or `.Err(.TimestampOverflow)`.
     @inline @no_alloc @no_panic
-    pub fn duration_since(self, earlier: SystemTime, /) -> Duration!TimeError {
+    pub fn duration_since(self, earlier: SystemTime, /): Duration!TimeError {
         let self_sub: u32 = self.subsec_nanos;
         let earlier_sub: u32 = earlier.subsec_nanos;
         if self.secs < earlier.secs or (self.secs == earlier.secs and self_sub < earlier_sub) {
@@ -1019,11 +1018,11 @@ impl SystemTime {
 
     /| Computes the wall-clock `Duration` elapsed since `self` (`SystemTime.now().duration_since(self)`).
     @no_alloc @no_panic
-    pub fn elapsed(self) -> Duration!TimeError = SystemTime.now().duration_since(self);
+    pub fn elapsed(self): Duration!TimeError => SystemTime.now().duration_since(self);
 
     /| Advances `self` by `dur`, returning `.None` if `secs` overflows `i64.MAX`.
     @inline @no_alloc @no_panic
-    pub fn checked_add(self, dur: Duration, /) -> SystemTime? {
+    pub fn checked_add(self, dur: Duration, /): SystemTime? {
         let add_secs_u64: u64 = dur.nanos / NANOS_PER_SEC;
         let add_nanos_u32 = (dur.nanos % NANOS_PER_SEC) as u32;
         let raw_subsec: u32 = (self.subsec_nanos as u32) +% add_nanos_u32;
@@ -1051,7 +1050,7 @@ impl SystemTime {
 
     /| Rewinds `self` by `dur`, returning `.None` if `secs` underflows `i64.MIN`.
     @inline @no_alloc @no_panic
-    pub fn checked_sub(self, dur: Duration, /) -> SystemTime? {
+    pub fn checked_sub(self, dur: Duration, /): SystemTime? {
         let sub_secs_u64: u64 = dur.nanos / NANOS_PER_SEC;
         let sub_nanos_u32 = (dur.nanos % NANOS_PER_SEC) as u32;
         let cur_subsec: u32 = self.subsec_nanos;
@@ -1081,14 +1080,14 @@ impl SystemTime {
 
     /| Returns signed nanoseconds relative to `SystemTime.UNIX_EPOCH` (`secs * 10^9 + subsec_nanos`).
     @no_alloc @no_panic
-    pub fn unix_epoch_nanos(self) -> i128 =
+    pub fn unix_epoch_nanos(self): i128 =>
         ((self.secs as i128) *% 1_000_000_000_i128) +% (self.subsec_nanos as i128);
 }
 
 impl Debug for SystemTime {
     /| Formats `self` structurally as `SystemTime { secs: <secs>, subsec_nanos: <ns> }`.
     @no_alloc
-    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /) -> unit!FmtError {
+    pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         _ = spec;
         @fmt_write(
             out,
@@ -1102,12 +1101,12 @@ impl TrivialDrop for SystemTime {}
 // ------------------- Clock Scaling & Sleep --------------------
 /| Scales `ticks` at `freq_hz` to nanoseconds with zero `u64` overflow across `584.5` years (`STD-02` §3.5A).
 @expect(unused-pkg-visibility, reason: "tested across all host OSes and shared with cx.bench in Phase 11.3")
-pub(pkg) fn scale_ticks_to_nanos_hz(ticks: u64, freq_hz: u64, /) -> u64 =
+pub(pkg) fn scale_ticks_to_nanos_hz(ticks: u64, freq_hz: u64, /): u64 =>
     scale_ticks_to_nanos_hz_inner(ticks, freq_hz);
 
 /| Scales Darwin Mach `ticks` by `(numer / denom)` to saturating `u64` nanoseconds (`STD-02` §3.5A).
 @expect(unused-pkg-visibility, reason: "tested across all host OSes and shared with cx.bench in Phase 11.3")
-pub(pkg) fn scale_mach_ticks_to_nanos(ticks: u64, numer: u32, denom: u32, /) -> u64 =
+pub(pkg) fn scale_mach_ticks_to_nanos(ticks: u64, numer: u32, denom: u32, /): u64 =>
     scale_mach_ticks_to_nanos_inner(ticks, numer, denom);
 
 /| Suspends the current thread (or advances `SimReactor` virtual time in `0 ns`) for at least `dur`.
@@ -1162,19 +1161,19 @@ struct MockSimClockState {
 @repr(C)
 struct MockFullReactorVTable {
     /| Slot `0`: `monotonic_ns` callback.
-    monotonic_ns: (extern "C" fn(*mut opaque) -> u64)?,
+    monotonic_ns: (extern "C" fn(*mut opaque): u64)?,
     /| Slot `1`: `wall_epoch_ns` callback.
-    wall_epoch_ns: (extern "C" fn(*mut opaque) -> i64)?,
+    wall_epoch_ns: (extern "C" fn(*mut opaque): i64)?,
     /| Slot `2`: `fill_rng` placeholder (`0`).
     fill_rng: usize,
     /| Slot `3`: `submit_io` callback.
-    submit_io: (extern "C" fn(*mut opaque, *IoSubmission) -> i64)?,
+    submit_io: (extern "C" fn(*mut opaque, *IoSubmission): i64)?,
     /| Slots `4..7`: Unused async proactor callbacks (`[0; 4]`).
     tail_slots: [usize; 4],
 }
 
 /| Mock C-ABI `monotonic_ns` callback reading `MockSimClockState.mono_ns`.
-extern "C" fn mock_mono_ns_cb(ctx_raw: *mut opaque) -> u64 {
+extern "C" fn mock_mono_ns_cb(ctx_raw: *mut opaque): u64 {
     let state_ptr = ctx_raw as *MockSimClockState;
     if state_ptr.is_null() {
         return 0_u64;
@@ -1185,7 +1184,7 @@ extern "C" fn mock_mono_ns_cb(ctx_raw: *mut opaque) -> u64 {
 }
 
 /| Mock C-ABI `wall_epoch_ns` callback reading `MockSimClockState.wall_ns`.
-extern "C" fn mock_wall_ns_cb(ctx_raw: *mut opaque) -> i64 {
+extern "C" fn mock_wall_ns_cb(ctx_raw: *mut opaque): i64 {
     let state_ptr = ctx_raw as *MockSimClockState;
     if state_ptr.is_null() {
         return 0_i64;
@@ -1199,7 +1198,7 @@ extern "C" fn mock_wall_ns_cb(ctx_raw: *mut opaque) -> i64 {
 extern "C" fn mock_submit_io_cb(
     ctx_raw: *mut opaque,
     sub_ptr: *IoSubmission,
-) -> i64 {
+): i64 {
     let state_ptr = ctx_raw as *mut MockSimClockState;
     if state_ptr.is_null() {
         return SIM_UNHANDLED_SENTINEL;
@@ -1217,8 +1216,8 @@ extern "C" fn mock_submit_io_cb(
         sub_ptr.*.offset_or_ns
     };
     unsafe {
-        state_ptr.*.mono_ns = state_ptr.*.mono_ns +| delta_ns;
-        state_ptr.*.wall_ns = state_ptr.*.wall_ns +| (delta_ns as i64);
+        state_ptr.*.mono_ns +|= delta_ns;
+        state_ptr.*.wall_ns +|= delta_ns as i64;
         state_ptr.*.sleep_calls += 1_u32;
     }
     0_i64
