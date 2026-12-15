@@ -5045,6 +5045,29 @@ fn parseLintSettingsSection(
                 continue;
             }
             settings.trivial_copy_max_bytes = @intCast(raw_copy);
+        } else if (std.mem.eql(u8, kv.key, "max-line-length")) {
+            explicit_mask_out.* |= (1 << 6);
+            const raw_max_len = extractTomlSignedOrUnsignedInt(kv.val) orelse {
+                try emitToolConfigDiag(
+                    sink,
+                    .e0020_tool_setting_out_of_range,
+                    kv.val_span,
+                    "`[lint.settings].max-line-length` must be an integer in `80..=240`",
+                    null,
+                );
+                continue;
+            };
+            if (raw_max_len < lint_filter.MAX_LINE_LENGTH_MIN or raw_max_len > lint_filter.MAX_LINE_LENGTH_MAX) {
+                try emitToolConfigDiag(
+                    sink,
+                    .e0020_tool_setting_out_of_range,
+                    kv.val_span,
+                    "`[lint.settings].max-line-length` is out of range (expected `80..=240`)",
+                    null,
+                );
+                continue;
+            }
+            settings.max_line_length = @intCast(raw_max_len);
         } else if (std.mem.eql(u8, kv.key, "require-suppression-reason")) {
             explicit_mask_out.* |= (1 << 3);
             if (kv.val != .bool_val) {
@@ -5584,6 +5607,9 @@ fn resolveEffectivePackageLintConfigImpl(
     }
     if ((member_lint.explicit_settings_mask & (1 << 5)) != 0) {
         eff_settings.allowed_confusables = member_lint.settings.allowed_confusables;
+    }
+    if ((member_lint.explicit_settings_mask & (1 << 6)) != 0) {
+        eff_settings.max_line_length = member_lint.settings.max_line_length;
     }
 
     return .{

@@ -33,7 +33,8 @@ test "test_diagnostic_severity_and_catalog_code_resolution" {
     try std.testing.expectEqualStrings("note", Severity.info.asLabel());
     try std.testing.expectEqualStrings("help", Severity.help.asLabel());
 
-    try std.testing.expectEqual(@as(usize, 213), diag.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 214), diag.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(DiagnosticCode.w0124_line_too_long, DiagnosticCode.fromCodeStr("W0124").?);
     try std.testing.expectEqual(DiagnosticCode.e0023_invalid_or_missing_module_file, DiagnosticCode.fromCodeStr("E0023").?);
     try std.testing.expectEqual(DiagnosticCode.e0244_retired_arrow_return_type, DiagnosticCode.fromCodeStr("E0244").?);
     try std.testing.expectEqual(DiagnosticCode.e0250_retired_mod_declaration, DiagnosticCode.fromCodeStr("E0250").?);

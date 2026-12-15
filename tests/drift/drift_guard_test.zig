@@ -1206,8 +1206,8 @@ test "test_drift_guard_phase7_5_dr21_surface_syntax_and_diagnostics" {
         try std.testing.expectEqual(@as(u8, @intCast(i)), resolved.?.slot_ordinal);
     }
 
-    // [4] Verify all 8 `DR-21` `DiagnosticCode` tags (`213` total catalog entries) and test coverage:
-    try std.testing.expectEqual(@as(usize, 213), diagnostic.DIAGNOSTIC_CATALOG.len);
+    // [4] Verify all 8 `DR-21` `DiagnosticCode` tags (`214` total catalog entries) and test coverage:
+    try std.testing.expectEqual(@as(usize, 214), diagnostic.DIAGNOSTIC_CATALOG.len);
     const dr21_specs = [_]struct {
         /// Canonical Phase 7.5 `DR-21` `DiagnosticCode` tag.
         code: DiagnosticCode,
@@ -1680,7 +1680,7 @@ test "test_drift_guard_phase9_pkg_seams_diagnostics_and_cli" {
 
     // [5] Verify all 7 new Phase 9 `DiagnosticCode` tags (`E0010`–`E0016`) + reused `DR-17` codes (`E0324`–`E0327`,
     //     `E0435`, `W0330`) in `DIAGNOSTIC_CATALOG`, `stage0/src/`, and `tests/unit/`:
-    try std.testing.expectEqual(@as(usize, 213), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 214), diagnostic.DIAGNOSTIC_CATALOG.len);
     try std.testing.expectEqual(
         DiagnosticCode.e0435_invalid_cfg_predicate,
         DiagnosticCode.e0435_unknown_cfg_feature,
@@ -1752,10 +1752,10 @@ test "test_drift_guard_phase9_pkg_seams_diagnostics_and_cli" {
 }
 
 test "test_drift_guard_phase10_tooling_lsp_check_and_upgrade" {
-    // [1] Verify `DIAGNOSTIC_CATALOG` (`213` contiguous entries) and `W0202` / `W0403` coverage:
+    // [1] Verify `DIAGNOSTIC_CATALOG` (`214` contiguous entries) and `W0202` / `W0403` coverage:
     try expectContiguousEnum(DiagnosticCode);
-    try std.testing.expectEqual(@as(usize, 213), diagnostic.DIAGNOSTIC_CATALOG.len);
-    try std.testing.expectEqual(@as(usize, 213), std.enums.values(DiagnosticCode).len);
+    try std.testing.expectEqual(@as(usize, 214), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 214), std.enums.values(DiagnosticCode).len);
 
     const phase10_diag_specs = [_]struct {
         /// Canonical Phase 10 `DiagnosticCode` tag exercised by `check` and `upgrade`.
@@ -1918,9 +1918,9 @@ test "test_drift_guard_phase106_dr23_diagnostics_tokens_and_upgrade_rules" {
     try std.testing.expect(!@hasField(TokenKind, "kw_elsif"));
     try std.testing.expect(!@hasField(TokenKind, "kw_elseif"));
 
-    // [2] Verify all 10 `DR-23` `DiagnosticCode` tags (`213` total catalog entries) and `.err` severity:
+    // [2] Verify all 10 `DR-23` `DiagnosticCode` tags (`214` total catalog entries) and `.err` severity:
     try expectContiguousEnum(DiagnosticCode);
-    try std.testing.expectEqual(@as(usize, 213), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 214), diagnostic.DIAGNOSTIC_CATALOG.len);
     const dr23_diag_specs = [_]struct {
         /// Canonical Phase 10.6 `DR-23` `DiagnosticCode` tag.
         code: DiagnosticCode,
@@ -2052,9 +2052,9 @@ test "test_drift_guard_phase111b_dr24_diagnostics_tokens_and_upgrade_rules" {
     try std.testing.expect(!@hasField(corex.syntax_arenas.TriviaKind, "block_comment"));
     try std.testing.expect(@hasField(AstTag, "fmt_string_lit"));
 
-    // [2] Verify all 8 new `DR-24` `DiagnosticCode` tags (`213` total catalog entries) and `stage0/src` + `tests/unit` coverage:
+    // [2] Verify all 8 new `DR-24` `DiagnosticCode` tags (`214` total catalog entries) and `stage0/src` + `tests/unit` coverage:
     try expectContiguousEnum(DiagnosticCode);
-    try std.testing.expectEqual(@as(usize, 213), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 214), diagnostic.DIAGNOSTIC_CATALOG.len);
     const dr24_diag_specs = [_]struct {
         /// Canonical Phase 11.1b `DR-24` `DiagnosticCode` tag.
         code: DiagnosticCode,
@@ -2141,11 +2141,11 @@ test "test_drift_guard_phase111b_dr24_diagnostics_tokens_and_upgrade_rules" {
 }
 
 test "test_drift_guard_phase111c_dr25_lint_catalog_manifest_firewall_and_grammar" {
-    // [1] Verify 49-rule sparse `DIAGNOSTIC_LINT_CATALOG` bijection, category/applicability counts, and bitmask parity:
+    // [1] Verify 50-rule sparse `DIAGNOSTIC_LINT_CATALOG` bijection, category/applicability counts, and bitmask parity:
     const RuleId = diagnostic.RuleId;
     const rule_values = std.enums.values(RuleId);
-    try std.testing.expectEqual(@as(usize, 49), rule_values.len);
-    try std.testing.expectEqual(@as(usize, 49), diagnostic.DIAGNOSTIC_LINT_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 50), rule_values.len);
+    try std.testing.expectEqual(@as(usize, 50), diagnostic.DIAGNOSTIC_LINT_CATALOG.len);
     try std.testing.expectEqual(@as(usize, 1), @sizeOf(RuleId));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(corex.lint_filter.RuleMask64));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(corex.lint_filter.EffectiveFileRules));
@@ -2197,17 +2197,17 @@ test "test_drift_guard_phase111c_dr25_lint_catalog_manifest_firewall_and_grammar
             .unspecified, .has_placeholders => fix_diag_only += 1,
         }
     }
-    try std.testing.expectEqual(@as(u64, 49), @popCount(diagnostic.ALL_RULES_MASK));
+    try std.testing.expectEqual(@as(u64, 50), @popCount(diagnostic.ALL_RULES_MASK));
     try std.testing.expectEqual(union_rules_mask, diagnostic.ALL_RULES_MASK);
     try std.testing.expectEqual(@as(u64, 0), diagnostic.ALL_RULES_MASK & RuleId.RESERVED_MASK);
     try std.testing.expectEqual(@as(usize, 4), cat_correctness);
     try std.testing.expectEqual(@as(usize, 12), cat_suspicious);
     try std.testing.expectEqual(@as(usize, 14), cat_clarity);
-    try std.testing.expectEqual(@as(usize, 14), cat_style);
+    try std.testing.expectEqual(@as(usize, 15), cat_style);
     try std.testing.expectEqual(@as(usize, 5), cat_perf);
     try std.testing.expectEqual(@as(usize, 31), fix_machine);
     try std.testing.expectEqual(@as(usize, 7), fix_unsafe);
-    try std.testing.expectEqual(@as(usize, 11), fix_diag_only);
+    try std.testing.expectEqual(@as(usize, 12), fix_diag_only);
 
     // [2] Verify `FORBIDDEN_STRAY_TOOL_DOTFILES` (`10` sorted CoreX dotfiles; never `.rustfmt.toml`, Ruling 2.3):
     const stray_list = corex.pkg_manifest.FORBIDDEN_STRAY_TOOL_DOTFILES;
@@ -2443,7 +2443,7 @@ test "test_drift_guard_phase114a_dr26_dr29_dr30_dr31_dr32_surface_and_topology_l
 
     // [2] Verify all 31 new `Phase 11.4a` `DiagnosticCode` entries and references in `stage0/src` & `tests/`:
     try expectContiguousEnum(DiagnosticCode);
-    try std.testing.expectEqual(@as(usize, 213), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 214), diagnostic.DIAGNOSTIC_CATALOG.len);
     const phase114a_diag_specs = [_]struct {
         /// Canonical `Phase 11.4a` `DiagnosticCode` tag.
         code: DiagnosticCode,

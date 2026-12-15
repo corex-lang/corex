@@ -5786,7 +5786,8 @@ fn lintFileIntraPackageBarrelsW0217(
                 }},
             );
         } else {
-            const target_name = checker.sym_table.getSymbol(rec.target_sym).name_text;
+            const target_sym_rec = checker.sym_table.getSymbol(rec.target_sym).*;
+            const target_name = target_sym_rec.name_text;
             var msg_buf: [320]u8 = undefined;
             const msg = std.fmt.bufPrint(
                 &msg_buf,
@@ -5794,15 +5795,121 @@ fn lintFileIntraPackageBarrelsW0217(
                 .{ target_name, defining_spec },
             ) catch "intra-package `use` routes through internal re-export barrel";
 
+            var split_edits: std.ArrayListUnmanaged(TextEdit) = .empty;
+            defer split_edits.deinit(checker.allocator);
+            const is_first_split_for_item = !(try emitted_use_items.getOrPut(
+                checker.allocator,
+                rec.use_item_cst.asInt(),
+            )).found_existing;
+
+            if (is_first_split_for_item and
+                !hdr_view.has_cfg_attr and
+                !hdr_view.symbol_tree_cst.isNone() and
+                !rec.leaf_tree_cst.isNone() and
+                rec.leaf_tree_cst != hdr_view.module_spec_cst and
+                hdr_view.decl_span.end_byte <= checker.source.len and
+                !hasCommentsInByteRange(
+                    checker.source,
+                    checker.token_buffer,
+                    hdr_view.decl_span.start_byte,
+                    hdr_view.decl_span.end_byte,
+                ))
+            {
+                const sym_leaf_count = symbol_resolver.countSyntacticUseTreeLeaves(
+                    checker.cst_arena,
+                    hdr_view.symbol_tree_cst,
+                );
+                var pruned_ok = false;
+                if (sym_leaf_count == 1 and !hdr_view.mod_alias_token.isNone()) {
+                    const alias_end = checker.token_buffer.getTokenSpan(
+                        checker.file_id,
+                        hdr_view.mod_alias_token,
+                    ).end_byte;
+                    if (symbol_resolver.computeCstSubtreeSpan(
+                        checker.file_id,
+                        checker.token_buffer,
+                        checker.cst_arena,
+                        hdr_view.symbol_tree_cst,
+                    )) |tree_sp| {
+                        if (alias_end <= tree_sp.end_byte) {
+                            try split_edits.append(checker.allocator, .{
+                                .file_id = checker.file_id,
+                                .start_byte = alias_end,
+                                .end_byte = tree_sp.end_byte,
+                                .replacement_id = try checker.interner.intern(""),
+                            });
+                            pruned_ok = true;
+                        }
+                    }
+                } else if (sym_leaf_count > 1) {
+                    var dead_set: std.AutoHashMapUnmanaged(u32, void) = .empty;
+                    defer dead_set.deinit(checker.allocator);
+                    try dead_set.put(checker.allocator, rec.leaf_tree_cst.asInt(), {});
+                    pruned_ok = try symbol_resolver.collectPrunedUseTreeEditsRecursive(
+                        checker.allocator,
+                        checker.interner,
+                        checker.file_id,
+                        checker.source,
+                        checker.token_buffer,
+                        checker.cst_arena,
+                        hdr_view.symbol_tree_cst,
+                        &dead_set,
+                        &split_edits,
+                    );
+                }
+
+                if (pruned_ok and split_edits.items.len > 0) {
+                    const alias_sym_rec = if (!rec.alias_sym.isNone())
+                        checker.sym_table.getSymbol(rec.alias_sym).*
+                    else
+                        target_sym_rec;
+                    var line_start: usize = hdr_view.decl_span.start_byte;
+                    while (line_start > 0 and checker.source[line_start - 1] != '\n') : (line_start -= 1) {}
+                    const indent_slice = checker.source[line_start..hdr_view.decl_span.start_byte];
+                    const has_only_ws_indent = blk_ws: {
+                        for (indent_slice) |ch_b| {
+                            if (ch_b != ' ' and ch_b != '\t') break :blk_ws false;
+                        }
+                        break :blk_ws true;
+                    };
+                    if (has_only_ws_indent) {
+                        const new_use_line = if (alias_sym_rec.name != target_sym_rec.name and
+                            alias_sym_rec.name_text.len > 0)
+                            try std.fmt.allocPrint(
+                                checker.allocator,
+                                "{s}use {s}.{{{s} as {s}}};\n",
+                                .{ indent_slice, defining_spec, target_name, alias_sym_rec.name_text },
+                            )
+                        else
+                            try std.fmt.allocPrint(
+                                checker.allocator,
+                                "{s}use {s}.{{{s}}};\n",
+                                .{ indent_slice, defining_spec, target_name },
+                            );
+                        defer checker.allocator.free(new_use_line);
+                        try split_edits.insert(checker.allocator, 0, .{
+                            .file_id = checker.file_id,
+                            .start_byte = @intCast(line_start),
+                            .end_byte = @intCast(line_start),
+                            .replacement_id = try checker.interner.intern(new_use_line),
+                        });
+                    } else {
+                        split_edits.clearRetainingCapacity();
+                    }
+                } else {
+                    split_edits.clearRetainingCapacity();
+                }
+            }
+
             try emitAuditLintWarning(
                 sink_opt,
                 .w0217_intra_package_barrel_import,
-                .maybe_incorrect,
+                if (split_edits.items.len > 0) .machine_applicable else .maybe_incorrect,
                 rec.report_span,
                 msg,
                 "re-exported symbol originates in another module of this package",
                 "import directly from defining module",
-                &.{},
+                split_edits.items,
             );
         }
     }

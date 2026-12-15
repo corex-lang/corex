@@ -7788,3 +7788,77 @@ test "test_lsp_hover_latex_math_fmt_string_escapes_and_unused_binder_spans" {
         diag_frame[unused_off .. diag_frame.len - 1],
     );
 }
+
+test "test_lsp_source_fix_all_save_convergence_and_w0124_line_too_long" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const uri = "file:///C%3A/virt/fix_all_save.cx";
+    const long_comment = "// " ++ &@as([155]u8, @splat('w')) ++ ".\n";
+    const doc_text =
+        long_comment ++
+        "// Spec link: https://corex-lang.org/specs/" ++ &@as([140]u8, @splat('u')) ++ "\n" ++
+        "pub fn greet(name: str, flag: bool): str {\n" ++
+        "    let _banner = f#\"static\"#;\n" ++
+        "    if (flag == true) {\n" ++
+        "        _ = f#\"hi {name}\"#;\n" ++
+        "        return name;\n" ++
+        "    }\n" ++
+        "    return \"idle\";\n" ++
+        "}\n";
+
+    var inbound: std.ArrayListUnmanaged(u8) = .empty;
+    defer inbound.deinit(allocator);
+
+    try appendLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{" ++
+            "\"general\":{\"positionEncodings\":[\"utf-8\"]},\"textDocument\":{\"diagnostic\":{}}}}}",
+    );
+    try appendDidOpenFrame(allocator, &inbound, uri, 1, doc_text);
+
+    // [1] Request `textDocument/diagnostic` to verify `W0124/line-too-long` fires on line 0 (`long_comment`)
+    //     while exempting line 1 (`https://…` URL comment):
+    try appendLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/diagnostic\",\"params\":{" ++
+            "\"textDocument\":{\"uri\":\"" ++ uri ++ "\"}}}",
+    );
+
+    // [2] Request `source.fixAll.corex` (simulating `editor.codeActionsOnSave` on `Ctrl+S`):
+    try appendLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/codeAction\",\"params\":{" ++
+            "\"textDocument\":{\"uri\":\"" ++ uri ++ "\"}," ++
+            "\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":10,\"character\":0}}," ++
+            "\"context\":{\"only\":[\"source.fixAll.corex\"],\"diagnostics\":[]}}}",
+    );
+
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\",\"params\":null}");
+    try appendLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var outcome = try executeLspTranscript(allocator, io, inbound.items, null, .{});
+    defer outcome.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), outcome.exit_code);
+
+    const init_frame = findFrameByIdFragment(outcome.frames, "\"id\":1").?;
+    try std.testing.expect(std.mem.indexOf(u8, init_frame, "\"source.fixAll.corex\"") != null);
+
+    const diag_frame = findFrameByIdFragment(outcome.frames, "\"id\":2").?;
+    try std.testing.expect(std.mem.indexOf(u8, diag_frame, "W0121/needless-raw-string-hashes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag_frame, "W0124/line-too-long") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag_frame, "\"tags\":[1]") == null);
+    try std.testing.expect(std.mem.indexOf(u8, diag_frame, "\"line\":0,\"character\":149") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag_frame, "\"line\":1,\"character\":149") == null);
+
+    // Verify `source.fixAll.corex` converges `f#"static"#` -> `"static"` (2-pass `W0121` + `W0119`),
+    // `if (flag == true)` -> `if flag` (2-pass `W0202` + `W0407`), and `f#"hi {name}"#` -> `f"hi {name}"` (`W0121`):
+    const fix_frame = findFrameByIdFragment(outcome.frames, "\"id\":3").?;
+    try std.testing.expect(std.mem.indexOf(u8, fix_frame, "\"kind\":\"source.fixAll.corex\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fix_frame, "\\\"static\\\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fix_frame, "if flag") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fix_frame, "f\\\"hi {name}\\\"") != null);
+}

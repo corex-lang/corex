@@ -506,82 +506,84 @@ pub const DiagnosticCode = enum(u16) {
     w0122_ungrouped_numeric_literal = 173,
     /// Hexadecimal literal `0x…` contains lowercase `a`–`f` digits (`W0123`).
     w0123_non_upper_hex_literal = 174,
+    /// Physical source line exceeds `[lint.settings].max-line-length` (`149` columns by default, `W0124`).
+    w0124_line_too_long = 175,
     /// Identifier does not follow canonical CoreX casing (`W0201`).
-    w0201_non_canonical_identifier_case = 175,
+    w0201_non_canonical_identifier_case = 176,
     /// Non-idiomatic syntax or redundant expression construct (`W0202`).
-    w0202_non_idiomatic_construct = 176,
+    w0202_non_idiomatic_construct = 177,
     /// Cryptic single-character variable, parameter, or field identifier (`W0203`).
-    w0203_single_char_ident = 177,
+    w0203_single_char_ident = 178,
     /// Binding shadows an outer binding in the same function (`W0204`).
-    w0204_shadowed_binding = 178,
+    w0204_shadowed_binding = 179,
     /// `bool`-returning function or method lacks predicate prefix (`W0205`).
-    w0205_bool_predicate_naming = 179,
+    w0205_bool_predicate_naming = 180,
     /// Zero-parameter accessor uses redundant `get_` prefix (`W0206`).
-    w0206_getter_prefix_noise = 180,
+    w0206_getter_prefix_noise = 181,
     /// `as_*` / `to_*` / `into_*` method violates 3-tier receiver/allocation contract (`W0207`).
-    w0207_conversion_prefix_mismatch = 181,
+    w0207_conversion_prefix_mismatch = 182,
     /// Explicit local type annotation duplicates literal suffix or constructor type (`W0208`).
-    w0208_redundant_literal_type = 182,
+    w0208_redundant_literal_type = 183,
     /// Explicit `return expr;` at tail of function or closure body (`W0209`).
-    w0209_needless_trailing_return = 183,
+    w0209_needless_trailing_return = 184,
     /// Verbose `x = x op y` or 3-statement temporary swap (`W0210`).
-    w0210_manual_assign_or_swap = 184,
+    w0210_manual_assign_or_swap = 185,
     /// `unit`-returning function, method, or typed closure uses `=> expr;` instead of `{ expr; }` (`W0211`).
-    w0211_unit_expression_body = 185,
+    w0211_unit_expression_body = 186,
     /// Intra-package `use` uses `pkg/` for same-folder sibling or `../` across subsystem boundaries (`W0216`).
-    w0216_noncanonical_import_locality = 186,
+    w0216_noncanonical_import_locality = 187,
     /// Intra-package `use` imports via an internal barrel facade instead of the defining `.cx` module (`W0217`).
-    w0217_intra_package_barrel_import = 187,
+    w0217_intra_package_barrel_import = 188,
     /// Exclusive `..` range pattern over `char` or `u8` byte literals (`'a'..'z'`, `b'0'..b'9'`) (`W0220`).
-    w0220_exclusive_char_range_pattern = 188,
+    w0220_exclusive_char_range_pattern = 189,
     /// Multiline `|` pattern alternatives followed by `where` guard without outer `(A | B)` parentheses (`W0221`).
-    w0221_multiline_or_pattern_guard = 189,
+    w0221_multiline_or_pattern_guard = 190,
     /// Unused region capability or linear binding (`W0308`).
-    w0308_unused_region_allocation = 190,
+    w0308_unused_region_allocation = 191,
     /// Slice or array bounds not statically proven under `--sast-strict` (`W0314`).
-    w0314_unproven_bounds_access = 191,
+    w0314_unproven_bounds_access = 192,
     /// Panic inside vacated non-`Copy` projection inserts abort guard (`W0329`).
-    w0329_vacated_projection_panic_abort = 192,
+    w0329_vacated_projection_panic_abort = 193,
     /// Unreachable high-risk capability exported by dependency (`W0330`).
-    w0330_ambient_dead_capability_in_dep = 193,
+    w0330_ambient_dead_capability_in_dep = 194,
     /// Non-seeded entropy, wall clock, or pointer-address hash in `corex test --sim` (`W0332`).
-    w0332_nondeterministic_sim_source = 194,
+    w0332_nondeterministic_sim_source = 195,
     /// Redundant `@inline`, `@no_alloc`, `@no_panic`, or `@no_block` on private/generic/`=> expr;` fn (`W0333`).
-    w0333_redundant_private_contract = 195,
+    w0333_redundant_private_contract = 196,
     /// `.clone()` on non-`Copy` binding at provable last use (`W0334`).
-    w0334_redundant_move_clone = 196,
+    w0334_redundant_move_clone = 197,
     /// Repeated string concatenation or growth inside loop without `StringBuilder` (`W0335`).
-    w0335_string_concat_in_loop = 197,
+    w0335_string_concat_in_loop = 198,
     /// Unreachable pattern arm in `match` expression (`W0401`).
-    w0401_unreachable_pattern_arm = 198,
+    w0401_unreachable_pattern_arm = 199,
     /// Unused local variable binding or function parameter (`W0402`).
-    w0402_unused_binding = 199,
+    w0402_unused_binding = 200,
     /// Reference to symbol marked `@deprecated` (`W0403`).
-    w0403_deprecated_symbol = 200,
+    w0403_deprecated_symbol = 201,
     /// Unused `use` import item or alias (`W0404`).
-    w0404_unused_import = 201,
+    w0404_unused_import = 202,
     /// `var` binding or `&mut` parameter never mutated (`W0405`).
-    w0405_unused_mut_binding = 202,
+    w0405_unused_mut_binding = 203,
     /// `pub(pkg)` or `pub(super)` symbol never referenced outside its module (`W0406`).
-    w0406_unused_pkg_visibility = 203,
+    w0406_unused_pkg_visibility = 204,
     /// Redundant boolean literal comparison or `if cond => true else false` branch (`W0407`).
-    w0407_needless_bool_branch = 204,
+    w0407_needless_bool_branch = 205,
     /// Nested `if a { if b { … } }` without `else` branch (`W0408`).
-    w0408_collapsible_if = 205,
+    w0408_collapsible_if = 206,
     /// `match` with single substantive arm and `_ => {}` wildcard (`W0409`).
-    w0409_simplifiable_match = 206,
+    w0409_simplifiable_match = 207,
     /// Verbose `match` reimplementing `orelse` or postfix `?` (`W0410`).
-    w0410_manual_orelse_or_try = 207,
+    w0410_manual_orelse_or_try = 208,
     /// Single-use local temporary immediately consumed on the next line (`W0411`).
-    w0411_single_use_temp = 208,
+    w0411_single_use_temp = 209,
     /// Redundant `.clone()` on a `Copy` receiver (`W0412`).
-    w0412_clone_on_copy = 209,
+    w0412_clone_on_copy = 210,
     /// Immutable `&T` parameter where `T: Copy` and `sizeof(T) <= 16` (`W0413`).
-    w0413_trivially_copy_pass_by_ref = 210,
+    w0413_trivially_copy_pass_by_ref = 211,
     /// Identical LHS and RHS operands in comparison, logical, or bitwise operator (`W0414`).
-    w0414_identical_operands = 211,
+    w0414_identical_operands = 212,
     /// Function exceeds MIR inlining cost threshold (`W0501`).
-    w0501_inlining_budget_exceeded = 212,
+    w0501_inlining_budget_exceeded = 213,
 
     /// Ergonomic alias for undeclared `@cfg(cfg.feature.<name>)` predicates (`E0435`).
     pub const e0435_unknown_cfg_feature: DiagnosticCode = .e0435_invalid_cfg_predicate;
@@ -723,12 +725,14 @@ pub const RuleId = enum(u8) {
     exclusive_char_range_pattern = 61,
     /// Multiline `|` pattern alternatives before `where` guard lack outer `(A | B)` parentheses (`W0221`).
     multiline_or_pattern_guard = 62,
+    /// Physical source line exceeds `[lint.settings].max-line-length` (`149` columns by default, `W0124`).
+    line_too_long = 63,
 
-    /// Total count of active CoreX v1.0 built-in lint rules (`49`).
-    pub const COUNT: usize = 49;
+    /// Total count of active CoreX v1.0 built-in lint rules (`50`).
+    pub const COUNT: usize = 50;
 
-    /// Alias for `COUNT` emphasizing active sparse bit count in `RuleMask64` (`49`).
-    pub const ACTIVE_COUNT: usize = 49;
+    /// Alias for `COUNT` emphasizing active sparse bit count in `RuleMask64` (`50`).
+    pub const ACTIVE_COUNT: usize = 50;
 
     /// Bitmask of `RuleMask64` coordinates reserved for upcoming `Phase 11.4b`–`11.4c` waves (`45..56`, `59..60`).
     pub const RESERVED_MASK: RuleMask64 = ((@as(u64, 1) << 57) - (@as(u64, 1) << 45)) | (@as(u64, 0b11) << 59);
@@ -2147,6 +2151,14 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .explanation = "Hexadecimal literals must use a lowercase `0x` prefix and uppercase `A`–`F` digits (keeping type suffixes lowercase).",
     },
     .{
+        .code = .w0124_line_too_long,
+        .code_str = "W0124",
+        .default_severity = .warning,
+        .title = "source line exceeds maximum column width",
+        .explanation = "Physical source lines (including comments, docstrings, and string literals) " ++
+            "must stay within `[lint.settings].max-line-length` (`149` columns by default).",
+    },
+    .{
         .code = .w0201_non_canonical_identifier_case,
         .code_str = "W0201",
         .default_severity = .warning,
@@ -2421,7 +2433,7 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
     },
 };
 
-/// Canonical 49-rule active CoreX v1.0 Built-In Lint Catalog (`DR-25` §2.2 & `Phase 11.4a`).
+/// Canonical 50-rule active CoreX v1.0 Built-In Lint Catalog (`DR-25` §2.2 & `Phase 11.4a`).
 pub const DIAGNOSTIC_LINT_CATALOG = [RuleId.COUNT]LintRuleMeta{
     .{
         .rule_id = .unused_suppression,
@@ -2457,7 +2469,7 @@ pub const DIAGNOSTIC_LINT_CATALOG = [RuleId.COUNT]LintRuleMeta{
         .category = .style,
         .stage = .token_buffer,
         .default_applicability = .machine_applicable,
-        .is_unnecessary_tag = true,
+        .is_unnecessary_tag = false,
     },
     .{
         .rule_id = .unicode_trojan_control,
@@ -2511,7 +2523,7 @@ pub const DIAGNOSTIC_LINT_CATALOG = [RuleId.COUNT]LintRuleMeta{
         .category = .style,
         .stage = .token_buffer,
         .default_applicability = .machine_applicable,
-        .is_unnecessary_tag = true,
+        .is_unnecessary_tag = false,
     },
     .{
         .rule_id = .ungrouped_numeric_literal,
@@ -2610,7 +2622,7 @@ pub const DIAGNOSTIC_LINT_CATALOG = [RuleId.COUNT]LintRuleMeta{
         .category = .style,
         .stage = .typecheck,
         .default_applicability = .machine_applicable,
-        .is_unnecessary_tag = true,
+        .is_unnecessary_tag = false,
     },
     .{
         .rule_id = .manual_assign_or_swap,
@@ -2673,7 +2685,7 @@ pub const DIAGNOSTIC_LINT_CATALOG = [RuleId.COUNT]LintRuleMeta{
         .category = .perf,
         .stage = .mir_sast,
         .default_applicability = .machine_applicable,
-        .is_unnecessary_tag = true,
+        .is_unnecessary_tag = false,
     },
     .{
         .rule_id = .string_concat_in_loop,
@@ -2727,7 +2739,7 @@ pub const DIAGNOSTIC_LINT_CATALOG = [RuleId.COUNT]LintRuleMeta{
         .category = .clarity,
         .stage = .typecheck,
         .default_applicability = .machine_applicable,
-        .is_unnecessary_tag = true,
+        .is_unnecessary_tag = false,
     },
     .{
         .rule_id = .unused_pkg_visibility,
@@ -2736,7 +2748,7 @@ pub const DIAGNOSTIC_LINT_CATALOG = [RuleId.COUNT]LintRuleMeta{
         .category = .clarity,
         .stage = .resolve,
         .default_applicability = .machine_applicable,
-        .is_unnecessary_tag = true,
+        .is_unnecessary_tag = false,
     },
     .{
         .rule_id = .needless_bool_branch,
@@ -2864,9 +2876,18 @@ pub const DIAGNOSTIC_LINT_CATALOG = [RuleId.COUNT]LintRuleMeta{
         .default_applicability = .machine_applicable,
         .is_unnecessary_tag = false,
     },
+    .{
+        .rule_id = .line_too_long,
+        .diag_code = .w0124_line_too_long,
+        .slug = "line-too-long",
+        .category = .style,
+        .stage = .token_buffer,
+        .default_applicability = .unspecified,
+        .is_unnecessary_tag = false,
+    },
 };
 
-/// Mask with all 49 active v1.0 built-in lint rule bits enabled (`0x6600_1FFF_FFFF_FFFF`).
+/// Mask with all 50 active v1.0 built-in lint rule bits enabled (`0xE600_1FFF_FFFF_FFFF`).
 pub const ALL_RULES_MASK: RuleMask64 = blk: {
     var mask: RuleMask64 = 0;
     for (DIAGNOSTIC_LINT_CATALOG) |meta| {
@@ -2962,15 +2983,15 @@ pub const DIAGNOSTIC_CODE_STR_MAP = blk: {
 
 comptime {
     @setEvalBranchQuota(80_000);
-    std.debug.assert(DIAGNOSTIC_CATALOG.len == 213);
+    std.debug.assert(DIAGNOSTIC_CATALOG.len == 214);
     std.debug.assert(DIAGNOSTIC_CODE_STR_MAP.keys().len == DIAGNOSTIC_CATALOG.len);
     std.debug.assert(@typeInfo(DiagnosticCode).@"enum".field_names.len == DIAGNOSTIC_CATALOG.len);
     std.debug.assert(@sizeOf(RuleId) == 1);
     std.debug.assert(@sizeOf(RuleMask64) == 8);
-    std.debug.assert(RuleId.COUNT == 49);
-    std.debug.assert(RuleId.ACTIVE_COUNT == 49);
-    std.debug.assert(DIAGNOSTIC_LINT_CATALOG.len == 49);
-    std.debug.assert(ALL_RULES_MASK == 0x6600_1FFF_FFFF_FFFF);
+    std.debug.assert(RuleId.COUNT == 50);
+    std.debug.assert(RuleId.ACTIVE_COUNT == 50);
+    std.debug.assert(DIAGNOSTIC_LINT_CATALOG.len == 50);
+    std.debug.assert(ALL_RULES_MASK == 0xE600_1FFF_FFFF_FFFF);
     std.debug.assert(@popCount(ALL_RULES_MASK) == RuleId.ACTIVE_COUNT);
     std.debug.assert((ALL_RULES_MASK & RuleId.RESERVED_MASK) == 0);
     for (DIAGNOSTIC_CATALOG, 0..) |entry, i| {
@@ -3009,11 +3030,11 @@ comptime {
     }
     std.debug.assert(auto_count == 31);
     std.debug.assert(unsafe_count == 7);
-    std.debug.assert(diag_only_count == 11);
+    std.debug.assert(diag_only_count == 12);
     std.debug.assert(cat_counts[@backingInt(LintCategory.correctness)] == 4);
     std.debug.assert(cat_counts[@backingInt(LintCategory.suspicious)] == 12);
     std.debug.assert(cat_counts[@backingInt(LintCategory.clarity)] == 14);
-    std.debug.assert(cat_counts[@backingInt(LintCategory.style)] == 14);
+    std.debug.assert(cat_counts[@backingInt(LintCategory.style)] == 15);
     std.debug.assert(cat_counts[@backingInt(LintCategory.perf)] == 5);
     std.debug.assert(DiagnosticCode.w0001_deprecated_cli_option.asLintRuleId() == null);
     std.debug.assert(DiagnosticCode.w0314_unproven_bounds_access.asLintRuleId() == null);
@@ -3542,9 +3563,11 @@ test "test_diagnostic_sink_error_cap_and_patcher" {
     try std.testing.expectEqual(@as(u32, 1), outcome.applied_count);
     try std.testing.expectEqualStrings("call(&socket);", outcome.patched_source);
 
-    try std.testing.expectEqual(@as(usize, 213), DIAGNOSTIC_CATALOG.len);
-    try std.testing.expectEqual(@as(usize, 49), DIAGNOSTIC_LINT_CATALOG.len);
-    try std.testing.expectEqual(@as(RuleMask64, 0x6600_1FFF_FFFF_FFFF), ALL_RULES_MASK);
+    try std.testing.expectEqual(@as(usize, 214), DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 50), DIAGNOSTIC_LINT_CATALOG.len);
+    try std.testing.expectEqual(@as(RuleMask64, 0xE600_1FFF_FFFF_FFFF), ALL_RULES_MASK);
+    try std.testing.expectEqual(RuleId.line_too_long, lookupLintRuleBySelector("line-too-long").rule);
+    try std.testing.expectEqual(RuleId.line_too_long, lookupLintRuleBySelector("W0124").rule);
     try std.testing.expectEqual(RuleId.single_char_ident, lookupLintRuleBySelector("single-char-ident").rule);
     try std.testing.expectEqual(RuleId.single_char_ident, lookupLintRuleBySelector("W0203").rule);
     try std.testing.expectEqual(RuleId.unit_expression_body, lookupLintRuleBySelector("unit-expression-body").rule);

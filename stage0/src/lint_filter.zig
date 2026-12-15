@@ -384,6 +384,8 @@ pub const LintSettings = struct {
     trivial_copy_max_bytes: ?u8 = null,
     /// When `true` (default), `@allow` and `allow(…)` without a rationale emit `W0003`.
     require_suppression_reason: bool = true,
+    /// Maximum physical source line width in Unicode columns triggering `W0124` (`80..=240`, default `149`).
+    max_line_length: u16 = DEFAULT_MAX_LINE_LENGTH,
     /// Sorted/deduplicated extra domain identifiers (`<= 64`) exempt from `W0203` (`single-char-ident`).
     allowed_ident_names: []const StringId = &.{},
     /// Sorted/deduplicated non-ASCII Unicode scalars (`>= 0x80`, `<= 64`) exempt from `W0104`.
@@ -427,11 +429,13 @@ pub const LintSettings = struct {
     ) SemanticSettingsDigest {
         var hasher_lo = std.hash.Wyhash.init(0x517C_C1B7_2722_0A95);
         var hasher_hi = std.hash.Wyhash.init(0x9E37_79B9_7F4A_7C15);
-        const header = [4]u8{
+        const header = [6]u8{
             self.min_grouped_int_digits,
             self.min_grouped_hex_digits,
             self.trivial_copy_max_bytes orelse 0,
             @intFromBool(self.require_suppression_reason),
+            @truncate(self.max_line_length),
+            @truncate(self.max_line_length >> 8),
         };
         hasher_lo.update(&header);
         hasher_hi.update(&header);
@@ -525,6 +529,15 @@ pub const TRIVIAL_COPY_MAX_BYTES_MIN: u8 = 4;
 
 /// Inclusive upper bound for `[lint.settings].trivial-copy-max-bytes` (`E0020`).
 pub const TRIVIAL_COPY_MAX_BYTES_MAX: u8 = 16;
+
+/// Default maximum line width in Unicode scalar columns (`< 150` columns, `W0124`).
+pub const DEFAULT_MAX_LINE_LENGTH: u16 = 149;
+
+/// Inclusive lower bound for `[lint.settings].max-line-length` (`E0020`).
+pub const MAX_LINE_LENGTH_MIN: u16 = 80;
+
+/// Inclusive upper bound for `[lint.settings].max-line-length` (`E0020`).
+pub const MAX_LINE_LENGTH_MAX: u16 = 240;
 
 /// Maximum entry count in `[lint.settings].allowed-ident-names` (`E0020`).
 pub const MAX_ALLOWED_IDENT_NAMES: usize = 64;
@@ -858,6 +871,45 @@ fn extractStringLiteralInteriorBounds(source: []const u8, start_byte: u32, end_b
         .start = @intCast(start_u + open_idx + 1),
         .end = @intCast(start_u + close_idx),
     };
+}
+
+/// Strips any trailing `// corex check:` or `// corex fmt:` directive suffix from `raw_line`.
+fn stripTrailingToolDirectiveForLineLength(raw_line: []const u8) []const u8 {
+    for ([_][]const u8{ CHECK_DIRECTIVE_PREFIX, "// corex fmt:" }) |dir_prefix| {
+        if (std.mem.indexOf(u8, raw_line, dir_prefix)) |dir_idx| {
+            return std.mem.trimEnd(u8, raw_line[0..dir_idx], " \t");
+        }
+    }
+    return raw_line;
+}
+
+/// Counts UTF-8 scalar codepoints in `text` (`1` per non-continuation byte).
+fn countUtf8Scalars(text: []const u8) usize {
+    var count: usize = 0;
+    for (text) |byte_val| {
+        if ((byte_val & 0xC0) != 0x80) count += 1;
+    }
+    return count;
+}
+
+/// Exempts `//`, `/|`, or `/#` comment lines whose overflow is solely an unbreakable trailing `http(s)://` URL.
+fn isExemptLongUrlCommentLine(measured_line: []const u8, max_cols: usize) bool {
+    const trimmed_left = std.mem.trimStart(u8, measured_line, " \t");
+    if (!std.mem.startsWith(u8, trimmed_left, "//") and
+        !std.mem.startsWith(u8, trimmed_left, "/|") and
+        !std.mem.startsWith(u8, trimmed_left, "/#"))
+    {
+        return false;
+    }
+    const trimmed_right = std.mem.trimEnd(u8, measured_line, " \t");
+    const last_ws = std.mem.lastIndexOfAny(u8, trimmed_right, " \t") orelse return false;
+    const tail_token = trimmed_right[last_ws + 1 ..];
+    if (std.mem.indexOf(u8, tail_token, "https://") == null and
+        std.mem.indexOf(u8, tail_token, "http://") == null)
+    {
+        return false;
+    }
+    return countUtf8Scalars(trimmed_right[0 .. last_ws + 1]) <= max_cols;
 }
 
 comptime {
@@ -3022,7 +3074,101 @@ pub fn materializeLexCstLintCandidate(
                 .notes = notes,
             });
         },
+        .line_too_long => {
+            const max_cols: u16 = if (cand.aux_u16 > 0) cand.aux_u16 else DEFAULT_MAX_LINE_LENGTH;
+            const actual_cols: u64 = cand.aux_payload;
+            const msg = try std.fmt.allocPrint(
+                arena_alloc,
+                "line length of {d} columns exceeds maximum of {d} columns (`line-too-long`)",
+                .{ actual_cols, max_cols },
+            );
+            const label_txt = try std.fmt.allocPrint(
+                arena_alloc,
+                "exceeds {d}-column limit",
+                .{max_cols},
+            );
+            const labels = try arena_alloc.alloc(LabeledSpan, 1);
+            labels[0] = .{
+                .span = cand_span,
+                .label = label_txt,
+                .style = .primary,
+            };
+            try sink.emit(.{
+                .code = .w0124_line_too_long,
+                .severity = .warning,
+                .primary_span = cand_span,
+                .message = msg,
+                .labels = labels,
+            });
+        },
         else => {},
+    }
+}
+
+/// Scans physical lines of `source` in SIMD `\n` jumps and emits unsuppressed `W0124` (`line-too-long`) warnings.
+pub fn emitLineTooLongDiagnostics(
+    source: []const u8,
+    file_id: FileId,
+    max_line_length: u16,
+    sup_table: *const SuppressionTable,
+    tracker: *FulfillmentTracker,
+    eff_rules: EffectiveFileRules,
+    sink: *DiagnosticSink,
+) !void {
+    if (!eff_rules.isEnabled(.line_too_long) or sup_table.is_generated_file) return;
+    const max_cols_u16: u16 = @max(@min(max_line_length, MAX_LINE_LENGTH_MAX), MAX_LINE_LENGTH_MIN);
+    const max_cols: usize = max_cols_u16;
+
+    var line_start: usize = 0;
+    while (line_start < source.len) {
+        const nl_opt = std.mem.indexOfScalarPos(u8, source, line_start, '\n');
+        const raw_end = nl_opt orelse source.len;
+        const next_line_start = if (nl_opt) |nl_idx| nl_idx + 1 else source.len;
+
+        // Fast path: UTF-8 byte length is always `>=` Unicode scalar count.
+        if (raw_end - line_start <= max_cols) {
+            line_start = next_line_start;
+            continue;
+        }
+
+        var line_end = raw_end;
+        if (line_end > line_start and source[line_end - 1] == '\r') line_end -= 1;
+        if (line_end - line_start <= max_cols) {
+            line_start = next_line_start;
+            continue;
+        }
+
+        const measured = stripTrailingToolDirectiveForLineLength(source[line_start..line_end]);
+        if (measured.len <= max_cols or std.mem.trim(u8, measured, " \t").len == 0) {
+            line_start = next_line_start;
+            continue;
+        }
+        if (isExemptLongUrlCommentLine(measured, max_cols)) {
+            line_start = next_line_start;
+            continue;
+        }
+
+        var col_count: usize = 0;
+        var overflow_rel_byte: usize = measured.len;
+        for (measured, 0..) |byte_val, rel_idx| {
+            if ((byte_val & 0xC0) != 0x80) {
+                if (col_count == max_cols) overflow_rel_byte = rel_idx;
+                col_count += 1;
+            }
+        }
+        if (col_count > max_cols) {
+            const cand = RawLintCandidate{
+                .rule_id = .line_too_long,
+                .start_byte = @intCast(line_start + overflow_rel_byte),
+                .end_byte = @intCast(line_start + measured.len),
+                .aux_u16 = max_cols_u16,
+                .aux_payload = col_count,
+            };
+            if (!isCandidateSuppressed(sup_table, tracker, cand)) {
+                try materializeLexCstLintCandidate(source, file_id, null, cand, sink);
+            }
+        }
+        line_start = next_line_start;
     }
 }
 

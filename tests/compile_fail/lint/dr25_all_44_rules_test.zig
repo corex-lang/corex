@@ -1369,6 +1369,20 @@ const ALL_49_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\}
         ++ "\n",
     },
+    // [49] W0124 / line-too-long (Diag, RuleId = 63):
+    .{
+        .rule_id = .line_too_long,
+        .expected_code = .w0124_line_too_long,
+        .expected_slug = "line-too-long",
+        .expected_applicability = .unspecified,
+        .negative_src =
+        "// " ++ &@as([152]u8, @splat('a')) ++ ".\n" ++
+        "pub fn short_line(): i32 => 1_i32;\n",
+        .positive_src =
+        "// Short prose comment under column 150:\n" ++
+        "// Reference spec URL: https://www.unicode.org/reports/tr55/" ++ &@as([120]u8, @splat('a')) ++ "\n" ++
+        "pub fn short_line(): i32 => 1_i32;\n",
+    },
 };
 
 // -------------------------------------- INTERNALS --------------------------------------
@@ -1835,7 +1849,7 @@ test "test_dr25_exhaustive_all_44_rules_negative_positive_and_2pass_fix_converge
 
     try std.testing.expectEqual(@as(usize, 31), verified_auto_count);
     try std.testing.expectEqual(@as(usize, 7), verified_unsafe_count);
-    try std.testing.expectEqual(@as(usize, 11), verified_diag_count);
+    try std.testing.expectEqual(@as(usize, 12), verified_diag_count);
     try std.testing.expectEqual(corex.ALL_RULES_MASK, verified_rules_mask);
 }
 

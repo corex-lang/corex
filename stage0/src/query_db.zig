@@ -19845,6 +19845,18 @@ pub const CompilerDb = struct {
                     }
                 }
             }
+            if (is_lint_target and eff_rules.isEnabled(.line_too_long)) {
+                const line_lint_settings = try self.getLintSemanticSettings(pkg_id);
+                lint_filter.emitLineTooLongDiagnostics(
+                    source,
+                    file_id,
+                    line_lint_settings.max_line_length,
+                    sup_table_ptr,
+                    &tracker,
+                    eff_rules,
+                    proj_sink,
+                ) catch return error.OutOfMemory;
+            }
         }
 
         if (self.sig_diagnostics.getPtr(file_id.asInt())) |sig_sink| {

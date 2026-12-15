@@ -16392,7 +16392,7 @@ pub fn emitFileUnusedPrivateItemWarnings(
 }
 
 /// Counts syntactic leaf `.use_tree` nodes inside `tree_cst` (detecting partially unresolved `use` groups).
-fn countSyntacticUseTreeLeaves(cst_arena: *const LosslessCstArena, tree_cst: CstNodeIndex) usize {
+pub fn countSyntacticUseTreeLeaves(cst_arena: *const LosslessCstArena, tree_cst: CstNodeIndex) usize {
     if (tree_cst.isNone() or tree_cst.asInt() >= cst_arena.countNodes()) return 0;
     const start_idx: usize = tree_cst.asInt();
     const end_idx: usize = @min(
@@ -16445,7 +16445,7 @@ fn computeFullLineItemRemovalBounds(source: []const u8, item_start: u32, item_en
 }
 
 /// Recursively computes surgical `TextEdit`s pruning `dead_leaves` inside a braced `.use_tree` (`W0404`).
-fn collectPrunedUseTreeEditsRecursive(
+pub fn collectPrunedUseTreeEditsRecursive(
     allocator: std.mem.Allocator,
     interner: *StringInterner,
     file_id: FileId,

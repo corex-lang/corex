@@ -20,6 +20,7 @@ const symbol_resolver = @import("symbol_resolver.zig");
 const type_system = @import("type_system.zig");
 const mir_sast = @import("mir_sast.zig");
 const fmt_engine = @import("fmt_engine.zig");
+const check_audit = @import("check_audit.zig");
 const lint_filter = @import("lint_filter.zig");
 const unicode_escape_hover = @import("unicode_escape_hover.zig");
 const query_db = @import("query_db.zig");
@@ -4780,7 +4781,9 @@ fn handleInitializeRequest(
     try body_writer.writeAll(",\"completionProvider\":{\"triggerCharacters\":[\".\",\"@\",\":\",\"/\",\"^\"],\"resolveProvider\":false}");
     try body_writer.writeAll(",\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\",\"[\"],\"retriggerCharacters\":[\",\"]}");
     try body_writer.writeAll(",\"inlayHintProvider\":true");
-    try body_writer.writeAll(",\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}");
+    try body_writer.writeAll(
+        ",\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\",\"source.fixAll\",\"source.fixAll.corex\"]}",
+    );
     try body_writer.writeAll(",\"codeLensProvider\":{\"resolveProvider\":false}");
     try body_writer.writeAll(",\"documentFormattingProvider\":true,\"documentRangeFormattingProvider\":true");
     try body_writer.writeAll(",\"renameProvider\":{\"prepareProvider\":true}");
@@ -17890,7 +17893,104 @@ fn appendE0403AutoImportCodeActions(
     }
 }
 
-/// Handles `textDocument/codeAction`: converts overlapping `SuggestedFix` entries into `"quickfix"` `CodeAction`s (`<= 64`).
+/// Computes multi-pass converged `.machine_applicable` single-file lint fixes for `fid` (`source.fixAll.corex`),
+/// restoring `session.vfs` and `session.db` to `orig_src` before returning.
+fn computeConvergedFixAllSource(
+    session: *LspSession,
+    arena_alloc: std.mem.Allocator,
+    fid: FileId,
+    orig_src: []const u8,
+) !?[]const u8 {
+    const vfs_path = session.vfs.getFilePath(fid);
+    if (vfs_path.len == 0 or isCorexTomlPath(vfs_path)) return null;
+
+    const pkg_id = if (session.vfs.getFileEntry(fid)) |ent|
+        ent.package_id
+    else
+        session.db.symbol_table.getFilePackageId(fid);
+    const was_open = if (session.vfs.getFileEntry(fid)) |ent| ent.is_open_in_editor else true;
+
+    const base_parsed = try session.db.parseCst(fid);
+    const base_has_parse_err = base_parsed.has_parse_errors;
+    const base_proj = try session.db.projectFileDiagnostics(fid);
+    const base_err_count = base_proj.error_count;
+    if (session.db.suppression_tables.getPtr(fid.asInt())) |sup_ptr| {
+        if (sup_ptr.is_generated_file) return null;
+    }
+
+    var did_mutate_db = false;
+    defer if (did_mutate_db) {
+        _ = session.vfs.setEditorOverlay(session.io, vfs_path, orig_src, pkg_id, was_open) catch {};
+        _ = session.vfs.getLineIndex(fid) catch {};
+        _ = session.db.setInput(fid, orig_src, .low) catch {};
+        _ = session.db.projectFileDiagnostics(fid) catch {};
+    };
+
+    var cur_src: []const u8 = orig_src;
+    var pass_idx: u8 = 0;
+    while (pass_idx < check_audit.MAX_CHECK_FIX_PASSES) : (pass_idx += 1) {
+        const parsed = try session.db.parseCst(fid);
+        const proj_sink = try session.db.projectFileDiagnostics(fid);
+        if (pass_idx > 0 and ((!base_has_parse_err and parsed.has_parse_errors) or proj_sink.error_count > base_err_count)) {
+            return null;
+        }
+
+        var pass_fixes: std.ArrayListUnmanaged(SuggestedFix) = .empty;
+        for (proj_sink.diagnostics.items) |diag_item| {
+            const rule_id = diag_item.code.asLintRuleId() orelse continue;
+            const stage = rule_id.asMeta().stage;
+            if (stage == .cst_ast and parsed.has_parse_errors) continue;
+            if (stage != .token_buffer and stage != .cst_ast and proj_sink.hasErrors()) continue;
+
+            for (diag_item.suggestions) |sug| {
+                if (sug.applicability != .machine_applicable or sug.edits.len == 0) continue;
+                var is_all_this_file = true;
+                for (sug.edits) |ed_rec| {
+                    if (!ed_rec.file_id.isNone() and ed_rec.file_id != fid) {
+                        is_all_this_file = false;
+                        break;
+                    }
+                }
+                if (!is_all_this_file) continue;
+
+                const norm_edits = try arena_alloc.alloc(diagnostic.TextEdit, sug.edits.len);
+                for (sug.edits, 0..) |ed_rec, ed_i| {
+                    norm_edits[ed_i] = ed_rec;
+                    norm_edits[ed_i].file_id = fid;
+                }
+                var norm_fix = sug;
+                norm_fix.edits = norm_edits;
+                try pass_fixes.append(arena_alloc, norm_fix);
+            }
+        }
+        if (pass_fixes.items.len == 0) break;
+
+        const outcome = try diagnostic.TransactionalPatcher.apply(
+            arena_alloc,
+            cur_src,
+            fid,
+            pass_fixes.items,
+            &session.db.interner,
+        );
+        if (outcome.applied_count == 0 or std.mem.eql(u8, outcome.patched_source, cur_src)) break;
+
+        cur_src = outcome.patched_source;
+        did_mutate_db = true;
+        _ = try session.vfs.setEditorOverlay(session.io, vfs_path, cur_src, pkg_id, was_open);
+        _ = session.vfs.getLineIndex(fid) catch {};
+        _ = try session.db.setInput(fid, cur_src, .low);
+    }
+
+    if (!did_mutate_db or std.mem.eql(u8, cur_src, orig_src)) return null;
+    const final_parsed = try session.db.parseCst(fid);
+    const final_proj = try session.db.projectFileDiagnostics(fid);
+    if ((!base_has_parse_err and final_parsed.has_parse_errors) or final_proj.error_count > base_err_count) {
+        return null;
+    }
+    return cur_src;
+}
+
+/// Handles `textDocument/codeAction`: converts overlapping `SuggestedFix` entries into `"quickfix"` and `"source.fixAll.corex"` `CodeAction`s.
 fn handleCodeActionRequest(
     session: *LspSession,
     arena_alloc: std.mem.Allocator,
@@ -17907,9 +18007,49 @@ fn handleCodeActionRequest(
     if (fid.isNone()) return writeNullResultFrame(session, out_writer, rpc_id);
     if (isReadOnlyNonWorkspaceFile(session, fid)) return writeEmptyArrayResultFrame(session, out_writer, rpc_id);
 
+    var wants_quickfix = true;
+    var wants_fix_all = false;
+    if (params.getField("context")) |ctx_val| {
+        if (ctx_val.getField("only")) |only_val| {
+            if (only_val == .array_val and only_val.array_val.len > 0) {
+                wants_quickfix = false;
+                for (only_val.array_val) |kind_item| {
+                    if (kind_item != .string_val) continue;
+                    const kind_str = kind_item.string_val;
+                    if (kind_str.len == 0 or
+                        std.mem.eql(u8, kind_str, "quickfix") or
+                        std.mem.startsWith(u8, kind_str, "quickfix."))
+                    {
+                        wants_quickfix = true;
+                    }
+                    if (std.mem.eql(u8, kind_str, "source") or
+                        std.mem.eql(u8, kind_str, "source.fixAll") or
+                        std.mem.startsWith(u8, kind_str, "source.fixAll."))
+                    {
+                        wants_fix_all = true;
+                    }
+                }
+            }
+        }
+    }
+
     const req_start = lspPositionToByteOffset(session, fid, req_range.start);
     const req_end = @max(req_start, lspPositionToByteOffset(session, fid, req_range.end));
-    const collected = try collectFileDiagnostics(session, arena_alloc, fid);
+    const collected = if (wants_quickfix)
+        try collectFileDiagnostics(session, arena_alloc, fid)
+    else
+        &[_]CollectedDiagnostic{};
+
+    const orig_src_opt: ?[]const u8 = if (wants_fix_all) blk_orig: {
+        if (getLiveDocumentSource(session, fid)) |live_raw| {
+            break :blk_orig try arena_alloc.dupe(u8, live_raw);
+        }
+        break :blk_orig null;
+    } else null;
+    const fixed_all_opt: ?[]const u8 = if (orig_src_opt) |orig_copy|
+        try computeConvergedFixAllSource(session, arena_alloc, fid, orig_copy)
+    else
+        null;
 
     session.outbound_buf.clearRetainingCapacity();
     const body_writer = &session.outbound_buf.writer;
@@ -17918,6 +18058,27 @@ fn handleCodeActionRequest(
     try body_writer.writeAll(",\"result\":[");
 
     var action_count: usize = 0;
+    if (fixed_all_opt) |fixed_src| {
+        const target_uri = resolveOutboundUri(session, arena_alloc, fid) catch "";
+        if (target_uri.len > 0) {
+            try body_writer.writeAll(
+                "{\"title\":\"Fix all safe CoreX issues\",\"kind\":\"source.fixAll.corex\",\"isPreferred\":true,\"edit\":{\"changes\":{",
+            );
+            try writeJsonString(body_writer, target_uri);
+            try body_writer.writeAll(":[");
+            try writeMinimalFormattingEditsJson(
+                session,
+                arena_alloc,
+                fid,
+                orig_src_opt.?,
+                fixed_src,
+                body_writer,
+            );
+            try body_writer.writeAll("]}}}");
+            action_count += 1;
+        }
+    }
+
     for (collected) |entry| {
         if (action_count >= MAX_CODE_ACTIONS) break;
         const d_span = entry.diag.primary_span;
