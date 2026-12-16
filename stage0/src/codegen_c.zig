@@ -1,4 +1,4 @@
-//! CoreX Stage-0 Tier A Backend (`-ofmt=c` Deterministic ISO C99 Emitter & `zig cc` Driver)
+//! CoreX Stage-0 Tier A Backend (`--ofmt=c` Deterministic ISO C99 Emitter & `zig cc` Driver)
 //!
 //! Lowers canonical Block-Argument SSA `MirBody` modules (`DR-01`, `DR-20` `Prune-01`–`Prune-02`,
 //! `D-01`, `D-03`, `D-07A`, `D-10A`, and `phase7_spec.md` §3–§4) into byte-for-byte deterministic,
@@ -14540,8 +14540,16 @@ pub fn runZigCcCommand(
     diagnostic_sink: ?*diagnostic.DiagnosticSink,
     argv: []const []const u8,
 ) CCodegenError!void {
-    var det_env = codegen_abi.prepareDeterministicDriverEnv(allocator, environ_map) catch
+    const zcc_cache_dir = codegen_abi.allocEphemeralZigCcCacheDir(allocator) catch
         return error.OutOfMemory;
+    defer allocator.free(zcc_cache_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, zcc_cache_dir) catch {};
+
+    var det_env = codegen_abi.prepareDeterministicDriverEnvWithCacheDir(
+        allocator,
+        environ_map,
+        zcc_cache_dir,
+    ) catch return error.OutOfMemory;
     defer det_env.deinit();
 
     const run_res = std.process.run(allocator, io, .{
@@ -14901,7 +14909,7 @@ pub fn emitModule(
     var dev_seam_bytes: ?[]u8 = null;
     errdefer if (dev_seam_bytes) |buf| allocator.free(buf);
 
-    emitter.writeAll("/* Generated deterministically by CoreX Stage-0 Tier A (-ofmt=c) */\n/* module: ") catch
+    emitter.writeAll("/* Generated deterministically by CoreX Stage-0 Tier A (--ofmt=c) */\n/* module: ") catch
         return error.OutOfMemory;
     for (input.module_name) |ch_b| {
         if (ch_b >= 0x20 and ch_b <= 0x7E and ch_b != '*') {

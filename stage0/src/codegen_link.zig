@@ -2169,8 +2169,16 @@ pub fn linkCrossTarget(
         defer allocator.free(const_argv);
         for (owned_argv.items, 0..) |arg_s, i| const_argv[i] = arg_s;
 
-        var det_env = codegen_abi.prepareDeterministicDriverEnv(allocator, options.environ_map) catch
+        const zcc_cache_dir = codegen_abi.allocEphemeralZigCcCacheDir(allocator) catch
             return error.OutOfMemory;
+        defer allocator.free(zcc_cache_dir);
+        defer std.Io.Dir.cwd().deleteTree(io, zcc_cache_dir) catch {};
+
+        var det_env = codegen_abi.prepareDeterministicDriverEnvWithCacheDir(
+            allocator,
+            options.environ_map,
+            zcc_cache_dir,
+        ) catch return error.OutOfMemory;
         defer det_env.deinit();
 
         const run_res = std.process.run(allocator, io, .{

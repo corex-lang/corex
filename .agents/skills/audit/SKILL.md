@@ -16,9 +16,9 @@ Select the mode matching the active milestone:
 1.  **Mode A – Per-Phase Verification & Compliance Gate (Default After Individual Phases):**
     -   Audits all files added or modified in the phase just completed for soundness holes, resource/cache bounds, data-oriented performance, and 100% adherence to `AGENTS.md` and the `docs`, `test`, `build`, and `bench` skills.
     -   **Zero Unnecessary Churn (Mode A Only):** If an untouched module already adheres strictly to `AGENTS.md` standards and optimal data-oriented idioms, do not rewrite it gratuitously during an incremental phase gate.
-2.  **Mode B – Deep Holistic Simplification, De-Duplication & Unification Audit (`Phase 12.8` / Pre-Release Slices):**
-    -   Executed across bounded subsystem slices (~10K–15K LOC per session – never skimming the entire codebase in a single pass) prior to major releases (`v0.0.1`, `v1.0.0`).
-    -   **Mandate (Mode B):** Actively hunt and eliminate cross-module duplication, over-engineered control flow, dead/vestigial helpers or struct fields, API inconsistencies across `core/` and `stdlib/cx/`, suboptimal struct field packing or arena scratch lifetimes, and binary-footprint waste (`< 1 MB` stripped compiler target).
+2.  **Mode B – Pre-Release Per-File `Carbon High` & End-to-End Release Audit (`Phase 12.8` / Major Releases):**
+    -   **Layer A – Per-File Deep Audit (`1` File per Session, Tracked in `.agents/RELEASE_AUDIT.md`):** Every production file across `core/`, `stdlib/cx/`, `compiler/`, `bootstrap.c`, and `../vscode-ext-corex/src/` is audited line-by-line in its own dedicated session (never skimming multiple large modules at once), using sub-minute targeted verification (`corex fmt --check <file.cx>`, `corex check --internal-core --sast-strict --deny-warnings <file.cx>`, `corex test <file.cx>`, and `corex bench -q <file.cx>`).
+    -   **Layer B – Cross-Cutting Unification, CLI Matrix & Bootstrap Gates (`Phase 12.8-X1`–`12.8-X3`):** Eliminates cross-module duplication recorded during Layer A, verifies `< 1 MB` toolchain / `< 10 KB` freestanding `wasm32` / `< 150 MB` per-100K-LOC RSS budgets, tests 100% of CLI subcommands × `-x`/`--lower-kebab-case` flags × `--format` modes × exit codes, and runs the full 4-tier `--diff-backends`, `--sim`, `--fuzz`, C/Rust benchmark, and C99 cold-bootstrap `stage2 === stage3` gates.
 
 ---
 
@@ -62,15 +62,14 @@ Select the mode matching the active milestone:
 
 -   Verify all rules in **`AGENTS.md` Sections 5 & 7** and the **`docs` Skill**:
     -   Zero colored emojis anywhere in code, CLI strings, diagnostics, or docs; only monochrome Unicode symbols (`╭`, `│`, `╰`, `├`, `─`, `▸`, `•`, `✓`, `✗`, `⚠`) with ANSI colors.
-    -   Single-line-first `< 150` column doc comments and comments, standalone comments ending in `:` (with `;` replacing mid-sentence prose colons), inline comments ending in `.`, `[1]` step numbering, and Unicode ellipsis `…`.
+    -   Single-line-first `<= 150` column doc comments and comments, standalone comments ending in `:` (with `;` replacing mid-sentence prose colons), inline comments ending in `.`, `[1]` step numbering, and Unicode ellipsis `…`.
 
 ---
 
 ## 4. Post-Audit Verification
 
-1.  Run all formatters, linters, static analyzers, unit tests, snapshot tests, `compile_fail` tests, and `run_pass` differential tests (`test` skill).
-2.  Verify Stage 0 → Stage 1 → Stage 2 → Stage 3 build reproducibility (`stage2 === stage3` SHA-256 identity) whenever self-hosted components or `stdlib/cx/` are touched (`build` skill).
-3.  Run the benchmark suite (`bench` skill) to confirm zero regressions in compilation speed, peak RSS, binary footprint, or runtime performance.
+1.  **During Mode B Layer-A Per-File Sessions (Sub-Minute Loop):** Run targeted `corex fmt --check <file.cx>`, `corex check --internal-core --sast-strict --deny-warnings <file.cx>`, `corex test <file.cx>`, and (when hot paths or layouts change) `corex bench -q <file.cx>`, then mark the file complete in `.agents/RELEASE_AUDIT.md`.
+2.  **During Mode A Phase Gates & Mode B Layer-B Checkpoints:** Run the full formatter, linter, SAST, unit, snapshot, `compile_fail`, 4-tier `--diff-backends` (`test` skill), Stage 0/1 → Stage 2 → Stage 3 `stage2 === stage3` SHA-256 reproducibility (`build` skill), and statistical benchmark suites (`bench` skill).
 
 ---
 

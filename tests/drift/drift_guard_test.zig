@@ -139,7 +139,7 @@ fn walkDirectoryZeroBannedEmojis(allocator: std.mem.Allocator, io: std.Io, dir_p
     }
 }
 
-/// Asserts that every line in `zig_path` is `< 150` columns and top-level dividers are 90 characters wide.
+/// Asserts that every line in `zig_path` is `<= 150` columns and top-level dividers are 90 characters wide.
 fn checkZigFileFormattingAndDividers(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -157,9 +157,9 @@ fn checkZigFileFormattingAndDividers(
         else
             raw_line;
 
-        if (line.len >= 150) {
+        if (line.len > 150) {
             std.debug.print(
-                "Drift Guard 4 violation: `{s}:{d}` has {d} bytes (>= 150)\n",
+                "Drift Guard 4 violation: `{s}:{d}` has {d} bytes (> 150)\n",
                 .{ zig_path, line_num, line.len },
             );
             return error.LineTooLong;
@@ -741,6 +741,7 @@ test "test_drift_guard_phase5_hir_mir_vm_opt_layouts_cli_flags_and_diagnostics" 
         "--format",
         "--measurement-ms",
         "--min-iters",
+        "--quick",
         "--sample-count",
         "--save-baseline",
         "--warmup-ms",
@@ -785,6 +786,9 @@ test "test_drift_guard_phase5_hir_mir_vm_opt_layouts_cli_flags_and_diagnostics" 
                 try std.testing.expectEqual(i, @as(usize, @backingInt(bench_flag.id)));
                 try std.testing.expectEqualStrings(expected_bench_flags[i], bench_flag.long_flag);
                 try std.testing.expect(std.mem.indexOf(u8, sub_help_out, bench_flag.long_flag) != null);
+                if (bench_flag.short_flag) |short_s| {
+                    try std.testing.expect(std.mem.indexOf(u8, sub_help_out, short_s) != null);
+                }
                 try std.testing.expect(std.mem.indexOf(u8, sub_help_out, bench_flag.summary) != null);
                 if (i > 0) {
                     try std.testing.expectEqual(

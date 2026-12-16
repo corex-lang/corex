@@ -2372,6 +2372,8 @@ test "test_std04_gate5_bench_mad_spike_immunity_black_box_and_cli_e2e" {
     defer {
         std.Io.Dir.cwd().deleteFile(io, base_json_path) catch {};
         std.Io.Dir.cwd().deleteDir(io, "target/bench-baselines") catch {};
+        std.Io.Dir.cwd().deleteFile(io, "target/.gitignore") catch {};
+        std.Io.Dir.cwd().deleteFile(io, "target/CACHEDIR.TAG") catch {};
         std.Io.Dir.cwd().deleteDir(io, "target") catch {};
     }
 

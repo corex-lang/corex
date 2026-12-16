@@ -513,12 +513,25 @@ test "test_cli_translate_c_arg_parsing_help_and_end_to_end_execution" {
         try std.testing.expectEqual(@as(usize, 1), tc_exec.positional_args.len);
         try std.testing.expectEqualStrings("include/api.h", tc_exec.positional_args[0]);
 
-        // Compile-only flags (`-ofmt=c`, `--release`) and bad `-D123` emit `E0001` on `translate-c`:
+        // Compile-only or single-hyphen `-ofmt=c` flags and bad `-D123` emit `E0001`:
         var bad_tc_sink = DiagnosticSink.init(std.testing.allocator);
         defer bad_tc_sink.deinit();
-        _ = try router.parseArgs(&.{ "translate-c", "-ofmt=c", "api.h" }, &bad_tc_sink);
+        _ = try router.parseArgs(&.{ "translate-c", "--ofmt=c", "api.h" }, &bad_tc_sink);
         try std.testing.expect(bad_tc_sink.hasErrors());
         try std.testing.expectEqual(corex.DiagnosticCode.e0001_unknown_cli_flag, bad_tc_sink.asSlice()[0].code);
+
+        var retired_ofmt_sink = DiagnosticSink.init(std.testing.allocator);
+        defer retired_ofmt_sink.deinit();
+        _ = try router.parseArgs(&.{ "build", "-ofmt=c", "main.cx" }, &retired_ofmt_sink);
+        try std.testing.expect(retired_ofmt_sink.hasErrors());
+        try std.testing.expectEqual(corex.DiagnosticCode.e0001_unknown_cli_flag, retired_ofmt_sink.asSlice()[0].code);
+        try std.testing.expect(std.mem.indexOf(u8, retired_ofmt_sink.asSlice()[0].notes[0], "--ofmt") != null);
+
+        var quick_bench_sink = DiagnosticSink.init(std.testing.allocator);
+        defer quick_bench_sink.deinit();
+        const parsed_q = try router.parseArgs(&.{ "bench", "-q" }, &quick_bench_sink);
+        try std.testing.expect(!quick_bench_sink.hasErrors());
+        try std.testing.expect(parsed_q.is_bench_quick);
 
         var bad_def_sink = DiagnosticSink.init(std.testing.allocator);
         defer bad_def_sink.deinit();
@@ -685,4 +698,124 @@ test "test_cli_translate_c_arg_parsing_help_and_end_to_end_execution" {
         try std.testing.expectEqual(@as(u8, 1), c_err_exit);
         try std.testing.expect(std.mem.indexOf(u8, err_writer.buffered(), "error[E0009]") != null);
     }
+}
+
+test "test_cli_cache_and_default_build_dirs_stamp_non_overwriting_gitignore" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const ws_root = ".zig-cache/test_gitignore_marker_ws";
+    std.Io.Dir.cwd().deleteTree(io, ws_root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, ws_root) catch {};
+
+    const pkg_dir = ws_root ++ "/app";
+    const src_dir = pkg_dir ++ "/src";
+    const custom_out_dir = ws_root ++ "/custom_dist";
+    const local_home = ws_root ++ "/.corex";
+    try std.Io.Dir.cwd().createDirPath(io, src_dir);
+    try std.Io.Dir.cwd().createDirPath(io, custom_out_dir);
+
+    // [1] `PkgCache.ensureLayoutDirs` stamps `.corex/.gitignore` (`*`) and `.corex/CACHEDIR.TAG`:
+    var cache = try corex.pkg_cache.PkgCache.init(allocator, local_home, 16, 1024 * 1024);
+    defer cache.deinit();
+    try cache.ensureLayoutDirs(io);
+
+    const home_gitignore = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        local_home ++ "/.gitignore",
+        allocator,
+        .limited(1024),
+    );
+    defer allocator.free(home_gitignore);
+    try std.testing.expectEqualStrings(corex.codegen_abi.IGNORED_DIR_GITIGNORE_CONTENT, home_gitignore);
+
+    const home_tag = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        local_home ++ "/CACHEDIR.TAG",
+        allocator,
+        .limited(1024),
+    );
+    defer allocator.free(home_tag);
+    try std.testing.expectEqualStrings(corex.codegen_abi.CACHEDIR_TAG_CONTENT, home_tag);
+
+    // [2] `corex build` into default `<workspace>/build/` stamps `build/.gitignore` (`*`):
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = pkg_dir ++ "/corex.toml",
+        .data = "[package]\nname = \"ignore-probe\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = src_dir ++ "/lib.cx",
+        .data = "pub fn add_one(val: i32): i32 => val +% 1_i32;\n",
+    });
+
+    var env_map = std.process.Environ.Map.init(allocator);
+    defer env_map.deinit();
+    try env_map.put("COREX_HOME", local_home);
+
+    var out_buf: [4096]u8 = undefined;
+    var err_buf: [4096]u8 = undefined;
+    {
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var err_w = std.Io.Writer.fixed(&err_buf);
+        const rc = try router.runCli(
+            allocator,
+            io,
+            &env_map,
+            &.{ "--color=never", "build", "--emit-c", "--manifest-path", pkg_dir ++ "/corex.toml" },
+            &out_w,
+            &err_w,
+        );
+        try std.testing.expectEqual(@as(u8, 0), rc);
+    }
+
+    const build_gitignore_path = pkg_dir ++ "/build/.gitignore";
+    const build_gitignore = try std.Io.Dir.cwd().readFileAlloc(io, build_gitignore_path, allocator, .limited(1024));
+    defer allocator.free(build_gitignore);
+    try std.testing.expectEqualStrings(corex.codegen_abi.IGNORED_DIR_GITIGNORE_CONTENT, build_gitignore);
+
+    // [3] Custom user `build/.gitignore` is preserved (never overwritten) on subsequent builds:
+    const custom_ignore_text = "*\n!keep.txt\n";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = build_gitignore_path, .data = custom_ignore_text });
+    {
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var err_w = std.Io.Writer.fixed(&err_buf);
+        const rc = try router.runCli(
+            allocator,
+            io,
+            &env_map,
+            &.{ "--color=never", "build", "--emit-c", "--manifest-path", pkg_dir ++ "/corex.toml" },
+            &out_w,
+            &err_w,
+        );
+        try std.testing.expectEqual(@as(u8, 0), rc);
+    }
+    const preserved_ignore = try std.Io.Dir.cwd().readFileAlloc(io, build_gitignore_path, allocator, .limited(1024));
+    defer allocator.free(preserved_ignore);
+    try std.testing.expectEqualStrings(custom_ignore_text, preserved_ignore);
+
+    // [4] Explicit `-o <custom_dir>/out.c` does NOT drop a `.gitignore` into `<custom_dir>`:
+    {
+        var out_w = std.Io.Writer.fixed(&out_buf);
+        var err_w = std.Io.Writer.fixed(&err_buf);
+        const rc = try router.runCli(
+            allocator,
+            io,
+            &env_map,
+            &.{
+                "--color=never",
+                "build",
+                "--emit-c",
+                "--manifest-path",
+                pkg_dir ++ "/corex.toml",
+                "-o",
+                custom_out_dir ++ "/lib.c",
+            },
+            &out_w,
+            &err_w,
+        );
+        try std.testing.expectEqual(@as(u8, 0), rc);
+    }
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().openFile(io, custom_out_dir ++ "/.gitignore", .{ .mode = .read_only }),
+    );
 }

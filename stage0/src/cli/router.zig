@@ -274,18 +274,22 @@ pub const BenchFlagId = enum(u8) {
     measurement_ms = 3,
     /// `--min-iters=<count>` – minimum iterations per batch sample (`4`).
     min_iters = 4,
-    /// `--sample-count=<count>` – number of batch timing samples to collect (`5`).
-    sample_count = 5,
-    /// `--save-baseline=<name>` – save benchmark results under baseline `<name>` (`6`).
-    save_baseline = 6,
-    /// `--warmup-ms=<ms>` – warmup duration before sampling in milliseconds (`7`).
-    warmup_ms = 7,
+    /// `--quick` / `-q` – run fast inner-loop verification with reduced warmup and sample counts (`5`).
+    quick = 5,
+    /// `--sample-count=<count>` – number of batch timing samples to collect (`6`).
+    sample_count = 6,
+    /// `--save-baseline=<name>` – save benchmark results under baseline `<name>` (`7`).
+    save_baseline = 7,
+    /// `--warmup-ms=<ms>` – warmup duration before sampling in milliseconds (`8`).
+    warmup_ms = 8,
 };
 
 /// Static metadata entry in `BENCH_FLAGS` describing `corex bench` flags.
 pub const BenchFlagDescriptor = struct {
     /// Strongly typed `corex bench` flag enum tag.
     id: BenchFlagId,
+    /// Optional short flag token (e.g., `"-q"`).
+    short_flag: ?[]const u8 = null,
     /// Canonical long flag token (e.g., `"--warmup-ms"`).
     long_flag: []const u8,
     /// Optional value placeholder suffix (e.g., `"=<ms>"`).
@@ -353,11 +357,11 @@ pub const TranslateCFlagDescriptor = struct {
     summary: []const u8,
 };
 
-/// Codegen backend family selectable via `--ofmt=<c|llvm>` / `-ofmt=<c|llvm>`.
+/// Codegen backend family selectable via `--ofmt=<c|llvm>`.
 pub const OutputFormat = enum(u8) {
-    /// Tier A deterministic ISO C99 backend (`-ofmt=c`).
+    /// Tier A deterministic ISO C99 backend (`--ofmt=c`).
     c = 0,
-    /// Tier B LLVM 20–23 backend (`-ofmt=llvm`, default).
+    /// Tier B LLVM 20–23 backend (`--ofmt=llvm`, default).
     llvm = 1,
 
     /// Parses `"c"` or `"llvm"` into an `OutputFormat`.
@@ -471,7 +475,7 @@ pub const ExecuteSubcommandAction = struct {
     is_fuzz_enabled: bool = false,
     /// Whether `--internal-core` was passed to permit direct `core.*` kernel imports.
     is_internal_core: bool = false,
-    /// Selected codegen backend family (`llvm` by default, or `c` with `-ofmt=c`).
+    /// Selected codegen backend family (`llvm` by default, or `c` with `--ofmt=c`).
     output_format: OutputFormat = .llvm,
     /// Selected binary linkage mode (`auto` by default, `static`, or `dynamic`).
     link_mode: codegen_abi.LinkMode = .auto,
@@ -569,6 +573,8 @@ pub const ExecuteSubcommandAction = struct {
     bench_save_baseline: ?[]const u8 = null,
     /// Optional warmup duration before sampling in milliseconds (`--warmup-ms=<ms>`).
     bench_warmup_ms: ?u64 = null,
+    /// Whether `corex bench --quick` / `-q` fast inner-loop sampling was requested.
+    is_bench_quick: bool = false,
 };
 
 /// Resolved CLI action produced by `parseArgs`.
@@ -723,6 +729,8 @@ pub const ParsedCommand = struct {
     bench_save_baseline: ?[]const u8 = null,
     /// Optional warmup duration before sampling in milliseconds (`--warmup-ms=<ms>`).
     bench_warmup_ms: ?u64 = null,
+    /// Whether `corex bench --quick` / `-q` fast inner-loop sampling was requested.
+    is_bench_quick: bool = false,
     /// Arguments passed after `--` (forwarded to the child executable on `corex run`).
     run_args: []const []const u8 = &.{},
 };
@@ -1119,6 +1127,12 @@ pub const BENCH_FLAGS = [_]BenchFlagDescriptor{
         .summary = "Set minimum iterations executed per batch sample",
     },
     .{
+        .id = .quick,
+        .short_flag = "-q",
+        .long_flag = "--quick",
+        .summary = "Run fast inner-loop benchmark verification (`-q`)",
+    },
+    .{
         .id = .sample_count,
         .long_flag = "--sample-count",
         .value_suffix = "=<count>",
@@ -1138,13 +1152,18 @@ pub const BENCH_FLAGS = [_]BenchFlagDescriptor{
     },
 };
 
-/// $O(1)$ compile-time lookup table mapping `corex bench` long flags to `BenchFlagId`.
-const BENCH_FLAG_MAP = std.StaticStringMap(BenchFlagId).initComptime(blk: {
-    var entries: [BENCH_FLAGS.len]struct { []const u8, BenchFlagId } = undefined;
-    for (BENCH_FLAGS, 0..) |descriptor, i| {
-        entries[i] = .{ descriptor.long_flag, descriptor.id };
-    }
-    break :blk entries;
+/// $O(1)$ compile-time lookup table mapping `corex bench` long and short flags to `BenchFlagId`.
+const BENCH_FLAG_MAP = std.StaticStringMap(BenchFlagId).initComptime(.{
+    .{ "--baseline", .baseline },
+    .{ "--filter", .filter },
+    .{ "--format", .format },
+    .{ "--measurement-ms", .measurement_ms },
+    .{ "--min-iters", .min_iters },
+    .{ "--quick", .quick },
+    .{ "-q", .quick },
+    .{ "--sample-count", .sample_count },
+    .{ "--save-baseline", .save_baseline },
+    .{ "--warmup-ms", .warmup_ms },
 });
 
 /// Canonical alphabetical `corex translate-c` option table (`DR-10` Section 2 & `PLAN.md` Phase 8).
@@ -1570,7 +1589,7 @@ fn emitConflictingEmitFlagsDiagnostic(sink: *DiagnosticSink) !void {
     });
 }
 
-/// Emits an `E0001` diagnostic when `--ofmt` / `-ofmt` receives an unsupported backend name.
+/// Emits an `E0001` diagnostic when `--ofmt` receives an unsupported backend name.
 fn emitInvalidOutputFormatDiagnostic(sink: *DiagnosticSink, raw_fmt_val: []const u8) !void {
     try sink.emit(.{
         .code = .e0001_unknown_cli_flag,
@@ -1580,7 +1599,7 @@ fn emitInvalidOutputFormatDiagnostic(sink: *DiagnosticSink, raw_fmt_val: []const
             "invalid backend format `{s}` for `--ofmt`",
             .{raw_fmt_val},
         ),
-        .notes = &.{"help: valid backend formats for `--ofmt` / `-ofmt` are `c` or `llvm`"},
+        .notes = &.{"help: valid backend formats for `--ofmt` are `c` or `llvm`"},
     });
 }
 
@@ -3453,10 +3472,14 @@ fn buildChildRunnerEnvironMap(
         if (exec_info.bench_warmup_ms) |warmup_ms| {
             const val_s = std.fmt.bufPrint(&num_buf, "{d}", .{warmup_ms}) catch "150";
             try child_env.put("COREX_BENCH_WARMUP_MS", val_s);
+        } else if (exec_info.is_bench_quick) {
+            try child_env.put("COREX_BENCH_WARMUP_MS", "15");
         }
         if (exec_info.bench_measurement_ms) |meas_ms| {
             const val_s = std.fmt.bufPrint(&num_buf, "{d}", .{meas_ms}) catch "0";
             try child_env.put("COREX_BENCH_MEASUREMENT_MS", val_s);
+        } else if (exec_info.is_bench_quick) {
+            try child_env.put("COREX_BENCH_MEASUREMENT_MS", "50");
         }
         if (exec_info.bench_min_iters) |min_it| {
             const val_s = std.fmt.bufPrint(&num_buf, "{d}", .{min_it}) catch "1";
@@ -3465,6 +3488,8 @@ fn buildChildRunnerEnvironMap(
         if (exec_info.bench_sample_count) |samp_n| {
             const val_s = std.fmt.bufPrint(&num_buf, "{d}", .{samp_n}) catch "100";
             try child_env.put("COREX_BENCH_SAMPLE_COUNT", val_s);
+        } else if (exec_info.is_bench_quick) {
+            try child_env.put("COREX_BENCH_SAMPLE_COUNT", "10");
         }
     }
     return child_env;
@@ -5673,6 +5698,14 @@ fn executePackageOrScriptWorkflow(
                         if (!is_sibling_bin) try bin_extra_files.append(allocator, cand_fid);
                     }
 
+                    const ws_build_dir = try std.fmt.allocPrint(
+                        allocator,
+                        "{s}/build",
+                        .{manifest_bundle.workspace_root_dir},
+                    );
+                    defer allocator.free(ws_build_dir);
+                    codegen_abi.ensureIgnoredDirectoryMarker(io, allocator, ws_build_dir);
+
                     const bin_out_path = try std.fmt.allocPrint(
                         allocator,
                         "{s}/build/{s}{s}",
@@ -5747,6 +5780,15 @@ fn executePackageOrScriptWorkflow(
                 .{ manifest_bundle.workspace_root_dir, primary_stem, default_ext },
             );
             defer allocator.free(default_out);
+            if (exec_info.output_path == null) {
+                const ws_build_dir = try std.fmt.allocPrint(
+                    allocator,
+                    "{s}/build",
+                    .{manifest_bundle.workspace_root_dir},
+                );
+                defer allocator.free(ws_build_dir);
+                codegen_abi.ensureIgnoredDirectoryMarker(io, allocator, ws_build_dir);
+            }
             const final_out_path = exec_info.output_path orelse default_out;
 
             var filtered_extra_files: std.ArrayListUnmanaged(mem.FileId) = .empty;
@@ -6365,6 +6407,7 @@ fn tryExecutePackageOrScriptMode(
         );
         defer bundle.deinit();
 
+        codegen_abi.ensureIgnoredDirectoryMarker(io, allocator, env_cfg.corex_home_dir);
         const script_lock_path = try pkg_manifest.computeScriptLockfilePath(
             io,
             allocator,
@@ -7472,6 +7515,15 @@ pub fn suggestFlagForSubcommand(unknown_flag: []const u8, subcommand: ?Subcomman
                     best_distance = bench_dist;
                     best_match = bench_desc.long_flag;
                 }
+                if (!is_long_input) {
+                    if (bench_desc.short_flag) |short_str| {
+                        const short_dist = computeLevenshteinDistance(flag_name, short_str);
+                        if (short_dist < best_distance) {
+                            best_distance = short_dist;
+                            best_match = short_str;
+                        }
+                    }
+                }
             }
         }
         if (isCompileSubcommand(sub_id)) {
@@ -7564,6 +7616,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
     var bench_sample_count: ?u32 = null;
     var bench_save_baseline: ?[]const u8 = null;
     var bench_warmup_ms: ?u64 = null;
+    var is_bench_quick = false;
     var selected_subcommand: ?SubcommandId = null;
     var positional_list: std.ArrayListUnmanaged([]const u8) = .empty;
     var is_after_double_dash = false;
@@ -8112,9 +8165,16 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                         });
                     }
                 }
-            } else if (selected_subcommand == .bench and matchBenchFlag(arg_text) != null) {
-                unreachable;
-            } else if (selected_subcommand == .upgrade and std.mem.startsWith(u8, arg_text, "--accept-caps=")) {
+            } else if (selected_subcommand == .bench and blk_bch: {
+                if (matchBenchFlag(arg_text)) |bench_flag| {
+                    switch (bench_flag) {
+                        .quick => is_bench_quick = true,
+                        else => break :blk_bch false,
+                    }
+                    break :blk_bch true;
+                }
+                break :blk_bch false;
+            }) {} else if (selected_subcommand == .upgrade and std.mem.startsWith(u8, arg_text, "--accept-caps=")) {
                 has_accept_caps = true;
                 const raw_caps = arg_text["--accept-caps=".len..];
                 if (raw_caps.len == 0) {
@@ -8317,24 +8377,19 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                         try emitInvalidLinkModeDiagnostic(sink, raw_args[arg_idx]);
                     }
                 }
-            } else if (is_compile_sub and (std.mem.startsWith(u8, arg_text, "--ofmt=") or
-                std.mem.startsWith(u8, arg_text, "-ofmt=")))
-            {
-                const eq_pos = std.mem.indexOfScalar(u8, arg_text, '=').?;
-                const raw_fmt = arg_text[eq_pos + 1 ..];
+            } else if (is_compile_sub and std.mem.startsWith(u8, arg_text, "--ofmt=")) {
+                const raw_fmt = arg_text["--ofmt=".len..];
                 if (OutputFormat.parse(raw_fmt)) |parsed_fmt| {
                     output_format = parsed_fmt;
                 } else {
                     try emitInvalidOutputFormatDiagnostic(sink, raw_fmt);
                 }
-            } else if (is_compile_sub and (std.mem.eql(u8, arg_text, "--ofmt") or
-                std.mem.eql(u8, arg_text, "-ofmt")))
-            {
+            } else if (is_compile_sub and std.mem.eql(u8, arg_text, "--ofmt")) {
                 if (arg_idx + 1 >= raw_args.len) {
                     try emitMissingCliArgDiagnostic(
                         sink,
                         "missing backend format for `--ofmt`; expected `c` or `llvm`",
-                        "help: pass `--ofmt=c` (`-ofmt=c`) or `--ofmt=llvm` (`-ofmt=llvm`)",
+                        "help: pass `--ofmt=c` or `--ofmt=llvm`",
                     );
                 } else {
                     arg_idx += 1;
@@ -8539,6 +8594,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
             .bench_sample_count = bench_sample_count,
             .bench_save_baseline = bench_save_baseline,
             .bench_warmup_ms = bench_warmup_ms,
+            .is_bench_quick = is_bench_quick,
             .run_args = forwarded_run_args,
             .action = .{
                 .execute_subcommand = .{
@@ -8606,6 +8662,7 @@ pub fn parseArgs(raw_args: []const []const u8, sink: *DiagnosticSink) !ParsedCom
                     .bench_sample_count = bench_sample_count,
                     .bench_save_baseline = bench_save_baseline,
                     .bench_warmup_ms = bench_warmup_ms,
+                    .is_bench_quick = is_bench_quick,
                 },
             },
         };
@@ -8720,7 +8777,7 @@ pub fn renderSubcommandHelp(
             try renderOptionLine(
                 writer,
                 style_config,
-                null,
+                bench_desc.short_flag,
                 bench_desc.long_flag,
                 bench_desc.value_suffix,
                 34,
@@ -8879,6 +8936,9 @@ pub fn runCli(
                 if (anc_manifest) |found_toml| {
                     allocator.free(found_toml);
                 } else {
+                    const prev_quick = bench_harness.isQuickModeForced();
+                    bench_harness.setQuickMode(exec_info.is_bench_quick or prev_quick);
+                    defer bench_harness.setQuickMode(prev_quick);
                     try bench_harness.runDefaultPhase0Suite(allocator, io, stdout_writer, stdout_style);
                     return 0;
                 }
@@ -9536,6 +9596,9 @@ pub fn runCli(
                             .{ stem, default_ext },
                         );
                         defer allocator.free(default_out);
+                        if (exec_info.output_path == null) {
+                            codegen_abi.ensureIgnoredDirectoryMarker(io, allocator, "build");
+                        }
                         const final_out_path = exec_info.output_path orelse default_out;
 
                         const backend = buildConfiguredBackend(
@@ -9779,7 +9842,7 @@ comptime {
             std.debug.assert(std.mem.order(u8, TEST_FLAGS[i - 1].long_flag, tst_desc.long_flag) == .lt);
         }
     }
-    std.debug.assert(BENCH_FLAGS.len == 8);
+    std.debug.assert(BENCH_FLAGS.len == 9);
     for (BENCH_FLAGS, 0..) |bench_desc, i| {
         std.debug.assert(@backingInt(bench_desc.id) == i);
         if (i > 0) {

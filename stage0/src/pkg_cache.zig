@@ -14,6 +14,7 @@ const mem_foundation = @import("mem_foundation.zig");
 const vfs_sourcemap = @import("vfs_sourcemap.zig");
 const diagnostic = @import("diag/diagnostic.zig");
 const pkg_manifest = @import("pkg_manifest.zig");
+const codegen_abi = @import("codegen_abi.zig");
 
 const Span = mem_foundation.Span;
 const BumpArena = mem_foundation.BumpArena;
@@ -362,6 +363,7 @@ pub const PkgCache = struct {
     /// Lazily creates `{blobs,trees,cxi,staging,index,tlog,locks}` under `cas_root` on first write/lock.
     pub fn ensureLayoutDirs(self: *PkgCache, io: std.Io) !void {
         if (self.has_ensured_dirs) return;
+        codegen_abi.ensureIgnoredDirectoryMarker(io, self.allocator, self.corex_home);
         for (CAS_SUBDIRS) |sub_name| {
             const dir_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.cas_root, sub_name });
             defer self.allocator.free(dir_path);

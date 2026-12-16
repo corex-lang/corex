@@ -422,7 +422,7 @@ test "test_cli_end_to_end_build_emit_c_emit_llvm_fuzz_run_test_diff_backends_and
         try std.testing.expect(std.mem.indexOf(u8, out_w.buffered(), "✓ build") != null);
     }
 
-    // [2] `corex build -ofmt=c --emit-c <src> -o <c_file>`:
+    // [2] `corex build --ofmt=c --emit-c <src> -o <c_file>`:
     {
         var out_w = std.Io.Writer.fixed(&stdout_buf);
         var err_w = std.Io.Writer.fixed(&stderr_buf);
@@ -430,7 +430,7 @@ test "test_cli_end_to_end_build_emit_c_emit_llvm_fuzz_run_test_diff_backends_and
             allocator,
             io,
             null,
-            &.{ "--color=never", "build", "-ofmt=c", "--emit-c", cli_src_path, "-o", cli_c_path },
+            &.{ "--color=never", "build", "--ofmt=c", "--emit-c", cli_src_path, "-o", cli_c_path },
             &out_w,
             &err_w,
         );

@@ -288,6 +288,12 @@ const MAX_BASELINE_FILE_BYTES: usize = 16_777_216;
 /| Maximum baseline identifier byte length (`128`).
 const MAX_BASELINE_NAME_LEN: usize = 128;
 
+/| Canonical `.gitignore` marker written into CoreX-created `target/` and `.corex/` roots.
+const IGNORED_DIR_GITIGNORE_TEXT: str = "# Automatically created by CoreX.\n*\n";
+
+/| Standard Bryan Ford `CACHEDIR.TAG` marker written into CoreX-created `target/` and `.corex/` roots.
+const CACHEDIR_TAG_TEXT: str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by CoreX.\n";
+
 /| Byte offset (`376`, word `47`) at the tail of `384 B` `@tls_alloc_state()` holding `*mut BenchSuiteSlab`.
 const BENCH_TLS_SLAB_PTR_OFFSET: usize = 376;
 
@@ -1309,6 +1315,27 @@ fn is_bench_run_succeeded(
     true
 }
 
+/| Stamps non-overwriting `.gitignore` (`*`) and `CACHEDIR.TAG` files when `dir` lives under `target/` or `.corex/`.
+fn ensure_ignored_baseline_root(dir: str, /) {
+    let gitignore_path: str = if dir == "target"
+        or dir.starts_with("target/")
+        or dir.starts_with("target\\") {
+        "target/.gitignore"
+    } else if dir == ".corex" or dir.starts_with(".corex/") or dir.starts_with(".corex\\") {
+        ".corex/.gitignore"
+    } else {
+        return;
+    };
+    let tag_path: str = if gitignore_path == "target/.gitignore" => "target/CACHEDIR.TAG"
+        else ".corex/CACHEDIR.TAG";
+    if not exists(gitignore_path) {
+        write_atomic(gitignore_path, IGNORED_DIR_GITIGNORE_TEXT.as_bytes()) catch {};
+    }
+    if not exists(tag_path) {
+        write_atomic(tag_path, CACHEDIR_TAG_TEXT.as_bytes()) catch {};
+    }
+}
+
 // ------------------------------------- PUBLIC API --------------------------------------
 // ----------------- Built-In `Bencher` Methods -----------------
 impl Bencher {
@@ -1558,6 +1585,7 @@ pub fn save_baseline_atomic(
     var dst_buf: [u8; 512] = [0_u8; 512];
     let dst_path: str = build_baseline_file_path(dir, baseline.name.as_str(), &mut dst_buf)?;
     create_dir_all(dir)?;
+    ensure_ignored_baseline_root(dir);
     let pretty_json: String = json.to_string_pretty(baseline)?;
     write_atomic(dst_path, pretty_json.as_str().as_bytes())?;
     .Ok(())

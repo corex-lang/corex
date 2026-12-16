@@ -1162,6 +1162,15 @@ const TARGET_TRIPLE_MAP = std.StaticStringMap(TargetSpec).initComptime(.{
 
 /// Monotonic process-wide sequence counter qualifying `atomicWriteOutputFile` temporary filenames.
 var atomic_write_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(1);
+/// Monotonic process-wide sequence counter isolating ephemeral `zig cc` local cache directories.
+var ephemeral_zcc_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(1);
+
+/// Canonical `.gitignore` payload written into CoreX-managed cache and default build directories.
+pub const IGNORED_DIR_GITIGNORE_CONTENT: []const u8 = "# Automatically created by CoreX.\n*\n";
+/// Standard Bryan Ford `CACHEDIR.TAG` header written into CoreX-managed cache and build directories.
+pub const CACHEDIR_TAG_CONTENT: []const u8 =
+    "Signature: 8a477f597d28d172789f06886806bc55\n" ++
+    "# This file is a cache directory tag created by CoreX.\n";
 
 // -------------------------------------- INTERNALS --------------------------------------
 
@@ -3034,27 +3043,78 @@ pub fn prepareDeterministicDriverEnv(
     allocator: std.mem.Allocator,
     environ_map: ?*const std.process.Environ.Map,
 ) !DeterministicDriverEnv {
+    return prepareDeterministicDriverEnvWithCacheDir(allocator, environ_map, null);
+}
+
+/// Prepares a deterministic subprocess environment with `SOURCE_DATE_EPOCH=0` and optional `ZIG_LOCAL_CACHE_DIR`.
+pub fn prepareDeterministicDriverEnvWithCacheDir(
+    allocator: std.mem.Allocator,
+    environ_map: ?*const std.process.Environ.Map,
+    zig_local_cache_dir: ?[]const u8,
+) !DeterministicDriverEnv {
     if (environ_map) |caller_map| {
-        if (caller_map.contains("SOURCE_DATE_EPOCH")) {
+        if (caller_map.contains("SOURCE_DATE_EPOCH") and zig_local_cache_dir == null) {
             return .{ .borrowed_map = caller_map };
         }
         var cloned_map = try caller_map.clone(allocator);
         errdefer cloned_map.deinit();
-        try cloned_map.put("SOURCE_DATE_EPOCH", "0");
+        if (!cloned_map.contains("SOURCE_DATE_EPOCH")) {
+            try cloned_map.put("SOURCE_DATE_EPOCH", "0");
+        }
+        if (zig_local_cache_dir) |cache_dir| {
+            try cloned_map.put("ZIG_LOCAL_CACHE_DIR", cache_dir);
+        }
         return .{ .owned_map = cloned_map };
     }
-    if (builtin.os.tag == .windows) {
-        var win_map = (std.process.Environ{ .block = .global }).createMap(allocator) catch |err| switch (err) {
+    if (builtin.os.tag == .windows or zig_local_cache_dir != null) {
+        var host_map = (std.process.Environ{ .block = .global }).createMap(allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .{},
         };
-        errdefer win_map.deinit();
-        if (!win_map.contains("SOURCE_DATE_EPOCH")) {
-            try win_map.put("SOURCE_DATE_EPOCH", "0");
+        errdefer host_map.deinit();
+        if (!host_map.contains("SOURCE_DATE_EPOCH")) {
+            try host_map.put("SOURCE_DATE_EPOCH", "0");
         }
-        return .{ .owned_map = win_map };
+        if (zig_local_cache_dir) |cache_dir| {
+            try host_map.put("ZIG_LOCAL_CACHE_DIR", cache_dir);
+        }
+        return .{ .owned_map = host_map };
     }
     return .{};
+}
+
+/// Allocates a unique ephemeral `.zig-cache/cx_zcc_tmp_*` path so `zig cc` never leaks objects into `.zig-cache/o/`.
+pub fn allocEphemeralZigCcCacheDir(allocator: std.mem.Allocator) ![]u8 {
+    const seq_num = ephemeral_zcc_seq.fetchAdd(1, .monotonic);
+    const proc_tag = computeProcessNonceTag();
+    return std.fmt.allocPrint(allocator, ".zig-cache/cx_zcc_tmp_{x}_{d}", .{ proc_tag, seq_num });
+}
+
+/// Ensures `dir_path` exists and drops non-overwriting `.gitignore` (`*`) and `CACHEDIR.TAG` markers inside it.
+pub fn ensureIgnoredDirectoryMarker(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    dir_path: []const u8,
+) void {
+    const trimmed = std.mem.trimEnd(u8, dir_path, "/\\");
+    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, ".")) return;
+    std.Io.Dir.cwd().createDirPath(io, trimmed) catch return;
+
+    if (std.fmt.allocPrint(allocator, "{s}/.gitignore", .{trimmed})) |gitignore_path| {
+        defer allocator.free(gitignore_path);
+        if (std.Io.Dir.cwd().createFile(io, gitignore_path, .{ .exclusive = true })) |created_file| {
+            defer created_file.close(io);
+            created_file.writeStreamingAll(io, IGNORED_DIR_GITIGNORE_CONTENT) catch {};
+        } else |_| {}
+    } else |_| {}
+
+    if (std.fmt.allocPrint(allocator, "{s}/CACHEDIR.TAG", .{trimmed})) |tag_path| {
+        defer allocator.free(tag_path);
+        if (std.Io.Dir.cwd().createFile(io, tag_path, .{ .exclusive = true })) |created_tag| {
+            defer created_tag.close(io);
+            created_tag.writeStreamingAll(io, CACHEDIR_TAG_CONTENT) catch {};
+        } else |_| {}
+    } else |_| {}
 }
 
 // ---------------------------------------- MAIN -----------------------------------------

@@ -3,8 +3,9 @@
 //! Configures the Stage 0 Zig bootstrap compiler (`corex`), installing the unified binary into both
 //! `build/stage0/` and the standard `zig-out/bin/` prefix per `.agents/skills/build/SKILL.md`.
 //!
-//! Provides `zig build`, `zig build run`, `zig build test` (executing both internal module tests and
-//! `tests/test_runner.zig`), and `zig build bench` (executing `phase0_bench` through `phase10_bench`).
+//! Provides `zig build`, `zig build run`, `zig build test-fast` (fast `ReleaseSafe` inner-loop unit/drift
+//! runner), `zig build test` (full end-of-phase unit + 16-fuzzer gate), `zig build bench-quick`, and
+//! `zig build bench` (executing `phase0_bench` through `phase10_bench`).
 
 const std = @import("std");
 
@@ -89,7 +90,100 @@ const WINDOWS_LLVM_SYSTEM_LIBS = [_][]const u8{
     "ws2_32",
 };
 
+/// Hard entry-count cap on `.zig-cache/o/` directories before automatic pruning (`AGENTS.md` §2).
+const MAX_ZIG_CACHE_OBJECT_DIRS: usize = 32;
+/// Hard byte-size cap (`3 GiB`) on `.zig-cache/o/` artifacts before automatic pruning (`AGENTS.md` §2).
+const MAX_ZIG_CACHE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+/// Canonical `.gitignore` marker written into `.zig-cache/`.
+const CACHE_GITIGNORE_CONTENT: []const u8 = "# Automatically created by CoreX.\n*\n";
+/// Standard Bryan Ford `CACHEDIR.TAG` marker written into `.zig-cache/`.
+const CACHE_TAG_CONTENT: []const u8 =
+    "Signature: 8a477f597d28d172789f06886806bc55\n" ++
+    "# This file is a cache directory tag created by CoreX.\n";
+
 // -------------------------------------- INTERNALS --------------------------------------
+
+/// Resets `.zig-cache/{o,h,z,tmp}` subdirectories atomically so manifests and objects stay consistent.
+fn resetLocalZigCacheSubdirs(io: std.Io) void {
+    const cache_subdirs = [_][]const u8{
+        ".zig-cache/o",
+        ".zig-cache/h",
+        ".zig-cache/z",
+        ".zig-cache/tmp",
+    };
+    for (cache_subdirs) |sub_path| {
+        std.Io.Dir.cwd().deleteTree(io, sub_path) catch {};
+    }
+}
+
+/// Stamps `.zig-cache/{.gitignore,CACHEDIR.TAG}` and evicts `.zig-cache/{o,h,z,tmp}` if `> 32` dirs or `> 3 GiB`.
+fn ensureZigCacheHygiene(allocator: std.mem.Allocator, io: std.Io) void {
+    std.Io.Dir.cwd().createDirPath(io, ".zig-cache") catch return;
+    if (std.Io.Dir.cwd().createFile(io, ".zig-cache/.gitignore", .{ .exclusive = true })) |git_file| {
+        defer git_file.close(io);
+        git_file.writeStreamingAll(io, CACHE_GITIGNORE_CONTENT) catch {};
+    } else |_| {}
+    if (std.Io.Dir.cwd().createFile(io, ".zig-cache/CACHEDIR.TAG", .{ .exclusive = true })) |tag_file| {
+        defer tag_file.close(io);
+        tag_file.writeStreamingAll(io, CACHE_TAG_CONTENT) catch {};
+    } else |_| {}
+
+    var obj_dir = std.Io.Dir.cwd().openDir(io, ".zig-cache/o", .{ .iterate = true }) catch return;
+    var dir_count: usize = 0;
+    var total_bytes: u64 = 0;
+    var should_reset = false;
+    if (obj_dir.walk(allocator)) |walker_val| {
+        var walker = walker_val;
+        defer walker.deinit();
+        while (walker.next(io) catch null) |entry| {
+            if (entry.kind == .directory and std.mem.indexOfAny(u8, entry.path, "/\\") == null) {
+                dir_count += 1;
+                if (dir_count > MAX_ZIG_CACHE_OBJECT_DIRS) {
+                    should_reset = true;
+                    break;
+                }
+            } else if (entry.kind == .file) {
+                if (obj_dir.openFile(io, entry.path, .{ .mode = .read_only })) |opened| {
+                    defer opened.close(io);
+                    if (opened.stat(io)) |st| {
+                        total_bytes +|= st.size;
+                    } else |_| {}
+                } else |_| {}
+                if (total_bytes > MAX_ZIG_CACHE_BYTES) {
+                    should_reset = true;
+                    break;
+                }
+            }
+        }
+    } else |_| {}
+    obj_dir.close(io);
+
+    if (should_reset) {
+        resetLocalZigCacheSubdirs(io);
+    }
+}
+
+/// Splits a comma-separated `-Dtest-filter="a,b,c"` option into individual Zig test filter substrings.
+fn parseCommaSeparatedTestFilters(
+    allocator: std.mem.Allocator,
+    raw_filter_opt: ?[]const u8,
+    include_runner_ref: bool,
+) []const []const u8 {
+    const raw_filter = raw_filter_opt orelse return &.{};
+    var list: std.ArrayListUnmanaged([]const u8) = .empty;
+    var iter = std.mem.splitScalar(u8, raw_filter, ',');
+    while (iter.next()) |piece| {
+        const trimmed = std.mem.trim(u8, piece, " \t");
+        if (trimmed.len > 0) {
+            list.append(allocator, trimmed) catch @panic("OOM");
+        }
+    }
+    if (list.items.len == 0) return &.{};
+    if (include_runner_ref) {
+        list.append(allocator, "test_runner_references_all") catch @panic("OOM");
+    }
+    return list.items;
+}
 
 /// Returns `true` when `<lib_dir>/<file_name>` exists and can be opened for reading.
 fn hasFileInDir(builder: *std.Build, lib_dir: []const u8, file_name: []const u8) bool {
@@ -250,6 +344,8 @@ fn configureLlvmBridgeForModule(
 
 /// Configures the CoreX Stage 0 build graph, artifacts, verification suites, and benchmark steps.
 pub fn build(builder: *std.Build) void {
+    ensureZigCacheHygiene(builder.allocator, builder.graph.io);
+
     const target = builder.standardTargetOptions(.{});
     const optimize = builder.standardOptimizeOption(.{});
     const llvm_prefix_opt = builder.option(
@@ -260,13 +356,19 @@ pub fn build(builder: *std.Build) void {
     const test_filter_opt = builder.option(
         []const u8,
         "test-filter",
-        "Optional test name substring filter for zig build test",
+        "Optional comma-separated test name substring filter(s) for zig build test / test-fast",
     );
-    const test_filters: []const []const u8 = if (test_filter_opt) |tf| &.{tf} else &.{};
-    const ext_test_filters: []const []const u8 = if (test_filter_opt) |tf|
-        &.{ tf, "test_runner_references_all" }
-    else
-        &.{};
+    const test_file_opt = builder.option(
+        []const u8,
+        "test-file",
+        "Optional single test file path (e.g., tests/unit/cli_router_test.zig) for fast surgical runs",
+    );
+    const test_filters = parseCommaSeparatedTestFilters(builder.allocator, test_filter_opt, false);
+    const ext_test_filters = parseCommaSeparatedTestFilters(
+        builder.allocator,
+        test_filter_opt,
+        test_file_opt == null,
+    );
 
     const build_options = builder.addOptions();
     build_options.addOption(bool, "has_llvm_cpp_bridge", llvm_prefix_opt != null);
@@ -306,17 +408,19 @@ pub fn build(builder: *std.Build) void {
     run_cmd.addPassthruArgs();
     builder.step("run", "Run the CoreX Stage 0 compiler CLI").dependOn(&run_cmd.step);
 
-    // [4] Configure `zig build test` (running `stage0/src/root.zig` and `tests/test_runner.zig`):
+    // [4] Configure `zig build test` (full gate) and `zig build test-fast` (fast `ReleaseSafe` inner-loop suite):
     const test_step = builder.step("test", "Run all CoreX Stage 0 unit, snapshot, fuzz, and drift tests");
-    const root_unit_tests = builder.addTest(.{
-        .name = "corex-stage0-unit",
-        .root_module = corex_mod,
-        .filters = test_filters,
-    });
-    test_step.dependOn(&builder.addRunArtifact(root_unit_tests).step);
+    if (test_file_opt == null) {
+        const root_unit_tests = builder.addTest(.{
+            .name = "corex-stage0-unit",
+            .root_module = corex_mod,
+            .filters = test_filters,
+        });
+        test_step.dependOn(&builder.addRunArtifact(root_unit_tests).step);
+    }
 
     const external_test_mod = builder.createModule(.{
-        .root_source_file = builder.path("tests/test_runner.zig"),
+        .root_source_file = builder.path(test_file_opt orelse "tests/test_runner.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -330,12 +434,48 @@ pub fn build(builder: *std.Build) void {
     });
     test_step.dependOn(&builder.addRunArtifact(external_tests).step);
 
-    // [5] Configure `zig build bench` (executing all phase benchmark suites in `.fast`):
+    const is_surgical_test = test_file_opt != null or test_filter_opt != null;
+    const fast_test_optimize: std.builtin.Optimize = if (optimize == .debug and !is_surgical_test)
+        .safe
+    else
+        optimize;
+    const fast_corex_mod = if (fast_test_optimize == optimize)
+        corex_mod
+    else blk_fast: {
+        const created_mod = builder.createModule(.{
+            .root_source_file = builder.path("stage0/src/root.zig"),
+            .target = target,
+            .optimize = fast_test_optimize,
+        });
+        created_mod.addOptions("build_options", build_options);
+        configureLlvmBridgeForModule(builder, created_mod, llvm_prefix_opt);
+        break :blk_fast created_mod;
+    };
+    const fast_test_mod = builder.createModule(.{
+        .root_source_file = builder.path(test_file_opt orelse "tests/test_runner_fast.zig"),
+        .target = target,
+        .optimize = fast_test_optimize,
+        .imports = &.{
+            .{ .name = "corex", .module = fast_corex_mod },
+        },
+    });
+    const fast_tests = builder.addTest(.{
+        .name = "corex-test-fast",
+        .root_module = fast_test_mod,
+        .filters = ext_test_filters,
+    });
+    builder.step(
+        "test-fast",
+        "Run fast ReleaseSafe unit, compile-fail, snapshot, and drift tests (skipping 16 heavy fuzzers)",
+    ).dependOn(&builder.addRunArtifact(fast_tests).step);
+
+    // [5] Configure `zig build bench` (executing all phase benchmark suites in `.fast`, stripped of `.pdb` bloat):
     const bench_optimize: std.builtin.Optimize = if (optimize == .debug) .fast else optimize;
     const bench_corex_mod = builder.createModule(.{
         .root_source_file = builder.path("stage0/src/root.zig"),
         .target = target,
         .optimize = bench_optimize,
+        .strip = true,
     });
     bench_corex_mod.addOptions("build_options", build_options);
     configureLlvmBridgeForModule(builder, bench_corex_mod, llvm_prefix_opt);
@@ -549,4 +689,32 @@ pub fn build(builder: *std.Build) void {
     builder.step("bench-phase10", "Run Phase 10 100K-LOC incremental LSP & upgrade benchmarks").dependOn(
         &builder.addRunArtifact(bench10_exe).step,
     );
+
+    const bench_exes = [_]*std.Build.Step.Compile{
+        bench0_exe,
+        bench1_exe,
+        bench2_exe,
+        bench3_exe,
+        bench4_exe,
+        bench5_exe,
+        bench6_exe,
+        bench7_exe,
+        bench8_exe,
+        bench9_exe,
+        bench10_exe,
+    };
+    const bench_quick_step = builder.step(
+        "bench-quick",
+        "Run fast inner-loop verification across Phase 0–10 benchmarks (1 warmup, 5 samples)",
+    );
+    var prev_quick_run: ?*std.Build.Step.Run = null;
+    for (bench_exes) |bench_bin| {
+        const quick_run = builder.addRunArtifact(bench_bin);
+        quick_run.setEnvironmentVariable("COREX_BENCH_QUICK", "1");
+        if (prev_quick_run) |prev_step| {
+            quick_run.step.dependOn(&prev_step.step);
+        }
+        bench_quick_step.dependOn(&quick_run.step);
+        prev_quick_run = quick_run;
+    }
 }

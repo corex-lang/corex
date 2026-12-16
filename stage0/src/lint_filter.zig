@@ -384,7 +384,7 @@ pub const LintSettings = struct {
     trivial_copy_max_bytes: ?u8 = null,
     /// When `true` (default), `@allow` and `allow(…)` without a rationale emit `W0003`.
     require_suppression_reason: bool = true,
-    /// Maximum physical source line width in Unicode columns triggering `W0124` (`80..=240`, default `149`).
+    /// Maximum physical source line width in Unicode columns triggering `W0124` (`80..=240`, default `150`).
     max_line_length: u16 = DEFAULT_MAX_LINE_LENGTH,
     /// Sorted/deduplicated extra domain identifiers (`<= 64`) exempt from `W0203` (`single-char-ident`).
     allowed_ident_names: []const StringId = &.{},
@@ -530,8 +530,8 @@ pub const TRIVIAL_COPY_MAX_BYTES_MIN: u8 = 4;
 /// Inclusive upper bound for `[lint.settings].trivial-copy-max-bytes` (`E0020`).
 pub const TRIVIAL_COPY_MAX_BYTES_MAX: u8 = 16;
 
-/// Default maximum line width in Unicode scalar columns (`< 150` columns, `W0124`).
-pub const DEFAULT_MAX_LINE_LENGTH: u16 = 149;
+/// Default maximum line width in Unicode scalar columns (`<= 150` columns, `W0124`).
+pub const DEFAULT_MAX_LINE_LENGTH: u16 = 150;
 
 /// Inclusive lower bound for `[lint.settings].max-line-length` (`E0020`).
 pub const MAX_LINE_LENGTH_MIN: u16 = 80;

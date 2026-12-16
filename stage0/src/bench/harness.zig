@@ -7,6 +7,7 @@
 //! specified in `.agents/skills/bench/SKILL.md` Section 3 and `AGENTS.md` Section 5.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mem = @import("../mem_foundation.zig");
 const vfs = @import("../vfs_sourcemap.zig");
 const style = @import("../cli/style.zig");
@@ -75,10 +76,78 @@ pub const BenchResult = struct {
 pub const DEFAULT_WARMUP_ITERATIONS: u32 = 5;
 /// Minimum required number of measured iterations per workload (`.agents/skills/bench/SKILL.md` Section 3).
 pub const DEFAULT_MEASURED_ITERATIONS: u32 = 30;
+/// Fast inner-loop warmup count used when `-q` / `--quick` or `COREX_BENCH_QUICK=1` is active.
+pub const QUICK_WARMUP_ITERATIONS: u32 = 1;
+/// Fast inner-loop measured sample count used when `-q` / `--quick` or `COREX_BENCH_QUICK=1` is active.
+pub const QUICK_MEASURED_ITERATIONS: u32 = 5;
 /// Maximum number of rows rendered in a single stack-formatted benchmark table.
 pub const MAX_BENCH_RESULTS: usize = 64;
 
+/// Programmatic `-q` / `--quick` override set by `corex bench --quick`.
+var quick_mode_forced = std.atomic.Value(bool).init(false);
+/// Cached `COREX_BENCH_QUICK` environment lookup (`0` = unprobed, `1` = normal, `2` = quick).
+var quick_env_cache = std.atomic.Value(u8).init(0);
+
 // -------------------------------------- INTERNALS --------------------------------------
+
+/// Probes `COREX_BENCH_QUICK` (`1` or `true`) once per process across Windows and POSIX hosts.
+fn probeQuickBenchEnv() bool {
+    const cached = quick_env_cache.load(.acquire);
+    if (cached != 0) return cached == 2;
+
+    var is_quick = false;
+    if (builtin.os.tag == .windows) {
+        const win32 = struct {
+            extern "kernel32" fn GetEnvironmentVariableW(
+                name: [*:0]const u16,
+                buf: ?[*]u16,
+                size: u32,
+            ) callconv(.winapi) u32;
+        };
+        const key_w = std.unicode.utf8ToUtf16LeStringLiteral("COREX_BENCH_QUICK");
+        var val_buf: [16]u16 = undefined;
+        const len_w = win32.GetEnvironmentVariableW(key_w, &val_buf, val_buf.len);
+        if (len_w == 1 and val_buf[0] == '1') {
+            is_quick = true;
+        } else if (len_w == 4 and
+            (val_buf[0] == 't' or val_buf[0] == 'T') and
+            (val_buf[1] == 'r' or val_buf[1] == 'R') and
+            (val_buf[2] == 'u' or val_buf[2] == 'U') and
+            (val_buf[3] == 'e' or val_buf[3] == 'E'))
+        {
+            is_quick = true;
+        }
+    } else if (builtin.link_libc) {
+        const posix_c = struct {
+            extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+        };
+        if (posix_c.getenv("COREX_BENCH_QUICK")) |val_z| {
+            const val_slice = std.mem.span(val_z);
+            is_quick = std.mem.eql(u8, val_slice, "1") or std.ascii.eqlIgnoreCase(val_slice, "true");
+        }
+    } else if (builtin.os.tag == .linux) {
+        const fd_rc = std.os.linux.openat(-100, "/proc/self/environ", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (@as(isize, @bitCast(fd_rc)) >= 0) {
+            const fd: i32 = @intCast(fd_rc);
+            defer _ = std.os.linux.close(fd);
+            var env_buf: [8192]u8 = undefined;
+            const n_rc = std.os.linux.read(fd, &env_buf, env_buf.len);
+            if (@as(isize, @bitCast(n_rc)) > 0) {
+                var iter = std.mem.splitScalar(u8, env_buf[0..n_rc], 0);
+                while (iter.next()) |entry| {
+                    if (std.mem.startsWith(u8, entry, "COREX_BENCH_QUICK=")) {
+                        const val_slice = entry["COREX_BENCH_QUICK=".len..];
+                        is_quick = std.mem.eql(u8, val_slice, "1") or std.ascii.eqlIgnoreCase(val_slice, "true");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    quick_env_cache.store(if (is_quick) 2 else 1, .release);
+    return is_quick;
+}
 
 /// Computes the median of a pre-sorted slice of `u64` values.
 fn computeSortedMedian(sorted_values: []const u64) u64 {
@@ -145,6 +214,21 @@ fn benchPhase0LineIndex(allocator: std.mem.Allocator) !usize {
 
 // ------------------------------------- PUBLIC API --------------------------------------
 
+/// Returns `true` when fast inner-loop benchmark sampling (`-q` / `--quick` or `COREX_BENCH_QUICK=1`) is active.
+pub fn isQuickBenchMode() bool {
+    return quick_mode_forced.load(.acquire) or probeQuickBenchEnv();
+}
+
+/// Returns the programmatic `quick_mode_forced` override flag.
+pub fn isQuickModeForced() bool {
+    return quick_mode_forced.load(.acquire);
+}
+
+/// Sets or clears the programmatic `-q` / `--quick` benchmark sampling override.
+pub fn setQuickMode(is_quick: bool) void {
+    quick_mode_forced.store(is_quick, .release);
+}
+
 /// Computes `BenchStats` (`min`, `max`, `median`, `p95`, `mean`, `stddev`, `mad`) from `raw_samples_ns`.
 pub fn computeStats(
     allocator: std.mem.Allocator,
@@ -208,17 +292,25 @@ pub fn computeStats(
     };
 }
 
-/// Executes `bench_case` with warmup and `>= 30` measured iterations using `.awake` monotonic timestamps.
+/// Executes `bench_case` with warmup and `>= 30` measured iterations (`5` in `--quick` mode).
 pub fn runCase(
     allocator: std.mem.Allocator,
     io: std.Io,
     bench_case: BenchCase,
 ) !BenchResult {
-    const measured_count = @max(DEFAULT_MEASURED_ITERATIONS, bench_case.config.measured_iterations);
+    const is_quick = isQuickBenchMode();
+    const warmup_count: u32 = if (is_quick)
+        @min(QUICK_WARMUP_ITERATIONS, bench_case.config.warmup_iterations)
+    else
+        bench_case.config.warmup_iterations;
+    const measured_count: u32 = if (is_quick)
+        QUICK_MEASURED_ITERATIONS
+    else
+        @max(DEFAULT_MEASURED_ITERATIONS, bench_case.config.measured_iterations);
 
     // [1] Execute untimed warmup iterations:
     var warmup_idx: u32 = 0;
-    while (warmup_idx < bench_case.config.warmup_iterations) : (warmup_idx += 1) {
+    while (warmup_idx < warmup_count) : (warmup_idx += 1) {
         std.mem.doNotOptimizeAway(try bench_case.run_fn(allocator));
     }
 

@@ -35,6 +35,8 @@ Every milestone must track six core metrics across standardized workloads in `be
 
 ## 3. Execution & Statistical Discipline
 
-1.  **Uncontended Warmup & MAD-Filtered Sampling:** Run benchmarks on an **uncontended host** (never concurrently with `zig build test` / heavy compilation), executing warmup iterations followed by `>= 30`–`100` measured iterations (`STD-04`: `1.4826 * MAD` outlier filtering for `Median`/`StdDev`, raw untrimmed `Min`/`P95`/`P99`, and `Peak Mem` tracking).
+1.  **Fast Inner-Loop Verification (`-q` / `--quick`) vs. Full Gate:**
+    -   **During development & per-file `Phase 12.8` audits (Seconds):** Run only the affected benchmark workload in quick mode (`corex bench -q <file.cx>` / `corex bench --quick --filter=<name>`, or `zig build bench-quick` / `$env:COREX_BENCH_QUICK='1'; zig build bench-phaseN` while Stage 0 is active) so inner-loop tasks complete in seconds rather than linking and running all 11 suites at full sample counts.
+    -   **At milestone / release gates:** Run full statistical benchmarks on an **uncontended host** (never concurrently with test runs or heavy compilation), executing warmup iterations followed by `>= 30`–`100` measured iterations (`STD-04`: `1.4826 * MAD` outlier filtering for `Median`/`StdDev`, raw untrimmed `Min`/`P95`/`P99`, and `Peak Mem` tracking).
 2.  **Regression Gate:** Any change that degrades compilation throughput, cold-start latency, LSP P99, binary size, or runtime speed beyond noise (`> 2%`) without an explicit architectural justification fails the benchmark gate.
 3.  **Terminal Output Aesthetic:** Benchmark runner tables must use the canonical CoreX monochrome Unicode box-drawing (`╭`, `│`, `╰`, `├`, `─`) and glyph (`▸`, `✓`, `✗`, `⚠`) renderer per `AGENTS.md` Section 5.

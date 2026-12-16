@@ -7851,8 +7851,8 @@ test "test_lsp_source_fix_all_save_convergence_and_w0124_line_too_long" {
     try std.testing.expect(std.mem.indexOf(u8, diag_frame, "W0121/needless-raw-string-hashes") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag_frame, "W0124/line-too-long") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag_frame, "\"tags\":[1]") == null);
-    try std.testing.expect(std.mem.indexOf(u8, diag_frame, "\"line\":0,\"character\":149") != null);
-    try std.testing.expect(std.mem.indexOf(u8, diag_frame, "\"line\":1,\"character\":149") == null);
+    try std.testing.expect(std.mem.indexOf(u8, diag_frame, "\"line\":0,\"character\":150") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag_frame, "\"line\":1,\"character\":150") == null);
 
     // Verify `source.fixAll.corex` converges `f#"static"#` -> `"static"` (2-pass `W0121` + `W0119`),
     // `if (flag == true)` -> `if flag` (2-pass `W0202` + `W0407`), and `f#"hi {name}"#` -> `f"hi {name}"` (`W0121`):

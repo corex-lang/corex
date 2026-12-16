@@ -2,7 +2,7 @@
 
 > *Build reliable software effortlessly at systems-level speed.*
 
-This document is the canonical engineering roadmap and architectural Single Source of Truth (SSOT) for taking **CoreX** (`corex-lang/corex`, `.cx`) from Phase 0 to its 100% self-hosted **`v0.0.1`** initial release (`Phase 12`), through **post-`v0.0.1` (`0.x`)** capabilities and real-world maturation (`Phase 13+`), and ultimately to a battle-tested **`v1.0.0`** first stable release.
+This document is the canonical engineering roadmap and architectural Single Source of Truth (SSOT) for taking **CoreX** (`corex-lang/corex`, `.cx`) from Phase 0 to its 100% self-hosted rewrite (`Phase 12.1a`–`12.7b`), through the exhaustive pre-release per-file and end-to-end audit gate (`Phase 12.8`) for **`v0.0.1`**, **post-`v0.0.1` (`0.x`)** capabilities (`Phase 13+`), and ultimately to a battle-tested **`v1.0.0`** first stable release.
 
 ---
 
@@ -36,7 +36,7 @@ flowchart TD
 | **`RDG-06`** | [`docs/research/DR-06.md`](docs/research/DR-06.md) | Phase 6                  | Zero-GC automatic scope cleanup, interprocedural escape/alias inference, manual allocators, `MIR` SAST engine     |
 | **`RDG-07`** | [`docs/research/DR-07.md`](docs/research/DR-07.md) | Phase 4 / 6 / 7          | Zero-overhead error union representation, `swiftcc` + `swifterror` ABI lowering, exhaustiveness diagnostics       |
 | **`RDG-08`** | [`docs/research/DR-08.md`](docs/research/DR-08.md) | Phase 8 / 11.2 / 13.1    | Structured concurrency, coroutine/task lowering, data-race verification, OS I/O completion reactor                |
-| **`RDG-09`** | [`docs/research/DR-09.md`](docs/research/DR-09.md) | Phase 7 / 12.6 / 13.0    | `CodegenBackend` trait, `-ofmt=c` & `--release` LLVM AOT (`Phase 7`), self-hosted Tier C `--dev` (`Phase 13.0`)   |
+| **`RDG-09`** | [`docs/research/DR-09.md`](docs/research/DR-09.md) | Phase 7 / 12.6 / 13.0    | `CodegenBackend` trait, `--ofmt=c` & `--release` LLVM AOT (`Phase 7`), self-hosted Tier C `--dev` (`Phase 13.0`)  |
 | **`RDG-10`** | [`docs/research/DR-10.md`](docs/research/DR-10.md) | Phase 8 / 12.6 / 13.3    | Cross-compilation target descriptors, standalone static/dynamic linking, C FFI ABI marshaler, `wasm32` emitter    |
 | **`RDG-11`** | [`docs/research/DR-11.md`](docs/research/DR-11.md) | Phase 9 / 12.7           | Zero-friction URL/registry imports, content-addressable store (`~/.corex/cache`), `corex.lock` schema             |
 | **`RDG-12`** | [`docs/research/DR-12.md`](docs/research/DR-12.md) | Phase 2 / 3 / 10 / 10.5  | Fault-tolerant lossless CST, incremental query database (`CompilerDb`), early-cutoff invalidation, `corex lsp`    |
@@ -209,11 +209,11 @@ Regardless of the specific surface grammar (`RDG-03`) or backend (`RDG-09`) sele
 -   **Verification Gate:**
     -   Extensive `compile_fail/memory/` suite covering every CWE memory vulnerability class (`UAF`, double-free, leak, stack-return escape, iterator invalidation, out-of-bounds slice access, scratch-arena rewind conflict, `yield`-projection panic hazard, `@no_alloc`/`@no_panic`/`@max_stack` violations, and `FromBytes`/`IntoBytes` layout rejections) with zero false negatives, zero false positives on idiomatic `.cx`, and `< 2 MB` Pentagon RAM on 4K-SSA functions.
 
-### Phase 7: Stage-0 Bootstrap Backends (`-ofmt=c` & LLVM `--release`), Differential Oracle & Stage 1 `core`
+### Phase 7: Stage-0 Bootstrap Backends (`--ofmt=c` & LLVM `--release`), Differential Oracle & Stage 1 `core`
 
 -   **Prerequisite Gates:** **`RDG-09`** ([`docs/research/DR-09.md`](docs/research/DR-09.md) – Backend Architecture), **`RDG-18`** ([`docs/research/DR-18.md`](docs/research/DR-18.md) – `--fuzz` Coverage Counter Hook), **`RDG-19`** ([`docs/research/DR-19.md`](docs/research/DR-19.md) – `Phase 7` Hot-Reload & SIMD Seams), **`RDG-20`** ([`docs/research/DR-20.md`](docs/research/DR-20.md) – `Prune-01`–`04`, `Fix-07`, `D-03`, `D-06A`, `D-07A`, `D-10A`).
 -   **Deliverables:**
-    1.  Define the unified `CodegenBackend` interface consuming verified `MIR` and implement **Tier A (`-ofmt=c` Deterministic C99 Emitter)** (`RDG-01`, `RDG-09`, `DR-20` `Prune-01` – omitting the disposable Stage-0 Zig copy of Tier C native codegen so Tier C is built `1x` in `.cx` in `Phase 13.0`).
+    1.  Define the unified `CodegenBackend` interface consuming verified `MIR` and implement **Tier A (`--ofmt=c` Deterministic C99 Emitter)** (`RDG-01`, `RDG-09`, `DR-20` `Prune-01` – omitting the disposable Stage-0 Zig copy of Tier C native codegen so Tier C is built `1x` in `.cx` in `Phase 13.0`).
     2.  Implement **Tier B (`corex_llvm.cpp` Static Bridge + Zero-Setup `.ll` → `zig cc` LLVM 20–23 AOT Backend)**, **`--fuzz` Hook & `Phase 7` Seams**:
         -   Full AOT optimizing pipeline emitting MVS `noalias`, Pentagon `!range`, and `#soa` vectorization metadata, lowering `cx_result_cc` onto unmodified LLVM `swiftcc` + `swifterror` (`R12` / `X21` / `X19` + 4 payload GPRs per `DR-20` `Fix-07`), and exposing `SanitizerCoverage` `inline-8bit-counters` in `--fuzz` mode (`RDG-18`) – wired with both the C++20 `corex_llvm.h` / `corex_llvm.cpp` static bridge (gated behind `build.zig` `-Dllvm-prefix=<path>`) and an equivalent in-tree LLVM 20–23 `.ll` emitter compiled via `zig cc` (`Clang` / `LLD`) whenever `-Dllvm-prefix` is unset for zero-setup native compilation.
         -   Implement `O(1)` `MirConst::RawBlob` `@embed_bytes` (`DR-20` `D-03`), mandatory minimal Windows x64/ARM64 `.pdata`/`.xdata` unwind descriptors + non-resident zstd `.debug_line` + 16-slot `--dev` `ErrorReturnTrace` (`DR-20` `D-06A`), target-aware `@cache_aligned` (`64B` x86 / `128B` `aarch64-macos` per `DR-20` `D-10A`), and macOS `UnlinkAndReplace` (`cs_mtime` `SIGKILL`-safe per `DR-20` `Prune-02`).
@@ -221,7 +221,7 @@ Regardless of the specific surface grammar (`RDG-03`) or backend (`RDG-09`) sele
     3.  Implement **Stage 1 Minimal `core` Intrinsics**:
         -   Primitive types (`i8`–`i128`, `u8`–`u128`, `isize`, `usize`, `f32`, `f64`, `bool`, `char`, `str`, slices, raw pointers), atomic intrinsics, SIMD vector intrinsics, panic/abort handler, and thin OS syscall wrappers (`sys.linux`, `sys.macos`, `sys.windows`, `sys.wasi`).
 -   **Verification Gate:**
-    -   Differential `MirVm` vs. backend oracle (`corex test --diff-backends` per `DR-20` `D-07A`): every `run_pass` and randomly generated `.cx` program is verified across pre-opt `MirVm`, post-opt `MirVm`, Tier A (`-ofmt=c`), and Tier B (`LLVM`) for identical output and exit status.
+    -   Differential `MirVm` vs. backend oracle (`corex test --diff-backends` per `DR-20` `D-07A`): every `run_pass` and randomly generated `.cx` program is verified across pre-opt `MirVm`, post-opt `MirVm`, Tier A (`--ofmt=c`), and Tier B (`LLVM`) for identical output and exit status.
     -   Benchmark gate (`bench` skill): verify runtime parity (`<= 1.00x`) against C (`clang -O3`) and Rust (`rustc -O`) on micro-benchmarks.
 
 ### Phase 7.5: Surface Syntax, Standard Namespace (`cx.*`) & Zero-Cost Ergonomic Elevation
@@ -232,7 +232,7 @@ Regardless of the specific surface grammar (`RDG-03`) or backend (`RDG-09`) sele
     2.  **Zero-Cost Surface Elevations (`SE-01`–`SE-08`) & `MIR`/Pentagon Integration:** Implement flow-sensitive `is` / `is not` + `and` pattern chains with pre-`else` LIFO `ConditionScope` drops (retiring `if let` and `while let` with `E0216`), parenthesized statically typed `(x := expr)` condition bindings (`E0214`/`E0215`), right-associative `orelse` `(9, 8)` with `|>` elevated to `(10, 11)` (retiring `Option.unwrap` and `Option.unwrap_or`), Pentagon-proven `$` slice/array length indexing (`E0416`) + open ranges (`..b`, `a..`, `..`), `for item, i in …` indexed loops, `T?`-yielding labeled `for`/`while` value-`break` loops, `= expr;` single-expression functions + left-to-right sequenced named/default call arguments (`E0419`), and `.await`-transparent `with context.<slot> = expr { … }` blocks with Pass-3 `Depth(rho_ctx)` escape verification (`E0306`).
     3.  **Canonical Formatter (`corex fmt`) & Stage-0/Stage-1 Corpus Migration:** Update `stage0/src/fmt_engine.zig` for all `DR-21` constructs and migrate all 11 `core/**/*.cx` files, `tests/drift/drift_guard_test.zig`, and all Phase 0–7 `.cx` test/snapshot/benchmark suites cleanly to `DR-21` syntax.
 -   **Verification Gate:**
-    -   100% green `zig build test`, bit-for-bit lossless CST round-tripping, `fmt(fmt(src)) == fmt(src)` idempotency, `>= 2 GB/sec` lexer throughput, and 4-tier differential backend parity (`pre-opt MirVm`, `post-opt MirVm`, `-ofmt=c`, and `LLVM`) across all migrated and new `DR-21` suites before opening Phase 7.6.
+    -   100% green `zig build test`, bit-for-bit lossless CST round-tripping, `fmt(fmt(src)) == fmt(src)` idempotency, `>= 2 GB/sec` lexer throughput, and 4-tier differential backend parity (`pre-opt MirVm`, `post-opt MirVm`, `--ofmt=c`, and `LLVM`) across all migrated and new `DR-21` suites before opening Phase 7.6.
 
 ### Phase 7.6: Definitive Surface Syntax Canonicalization & Zero-Cost Language Advantages
 
@@ -242,7 +242,7 @@ Regardless of the specific surface grammar (`RDG-03`) or backend (`RDG-09`) sele
     2.  **Zero-Cost Surface Elevations (`SE-09`–`SE-23`) & `MIR`/SAST Integration:** Implement PEP 695 inline union bounds `[Data: str | &[u8]]` (`SE-09`), generic type/const defaults + `@derive(From)` (`SE-10`, `E0426`–`E0427`), PEP 570 `/` and PEP 3102 `*` parameter zones (`SE-11`, `E0228`, `E0428`–`E0430`), compile-time `FormatSpec` + `{x=}` + `{{`/`}}` + zero-alloc stack `FmtArgs` (`SE-12`, `E0114`, `E0306`, `E0431`), indent-stripped `"""…"""` + `b'x'`/`b"…"` + `_u64` suffixes (`SE-13`, `E0115`–`E0117`), mandatory struct field init + defaults + MVS-sound `..base` / `..own base` (`SE-14`, `E0304`, `E0432`–`E0433`), struct pattern renaming + 3-phase `(a, b) = (b, a);` parallel swap (`SE-15`, `E0305`, `E0434`), O(1)-skippable `test "…"` / `bench "…"` + fuzz inputs (`SE-16`), 8-byte `.rodata` `@caller_location()` defaults (`SE-17`), native boolean `@cfg(expr)` (`SE-18`, `E0435`), 3-tier closures + `async |g|` `task_group` seams (`SE-19`–`SE-20`), `subscript`/`yield` + multi-index `a[r, c]` (`SE-21`), `@constructor` + `@builder` `PascalCase` UI scopes (`SE-22`, `E0436`), and labeled `match` `continue :fsm` dispatch (`SE-23`, `E0437`).
     3.  **Canonical Formatter (`corex fmt`), `UR-22-00`–`UR-22-06` Registration & Stage-1 Migration:** Update `stage0/src/fmt_engine.zig` (`T!E`/`T?`, `-> unit` omission, inline marker attributes, `42_u64` suffixes, delta-preserving `"""…"""`) and migrate all 12 `core/**/*.cx` files, `tests/drift/drift_guard_test.zig`, and all Phase 0–7.5 `.cx` test/snapshot/benchmark suites cleanly to `DR-22` v1.0 syntax.
 -   **Verification Gate:**
-    -   100% green `zig build test`, bit-for-bit lossless CST round-tripping, `fmt(fmt(src)) == fmt(src)` idempotency (including nested `"""…"""`), `>= 2 GB/sec` lexer throughput, `< 128` `TokenSet128` assertion, and 4-tier differential backend parity (`pre-opt MirVm`, `post-opt MirVm`, `-ofmt=c`, and `LLVM`) across all migrated and new `DR-22` suites before opening Phase 8.
+    -   100% green `zig build test`, bit-for-bit lossless CST round-tripping, `fmt(fmt(src)) == fmt(src)` idempotency (including nested `"""…"""`), `>= 2 GB/sec` lexer throughput, `< 128` `TokenSet128` assertion, and 4-tier differential backend parity (`pre-opt MirVm`, `post-opt MirVm`, `--ofmt=c`, and `LLVM`) across all migrated and new `DR-22` suites before opening Phase 8.
 
 ### Phase 8: Cross-Compilation, Standalone Linking, Declaration C FFI & WebAssembly (`wasm32`)
 
@@ -329,7 +329,7 @@ Regardless of the specific surface grammar (`RDG-03`) or backend (`RDG-09`) sele
     2.  **`cx.col` (`stdlib/cx/col.cx`):** 24-byte `AutoDrop` `Vec[T]`, `#soa Vec[T]`, `SmallVec[T, N]`, `Deque[T]`, generational `SlotMap[K, V]`, `Context.rng`-seeded SIMD/SWAR SwissTable `Map[K, V]` & `Set[T]` (`DR-20` `Fix-18A`) engineered for Pointer-Shape ICF deduplication, and `pdqsort` / binary-search slice algorithms.
     3.  **`cx.str` & `cx.math` (`stdlib/cx/{str,math}.cx`):** 24-byte SSO `String`, SIMD/SWAR UTF-8 validation, `comptime`-frozen `.rodata` Unicode width (`wcwidth`) and grapheme (`UAX #29`) lookup tables (zero pre-`main` runtime initializers), zero-`libc` `Dragonbox`/`Schubfach` float formatting & `Eisel–Lemire` float parsing, zero-allocation `FmtArgs` / `FmtSpec` formatters (`SE-12`), and core scalar/float utilities.
 -   **Verification Gate (`11.1`):**
-    -   100% `corex test` coverage, `corex check --sast-strict` cleanliness, and 4-tier `--diff-backends` (`Pre-Opt MirVm`, `Post-Opt MirVm`, `-ofmt=c`, `LLVM`) parity across Linux, macOS, Windows, and `wasm32`, verifying zero-instruction `Arena` `TrivialDrop` elision.
+    -   100% `corex test` coverage, `corex check --sast-strict` cleanliness, and 4-tier `--diff-backends` (`Pre-Opt MirVm`, `Post-Opt MirVm`, `--ofmt=c`, `LLVM`) parity across Linux, macOS, Windows, and `wasm32`, verifying zero-instruction `Arena` `TrivialDrop` elision.
 
 #### Phase 11.1b: First-Principles Surface Syntax Polish & Automated Corpus Migration (`RDG-24`)
 
@@ -397,7 +397,7 @@ To maintain maximum rigor and bounded session complexity prior to `Phase 12.1`, 
     -   Implement `ADR-26C`–`26F`, explicit braced-`fn` `return` (`SW-033`), & unified left-to-right bounded `:=` scoping (`SW-035`): body-scoped `@Type(const MetaTypeId)` (`E0444`) + `@variant_{tag,init,field,extract}` (`E0523`), `@attribute_schema` `T → .Some(val)` lifting (`W0212`), `comptime` `lhs = f"…"` `: str` propagation (`E0445`) + `ComptimeStrBuilder`, `.data.rel.ro` vtables + `(extern "C" fn(…): i32)?` `ReactorVTable` slots, `match &Enum` explicit `&x`/`&mut x` borrows (`E0446`), split-edge `errdefer` Pass-2 `@linear` verification (`E0447`, `W0336`), `T?.take`/`replace`, `[.None; N]` & `for x in own arr`, pointer-free `E` provenance stripping, 5-variant `MemoryOrder` (`Consume` removed, `E0448`), `@no_panic` `[T].get*`/`chunk_at[N]`/`&[]`, `[u8].read_{le,be}_u*`/`write_*`, `.null` (`E0449`), `@simd_store_unaligned` (`E0450`), pointee `&T` `==` (`@ptr_eq`), `arr[a..b]` + `b"…"` `==`, nominal `expr.call(args)` + `.pipe → merge` seams, mandatory explicit `return expr;` in all braced `{ … }` non-`unit` `fn`/method bodies (`MachineApplicable` `return …;` quick-fix on bare tail expressions, retiring `W0209` Case B while preserving `fn sig: T => expr;` for 1-liners and value blocks in `if`/`else`, `match` arms, and `let x = { … };`), and strict written-order left-to-right bounded `:=` scoping (zero outer-scope leakage, reverse-LIFO `AutoDrop` at construct exit, `@linear` `E0304` rejection, `W0402` unused checks) across `f"…"` holes (bare `{[var] x [: T] := expr[:spec]}` at top level + `{(x := expr)}` nested), standalone positive `and` chains, `match (x := expr) { … }` headers, and call/struct/tuple/array argument & initializer lists.
     -   Migrate `core/`, `stdlib/cx/`, and `tests/` directly in-repository (all `as` cast sites, explicit `return expr;` in `{ … }` value functions, and replacing `~1,150+` LOC of raw enum reflection in `cli.cx`, `serde.cx`, and `test.cx` – authoring **zero** new pre-`v0.0.1` `UR-*` upgrade rules per `.agents/AGENTS.md` §2), update `.agents/SYNTAX_WISHLIST.md` §3, and synchronize `corex fmt`, `corex lsp`, and `../vscode-ext-corex`.
 3.  **`Phase 11.4c` – Structured `/|` Docstring Micro-Grammar, `DocAst`, Formatter Sorting, `W0xxx` Lints & LSP Hover/Rename (`RDG-27` + `RDG-29` `ADR-29C` → [`docs/research/DR-27.md`](docs/research/DR-27.md), [`DR-29.md`](docs/research/DR-29.md)):**
-    -   Implement the zero-copy `DocAst` `@soa` trivia sub-scanner (`: name:`, `=>` [with legacy `->` recovered and auto-fixed by `W0215`], `! Variant:` / `! A.B:`, `?`, `unsafe:`, and `[SymbolPath]` links) with Barrier-1 Early Cutoff, `corex fmt` section ordering + CST parameter auto-sorting + `< 150`-col `+4`-space hanging indents, and all `10` docstring lint rules (`RuleId 47..56` → **`64 / 64` total rules** in `RuleMask64`: `W0213`–`W0215`, `W0415`–`W0421`).
+    -   Implement the zero-copy `DocAst` `@soa` trivia sub-scanner (`: name:`, `=>` [with legacy `->` recovered and auto-fixed by `W0215`], `! Variant:` / `! A.B:`, `?`, `unsafe:`, and `[SymbolPath]` links) with Barrier-1 Early Cutoff, `corex fmt` section ordering + CST parameter auto-sorting + `<= 150`-col `+4`-space hanging indents, and all `10` docstring lint rules (`RuleId 47..56` → **`64 / 64` total rules** in `RuleMask64`: `W0213`–`W0215`, `W0415`–`W0421`).
     -   Implement `corex lsp` tight bulleted hover cards, bit-8 `documentation` semantic tokens, `: `/`=> `/`! ` snippet completion, and bidirectional atomic `F2` rename across code and `/|`, synchronize `../vscode-ext-corex` TextMate `/|` scopes and `.agents/skills/docs/SKILL.md`, and verify zero warnings across `core/` and `stdlib/cx/`.
 4.  **`Phase 11.4d` – AI-Agent-Native CLI, Token-Minimal NDJSON Diagnostics, `< 5 ms` `corex doc` & `--llm-guide` (`RDG-28` + `RDG-29`–`RDG-32` → [`docs/research/DR-28.md`](docs/research/DR-28.md)):**
     -   Implement streaming `--format=pretty|ndjson|json|sarif`, `--fix-code`, `--max-errors`, `--explain <code>`, and `test --fuzz-input=<hex>` across `check`, `build`, `test`, and `upgrade` (`E0022`).
@@ -408,81 +408,188 @@ To maintain maximum rigor and bounded session complexity prior to `Phase 12.1`, 
 -   **Verification Gate (`11.4a`–`11.4e`):**
     -   100% `zig build test` (`ReleaseSafe`), `corex fmt --check`, `corex check --internal-core --sast-strict --deny-warnings`, 4-tier `--diff-backends` parity, `< 10 KB` freestanding `wasm32` tree-shaking, and `vscode-ext-corex` test/bundle verification at the end of every sub-phase prior to opening `Phase 12.1`.
 
-### Phase 12: Modular Self-Hosting Compiler Rewrite (`compiler/*.cx`), Bootstrap Fixed-Point & `v0.0.1` Initial Release
+### Phase 12: Modular Self-Hosting Compiler Rewrite (`compiler/**/*.cx`) & 3-Stage Fixed-Point Bootstrap (`Phase 12.1a`–`12.7b`)
 
--   **Prerequisite Gate:** All prior phases (`Phase 0`–`Phase 11.4`, including local IDE support in `Phase 10.5`, surface locks in `Phase 10.6`, `Phase 11.1b`, and `Phase 11.4`, and the warning-only style linter in `Phase 11.1c`), `RDG-01`–`RDG-15`, `RDG-17`, `RDG-18`, `RDG-20`–`RDG-32`, `STD-01`–`STD-04`, `STD-08`, and all seven `Pre-v0.0.1` seams (`195 LOC` per [`docs/research/DR-20.md`](docs/research/DR-20.md)) complete.
--   **Zero-Breakage Side-by-Side Rewrite Strategy:**
-    -   Throughout `Phase 12.1`–`12.6`, the verified Stage-0 Zig compiler (`stage0/` → `build/stage0/corex`) remains **100% intact on `main`** side-by-side with the new self-hosted `compiler/*.cx` tree, so an in-progress `.cx` compiler change can never break the host toolchain.
-    -   `build/stage0/corex` acts simultaneously as the stable host compiler building `compiler/*.cx` (`build/stage1/corex`) and as an **automated differential reference oracle** verifying byte-for-byte behavioral parity at the end of every single sub-phase before advancing.
-    -   The existing C++20 LLVM 20–23 / `lld` static bridge (`corex_llvm.h` / `corex_llvm.cpp`) is linked directly by `compiler/*.cx` via Phase 8 `extern "C"` FFI with **zero C++ rewrite**.
-    -   Completing self-hosting prior to tagging `v0.0.1` eliminates maintaining dual Zig + `.cx` compiler codebases across `0.x` releases (`Phase 13.0`–`13.4` are written `1x` in `.cx`), while `Phase 12.7` commits the portable C99 + `corex1.wasm.zst` bootstrap seed and saves an offline `stage0` archive bundle before retiring `stage0/`.
+-   **Prerequisite Gate:** All prior phases (`Phase 0`–`Phase 11.4e`, including local IDE support in `Phase 10.5`, surface locks in `Phase 10.6`, `Phase 11.1b`, and `Phase 11.4a`–`11.4e`, and the warning-only style linter in `Phase 11.1c`), `RDG-01`–`RDG-15`, `RDG-17`, `RDG-18`, `RDG-20`–`RDG-32`, `STD-01`–`STD-04`, `STD-08`, and all seven `Pre-v0.0.1` seams (`195 LOC` per [`docs/research/DR-20.md`](docs/research/DR-20.md)) complete.
+-   **Zero-Breakage Side-by-Side Rewrite & Modular Decomposition Strategy (`19` Sub-Phases):**
+    -   Throughout `Phase 12.1a`–`12.6b`, the verified Stage-0 Zig compiler (`stage0/` → `build/stage0/corex`) remains **100% intact on `main`** side-by-side with the new self-hosted `compiler/**/*.cx` tree, so an in-progress `.cx` compiler change can never break the host toolchain.
+    -   To uphold maximum architectural quality and zero rushed shortcuts across ~372K LOC of Stage-0 compiler/tooling logic, `Phase 12` executes across **`19` tightly scoped, independently differential-gated sub-phases** (`~10K–22K` Stage-0 LOC equivalent each), decomposing Stage-0's large files (`type_system.zig`, `mir_sast.zig`, `hir.zig`, `codegen_llvm.zig`, `lsp_server.zig`) into focused `1,000`–`3,500`-LOC `compiler/<subsystem>/*.cx` modules (`1 File = 1 Module` per `DR-30`, maximizing `CompilerDb` `.cxi` Early-Cutoff caching).
+    -   `build/stage0/corex` acts simultaneously as the stable host compiler building `compiler/**/*.cx` (`build/stage1/corex`) and as an **automated differential reference oracle** verifying byte-for-byte behavioral parity at the end of every single sub-phase before advancing.
+    -   **First-Principles `.cx` Port + Synchronized Oracle Rule (CRITICAL):**
+        -   **Behavior-Preserving Optimizations & Cleanups (Direct in `.cx`):** Never transliterate Stage-0 Zig line-by-line into `.cx`. Author every `compiler/**/*.cx` module from first principles using idiomatic CoreX (`@soa`, `bit_field` `Int[W]`, modal casts, `SwissTable`/`SlotMap`, `stdlib/cx/*` reuse, $O(1)$ bitsets/lookup tables, cache-line struct packing, tight scratch-arena `checkpoint`/`restore` lifetimes, and zero retired-syntax shims) whenever observable compiler outputs (`TokenBuffer`, CST/AST, `fmt`, `.cxi`, `TypeLayout`, `MirVm`, diagnostics, and codegen) stay identical.
+        -   **Bugs & Soundness Flaws Found in Stage 0 (Fix in Both `stage0` & `stage1`):** Whenever porting uncovers an actual bug, soundness flaw, integer/UTF-8 edge case, or crash in `stage0/*.zig`, **never copy the bug into `.cx` and never silently diverge from the `stage0` oracle** – patch `stage0/*.zig` and implement the fixed logic in `compiler/**/*.cx` together with a deterministic regression test (pausing to ask the user per `.agents/ORCHESTRATION.md` Tier 2/3 if a fix affects language semantics), keeping `stage0 === stage1` parity 100% strict (`0` excused diffs).
+    -   The existing C++20 LLVM 20–23 / `lld` static bridge (`corex_llvm.h` / `corex_llvm.cpp`) is linked directly by `compiler/**/*.cx` via Phase 8 `extern "C"` FFI with **zero C++ rewrite**.
+    -   Completing self-hosting prior to `Phase 12.8` and `v0.0.1` eliminates maintaining dual Zig + `.cx` compiler codebases across `0.x` releases (`Phase 13.0`–`13.4` are written `1x` in `.cx`), while `Phase 12.7b` commits the portable C99 + `corex1.wasm.zst` bootstrap seed and archives `stage0` before retiring `stage0/`.
 
-#### Phase 12.1: Foundation Arenas, VFS, Diagnostics & High-Speed Lexer (`compiler/{mem,vfs,diag,lexer}.cx`)
-
--   **Deliverables:**
-    1.  Port `BumpArena`, `StringInterner` (`Wyhash(0)`), compact 32-bit entity handles (`FileId`, `Span`, `SymbolId`, `TokenId`, `CstNodeId`, `AstNodeId`, `HirId`, `MirBlockId`, `MirValueId`, `TypeId`, `ScopeId`, `RegionId`, `DiagId`), and `VfsSourceMap` (`< 16 KiB` arena buffers, `>= 16 KiB` `mmap`, `.cxtree` virtual mounts, and SIMD `LineIndex`).
-    2.  Port `DiagnosticSink` (`DIAGNOSTIC_CATALOG`, configurable `--max-errors` cap), `TransactionalPatcher`, monochrome & NDJSON `DiagnosticRenderer` (powered by `cx.cli`), and the non-backtracking `123`-token DFA `Lexer` (`TokenBuffer` SoA + lossless `TriviaPiece` streams).
--   **Differential Gate (`12.1`):**
-    -   100% byte-for-byte `TokenBuffer`, `TriviaPiece`, `LineIndex`, and `E01xx`/`W01xx` diagnostic parity between `stage0` and `stage1` across `core/`, `stdlib/cx/`, `tests/`, and 1,000,000 fuzzed inputs (`>= 2 GB/sec` lexer throughput).
-
-#### Phase 12.2: Incremental Lossless CST/AST Parser, Formatter (`fmt`) & Upgrader (`compiler/{syntax,parser,fmt,upgrade}.cx`)
+#### Phase 12.1a: Foundation Arenas, String Interner, VFS & Diagnostic Engine (`compiler/{mem,vfs,diag}/`)
 
 -   **Deliverables:**
-    1.  Port `LosslessCstArena`, `AstArena` (`13B` zero-padding SoA nodes + `extra_data`), and the fault-tolerant recursive-descent + 14-tier Pratt `Parser` (`TokenSet128` recovery anchors, `MAX_PARSE_DEPTH = 512`, semantic holes, and item-boundary `reparseIncremental`, targeting strictly the final `v0.0.1` CoreX specification without carrying over Stage-0 pre-release retired-syntax shims).
-    2.  Port the zero-copy `DocAst` `/|` sub-scanner, steerable Wadler–Lindig `DocArena` formatter (`corex fmt`), and clean rule-driven CST/semantic `TransactionalPatcher` migration engine (`corex upgrade`, shipping in `v0.0.1` with a clean `0`-rule baseline ready strictly for post-`v0.0.1` release-to-release breaking evolutions rather than porting Stage-0 pre-`v0.0.1` `UR-21`–`UR-32` rules).
--   **Differential Gate (`12.2`):**
-    -   Bit-for-bit CST lossless round-tripping and **100% byte-for-byte `corex fmt` output identity** (`stage0 fmt` === `stage1 fmt`, plus clean `0`-rule `stage1 upgrade --check` verification) across `core/`, `stdlib/cx/`, `compiler/`, and the Phase 2–3 fuzz corpora.
+    1.  Author `compiler/mem/` (`BumpArena`, shard-locked `Wyhash(0)` `StringInterner`, and strongly typed 32-bit entity handles `FileId`, `Span`, `SymbolId`, `TokenId`, `CstNodeId`, `AstNodeId`, `HirId`, `MirBlockId`, `MirValueId`, `TypeId`, `ScopeId`, `RegionId`, `DiagId`) and `compiler/vfs/` (`< 16 KiB` arena buffers, `>= 16 KiB` read-only `mmap`, `.cxtree` virtual mounts, and SIMD `LineIndex`).
+    2.  Author `compiler/diag/` (`DIAGNOSTIC_CATALOG`, `RuleId` / `RuleMask64`, `--max-errors`-bounded `DiagnosticSink`, `TransactionalPatcher`, and monochrome Unicode + streaming NDJSON/JSON/SARIF `DiagnosticRenderer` powered by `cx.cli` and `cx.ansi`).
+-   **Differential Gate (`12.1a`):**
+    -   100% byte-for-byte `LineIndex`, `TransactionalPatcher` conflict resolution, and rendered `pretty`/`ndjson`/`json`/`sarif` diagnostic parity between `stage0` and `stage1`.
 
-#### Phase 12.3: Incremental `CompilerDb`, Name Resolution & Bidirectional Type System (`compiler/{query_db,resolve,types}.cx`)
-
--   **Deliverables:**
-    1.  Port the demand-driven incremental `CompilerDb` (`Fingerprint128`, 3-tier `Durability`, Early Cutoff backdating, `ItemTree` signature/body firewall projections, cycle detection, and cooperative cancellation).
-    2.  Port `ScopeArena` / `SymbolTable` (4-tier `private` < `pub(super)` < `pub(pkg)` < `pub` visibility, per-package root scopes, typo suggestions) and the `14B` SoA `TypeArena` bidirectional constraint solver (Constrained Type Groups, `[T: A | B]` union bounds, `T!E` / `T?`, MVS parameter modes, `/` & `*` zones, `@cfg`, `@derive(From)`, Maranget exhaustiveness, and `.cxi` `cxi_blake3` digest seam).
--   **Differential Gate (`12.3`):**
-    -   Identical resolved `DefId` bindings, interned `TypeLayout` sizes/alignments/field offsets, `.cxi` BLAKE3 digests, and `E04xx`/`W04xx` diagnostics between `stage0` and `stage1` across the entire `compile_fail` and `run_pass` suites.
-
-#### Phase 12.4: `HIR`, SSA `MIR`, Stackless `async`, `MirVm` (`comptime`) & `MIR` Optimizer (`compiler/{hir,mir,mir_async,mir_vm,mir_opt}.cx`)
+#### Phase 12.1b: High-Speed `123`-Token DFA Lexer, Trivia & Unicode Tables (`compiler/lexer/`)
 
 -   **Deliverables:**
-    1.  Port `AST → HIR` desugaring, Braun single-pass forward SSA `MIR` construction (`16B` `MirInst`, `32B` `MirBasicBlock`, place projections, `switch_int` decision trees, LIFO `defer`/`errdefer`, Ghost borrow/storage ops, and mandatory `MirVerifier` `V1`–`V6`), and stackless `mir_async` coroutine/nursery lowering (`<= 16 KiB` inline frame caps + `sim_seam`).
-    2.  Port the hermetic `MirVm` `comptime` interpreter (`RegSlot`, spatial/temporal provenance, `--comptime-limit` fuel, reflection builtins, `RodataPool`, `PureCallMemoCache`) and dual-mode `mir_opt` (`--dev` `D1`–`D5`, `--release` `R1`–`R6`, and `LayoutShapeKey` monomorphizer).
--   **Differential Gate (`12.4`):**
-    -   100% `MirVerifier` pass cleanliness and bit-identical `MirVm` evaluation outputs, `.rodata` blobs, and `E05xx`/`W05xx` diagnostics between `stage0` and `stage1` across both `--dev` and `--release`.
+    1.  Author `compiler/lexer/` (`123`-token non-backtracking DFA `Lexer`, `TokenBuffer` `@soa` storage, lossless `TriviaPiece` streams, closing-quote-dedented multiline strings, nested `f"…"` / `f#"…"#` hole scanning, and `.rodata` UTS #39 confusable + Trojan Source lookup tables).
+    2.  Port token-stage diagnostics and style lints (`E01xx`, `W0101`–`W0104`, `W0119`–`W0124`).
+-   **Differential Gate (`12.1b`):**
+    -   100% byte-for-byte `TokenBuffer`, `TriviaPiece`, and `E01xx`/`W01xx` diagnostic parity between `stage0` and `stage1` across `core/`, `stdlib/cx/`, `tests/`, and 1,000,000 fuzzed inputs (`>= 2 GB/sec` single-core throughput).
 
-#### Phase 12.5: Zero-GC Drop Elaboration & 4-Pass `SAST` Verifier (`compiler/mir_sast.cx`)
-
--   **Deliverables:**
-    1.  Port `ElaborateDrops` (`Copy`, `AutoDrop`, `@linear`, `AllocatorHandle` arena destructor elision, `subscript` `yield` vacate guards, `FromBytes`/`IntoBytes`/`@zero_pad`, and 2-slot `Context.scratch[0..2]` exclusivity) and Pass 2 `MovePathNode` RPO typestate + backward NLL loan tightening (`E0301`–`E0306`, `E0313`, `W0308`).
-    2.  Port Pass 3 Tarjan $O(V + E)$ SCC region/escape + `EffectCapabilityMask` + `@max_stack(N)` + `@no_alloc`/`@no_panic`/`@no_block` + FFI `@null_terminated`/`@slice_len`/`@consumes` contract verification, Pass 4 `Intv` + Demand-Sliced Sparse ABCD Pentagon (`MAX_SUB_VARS = 256`) bounds-check elimination (`E0307`), and Phase 6 seams (`is_secret`, `trace_sink`).
--   **Differential Gate (`12.5`):**
-    -   Zero false positives and zero false negatives vs. `stage0` across every `compile_fail/memory/` CWE suite, **plus `stage1` SAST-verifies `core/`, `stdlib/cx/`, and its own `compiler/*.cx` source tree (`corex check --sast-strict compiler/`) with zero errors or warnings**.
-
-#### Phase 12.6: Native/Wasm Codegen Drivers (`-ofmt=c` & `LLVM`), C11/C23 FFI & 3-Stage Fixed-Point Bootstrap (`compiler/{codegen_abi,codegen_c,codegen_llvm,codegen_link,c_frontend,c_translate}.cx`)
+#### Phase 12.2a: Lossless CST/AST Arenas & Incremental Pratt/Recursive-Descent Parser (`compiler/{syntax,parser}/`)
 
 -   **Deliverables:**
-    1.  Port `AbiClassifier` (all 11 targets + `swiftcc`/`swifterror` `cx_result_cc`), Tier A (`codegen_c.cx` deterministic ISO C99 emitter), Tier B (`codegen_llvm.cx` emitting LLVM 20–23 IR + linking `corex_llvm.{h,cpp}` directly via `extern "C"` alongside `codegen_dev_seam` and `--fuzz` `SanitizerCoverage`), `codegen_link.cx` (in-process `lld` flavors, archive & PE `.def`→`.lib` synthesis, `UnlinkAndReplace`), and zero-`libclang` `c_frontend.cx` + `c_translate.cx` (`@c_import` & `corex translate-c`).
+    1.  Author `compiler/syntax/` (`LosslessCstArena`, `13 B` zero-padding `@soa` `AstArena` + `extra_data`, and lossless source reconstruction).
+    2.  Author `compiler/parser/` (fault-tolerant recursive-descent item/type/pattern parser + 14-tier Pratt expression parser, `TokenSet128` recovery anchors, `MAX_PARSE_DEPTH = 512`, semantic holes, and item-boundary `reparseIncremental`, targeting strictly the final `v0.0.1` CoreX grammar with zero Stage-0 retired-syntax baggage).
+-   **Differential Gate (`12.2a`):**
+    -   Bit-for-bit CST lossless round-tripping, identical `AstArena` trees, and `E02xx` recovery parity between `stage0` and `stage1` across `core/`, `stdlib/cx/`, `tests/`, and Phase 2 fuzz corpora.
+
+#### Phase 12.2b: Structured `DocAst` `/|` Scanner, Formatter (`fmt`) & Clean `0`-Rule `upgrade` Engine (`compiler/{doc_ast,fmt,upgrade}/`)
+
+-   **Deliverables:**
+    1.  Author `compiler/doc_ast/` (zero-copy `@soa` `/|` structured docstring sub-scanner and `W0213`–`W0215` CST docstring checks).
+    2.  Author `compiler/fmt/` (steerable Wadler–Lindig `DocArena` formatter, 4-tier `use` sorting, horizontal `@attr` packing, and `<= 150`-col `/|` hanging-indent normalization) and `compiler/upgrade.cx` (rule-driven CST/semantic `TransactionalPatcher` framework shipping in `v0.0.1` with a clean `0`-rule baseline ready strictly for post-`v0.0.1` release-to-release evolutions).
+-   **Differential Gate (`12.2b`):**
+    -   **100% byte-for-byte `corex fmt` output identity** (`stage0 fmt` === `stage1 fmt`), `fmt(fmt(src)) == fmt(src)` idempotency, and clean `0`-rule `stage1 upgrade --check` across `core/`, `stdlib/cx/`, and `compiler/`.
+
+#### Phase 12.3a: Demand-Driven Incremental `CompilerDb`, Fingerprints & `lint_filter` (`compiler/{query_db,lint}/`)
+
+-   **Deliverables:**
+    1.  Author `compiler/query_db/` (`Fingerprint128`, 3-tier `Durability`, green/red Early-Cutoff backdating, `ItemTree` signature/body firewall projections, deterministic query-cycle detection, and cooperative LSP cancellation).
+    2.  Author `compiler/lint/` (`RuleMask64`, 4-scope Laminar AST + Disjoint Line `SuppressionTable`, `CompiledGlob64` `[[lint.overrides]]`, and `W0002`–`W0004` fulfillment tracking).
+-   **Differential Gate (`12.3a`):**
+    -   Identical `ItemTree` firewall hashes, Early-Cutoff invalidation traces, and 4-scope `@expect`/`@allow` fulfillment behavior between `stage0` and `stage1`.
+
+#### Phase 12.3b: `1 File = 1 Module` Graph, `use` Resolution & 4-Tier Visibility (`compiler/resolve/`)
+
+-   **Deliverables:**
+    1.  Author `compiler/resolve/` (`DR-30` `1 File == 1 Module` VFS discovery, file-top `@cfg(expr);` Early Cutoff, `**/internal/**` directory jailing, dual-axis `/`+`.` `use` resolution, `ScopeArena` / `SymbolTable`, 4-tier `private` < `pub(super)` < `pub(pkg)` < `pub` visibility, and OSA typo suggestions).
+    2.  Port resolution-stage lints (`W0103`, `W0204`, `W0216`, `W0217`, `W0404`, `W0406`) and their `TransactionalPatcher` auto-fixes.
+-   **Differential Gate (`12.3b`):**
+    -   100% identical resolved `DefId` bindings, module graphs, and `E04xx`/`W0216`/`W0217`/`W0404`/`W0406` diagnostics + `--fix` edits between `stage0` and `stage1`.
+
+#### Phase 12.3c: `TypePool`, Target Layout Engine, Generics & `&`/`|` Trait Solver (`compiler/types/{pool,layout,traits}.cx`)
+
+-   **Deliverables:**
+    1.  Author `compiler/types/pool.cx` (`14 B` `@soa` `TypeArena` interner, nominal `struct`/`enum`/`bit_field`/`union`/tuple-newtype representations, and `.cxi` `cxi_blake3` interface digests) and `compiler/types/layout.cx` (11-target `TypeLayoutResolver`, niche/tag layout, `@repr`, `@soa`, and auto-width `bit_field` `Int[W]`).
+    2.  Author `compiler/types/traits.cx` (Constrained Type Groups, symmetric `&` intersection and `|` union generic bounds, inline associated-type/receiver bounds, multi-target `impl A | B`, `&dyn Trait` vtable validation, and `@derive` synthesis).
+-   **Differential Gate (`12.3c`):**
+    -   Bit-exact `TypeLayout` sizes, alignments, field/niche offsets, and `.cxi` BLAKE3 digests across all 11 `TargetSpec` triples between `stage0` and `stage1`.
+
+#### Phase 12.3d: Bidirectional Expression, Coercion & Pattern/Exhaustiveness Checker (`compiler/types/{expr,pat}.cx`)
+
+-   **Deliverables:**
+    1.  Author `compiler/types/expr.cx` (bidirectional expression type inference, modal casts `as`/`as%`/`as|`/`as?`, MVS parameter modes `&`/`&mut`/`own`/`&out`, `/` & `*` parameter zones, `T!E` `?`/`catch` & `T?` `orelse`, closures, `with context`, `@attribute_schema` validation, and body-scoped `@Type` reflection signatures).
+    2.  Author `compiler/types/pat.cx` (Maranget decision-matrix exhaustiveness and usefulness checking, `x := Pat` sub-bindings, `Pat where CondExpr =>` guards, `[h, ..&mid, t]` slice sub-captures, `match &Enum`, and left-to-right bounded `:=` scoping across `f"…"`, `and`, `match`, and argument/initializer lists).
+-   **Differential Gate (`12.3d`):**
+    -   100% identical inferred expression `TypeId` tables and `E04xx` type/exhaustiveness diagnostics between `stage0` and `stage1` across the entire `compile_fail` and `run_pass` suites.
+
+#### Phase 12.3e: Semantic Idiom & Structured Docstring Lint Engine (`compiler/check/`)
+
+-   **Deliverables:**
+    1.  Author `compiler/check/` (all CST, semantic, and `/|` docstring lint rules `W0201`–`W0221`, `W0401`–`W0422` → full `64 / 64` `RuleMask64` catalog parity, plus `<= 2`-pass `apply_check_fixes` convergence).
+-   **Differential Gate (`12.3e`):**
+    -   100% diagnostic, span, applicability (`Auto` vs. `Unsafe`), and `--fix` convergence parity across all `64` `RuleMask64` rules between `stage0` and `stage1`.
+
+#### Phase 12.4a: `AST → HIR` Canonical Desugaring (`compiler/hir/`)
+
+-   **Deliverables:**
+    1.  Author `compiler/hir/` (`18 B` `@soa` `HirNode` store, lowering `f"…"` `FmtArgs`, `?`/`orelse`/`catch`, `is` + `and` pattern chains, bounded `:=` lifetimes, `for` iterators, `subscript`/`yield`, `@constructor`/`@builder`, and operator trait dispatch into canonical `HIR`).
+-   **Differential Gate (`12.4a`):**
+    -   Structural `HIR` dump and span-mapping parity between `stage0` and `stage1` across `core/`, `stdlib/cx/`, and `compiler/`.
+
+#### Phase 12.4b: Forward Block-Arg SSA `MIR`, `MirVerifier` & `mir_async` Coroutines (`compiler/mir/`)
+
+-   **Deliverables:**
+    1.  Author `compiler/mir/` (Braun single-pass forward Block-Argument SSA `MIR` builder, `16 B` `MirInst`, `32 B` `MirBasicBlock`, place projections, `switch_int` decision trees, LIFO `defer`/split-edge `errdefer`, Ghost borrow/storage ops, and mandatory `MirVerifier` `V1`–`V6`).
+    2.  Author `compiler/mir/async_lower.cx` (stackless coroutine state-machine and `TaskGroup` nursery lowering, `<= 16 KiB` inline frame enforcement, and `sim_seam` hooks).
+-   **Differential Gate (`12.4b`):**
+    -   100% `MirVerifier` `V1`–`V6` cleanliness and structural SSA `MIR` parity between `stage0` and `stage1`.
+
+#### Phase 12.4c: Hermetic `MirVm` `comptime` Interpreter, Reflection & OS Shims (`compiler/mir_vm/`)
+
+-   **Deliverables:**
+    1.  Author `compiler/mir_vm/` (`64`-bit `RegSlot` interpreter, spatial/temporal `SymbolicPtr` provenance, `--comptime-limit` deterministic fuel, `@type_info`/`@Type`/`@variant_*` reflection intrinsics, `ComptimeStrBuilder`, `RodataPool`, `PureCallMemoCache`, and hermetic `MirVm` stdlib/OS evaluation shims).
+-   **Differential Gate (`12.4c`):**
+    -   Bit-identical `MirVm` `comptime` evaluation outputs, frozen `.rodata` blobs, and `E05xx` diagnostics between `stage0` and `stage1`.
+
+#### Phase 12.4d: Dual-Mode `MIR` Optimizer (`D1`–`D5`, `R1`–`R6`) & Monomorphizer (`compiler/mir_opt/`)
+
+-   **Deliverables:**
+    1.  Author `compiler/mir_opt/` (`--dev` `D1`–`D5` local folding/DCE, `--release` `R1`–`R6` SROA, inlining + `W0501`, GVN, CFG simplification, and `LayoutShapeKey` pointer-shape ICF monomorphizer).
+-   **Differential Gate (`12.4d`):**
+    -   100% post-optimization `MirVerifier` cleanliness and bit-identical `Pre-Opt MirVm` vs. `Post-Opt MirVm` execution parity across `--dev` and `--release`.
+
+#### Phase 12.5a: Zero-GC Drop Elaboration & RPO Ownership / Backward NLL Verifier (`compiler/sast/{drops,borrow}.cx`)
+
+-   **Deliverables:**
+    1.  Author `compiler/sast/drops.cx` (`ElaborateDrops` for `Copy`, `AutoDrop`, `@linear`, `AllocatorHandle` arena destructor elision, `subscript` `yield` vacate guards + `W0329`, `FromBytes`/`IntoBytes`/`@zero_pad`, and 2-slot `Context.scratch[0..2]` exclusivity).
+    2.  Author `compiler/sast/borrow.cx` (Pass-2 `MovePathNode` RPO typestate + split-edge `errdefer` `@linear` verification + backward NLL loan tightening: `E0301`–`E0305`, `E0313`, `E0447`, `W0308`, `W0334`–`W0336`).
+-   **Differential Gate (`12.5a`):**
+    -   Zero false positives and zero false negatives vs. `stage0` across all `compile_fail/memory/` ownership, `@linear`, and borrow-checking suites.
+
+#### Phase 12.5b: Tarjan SCC Escape/Effects/FFI Verifier, Pentagon BCE & Self-SAST Gate (`compiler/sast/{escape,bce}.cx`)
+
+-   **Deliverables:**
+    1.  Author `compiler/sast/escape.cx` (Pass-3 Tarjan $O(V + E)$ SCC region/escape analysis, pointer-free `E` provenance stripping, `EffectCapabilityMask` inference + `W0330`/`W0332`/`W0333`, `@max_stack(N)`, `@no_alloc`/`@no_panic`/`@no_block`, FFI `@null_terminated`/`@slice_len`/`@consumes` contracts, and Phase 6 `is_secret`/`trace_sink` seams).
+    2.  Author `compiler/sast/bce.cx` (Pass-4 `Intv` + Demand-Sliced Sparse ABCD Pentagon `MAX_SUB_VARS = 256` bounds-check elimination, `E0307`, `W0314`, and `W0413`).
+-   **Differential Gate (`12.5b`):**
+    -   100% `E03xx`/`W03xx` SAST parity vs. `stage0`, **plus `stage1` SAST-verifies `core/`, `stdlib/cx/`, and its own `compiler/**/*.cx` tree (`corex check --internal-core --sast-strict --deny-warnings compiler/`) with zero errors and zero warnings**.
+
+#### Phase 12.6a: 11-Target `AbiClassifier`, Tier A ISO C99 Emitter (`--ofmt=c`) & Zero-`libclang` C-FFI (`compiler/{codegen_abi,codegen_c,c_ffi}/`)
+
+-   **Deliverables:**
+    1.  Author `compiler/codegen_abi/` (all 11 `TargetSpec` triples + `swiftcc`/`swifterror` `cx_result_cc` marshaling) and `compiler/codegen_c/` (deterministic zero-`void*` ISO C99 emitter, `@soa` column lowering, `--dev` GOT + `codegen_dev_seam`, and C compiler driver).
+    2.  Author `compiler/c_ffi/` (zero-`libclang` C11/C23 preprocessor/parser `c_frontend.cx` and `c_translate.cx` powering `@c_import` and `corex translate-c`).
+-   **Differential Gate (`12.6a`):**
+    -   Deterministic C99 emission (`Run 1 == Run 2`), `corex translate-c` output parity, and 100% Tier-A `--ofmt=c` execution parity vs. `stage0` across `core/`, `stdlib/cx/`, and `tests/`.
+
+#### Phase 12.6b: Tier B LLVM 20–23 Backend, Per-Module `.o` Cache, `lld` Linker & 3-Stage Fixed-Point Bootstrap (`compiler/{codegen_llvm,codegen_link}/`)
+
+-   **Deliverables:**
+    1.  Author `compiler/codegen_llvm/` (LLVM 20–23 IR emission + direct `extern "C"` linkage to `corex_llvm.{h,cpp}`, MVS `noalias`/Pentagon `!range` metadata, `.data.rel.ro` vtables, `--fuzz` `SanitizerCoverage`, and dual-bounded content-addressed per-module `.cxi` + `.o` object caching in `.corex/cache/obj/` keyed by `(TargetSpec, OptMode, ModuleMirBlake3)` with strict entry-count and byte-size LRU eviction so single-file edits recompile **only** the modified `.cx` module) and `compiler/codegen_link/` (in-process `lld` ELF/Mach-O/COFF/MinGW/Wasm drivers, archive & PE `.def`→`.lib` synthesis, and `UnlinkAndReplace`, yielding `< 1s` warm single-file `corex build`/`test`/`bench -q` turnaround).
     2.  Execute the **3-Stage Self-Hosting Fixed-Point Pipeline** (`build` skill):
-        -   `Stage 0` (`build/stage0/corex`, Zig) compiles `compiler/*.cx` → produces `build/stage1/corex`.
-        -   `Stage 1` (`build/stage1/corex`, CoreX) compiles `compiler/*.cx` → produces `build/stage2/corex`.
-        -   `Stage 2` (`build/stage2/corex`, CoreX) compiles `compiler/*.cx` → produces `build/stage3/corex`.
--   **Verification Gate (`12.6`):**
-    -   **Byte-for-byte SHA-256 identity between `build/stage2/corex` and `build/stage3/corex`** across Linux, macOS, Windows, and `wasm32`, plus 100% 4-tier `diff_oracle` parity across the entire repository test corpus.
+        -   `Stage 0` (`build/stage0/corex`, Zig) compiles `compiler/**/*.cx` → produces `build/stage1/corex`.
+        -   `Stage 1` (`build/stage1/corex`, CoreX) compiles `compiler/**/*.cx` → produces `build/stage2/corex`.
+        -   `Stage 2` (`build/stage2/corex`, CoreX) compiles `compiler/**/*.cx` → produces `build/stage3/corex`.
+-   **Verification Gate (`12.6b`):**
+    -   **Byte-for-byte SHA-256 identity between `build/stage2/corex` and `build/stage3/corex`** across Linux, macOS, Windows, and `wasm32`, `< 1s` warm single-file incremental `corex test <file.cx>` turnaround via `.corex/cache/obj/` + in-process `lld`, and 100% 4-tier `diff_oracle` parity across the entire repository test corpus.
 
-#### Phase 12.7: Self-Hosted Package Manager, `corex lsp`, Unified CLI, `corex1.wasm.zst` Seed & `stage0/` Retirement
+#### Phase 12.7a: Self-Hosted Package Manager, `< 5 ms` `corex doc` & Unified CLI Router (`compiler/{pkg,doc,cli}/`)
 
 -   **Deliverables:**
-    1.  Port `pkg_manifest.cx`, `pkg_cache.cx`, and `pkg_resolver.cx` (Bounded-MVS + PubGrub + `pkg_conflict_seam` + `pkg_cxi_seam` + `corex.lock` supply-chain capability sandboxing), `lsp_server.cx` (`< 10 ms` P99 latency over `cx.serde` JSON-RPC, seamlessly backing `vscode-ext-corex`), `doc.cx` (`< 5 ms` `.cxi`/`.cxd` & `--llm-guide` engine), and the unified `compiler/main.cx` CLI router (`bench`, `build`, `check`, `doc`, `fmt`, `lsp`, `run`, `test`, `translate-c`, `upgrade`).
+    1.  Author `compiler/pkg/` (`manifest.cx`, global CAS `cache.cx`, Bounded-MVS + PubGrub `resolver.cx`, `pkg_conflict_seam`, `pkg_cxi_seam`, `corex.lock` supply-chain capability sandboxing, and automatic non-overwriting `.gitignore` `*` + `CACHEDIR.TAG` stamping across `.corex/`, `build/`, and `target/` directories).
+    2.  Author `compiler/doc/` (`< 5 ms` `.cxi`/`.cxd` `mmap` + CST body-skip documentation & embedded raw-DEFLATE `--llm-guide` engine) and `compiler/main.cx` (unified `@cli_command` v2 router across `bench`, `build`, `check`, `doc`, `fmt`, `lsp`, `run`, `test`, `translate-c`, and `upgrade`, strictly enforcing `-x` / `--lower-kebab-case` CLI flags).
+-   **Differential Gate (`12.7a`):**
+    -   100% CLI flag/output-format parity, `Bounded-MVS` resolution parity, and `< 5 ms` `corex doc` / `corex check --caps` parity between `stage0` and `stage2`.
+
+#### Phase 12.7b: Self-Hosted `corex lsp`, `vscode-ext-corex` Switchover, `corex1.wasm.zst` Seed & `stage0/` Retirement (`compiler/lsp/` & `bootstrap.c`)
+
+-   **Deliverables:**
+    1.  Author `compiler/lsp/` (`< 10 ms` P99 incremental LSP 3.17 server over `cx.serde.json`, `semanticTokens/full/delta`, `f"…"` hole & `/|` `DocAst` IntelliSense, bidirectional `F2` rename, `source.fixAll.corex`, and `documentColor` swatches) and switch `../vscode-ext-corex` default discovery to self-hosted `corex`.
     2.  Relocate `corex_llvm.{h,cpp}` into `compiler/llvm_bridge/` and generate the permanent zero-Zig C99 bootstrap seed (`bootstrap.c`, `stage1/wasm2c.c`, `stage1/wasi.c`, `stage1/compiler_rt.c`, and compressed `stage1/corex1.wasm.zst` per [`docs/research/DR-01.md`](docs/research/DR-01.md) §5) so any fresh Linux, macOS, or Windows host with only a C99 compiler (`cc`, `clang`, `gcc`, or `cl.exe`) builds `corex1 → stage2 → stage3` offline with `stage2 === stage3` SHA-256 identity.
-    3.  Archive the full pre-retirement Stage-0 Zig history into a private/local Git bundle (`../corex-stage0-zig-archive.bundle`, kept off the public squashed `main` history per [`docs/LAUNCH.md`](docs/LAUNCH.md) Stage `L4`) and retire `stage0/` + Zig-only build files so `corex-lang/corex` is 100% self-hosted in `.cx`.
+    3.  Archive the full pre-retirement Stage-0 Zig history into a local Git bundle (`../corex-stage0-zig-archive.bundle`, kept off the public squashed `main` history per [`docs/LAUNCH.md`](docs/LAUNCH.md) Stage `L4`) and retire `stage0/` + Zig-only build files so `corex-lang/corex` is 100% self-hosted in `.cx`.
+-   **Verification Gate (`12.7b`):**
+    -   Zero-Zig C99 cold bootstrap (`cc bootstrap.c` → `corex1` → `stage2 === stage3` SHA-256 match), 100% self-hosted `corex test` pass, and 100% green `../vscode-ext-corex` headless LSP test suite against self-hosted `corex lsp`.
 
-#### Phase 12.8: Multi-Slice Pre-`v0.0.1` Holistic Refactoring, De-Duplication & Footprint Audit (`v0.0.1` Gate)
+### Phase 12.8: Dedicated Pre-`v0.0.1` Exhaustive Per-File `Carbon High` & End-to-End Release Audit (`v0.0.1` Gate)
 
--   **Rationale & Execution Protocol (`audit` Skill – Mode B):** Once `stage0/` is retired in `Phase 12.7`, execute **five dedicated, bounded-LOC audit sessions** (~10K–15K LOC per session – never attempting to skim the entire repository in one pass) across the pure `.cx` codebase to eliminate cross-session duplication, simplify verbose control flow, unify APIs, tighten cache-line struct layouts, and trim the stripped `corex` binary under `< 1 MB`:
-    1.  **`Phase 12.8a` (`core/` & `stdlib/cx/` Unification, Ergonomics & Tree-Shaking Audit):** Audit every public signature, `/` & `*` parameter zone, error enum, SIMD/SWAR fast path, and `TrivialDrop` invariant across `core/` and `stdlib/cx/`, removing duplicate internal helpers and verifying `< 10 KB` minimal `wasm32` / `< 1.5 ms` native cold-start tree-shaking.
-    2.  **`Phase 12.8b` (Frontend & Incremental DB Audit – `compiler/{mem,vfs,diag,syntax,lexer,parser,query_db}.cx`):** Consolidate shared CST/AST/Token/Span/VFS helpers into canonical `syntax.cx` / `vfs.cx` utilities, verify SoA record byte sizes, and simplify parser recovery & Early Cutoff paths.
-    3.  **`Phase 12.8c` (Semantics, IR, `MirVm` & SAST Audit – `compiler/{resolve,types,hir,mir,mir_async,mir_vm,mir_opt,mir_sast}.cx`):** De-duplicate symbol/type/MIR walkers, tighten scratch arena lifetimes (`< 150 MB` peak RSS per 100K LOC), and red-team all 4 SAST passes for soundness and diagnostic clarity.
-    4.  **`Phase 12.8d` (Backends, Linker, C-FFI, Pkg & Bootstrap Audit – `compiler/{codegen_*,c_frontend,c_translate,pkg_*}.cx` + `bootstrap.c`):** Strip cold/dead emission helpers, audit cross-target ABI & reproducible linking, regenerate `stage1/corex1.wasm.zst` after footprint reductions, and verify the `< 1 MB` compressed toolchain budget.
-    5.  **`Phase 12.8e` (Tooling Unification & Final `v0.0.1` Verification – `compiler/{fmt,check,upgrade,lsp,main}.cx`, `tests/`, `bench/`, `docs/`):** Unify CST/trivia/comment/`TransactionalPatcher` helpers shared across `fmt`, `check`, `upgrade`, and `lsp`, enforce 100% `corex fmt --check` & `corex check --sast-strict --deny-warnings` cleanliness across the entire repo, verify `stage2 === stage3` SHA-256 identity across Linux/macOS/Windows/`wasm32`, and run the 72-hour continuous `--diff-backends` / `--fuzz` campaign and C/Rust benchmark suite for the **CoreX `v0.0.1`** release.
+-   **Prerequisite Gate:** **`Phase 12.7b`** (100% self-hosted `core/`, `stdlib/cx/`, and `compiler/**/*.cx` toolchain with `stage0/` retired and `.cxi` incremental caching live).
+-   **Rationale & Sub-Minute Per-File Execution Discipline (`audit` Skill – Mode B):**
+    -   Before tagging **`CoreX v0.0.1`**, every single production source file in the repository undergoes an unhurried, line-by-line deep audit with **zero skimming**, followed by cross-cutting system/CLI/bootstrap verification.
+    -   **Fast Per-File Inner Loop (`< 5`–`30` seconds per task):** Because self-hosted `corex` caches upstream/downstream `.cxi` module interfaces via `CompilerDb` Early Cutoff, each per-file audit session validates edits in seconds using **only targeted per-file commands** (`corex fmt --check <file.cx>`, `corex check --internal-core --sast-strict --deny-warnings <file.cx>`, `corex test <file.cx>`, and `corex bench -q <file.cx>` when hot paths change) – reserving full 3-stage bootstrap rebuilds, multi-hour fuzz campaigns, and full 100-sample benchmark sweeps strictly for the Layer-B cross-cutting gates below.
+-   **Two-Layer Audit Protocol:**
+    1.  **Layer A – Per-File `Gemini 4 Carbon High` Deep Audit Ledger (`1` File per Session, Tracked in `.agents/RELEASE_AUDIT.md`):**
+        -   Generate `.agents/RELEASE_AUDIT.md` enumerating every single file in topological dependency order across `core/**/*.cx`, `stdlib/cx/**/*.cx`, `compiler/**/*.cx`, `bootstrap.c` / `compiler/llvm_bridge/*`, and `../vscode-ext-corex/src/*` (enforced for 100% file coverage by a drift guard test).
+        -   Execute **one dedicated `Gemini 4 Carbon High` session per file** (splitting any file `> 3,500` LOC by section across two sessions) auditing every line for:
+            -   **Mathematical Soundness & Edge Cases:** Off-by-one/overflow bugs in span or index arithmetic, UTF-8/UTF-16/WTF-8 & CRLF boundaries, Windows `\\?\`/UNC vs. POSIX vs. `wasm32` paths, error-recovery tombstones, and hard upper bounds on every cache (count **and** byte size) and recursion/loop depth.
+            -   **Performance, Compile/Runtime Memory & Binary Footprint:** Struct field alignment/padding packing, `@soa` layout opportunities, $O(1)$ bitsets/lookup tables over linear scans, zero redundant allocations/clones/intermediate slices, tight scratch-arena `checkpoint`/`restore` high-water marks, and dead/cold code removal.
+            -   **Simplification & Rule Compliance:** Control-flow simplification, single-use temporary inlining, condition-scoped `:=` / `is` bindings, exact `AGENTS.md` + `docs` skill naming/docstring/comment/`<= 150`-col/divider compliance, and **100% branch + edge-case positive/negative unit test coverage** for every function and error variant in that file.
+    2.  **Layer B – Cross-Cutting Unification, Full CLI Matrix & Release Gates (`Phase 12.8-X1`–`12.8-X3`):**
+        -   **`Phase 12.8-X1` (Cross-Module De-Duplication, API Consistency & Footprint Trim):** Consolidate any cross-file duplicate helpers flagged during Layer A across `compiler/{fmt,check,upgrade,doc,lsp}/` and `stdlib/cx/*`, audit public `/` & `*` parameter zones and error enums across all `cx.*` modules, regenerate `stage1/corex1.wasm.zst`, and verify the `< 1 MB` compressed toolchain, `< 10 KB` freestanding `wasm32`, `< 1.5 ms` cold-start, and `< 150 MB` per `100K`-LOC peak RSS budgets.
+        -   **`Phase 12.8-X2` (100% CLI Subcommand × Flag × Output-Format Matrix):** Exhaustively test every `corex` subcommand (`bench`, `build`, `check`, `doc`, `fmt`, `lsp`, `run`, `test`, `translate-c`, `upgrade`), every `-x` short and `--lower-kebab-case` long option (`--flag=val` and `--flag val`), every `--format` (`pretty`, `ndjson`, `json`, `sarif`, `md`, `table`, `csv`), interactive TTY vs. piped/`NO_COLOR` rendering, `--max-errors`, `--explain`, `--fix`/`--fix-unsafe`, exit codes, and malformed/untrusted input edge cases.
+        -   **`Phase 12.8-X3` (Final 4-Tier Differential, Fuzz, Benchmark & Cold-Bootstrap `v0.0.1` Gate):** Execute full 4-tier `--diff-backends` parity (`Pre-Opt MirVm`, `Post-Opt MirVm`, `--ofmt=c`, `LLVM`), deterministic `--sim` seed sweeps, continuous `--fuzz` campaigns, full MAD-filtered C/Rust baseline benchmarks, clean-room C99 cold-bootstrap `stage2 === stage3` SHA-256 verification across Linux, macOS, Windows, and `wasm32`, and full `../vscode-ext-corex` E2E verification to certify **CoreX `v0.0.1`**.
 
 ### Phase 13: Post-`v0.0.1` (`0.x` → `v1.0.0` Stable) Self-Hosted Capabilities (Written `1x` in `.cx`)
 

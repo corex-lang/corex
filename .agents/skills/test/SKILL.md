@@ -19,10 +19,17 @@ tests/
 ├── snapshots/              # Golden `.snap` tests (`.cx` input -> CST/AST/IR/fmt/diagnostic)
 ├── compile_fail/           # Negative safety tests asserting exact `E0xxx`/`W0xxx` codes & spans
 ├── run_pass/               # End-to-end `.cx` execution tests verified across all 4 tiers
-├── differential/           # `Pre-Opt MirVm` vs. `Post-Opt MirVm` vs. `-ofmt=c` vs. `LLVM`
+├── differential/           # `Pre-Opt MirVm` vs. `Post-Opt MirVm` vs. `--ofmt=c` vs. `LLVM`
 ├── drift/                  # Automated SSOT parity checks (CLI flags, catalog, dividers, emojis)
 └── fuzz/                   # Structure-aware fuzzers (`--fuzz`), `--sim` seeds, & crash corpus
 ```
+
+### Fast Inner-Loop vs. Full Gate Execution
+
+-   **Fast Surgical Inner Loop (Seconds, Used During Edits & Subagent Tasks):**
+    -   Self-hosted `.cx`: `corex test <path/to/file.cx>` or `corex test --filter=<pattern>`.
+    -   Stage 0 Zig (`until Phase 12.7b`): `zig build test-fast "-Dtest-file=tests/unit/<suite>.zig"` (single suite) or `zig build test-fast -Dtest-filter="filter_a,filter_b"` (comma-separated filters compiled into **one** binary in a single pass, skipping the 16 multi-million-iteration `tests/fuzz/` suites – never chain multiple separate `-Dtest-file` invocations back-to-back).
+-   **End-of-Phase / Pre-Release Full Gate:** Run `zig build test-fast` plus the affected `tests/fuzz/phase*_fuzz.zig` suites (or full `zig build test -Doptimize=ReleaseSafe`) once at the end of a phase, never repeatedly inside inner-loop subagent turns.
 
 ---
 
@@ -41,7 +48,7 @@ tests/
         }
         ```
 
-    -   **In Stage 0 Zig (`.zig`, until retired in `Phase 12.7`):** Prefix every `test` block name with `test_`:
+    -   **In Stage 0 Zig (`.zig`, until retired in `Phase 12.7b`):** Prefix every `test` block name with `test_`:
 
         ```zig
         test "test_<subsystem>_<expected_behavior_or_outcome>" { … }
@@ -58,7 +65,7 @@ tests/
 ## 3. Regression, Differential & Drift Guard Mandates
 
 1.  **Mandatory Bug Regression Tests:** Every bug fix in the compiler, linker, runtime, or `cx.*` standard library must include a deterministic regression test reproducing the bug and verifying the fix before the task is complete.
-2.  **4-Tier Differential Parity (`--diff-backends`):** Core language and `stdlib/cx/` execution tests must assert identical outputs across `Pre-Opt MirVm`, `Post-Opt MirVm`, Tier A (`-ofmt=c`), and Tier B (`LLVM`) across `--dev` and `--release` in the exact sub-phase each `.cx` module is authored (never deferring backend parity to later phases).
+2.  **4-Tier Differential Parity (`--diff-backends`):** Core language and `stdlib/cx/` execution tests must assert identical outputs across `Pre-Opt MirVm`, `Post-Opt MirVm`, Tier A (`--ofmt=c`), and Tier B (`LLVM`) across `--dev` and `--release` in the exact sub-phase each `.cx` module is authored (never deferring backend parity to later phases).
 3.  **Incremental-Edit IDE & LSP Resilience (`didChange` Break-and-Restore):** Every phase modifying syntax, `CompilerDb`, `lsp_server`, or adding `stdlib/cx/*.cx` modules must verify ranged incremental `textDocument/didChange` edits that temporarily break a signature or body across multi-file module graphs – asserting syntax/type diagnostics appear while `semanticTokens/full/delta`, `hover`, `definition`, and `prepareRename` return zero `-32603` internal errors, and that restoring the edit clears diagnostics back to `0`.
 4.  **Drift Guards (`tests/drift/`):** Maintain automated assertions verifying:
     -   Zero colored emojis anywhere in the repository (`AGENTS.md` §5),

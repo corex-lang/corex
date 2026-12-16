@@ -506,7 +506,7 @@ pub const DiagnosticCode = enum(u16) {
     w0122_ungrouped_numeric_literal = 173,
     /// Hexadecimal literal `0x…` contains lowercase `a`–`f` digits (`W0123`).
     w0123_non_upper_hex_literal = 174,
-    /// Physical source line exceeds `[lint.settings].max-line-length` (`149` columns by default, `W0124`).
+    /// Physical source line exceeds `[lint.settings].max-line-length` (`150` columns by default, `W0124`).
     w0124_line_too_long = 175,
     /// Identifier does not follow canonical CoreX casing (`W0201`).
     w0201_non_canonical_identifier_case = 176,
@@ -725,7 +725,7 @@ pub const RuleId = enum(u8) {
     exclusive_char_range_pattern = 61,
     /// Multiline `|` pattern alternatives before `where` guard lack outer `(A | B)` parentheses (`W0221`).
     multiline_or_pattern_guard = 62,
-    /// Physical source line exceeds `[lint.settings].max-line-length` (`149` columns by default, `W0124`).
+    /// Physical source line exceeds `[lint.settings].max-line-length` (`150` columns by default, `W0124`).
     line_too_long = 63,
 
     /// Total count of active CoreX v1.0 built-in lint rules (`50`).
@@ -2156,7 +2156,7 @@ pub const DIAGNOSTIC_CATALOG = [_]DiagnosticDescriptor{
         .default_severity = .warning,
         .title = "source line exceeds maximum column width",
         .explanation = "Physical source lines (including comments, docstrings, and string literals) " ++
-            "must stay within `[lint.settings].max-line-length` (`149` columns by default).",
+            "must stay within `[lint.settings].max-line-length` (`150` columns by default).",
     },
     .{
         .code = .w0201_non_canonical_identifier_case,
